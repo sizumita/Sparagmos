@@ -2156,3 +2156,125 @@ fn union_print_reads_fields_from_byte_storage() {
         );
     }
 }
+
+/// A closure body's captured variables: the body's debug info
+/// records each capture as a place that dereferences the
+/// environment reference, takes the environment field holding a
+/// reference to the capture, and dereferences that (a by-value
+/// capture stops at the field). The session must resolve those
+/// places to the captured values.
+#[test]
+fn gdb_prints_closure_captured_variables_through_env_derefs() {
+    let mut body = Body::new(
+        "main",
+        0,
+        vec![
+            Ty::Unit,
+            Ty::Closure("main::{closure#0}".to_string(), 3),
+            Ty::i64(),
+            Ty::i64(),
+            Ty::Ref(Box::new(Ty::i64())),
+            Ty::Ref(Box::new(Ty::i64())),
+        ],
+        vec![
+            BasicBlockData::new(
+                vec![
+                    Statement::assign(Place::from_index(2), Rvalue::Use(Operand::const_int(11))),
+                    Statement::assign(Place::from_index(3), Rvalue::Use(Operand::const_int(22))),
+                    Statement::assign(Place::from_index(4), Rvalue::Ref(Place::from_index(2))),
+                    Statement::assign(Place::from_index(5), Rvalue::Ref(Place::from_index(3))),
+                    Statement::assign(
+                        Place::from_index(1),
+                        Rvalue::ClosureAggregate {
+                            def: "main::{closure#0}".to_string(),
+                            operands: vec![
+                                Operand::copy_local(4),
+                                Operand::copy_local(5),
+                                Operand::const_int(33),
+                            ],
+                        },
+                    ),
+                ],
+                TerminatorKind::Goto {
+                    target: BasicBlock(1),
+                },
+            ),
+            BasicBlockData::new(
+                vec![Statement::assign(
+                    Place::from_index(0),
+                    Rvalue::Use(Operand::const_unit()),
+                )],
+                TerminatorKind::Return,
+            ),
+        ],
+    );
+    body.source_lines = vec![
+        BlockSourceLines {
+            statements: vec![line(2); 5],
+            terminator: line(2),
+        },
+        BlockSourceLines {
+            statements: vec![line(3)],
+            terminator: line(3),
+        },
+    ];
+    body.debug_vars = vec![
+        DebugVarEntry {
+            name: "variable".to_string(),
+            source: DebugVar::Place(
+                1,
+                vec![DebugProj::Deref, DebugProj::Field(0), DebugProj::Deref],
+            ),
+            is_char: false,
+            ty: Some("i64".to_string()),
+            lines: (2, 2),
+        },
+        DebugVarEntry {
+            name: "constant".to_string(),
+            source: DebugVar::Place(
+                1,
+                vec![DebugProj::Deref, DebugProj::Field(1), DebugProj::Deref],
+            ),
+            is_char: false,
+            ty: Some("i64".to_string()),
+            lines: (2, 2),
+        },
+        DebugVarEntry {
+            name: "by_value".to_string(),
+            source: DebugVar::Place(1, vec![DebugProj::Deref, DebugProj::Field(2)]),
+            is_char: false,
+            ty: Some("i64".to_string()),
+            lines: (2, 2),
+        },
+    ];
+    let mut p = Program::new();
+    p.add_function(body);
+    p.source_files = vec!["test.rs".to_string()];
+    let mut s = session(p);
+    s.set_breakpoint("test.rs", 3);
+    let run = s.run_script(
+        vec![
+            DebugCommand::Run,
+            print("variable"),
+            print("constant"),
+            print("by_value"),
+        ],
+        DebugDialect::Gdb,
+    );
+    assert!(run.outcome.is_ok(), "outcome: {:?}", run.outcome);
+    assert!(
+        run.transcript.iter().any(|l| l == "$1 = 11"),
+        "transcript: {:?}",
+        run.transcript
+    );
+    assert!(
+        run.transcript.iter().any(|l| l == "$2 = 22"),
+        "transcript: {:?}",
+        run.transcript
+    );
+    assert!(
+        run.transcript.iter().any(|l| l == "$3 = 33"),
+        "transcript: {:?}",
+        run.transcript
+    );
+}

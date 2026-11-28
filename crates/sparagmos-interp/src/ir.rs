@@ -2445,15 +2445,30 @@ pub struct DebugVarEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub enum DebugVar {
     /// A place in the executing frame: the local, plus a
-    /// field/downcast projection into it (empty for the local
-    /// itself; only field/downcast projections are carried).
-    Place(usize, Vec<crate::RefProj>),
+    /// projection into it (empty for the local itself; only
+    /// field/downcast/dereference projections are carried).
+    Place(usize, Vec<DebugProj>),
     /// A constant the compiler's debug info records directly for
     /// the variable: a constant-valued variable whose storage the
     /// optimizer eliminated carries its value in its debug info
     /// instead, and a real debugger reads that same constant out
     /// of the DWARF location description.
     Constant(Constant),
+}
+
+/// One step of a debugger variable's place projection (see
+/// [`DebugVar::Place`]). A field or downcast step composes the
+/// same way the interpreter's own place projection does; a
+/// dereference step follows the reference the preceding steps
+/// denote -- the shape a closure's captured variables take in
+/// the body's debug info, where a capture is recorded as a
+/// dereference of an environment field that holds a reference
+/// to the captured variable.
+#[derive(Clone, Debug, PartialEq)]
+pub enum DebugProj {
+    Field(usize),
+    Downcast(u32),
+    Deref,
 }
 
 /// One step of a canonical-value path (see [`Body::zst_fields`]):

@@ -4143,14 +4143,26 @@ let inner = match (&src, target) {
     pub(super) fn debug_projected_ty(
         &self,
         base: &mir::Ty,
-        proj: &[crate::RefProj],
+        proj: &[crate::ir::DebugProj],
     ) -> Option<mir::Ty> {
         let mut ty = base.clone();
         let mut variant = 0u32;
         for step in proj {
             match step {
-                crate::RefProj::Downcast(v) => variant = *v as u32,
-                crate::RefProj::Field(i) => {
+                crate::ir::DebugProj::Downcast(v) => variant = *v as u32,
+                crate::ir::DebugProj::Deref => {
+                    ty = match &ty {
+                        mir::Ty::Ref(_, inner, _) => (**inner).clone(),
+                        mir::Ty::RawPtr(inner, _) => (**inner).clone(),
+                        // The environment place of a closure body
+                        // is already the environment value in the
+                        // frame when the body holds it directly;
+                        // the dereference then changes nothing.
+                        mir::Ty::Closure(..) => ty.clone(),
+                        _ => return None,
+                    };
+                }
+                crate::ir::DebugProj::Field(i) => {
                     ty = match &ty {
                         mir::Ty::Tuple(ts) => ts.get(*i)?.clone(),
                         mir::Ty::Array(elem, _) => (**elem).clone(),
@@ -4158,10 +4170,16 @@ let inner = match (&src, target) {
                             .instantiated_field_tys(def, args, variant)?
                             .get(*i)?
                             .clone(),
+                        // A closure type's fields are its
+                        // captures: the upvars tuple is the type's
+                        // last generic argument.
+                        mir::Ty::Closure(_, args) => match args.last() {
+                            Some(mir::Ty::Tuple(ts)) => ts.get(*i)?.clone(),
+                            _ => return None,
+                        },
                         _ => return None,
                     };
                 }
-                _ => return None,
             }
         }
         Some(ty)

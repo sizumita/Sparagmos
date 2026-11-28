@@ -597,8 +597,7 @@ fn resolve_local_base(
                 (value, desc)
             } else {
                 (
-                    crate::interp::project_value(value, proj, "debugger", &expr.base)
-                        .map_err(|e| e.to_string())?,
+                    project_debug_value(interp, frames, value, proj, &expr.base)?,
                     desc,
                 )
             }
@@ -621,6 +620,61 @@ fn resolve_local_base(
         pending_cast: None,
         pending_array_view: None,
     }))
+}
+
+/// Walk a debugger variable's recorded place projection
+/// (see [`crate::ir::DebugProj`]): field and downcast steps
+/// compose into the interpreter's own place projection, and a
+/// dereference step follows the reference the preceding steps
+/// denote -- the shape a closure's captured variables take,
+/// where the place dereferences the environment reference and
+/// then the environment field holding a reference to the
+/// capture. A dereference of a value the frame already holds
+/// directly (the environment value itself, as an aggregate) is
+/// the identity: the frame stores the environment, not a
+/// reference to it, when the closure is called by value.
+fn project_debug_value(
+    interp: &Interpreter,
+    frames: &[Frame],
+    value: Value,
+    proj: &[crate::ir::DebugProj],
+    name: &str,
+) -> Result<Value, String> {
+    let mut value = value;
+    let mut pending: Vec<RefProj> = Vec::new();
+    for step in proj {
+        match step {
+            crate::ir::DebugProj::Field(index) => {
+                pending.push(RefProj::Field(*index));
+            }
+            crate::ir::DebugProj::Downcast(variant) => {
+                pending.push(RefProj::Downcast(*variant));
+            }
+            crate::ir::DebugProj::Deref => {
+                if !pending.is_empty() {
+                    value = crate::interp::project_value(value, &pending, "debugger", name)
+                        .map_err(|e| e.to_string())?;
+                    pending.clear();
+                }
+                value = match &value {
+                    Value::Closure { .. } | Value::Tuple(_) => value,
+                    _ => {
+                        let resolved = interp
+                            .deref_value(frames, &value)
+                            .map_err(|e| e.to_string())?;
+                        interp
+                            .read_resolved(frames, &resolved)
+                            .map_err(|e| e.to_string())?
+                    }
+                };
+            }
+        }
+    }
+    if !pending.is_empty() {
+        value = crate::interp::project_value(value, &pending, "debugger", name)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(value)
 }
 
 /// The static key a name refers to: an exact item-path
@@ -1457,6 +1511,26 @@ fn expr_size_of(
 /// whose result type the projection itself determines. A
 /// byte displacement and a union field reinterpret storage
 /// the declared types do not name, so they stay undetermined.
+/// The declared type after one step of a debugger variable's
+/// recorded place projection (see [`crate::ir::DebugProj`]):
+/// field and downcast steps follow the interpreter's own
+/// projection typing, and a dereference strips one reference
+/// layer (the environment place of a closure body, whose local
+/// already holds the environment value, keeps its type).
+fn debug_proj_step_ty(ty: &Ty, elem: &crate::ir::DebugProj) -> Option<Ty> {
+    match elem {
+        crate::ir::DebugProj::Field(index) => ref_proj_step_ty(ty, &RefProj::Field(*index)),
+        crate::ir::DebugProj::Downcast(variant) => {
+            ref_proj_step_ty(ty, &RefProj::Downcast(*variant))
+        }
+        crate::ir::DebugProj::Deref => match ty {
+            Ty::Ref(inner) => Some((**inner).clone()),
+            Ty::Closure(..) => Some(ty.clone()),
+            _ => None,
+        },
+    }
+}
+
 fn ref_proj_step_ty(ty: &Ty, elem: &RefProj) -> Option<Ty> {
     match elem {
         RefProj::Field(index) => {
@@ -1544,7 +1618,7 @@ fn base_declared_ty(
                 crate::ir::DebugVar::Place(local, proj) => {
                     let mut ty = body.local_tys.get(*local)?.clone();
                     for elem in proj {
-                        ty = ref_proj_step_ty(&ty, elem)?;
+                        ty = debug_proj_step_ty(&ty, elem)?;
                     }
                     Some(ty)
                 }

@@ -811,21 +811,25 @@ impl<'a> Converter<'a> {
                         lines,
                     }),
                     mir::VarDebugInfoContents::Place(place) => {
-                        // The projection, in the interpreter's
-                        // resolved form: only field/downcast steps
-                        // carry over (the same restriction the
-                        // decoder's local-projection reader works
-                        // under); a variable reached through
-                        // anything else is not carried.
-                        let mut proj: Vec<crate::RefProj> = Vec::new();
+                        // The projection, in the debugger's
+                        // own step form: field, downcast and
+                        // dereference steps carry over (a
+                        // dereference is how a closure body's
+                        // debug info reaches a captured variable:
+                        // through the environment reference, then
+                        // the environment field holding a reference
+                        // to the capture); a variable reached
+                        // through anything else is not carried.
+                        let mut proj: Vec<ir::DebugProj> = Vec::new();
                         for elem in &place.projection {
                             match elem {
                                 mir::PlaceElem::Field(i, _) => {
-                                    proj.push(crate::RefProj::Field(*i as usize))
+                                    proj.push(ir::DebugProj::Field(*i as usize))
                                 }
                                 mir::PlaceElem::Downcast(_, v) => {
-                                    proj.push(crate::RefProj::Downcast(*v))
+                                    proj.push(ir::DebugProj::Downcast(*v))
                                 }
+                                mir::PlaceElem::Deref => proj.push(ir::DebugProj::Deref),
                                 _ => return None,
                             }
                         }
