@@ -274,6 +274,20 @@ impl<'a> Interpreter<'a> {
         // `repeat_with_next` declines a state that does not
         // live in a place, and the value-level step below
         // then applies.
+        // A `gen` coroutine is its own iterator: core's
+        // `Iterator` impl for the coroutine type resumes it
+        // and maps the outcome (`Yielded` to `Some`,
+        // `Complete` to `None`). The state here is the
+        // coroutine value itself, which no modelled state
+        // machine serves, so step it in place by entering
+        // the coroutine body through a reference to its
+        // storage, exactly as a `Coroutine::resume` call
+        // through the vtable would.
+        if self_ty.contains("::{closure#") {
+            if let Some(result) = self.coroutine_gen_next(frames, self_ty, target)? {
+                return Ok(result);
+            }
+        }
         if self_ty.starts_with("std::iter::RepeatWith<") {
             if let Some(result) = self.repeat_with_next(frames, self_ty, target)? {
                 return Ok(result);
@@ -316,6 +330,56 @@ impl<'a> Interpreter<'a> {
         let (new_state, result) = self.iterator_next_state(frames, self_ty, state)?;
         self.write_resolved(frames, target, new_state)?;
         Ok(result)
+    }
+
+    /// One `Iterator::next` step on a `gen` coroutine stored
+    /// at `target`: resume the coroutine body once (its
+    /// resume argument is the unit value, as core's
+    /// `Iterator` impl for `gen` coroutines passes) and map
+    /// the returned `CoroutineState` — variant 1 `Yielded`
+    /// carries the item, variant 0 `Complete` ends the
+    /// iteration. Declines (`None`) when the stored value is
+    /// not a coroutine or the program holds no body for it,
+    /// leaving the generic state path to report its usual
+    /// outcome.
+    fn coroutine_gen_next(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        self_ty: &str,
+        target: &Resolved,
+    ) -> InterpResult<Option<Value>> {
+        let state = self.read_resolved(frames, target)?;
+        if !matches!(state, Value::Coroutine { .. }) {
+            return Ok(None);
+        }
+        let Some(key) = self.coroutine_body_key(self_ty) else {
+            return Ok(None);
+        };
+        let receiver = self.target_ref_value(frames, target)?;
+        let mut args = vec![receiver];
+        if let Some(body) = self.program().get(&key) {
+            if body.arg_count == 2 {
+                args.push(Value::Unit);
+            }
+        }
+        let outcome = self.call_sync(frames, &key, args)?;
+        match outcome {
+            // `CoroutineState`'s variants as the coroutine
+            // transform numbers them: 0 is `Complete` (its
+            // payload is the return value, which iteration
+            // discards) and 1 is `Yielded` (its payload is
+            // the item).
+            Value::Enum {
+                variant: 1,
+                mut fields,
+            } if !fields.is_empty() => Ok(Some(some_value(fields.remove(0)))),
+            Value::Enum { variant: 0, .. } => Ok(Some(none_value())),
+            other => Err(InterpError::type_mismatch(
+                format!("iterator state of {self_ty}"),
+                "a CoroutineState value from the coroutine body",
+                other.kind_name(),
+            )),
+        }
     }
 
     /// Skip `n` items of an arithmetic range state at
@@ -2281,6 +2345,17 @@ impl<'a> Interpreter<'a> {
             if let Some(pointer) = pointer {
                 let target = self.deref_value(frames, &pointer)?;
                 let inner = self.read_resolved(frames, &target)?;
+                // A `gen` coroutine behind the trait object is
+                // stepped by resuming it in its own storage
+                // (see `coroutine_gen_next`); the value-level
+                // state machines have no shape for it.
+                if matches!(inner, Value::Coroutine { .. }) {
+                    if let Some(item) =
+                        self.coroutine_gen_next(frames, concrete, &target)?
+                    {
+                        return Ok((state, item));
+                    }
+                }
                 let (new_inner, item) =
                     self.iterator_next_state(frames, concrete, inner)?;
                 self.write_resolved(frames, &target, new_inner)?;

@@ -709,7 +709,7 @@ impl<'a> Interpreter<'a> {
     /// argument-carrying instance beats the uninstantiated
     /// spelling), and a tie is ambiguous. `None` when no
     /// converted body matches.
-    fn coroutine_body_key(&self, concrete: &str) -> Option<String> {
+    pub(crate) fn coroutine_body_key(&self, concrete: &str) -> Option<String> {
         if self.program.get(concrete).is_some() {
             return Some(concrete.to_string());
         }
