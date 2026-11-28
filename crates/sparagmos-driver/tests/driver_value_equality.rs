@@ -49,6 +49,15 @@
 //!   (collected under the value demand), and the builtin's
 //!   address pricing must take its element width from the
 //!   comparison's own pointee tag.
+//! * A reference to a zero-sized pointee inside a larger
+//!   constant allocation (a `&'static [N; 0]` subslice of a
+//!   constant array, from const evaluation): the driver's
+//!   erased-pointee judgement preserves the allocation's
+//!   block from the pointee on, so the constant side reaches
+//!   value equality as an erased block whose bytes are the
+//!   pointee's siblings, while the runtime side is the empty
+//!   aggregate. The zero-sized typed side denominates the
+//!   comparison (its shape has exactly one inhabitant).
 //! * `*const T::addr` (and its `*mut T` / `NonNull<T>`
 //!   siblings, and `expose_provenance`) on the same
 //!   collection-read pointers: core's body casts the pointer
@@ -593,5 +602,62 @@ fn main() {
 }
 "#,
         "zst-ptr-addr ok",
+    );
+}
+
+#[test]
+fn const_subslice_zero_sized_equality() {
+    assert_runs(
+        "const-subslice-zst",
+        r#"
+#[derive(PartialEq, PartialOrd, Debug, Clone)]
+struct N(u8);
+#[derive(PartialEq, PartialOrd, Debug, Clone)]
+struct Z;
+macro_rules! n { ($($e:expr),* $(,)?) => { [$(N($e)),*] } }
+macro_rules! zed { ($e:expr) => { Z } }
+macro_rules! z { ($($e:expr),* $(,)?) => { [$(zed!($e)),*] } }
+macro_rules! compare_evaluation {
+    ($e:expr, $t:ty $(,)?) => {{
+        const CONST_EVAL: $t = $e;
+        const fn const_eval() -> $t { $e }
+        static CONST_EVAL2: $t = const_eval();
+        let runtime_eval = $e;
+        assert_eq!(CONST_EVAL, runtime_eval);
+        assert_eq!(CONST_EVAL2, runtime_eval);
+        assert!(CONST_EVAL <= runtime_eval);
+        assert!(CONST_EVAL >= runtime_eval);
+    }}
+}
+fn main() {
+    // A reference to the empty middle subslice of a
+    // constant array: the pointee is zero-sized and the
+    // allocation continues past it with its siblings.
+    compare_evaluation!(
+        { let [_, _, ref x @ .., _, _] = n!(1, 2, 3, 4); x },
+        &'static [N; 0]
+    );
+    compare_evaluation!(
+        { let [_, _, ref x @ .., _, _] = z!(1, 2, 3, 4); x },
+        &'static [Z; 0]
+    );
+    compare_evaluation!(
+        { let [_, _, x @ .., _, _] = &n!(1, 2, 3, 4); x },
+        &'static [N; 0]
+    );
+    // The by-value empty subslice, and a non-empty control
+    // whose equality is decided by its elements.
+    compare_evaluation!(
+        { let [_, _, x @ .., _, _] = n!(1, 2, 3, 4); x },
+        [N; 0]
+    );
+    compare_evaluation!(
+        { let [_, x @ .., _] = n!(1, 2, 3, 4); x },
+        [N; 2]
+    );
+    println!("const-subslice-zst-eq ok");
+}
+"#,
+        "const-subslice-zst-eq ok",
     );
 }

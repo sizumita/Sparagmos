@@ -81,6 +81,56 @@ fn unwrap_scalar_form<'x>(v: Cow<'x, Value>, other: &Value) -> Cow<'x, Value> {
 }
 
 
+/// Whether a value carries no information of its own: a
+/// zero-sized value whose shape alone determines it -- the
+/// unit value, an empty aggregate, or a variant-0 aggregate
+/// whose fields are all such values. A multi-variant value
+/// is never of this kind (its variant index is information
+/// a zero-sized form cannot hold: a fieldless enum with
+/// more than one variant is not zero-sized), and neither
+/// is any value with a scalar, reference or byte content.
+fn is_zero_info_value(v: &Value) -> bool {
+    match v {
+        Value::Unit => true,
+        Value::Tuple(items) => items.iter().all(is_zero_info_value),
+        Value::Enum { variant: 0, fields } => {
+            fields.iter().all(is_zero_info_value)
+        }
+        _ => false,
+    }
+}
+
+/// The verdict for a comparison one side of which resolved
+/// to a type-erased constant block, when the other side
+/// denominates it: a reference to a zero-sized pointee
+/// inside a larger constant allocation decodes to the
+/// allocation's block from the pointee on (the driver's
+/// erased-pointee judgement cannot tell a genuine
+/// zero-sized pointee -- a `[T; 0]` subslice of a constant
+/// array is the canonical case -- from a pointer stored
+/// through an erased slot, and preserves the block either
+/// way), so the block's bytes are the pointee's siblings,
+/// not its value. When the typed side is a zero-info value
+/// (see `is_zero_info_value`) the declared type is
+/// complete: a zero-sized value has exactly one inhabitant
+/// of its shape, so the pair is equal (and orders equal),
+/// whatever bytes follow the pointee in its allocation.
+/// Any other typed side keeps the ordinary judgement,
+/// which cannot read the block without a materialisation
+/// plan. `None` when neither side is an erased block, or
+/// the typed side carries information.
+fn erased_block_zero_info(a: &Value, b: &Value) -> Option<()> {
+    let typed = match (a, b) {
+        (Value::ErasedBlock { .. }, other)
+        | (other, Value::ErasedBlock { .. }) => other,
+        _ => return None,
+    };
+    if matches!(typed, Value::ErasedBlock { .. }) {
+        return None;
+    }
+    is_zero_info_value(typed).then_some(())
+}
+
 /// Whether a value is a reference over a byte-form value with
 /// no projection: the snapshot form a byte-sized pointee's
 /// constant reference takes. The driver's pointer decode
@@ -1215,6 +1265,14 @@ impl<'a> Interpreter<'a> {
                 );
             }
         }
+        // A type-erased constant block against a zero-info
+        // value compares as that value (see
+        // `erased_block_zero_info`): the block is a genuine
+        // zero-sized pointee's preserved allocation, and
+        // the typed side denominates the comparison.
+        if erased_block_zero_info(&a, &b).is_some() {
+            return Ok(true);
+        }
         // A `dyn Trait` value denotes its concrete pointee: two
         // trait objects compare equal when their concrete types
         // agree and the pointees compare equal, and unequal when
@@ -1730,6 +1788,13 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
                 return self.seq_cmp(frames, &ea, &eb);
             }
         }
+        // A type-erased constant block against a zero-info
+        // value orders as that value (see
+        // `erased_block_zero_info`): the ordering
+        // counterpart of the arm in `values_equal`.
+        if erased_block_zero_info(&a, &b).is_some() {
+            return Ok(Some(Ordering::Equal));
+        }
         // A side that resolves to a self-contained fat value
         // (a slice constant or materialised sub-slice held in
         // a local) orders as a slice against the other side's
@@ -1948,4 +2013,84 @@ pub(crate) fn equality_lookup(canonical: &str) -> Option<Builtin> {
         _ if canonical.ends_with("::Clone::clone") => Builtin::CloneClone,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod erased_block_zero_info_tests {
+    use super::*;
+
+    fn erased(bytes: &[u8]) -> Value {
+        Value::ErasedBlock {
+            bytes: bytes.iter().map(|b| Some(*b)).collect(),
+            relocs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn zero_info_shapes() {
+        assert!(is_zero_info_value(&Value::Unit));
+        assert!(is_zero_info_value(&Value::Tuple(Vec::new())));
+        assert!(is_zero_info_value(&Value::Tuple(vec![
+            Value::Unit,
+            Value::Tuple(Vec::new()),
+        ])));
+        // A variant-0 aggregate of zero-info fields (a ZST
+        // struct, or a tuple struct holding one).
+        assert!(is_zero_info_value(&Value::Enum {
+            variant: 0,
+            fields: vec![Value::Unit],
+        }));
+    }
+
+    #[test]
+    fn informative_shapes_are_not_zero_info() {
+        assert!(!is_zero_info_value(&Value::Bool(true)));
+        assert!(!is_zero_info_value(&Value::Uint(0)));
+        assert!(!is_zero_info_value(&Value::Tuple(vec![
+            Value::Unit,
+            Value::Uint(1),
+        ])));
+        // A non-zero variant index is information.
+        assert!(!is_zero_info_value(&Value::Enum {
+            variant: 1,
+            fields: Vec::new(),
+        }));
+        assert!(!is_zero_info_value(&erased(&[1, 2])));
+    }
+
+    #[test]
+    fn erased_against_zero_info_denominates() {
+        // The preserved block's bytes are the pointee's
+        // siblings, not its value: the verdict does not
+        // consult them.
+        assert!(erased_block_zero_info(
+            &erased(&[3, 4]),
+            &Value::Tuple(Vec::new()),
+        )
+        .is_some());
+        assert!(erased_block_zero_info(
+            &Value::Unit,
+            &erased(&[3, 4]),
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn erased_against_informative_keeps_ordinary_judgement() {
+        assert!(erased_block_zero_info(
+            &erased(&[3, 4]),
+            &Value::Tuple(vec![Value::Uint(3)]),
+        )
+        .is_none());
+        assert!(erased_block_zero_info(
+            &erased(&[3, 4]),
+            &erased(&[3, 4]),
+        )
+        .is_none());
+        assert!(erased_block_zero_info(
+            &Value::Unit,
+            &Value::Unit,
+        )
+        .is_none());
+    }
 }
