@@ -528,6 +528,23 @@ pub struct Converter {
         sparagmos_mir::FastMap<sm::DefId, Option<mir::mono::StaticDef>>,
     /// Total bytes held in `alloc_cache` and `static_inits`.
     alloc_cache_bytes: usize,
+    /// Whether the session compiling the target crate optimises
+    /// (its resolved opt level is above 0), computed once for
+    /// the constant merge (see `merged_static` in
+    /// `convert/ref_decode.rs`): the merge reproduces an
+    /// optimising-codegen behaviour, so it is gated on the
+    /// session's opt level exactly.
+    session_optimized: Option<bool>,
+    /// The local immutable statics an optimising build can
+    /// merge a constant allocation into (see `merged_static`),
+    /// with their evaluated initializer allocations: computed
+    /// once, on the first merge search, and kept for the whole
+    /// conversion (the per-root allocation caches are cleared
+    /// far too often to hold it). Byte-capped like the
+    /// allocation caches (see `MAX_CACHED_ALLOC_BYTES`): a
+    /// static whose initializer would take the table past the
+    /// cap is simply not a candidate.
+    merge_candidates: Option<Vec<(mir::mono::StaticDef, std::rc::Rc<Allocation>)>>,
     /// Memoised decodes of allocated constants, keyed by the
     /// constant's type and its allocation's exact contents
     /// (bytes and provenance targets). `const_from_alloc`

@@ -296,12 +296,103 @@ impl Converter {
         Some(sm::ConstValue::Ref(Box::new(sm::ConstValue::Closure(d, Vec::new()))))
     }
 
+    /// Whether the session compiling the target crate
+    /// optimises (its resolved opt level is above 0), asked of
+    /// the compiler once and remembered: the constant merge in
+    /// `decode_ref` reproduces an optimising-codegen behaviour,
+    /// so it is gated on the session's opt level exactly (an
+    /// unoptimised build keeps a merged candidate's constant at
+    /// its own address, and guests pin that: a const generic
+    /// reference argument reified as a copy of the static it
+    /// names compares unequal to the static without `-O` and
+    /// equal with it).
+    pub(crate) fn session_optimized(&mut self) -> bool {
+        if let Some(v) = self.session_optimized {
+            return v;
+        }
+        let v = screen_question(|| {
+            let tcx = compiler_tcx()?;
+            Some(tcx.sess.opts.optimize != rustc_session::config::OptLevel::No)
+        })
+        .unwrap_or(false);
+        self.session_optimized = Some(v);
+        v
+    }
+
+    /// The immutable static of the crate being compiled whose
+    /// initializer allocation is identical to `target` (see
+    /// `alloc_contents_equal`), or `None` when there is none.
+    /// An optimising native build merges such a constant
+    /// allocation into the static's storage -- the
+    /// deduplication that makes a const generic `&'static T`
+    /// argument, reified by the compiler as a fresh allocation
+    /// holding a copy of the pointee, denote the static it was
+    /// copied from when the copy is exact. Only whole
+    /// allocations merge: `target` is compared entire, and the
+    /// caller checks the reference denotes its base.
+    pub(crate) fn merged_static(
+        &mut self,
+        target: &Allocation,
+    ) -> Option<mir::mono::StaticDef> {
+        if target.bytes.is_empty() || !self.session_optimized() {
+            return None;
+        }
+        if self.merge_candidates.is_none() {
+            let candidates = self.collect_merge_candidates();
+            self.merge_candidates = Some(candidates);
+        }
+        let candidates = self.merge_candidates.as_ref()?;
+        for (def, init) in candidates {
+            if init.bytes.len() == target.bytes.len()
+                && alloc_contents_equal(target, init)
+            {
+                return Some(def.clone());
+            }
+        }
+        None
+    }
+
+    /// The merge candidates of `merged_static`: every static
+    /// item of the crate being compiled that can take part in
+    /// the merge (see `static_is_mergeable`), with its
+    /// evaluated initializer allocation. A static whose
+    /// initializer cannot be evaluated, or whose bytes would
+    /// take the table past the shared cache cap, is not a
+    /// candidate.
+    fn collect_merge_candidates(
+        &self,
+    ) -> Vec<(mir::mono::StaticDef, std::rc::Rc<Allocation>)> {
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for item in rustc_public::all_local_items() {
+            if !matches!(item.kind(), rustc_public::ItemKind::Static) {
+                continue;
+            }
+            let Ok(def) = mir::mono::StaticDef::try_from(item) else {
+                continue;
+            };
+            if !static_is_mergeable(&def) {
+                continue;
+            }
+            let Ok(alloc) = def.eval_initializer() else {
+                continue;
+            };
+            total += alloc.bytes.len();
+            if total > MAX_CACHED_ALLOC_BYTES {
+                break;
+            }
+            out.push((def, std::rc::Rc::new(alloc)));
+        }
+        out
+    }
+
     pub(crate) fn decode_ref(
         &mut self,
         inner: &rustc_public::ty::Ty,
         alloc: &Allocation,
         offset: usize,
         depth: usize,
+        shared: bool,
     ) -> Option<sm::ConstValue> {
         if depth > MAX_CONST_DEPTH {
             return None;
@@ -364,7 +455,35 @@ impl Converter {
         };
         let target_off = read_uint_at(alloc, offset, target_ptr_size())? as usize;
         let (target, static_def) = match self.resolve_alloc(prov) {
-            ResolvedAlloc::Memory(target) => (target, None),
+            ResolvedAlloc::Memory(target) => {
+                // An optimising native build merges a read-only
+                // constant allocation whose contents are
+                // identical to an immutable static's storage
+                // into that storage (constant merging): the
+                // merged reference denotes the static, so it
+                // compares equal to a direct reference to the
+                // static and reads the static's contents. The
+                // merge is reproduced only for a shared
+                // reference (a mutable one keeps its own
+                // storage, which later writes must not alias
+                // the static's), only at an optimising opt
+                // level, and only at the allocation's base --
+                // a reference into the middle of a constant
+                // allocation denotes that allocation, not the
+                // static a whole-allocation match would name
+                // (see `merged_static`).
+                if shared && target_off == 0 {
+                    match self.merged_static(&target) {
+                        Some(def) => match self.static_initializer(&def) {
+                            Some(init) => (init, Some(def)),
+                            None => (target, None),
+                        },
+                        None => (target, None),
+                    }
+                } else {
+                    (target, None)
+                }
+            }
             // A reference to a static: the pointee is the static's
             // own storage. The decoded value is the static's
             // initializer allocation (the value the storage holds
@@ -802,7 +921,7 @@ impl Converter {
         // a null or dangling address, as for a thin pointer.
         let has_data_prov = prov_at(alloc, offset).is_some();
         let base = if has_data_prov {
-            self.decode_ref(&concrete_ty, alloc, offset, depth + 1)?
+            self.decode_ref(&concrete_ty, alloc, offset, depth + 1, true)?
         } else {
             let addr = read_uint_at(alloc, offset, target_ptr_size())?;
             if addr == 0 {
