@@ -923,6 +923,7 @@ impl Conv {
             user_ty,
             ty,
             generic_type_ids: None,
+            generic_const_args: None,
         })
     }
 

@@ -64,6 +64,7 @@ fn fndef(d: u32) -> mir::Operand {
         user_ty: None,
         ty: None,
         generic_type_ids: None,
+        generic_const_args: None,
     })
 }
 
@@ -561,6 +562,7 @@ fn payload_adt_constant_with_fields() {
         user_ty: None,
         ty: None,
         generic_type_ids: None,
+        generic_const_args: None,
     });
     let f = spec(
         "f",

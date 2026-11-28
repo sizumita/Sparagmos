@@ -143,6 +143,37 @@ fn main() {
 }
 "#;
 
+const LIBM_STD_FLOAT: &str = r#"
+#![feature(portable_simd)]
+use std::simd::f32x4;
+use std::simd::{num::SimdFloat, StdFloat};
+
+fn main() {
+    // The StdFloat (libm-backed) operations of
+    // tests/ui/simd/libm_std_can_float.rs, verbatim in
+    // shape: the failure was in serving the operations at
+    // all (a lane arriving in the tuple denomination), not
+    // in their results, so the fixture keeps the record's
+    // own compute-and-discard form and asserts only that
+    // the run completes.
+    let x = f32x4::from_array([0.1, 0.5, 0.6, -1.5]);
+    let x2 = x + x;
+    let _xc = x.ceil();
+    let _xf = x.floor();
+    let _xr = x.round();
+    let _xt = x.trunc();
+    let _xfma = x.mul_add(x, x);
+    let _xsqrt = x.sqrt();
+    let _ = x2.abs() * x2;
+    println!("ok");
+}
+"#;
+
+#[test]
+fn simd_libm_std_float_ops() {
+    check("libm_std_float", LIBM_STD_FLOAT);
+}
+
 #[test]
 fn simd_from_array_to_array() {
     check("from_array_to_array", FROM_ARRAY_TO_ARRAY);

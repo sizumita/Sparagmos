@@ -165,10 +165,55 @@ impl Converter {
         Some(ids)
     }
 
+    /// The decoded values of a function-item constant's
+    /// generic const arguments (see
+    /// `sm::Constant::generic_const_args`): one value per
+    /// const argument, in declaration order, decoded from the
+    /// argument's own allocation by its type. A const argument
+    /// that is not a plain value (a parameter, an unevaluated
+    /// expression), or whose decode records an error, voids
+    /// the whole list rather than shifting the entries after
+    /// it; an item with no const arguments records nothing.
+    fn constant_fn_const_args(
+        &mut self,
+        c: &mir::ConstOperand,
+    ) -> Option<Vec<sm::ConstValue>> {
+        let kind = guarded_ty_kind(&c.const_.ty())?;
+        let TyKind::RigidTy(RigidTy::FnDef(_, args)) = kind else {
+            return None;
+        };
+        let mut values = Vec::new();
+        for a in &args.0 {
+            match a {
+                GenericArgKind::Type(_) | GenericArgKind::Lifetime(_) => {}
+                GenericArgKind::Const(tc) => match tc.kind() {
+                    rustc_public::ty::TyConstKind::Value(ty, alloc) => {
+                        let errors_before = self.errors.len();
+                        let value = self.const_from_alloc(&ty, &alloc);
+                        if self.errors.len() != errors_before {
+                            self.errors.truncate(errors_before);
+                            return None;
+                        }
+                        values.push(value);
+                    }
+                    _ => return None,
+                },
+            }
+        }
+        if values.is_empty() {
+            None
+        } else {
+            Some(values)
+        }
+    }
+
     pub(crate) fn constant(&mut self, c: &mir::ConstOperand) -> sm::Constant {
         let mut k = self.constant_literal(c);
         if k.generic_type_ids.is_none() {
             k.generic_type_ids = self.constant_fn_type_ids(c);
+        }
+        if k.generic_const_args.is_none() {
+            k.generic_const_args = self.constant_fn_const_args(c);
         }
         if k.ty.is_none() {
             k.ty = self.constant_scalar_ty(c);
@@ -290,6 +335,7 @@ impl Converter {
                         user_ty: None,
                         ty: None,
                         generic_type_ids: None,
+                        generic_const_args: None,
                     };
                 }
                 // A zero-sized constant whose type is a
@@ -317,6 +363,7 @@ impl Converter {
                         user_ty: None,
                         ty: None,
                         generic_type_ids: None,
+                        generic_const_args: None,
                     };
                 }
                 // Any other zero-sized constant still has a typed
@@ -362,6 +409,7 @@ impl Converter {
                             user_ty: None,
                             ty: None,
                             generic_type_ids: None,
+                            generic_const_args: None,
                         };
                     }
                     // A zero-sized type constant of
@@ -381,6 +429,7 @@ impl Converter {
                             user_ty: None,
                             ty: None,
                             generic_type_ids: None,
+                            generic_const_args: None,
                         };
                     }
                     if let Some(v) = self.zst_const_value(ty, 0) {
@@ -398,6 +447,7 @@ impl Converter {
                         user_ty: None,
                         ty: None,
                         generic_type_ids: None,
+                        generic_const_args: None,
                     }
                 }
                 TyConstKind::Param(p) => {
@@ -419,6 +469,7 @@ impl Converter {
                     user_ty: None,
                     ty: None,
                     generic_type_ids: None,
+                    generic_const_args: None,
                 }
             }
             CK::Param(p) => {

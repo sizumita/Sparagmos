@@ -216,6 +216,21 @@ pub struct Constant {
     /// a function item, and for function items the driver did not
     /// record (hand-built bodies).
     pub generic_type_ids: Option<Vec<(u64, u64)>>,
+    /// The decoded values of this constant's generic const
+    /// arguments, when the constant names a function item:
+    /// one entry per const argument of the item, in declaration
+    /// order (type and lifetime arguments carry no entry),
+    /// computed by the driver from the compiler's generic
+    /// arguments, whose converted type list drops them. A
+    /// callee whose index is a const argument (the
+    /// `simd_shuffle_const_generic` intrinsic is the canonical
+    /// case) reads its index from here. `None` when the item
+    /// has no const arguments, when any const argument could
+    /// not be decoded (the whole list is void rather than
+    /// shifted), and for constants that do not name a function
+    /// item or that the driver did not record (hand-built
+    /// bodies).
+    pub generic_const_args: Option<Vec<ConstValue>>,
 }
 impl Constant {
     pub fn from_value(v: ConstValue) -> Self {
@@ -224,6 +239,7 @@ impl Constant {
             user_ty: None,
             ty: None,
             generic_type_ids: None,
+            generic_const_args: None,
         }
     }
     pub fn int(v: u64) -> Self {

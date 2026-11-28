@@ -116,6 +116,7 @@ fn fndef(def: mir::DefId, generic_args: Vec<mir::Ty>) -> mir::Operand {
         user_ty: None,
         ty: None,
         generic_type_ids: None,
+        generic_const_args: None,
     })
 }
 

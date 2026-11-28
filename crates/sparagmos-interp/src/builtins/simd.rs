@@ -230,7 +230,19 @@ impl<'a> Interpreter<'a> {
                 lanes[idx] = vals[2].clone();
                 simd_wrap(&vals[0], lanes)
             }
-            S::Shuffle => {
+            S::Shuffle | S::ShuffleConstGeneric => {
+                // The const-generic form carries no runtime
+                // index argument: conversion appends the decoded
+                // const index as the third value (see
+                // `shuffle_const_generic_index` in mir_convert).
+                // A call that reaches here without it (a
+                // hand-built body, an undecodable const) has no
+                // index to shuffle by.
+                if vals.len() < 3 {
+                    return Err(unsupported(
+                        "simd_shuffle_const_generic without a decoded const index is not runtime-supported",
+                    ));
+                }
                 let a = simd_lanes(&vals[0])?;
                 let b = simd_lanes(&vals[1])?;
                 let idx = simd_lanes(&vals[2])?;
@@ -1216,6 +1228,10 @@ pub(crate) fn simd_lookup(canonical: &str) -> Option<Builtin> {
         }
         "std::intrinsics::simd::simd_shuffle" | "core::intrinsics::simd::simd_shuffle" => {
             Builtin::SimdOp(SimdOp::Shuffle)
+        }
+        "std::intrinsics::simd::simd_shuffle_const_generic"
+        | "core::intrinsics::simd::simd_shuffle_const_generic" => {
+            Builtin::SimdOp(SimdOp::ShuffleConstGeneric)
         }
         "std::intrinsics::simd::simd_cast" | "core::intrinsics::simd::simd_cast" => {
             Builtin::SimdOp(SimdOp::Cast)
