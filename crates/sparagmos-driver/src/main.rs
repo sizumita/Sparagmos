@@ -345,6 +345,37 @@ fn session_panic_abort(args: &[String]) -> bool {
     panic.as_deref() == Some("abort")
 }
 
+/// Whether the session compiled the guest with a stack
+/// protector, resolved from the final rustc argument list
+/// the way rustc resolves it: the last
+/// `-Z stack-protector=<level>` wins; without one the
+/// protector is off. The interpreter needs the resolved
+/// value because the protector is a codegen device that
+/// leaves no trace in MIR (see
+/// `InterpConfig::stack_protector`).
+fn session_stack_protector(args: &[String]) -> bool {
+    let mut level: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        let text: Option<&str> = if a == "-Z" {
+            i += 1;
+            args.get(i).map(String::as_str)
+        } else {
+            a.strip_prefix("-Z")
+        };
+        if let Some(t) = text {
+            if let Some((name, value)) = t.split_once('=') {
+                if name == "stack-protector" {
+                    level = Some(value.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    matches!(level.as_deref(), Some("basic" | "strong" | "all"))
+}
+
 /// The session's `SIGPIPE` setup, resolved from the
 /// final rustc argument list the way rustc resolves it:
 /// the last `-Z on-broken-pipe=<mode>` wins (`error`
@@ -1508,6 +1539,7 @@ fn driver_main_inner() {
             .collect::<Vec<_>>(),
     );
     let panic_abort = session_panic_abort(&args);
+    let stack_protector = session_stack_protector(&args);
     let sigpipe = session_sigpipe(&args);
     let entry_shim_visible = session_entry_shim_visible(&args);
     if dep_info_verdict && mode == Mode::Convert {
@@ -1595,6 +1627,7 @@ fn driver_main_inner() {
                     &guest_args,
                     overflow_checks,
                     panic_abort,
+                    stack_protector,
                     sigpipe,
                     entry_shim_visible,
                     debug_script.as_deref(),
@@ -1670,6 +1703,7 @@ fn driver_main_inner() {
                     &guest_args,
                     overflow_checks,
                     panic_abort,
+                    stack_protector,
                     sigpipe,
                     entry_shim_visible,
                     &tool_programs,

@@ -2395,6 +2395,88 @@ impl<'a> Interpreter<'a> {
 }
 
 impl<'a> Interpreter<'a> {
+    /// The callable a frame's rewritten return address names,
+    /// if its stack was smashed: the frame's past-end bytes
+    /// (see `Frame::past_end_bytes`) hold, at two or more
+    /// distinct pointer-sized windows of one local, the same
+    /// value, and that value is the exposed address of a
+    /// function the program holds a body for. A fill that
+    /// walks a pointer up the stack writing one function
+    /// address (the `tests/ui/abi/stack-protector.rs` shape)
+    /// leaves that pattern in every slot it crosses, the
+    /// return-address slot among them; a single stray window
+    /// or a repeated non-function value is not a return
+    /// address this model will take, and keeps the ordinary
+    /// return. The window with the most repetitions wins;
+    /// ties break toward the lowest first position, so the
+    /// answer is deterministic.
+    fn smashed_return_target(&self, frame: &Frame) -> Option<Value> {
+        use std::collections::HashMap;
+        // (address -> (windows, first position)) per local.
+        let mut by_local: HashMap<usize, HashMap<u64, (usize, usize)>> = HashMap::new();
+        let mut locals: Vec<usize> = frame.past_end_bytes.keys().map(|(l, _)| *l).collect();
+        locals.sort_unstable();
+        locals.dedup();
+        for local in locals {
+            let mut positions: Vec<usize> = frame
+                .past_end_bytes
+                .keys()
+                .filter(|(l, _)| *l == local)
+                .map(|(_, p)| *p)
+                .collect();
+            positions.sort_unstable();
+            for start in positions.iter().copied() {
+                let mut bytes = [0u8; 8];
+                let mut complete = true;
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    match frame.past_end_bytes.get(&(local, start + i)) {
+                        Some(v) => *b = *v,
+                        None => {
+                            complete = false;
+                            break;
+                        }
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                let addr = u64::from_le_bytes(bytes);
+                if addr == 0 {
+                    continue;
+                }
+                let entry = by_local
+                    .entry(local)
+                    .or_default()
+                    .entry(addr)
+                    .or_insert((0, start));
+                entry.0 += 1;
+                entry.1 = entry.1.min(start);
+            }
+        }
+        let mut best: Option<(usize, usize, u64)> = None;
+        for (_, addrs) in by_local.iter() {
+            for (addr, (windows, first)) in addrs.iter() {
+                if *windows < 2 {
+                    continue;
+                }
+                let candidate = (*windows, usize::MAX - *first, *addr);
+                if best.is_none() || candidate > best.unwrap() {
+                    best = Some(candidate);
+                }
+            }
+        }
+        let (_, _, addr) = best?;
+        let callable = self.exposed_fn_ptrs.borrow().get(&addr).cloned()?;
+        if let Value::FnPtr(name) = &callable {
+            if self.program.get(name).is_none() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+        Some(callable)
+    }
+
     /// Execute a return from the top frame: deliver the return
     /// place's value to the caller, or finish the run when the
     /// frame stack reaches the stop depth. `Ok(Some(value))` ends
@@ -2419,9 +2501,31 @@ impl<'a> Interpreter<'a> {
             self.run_glue_session(frames, cont.session, cont.sessions)?;
             return Ok(None);
         }
+        // A return address this frame's stack no longer holds:
+        // raw-pointer writes past one of the frame's locals
+        // overwrote the slot the native return address occupies
+        // (see `smashed_return_target`). With a stack protector
+        // the canary beside that slot was overwritten by the
+        // same writes, and its check fires before the return:
+        // glibc's report on the guest's stderr and an abort.
+        // Without one the return goes to the rewritten address
+        // instead of the caller: the target runs to completion
+        // in this frame's place, and its return value is
+        // delivered through this frame's continuation below,
+        // exactly as if this frame had returned it.
+        let hijacked = self.smashed_return_target(frames.last().expect("frame"));
+        if hijacked.is_some() && self.config.stack_protector {
+            self.push_error_output("*** stack smashing detected ***: terminated\n");
+            return Err(InterpError::Abort {
+                message: "stack smashing detected".to_string(),
+            });
+        }
         let frame = frames.pop().expect("frame");
-        let mut value = frame.locals.first().cloned().unwrap_or(Value::Uninit);
-        if value == Value::Uninit {
+        let mut value = match &hijacked {
+            Some(target) => self.call_callable_sync(frames, target, None, Vec::new())?,
+            None => frame.locals.first().cloned().unwrap_or(Value::Uninit),
+        };
+        if hijacked.is_none() && value == Value::Uninit {
             // rustc MIR never writes the return place of
             // a zero-sized return type: the final block
             // is a bare `return;`, and the type's single

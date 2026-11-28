@@ -367,6 +367,15 @@ pub fn foreign_helper_lookup(canonical: &str) -> Option<Builtin> {
         // declarations; the version-stripped retry in the
         // conversion fallback lands here.
         "exit" => Builtin::ProcessExit,
+        // The POSIX descriptor write and the immediate
+        // process exit, declared directly by guest crates in
+        // their own `extern "C"` blocks (the shape of
+        // `tests/ui/abi/stack-protector.rs`, whose hijacked
+        // code writes its message with `write` and leaves
+        // with `_exit`): the same models the libc crate's own
+        // declarations resolve to.
+        "write" => Builtin::LibcWrite,
+        "_exit" => Builtin::ProcessExit,
         // The file-tree walk under its versioned symbols:
         // the 2.2.5 binding predates flag validation, the
         // 2.3.3 binding validates the flag word the way
