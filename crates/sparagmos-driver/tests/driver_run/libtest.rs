@@ -1397,3 +1397,57 @@ fn run_mode_libtest_harness_runs_termination_benches() {
         "stderr={stderr}"
     );
 }
+
+const DYN_COROUTINE_TEST_CRATE_SRC: &str = r#"
+#![feature(coroutines, stmt_expr_attributes)]
+#![feature(coroutine_trait)]
+use std::ops::{Coroutine, CoroutineState};
+use std::pin::{pin, Pin};
+
+#[test]
+fn general_coroutine() {
+    let coro = #[coroutine] |x: i32| {
+        yield x;
+        "done"
+    };
+    let mut abstract_coro: Pin<&mut dyn Coroutine<i32, Yield = i32, Return = &str>> = pin!(coro);
+    assert_eq!(abstract_coro.as_mut().resume(2), CoroutineState::Yielded(2));
+    assert_eq!(abstract_coro.as_mut().resume(0), CoroutineState::Complete("done"));
+}
+"#;
+
+#[test]
+fn run_mode_test_crate_dyn_coroutine_resume() {
+    // Resuming a `Pin<&mut dyn Coroutine>` inside a `--test`
+    // crate (the `tests/ui/sanitizer/cfi/coroutine.rs` shape)
+    // failed with `unknown function std::ops::Coroutine::resume`:
+    // the harness's per-test wrapper closure and the test's own
+    // coroutine closure are both children of the test function
+    // and render to the same `{closure#0}` path, so conversion
+    // stores both bodies under `#DefId(..)`-suffixed keys and
+    // the vtable resume dispatch's coroutine-body lookup --
+    // which only parsed keys ending in the closure segment --
+    // matched neither. The lookup now strips the suffix and,
+    // on a tie, picks the body whose locals mention the
+    // coroutine type (the coroutine body itself, not the
+    // wrapper closure).
+    let dir = temp_dir("libtest-dyn-coroutine");
+    let src = fixture(&dir, "dyn_coroutine.rs", DYN_COROUTINE_TEST_CRATE_SRC);
+    let out = run_driver_extra(&src, &["--edition", "2024", "--rustc-arg", "--test"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={stderr} stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("test general_coroutine ... ok"),
+        "stdout={stdout}"
+    );
+    assert!(
+        stdout.contains("test result: ok. 1 passed; 0 failed"),
+        "stdout={stdout}"
+    );
+    assert!(!stderr.contains("unknown function"), "stderr={stderr}");
+}

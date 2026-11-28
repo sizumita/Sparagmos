@@ -14,7 +14,7 @@ pub(crate) use lookup::{
 };
 use lookup::{
     elided_self_spellings, impl_path_primitive_op, impl_path_trait_method,
-    vtable_entry_answers,
+    strip_defid_suffix, vtable_entry_answers,
 };
 
 /// The value-semantics trait method an impl-path spelling of
@@ -707,16 +707,28 @@ impl<'a> Interpreter<'a> {
     /// and closure segment are the tag's and whose argument list
     /// is a prefix of the tag's; the longest such list wins (an
     /// argument-carrying instance beats the uninstantiated
-    /// spelling), and a tie is ambiguous. `None` when no
-    /// converted body matches.
+    /// spelling). A tie at the longest list is ambiguous, with
+    /// one exception: when exactly one tied body is the
+    /// coroutine body itself (its locals mention the coroutine
+    /// type it implements), it wins -- the other tied bodies
+    /// are distinct items that merely render to the same path
+    /// and were disambiguated by conversion with `#DefId(..)`
+    /// suffixes. `None` when no converted body matches.
     pub(crate) fn coroutine_body_key(&self, concrete: &str) -> Option<String> {
         if self.program.get(concrete).is_some() {
             return Some(concrete.to_string());
         }
         let (tag_parent, tag_seg, tag_args) = parse_coroutine_tag(concrete)?;
-        let mut best: Option<(usize, String)> = None;
+        let mut best: Option<(usize, Vec<String>)> = None;
         for key in self.program.functions.keys() {
-            let Some((key_parent, key_seg, key_args)) = parse_coroutine_key(key) else {
+            // A body whose rendered name duplicates another
+            // body's is stored under a `#DefId(..)`-suffixed
+            // key (see `program_keys`); the suffix is not part
+            // of the coroutine path the tag names, so parse
+            // the stripped key.
+            let Some((key_parent, key_seg, key_args)) =
+                parse_coroutine_key(strip_defid_suffix(key))
+            else {
                 continue;
             };
             if key_seg != tag_seg || key_parent != tag_parent {
@@ -727,13 +739,53 @@ impl<'a> Interpreter<'a> {
             {
                 continue;
             }
-            match &best {
-                Some((len, _)) if *len > key_args.len() => {}
-                Some((len, _)) if *len == key_args.len() => return None,
-                _ => best = Some((key_args.len(), key.clone())),
+            match &mut best {
+                Some((len, keys)) if *len > key_args.len() => {}
+                Some((len, keys)) if *len == key_args.len() => keys.push(key.clone()),
+                _ => best = Some((key_args.len(), vec![key.clone()])),
             }
         }
-        best.map(|(_, key)| key)
+        let (_, mut keys) = best?;
+        if keys.len() == 1 {
+            return keys.pop();
+        }
+        // Several bodies render to the same coroutine path
+        // and tie on arguments: conversion disambiguated them
+        // with `#DefId(..)` suffixes because a distinct item
+        // shares the rendered path (in a `--test` crate, the
+        // harness's per-test wrapper closure is a sibling of
+        // the test's own coroutine closure under the test
+        // function). Exactly one of the tied bodies is the
+        // coroutine body itself: its locals mention the
+        // coroutine type it implements -- the state object it
+        // dispatches on -- under the same parent path and
+        // `{closure#N}` segment. That one wins; anything else
+        // stays ambiguous.
+        fn mentions_coroutine(ty: &Ty, parent: &str, seg: &str) -> bool {
+            match ty {
+                Ty::Coroutine(name) => parse_coroutine_key(strip_defid_suffix(name))
+                    .is_some_and(|(p, s, _)| p == parent && s == seg),
+                Ty::Ref(inner) | Ty::Slice(inner) => mentions_coroutine(inner, parent, seg),
+                Ty::Array(inner, _) => mentions_coroutine(inner, parent, seg),
+                Ty::Tuple(items) => items.iter().any(|t| mentions_coroutine(t, parent, seg)),
+                _ => false,
+            }
+        }
+        let mut bodies: Vec<String> = keys
+            .into_iter()
+            .filter(|key| {
+                self.program.get(key).is_some_and(|b| {
+                    b.local_tys
+                        .iter()
+                        .any(|t| mentions_coroutine(t, &tag_parent, &tag_seg))
+                })
+            })
+            .collect();
+        if bodies.len() == 1 {
+            bodies.pop()
+        } else {
+            None
+        }
     }
 
     /// Push a call frame for `func` with already-evaluated argument
