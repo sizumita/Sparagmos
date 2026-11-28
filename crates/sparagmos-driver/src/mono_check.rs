@@ -1690,6 +1690,7 @@ pub fn check_required_consts() -> Option<String> {
             panic_runtime_finding(tcx),
             lto_prefer_dynamic_finding(tcx),
             target_cpu_finding(tcx),
+            native_static_lib_finding(tcx),
             dump_symbol_finding(tcx),
             packed_stack_finding(tcx, &roots_only),
         ] {
@@ -1745,6 +1746,7 @@ pub fn check_required_consts() -> Option<String> {
         .or_else(|| panic_runtime_finding(tcx))
         .or_else(|| lto_prefer_dynamic_finding(tcx))
         .or_else(|| target_cpu_finding(tcx))
+        .or_else(|| native_static_lib_finding(tcx))
         .or_else(|| dump_symbol_finding(tcx))
         .or_else(|| packed_stack_finding(tcx, &walk.visited))
 }
@@ -2254,6 +2256,100 @@ fn target_cpu_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
                 "target cpu `{target_cpu}` is known but unsupported \
                  (rustc rejects a `-C target-cpu` the target spec \
                  lists as unsupported, at code generation)"
+            ));
+        }
+    }
+    None
+}
+
+/// The native static library verdict, mirroring the
+/// resolution `rustc_codegen_ssa` performs when it creates
+/// an rlib output (the `used_libraries` loop of
+/// `create_rlib` in `back::link`): every native library
+/// the local crate declares with `#[link(kind =
+/// "static")]` and bundling left on (no `-bundle`
+/// modifier) must be found by
+/// `find_native_static_library` -- under the file name
+/// the session's `staticlib_components` give it (the
+/// target spec's static-library prefix and suffix, the
+/// name itself for a `verbatim` declaration, plus the
+/// unix `lib<name>.a` form when that is not already the
+/// target's form) in the native library search paths the
+/// session was given on its command line (the `-L
+/// native` / `-L all` directories). A library that is
+/// not found is a fatal error ("could not find native
+/// static library `name`, perhaps an -L flag is
+/// missing?"). A staticlib output resolves the same
+/// libraries the same way (its symbol export and the
+/// archive it hands the linker both read them), so the
+/// replay covers rlib and staticlib sessions; for the
+/// linked outputs (bin, dylib, cdylib) the resolution
+/// belongs to the linker invocation, which conversion
+/// does not model, and a metadata-only session never
+/// resolves anything. The evidence is the session's own
+/// native-library table and search paths -- the same
+/// evidence the archive creation reads, including its
+/// disregard of a library's `cfg` -- so the replay fires
+/// for precisely the compilations rustc rejects this
+/// way. (Verified against the pinned rustc 1.100.0: an
+/// rlib or staticlib naming an absent static library
+/// exits 1 under `--emit=link` and 0 under
+/// `--emit=metadata`; the same crate with the library
+/// present in an `-L native` directory, with `kind`
+/// unspecified or `dylib`, or built as a bin, exits 0;
+/// a full file name used as the library name is not
+/// found even when a file of exactly that name is
+/// present, because the search name carries the
+/// target's prefix and suffix.)
+fn native_static_lib_finding(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+) -> Option<String> {
+    use rustc_session::search_paths::PathKind;
+    use rustc_span::def_id::LOCAL_CRATE;
+    use rustc_structures::CrateType;
+
+    let types = tcx.crate_types();
+    if !types
+        .iter()
+        .any(|ty| matches!(ty, CrateType::Rlib | CrateType::StaticLib))
+    {
+        return None;
+    }
+    let search_dirs: Vec<&std::path::Path> = tcx
+        .sess
+        .target_filesearch()
+        .cli_search_paths(PathKind::Native)
+        .map(|sp| &*sp.dir)
+        .collect();
+    for lib in tcx.native_libraries(LOCAL_CRATE) {
+        let rustc_structures::NativeLibKind::Static { bundle, .. } = lib.kind
+        else {
+            continue;
+        };
+        if bundle == Some(false) {
+            continue;
+        }
+        let name = lib.name.as_str();
+        let verbatim = lib.verbatim == Some(true);
+        let default = tcx.sess.staticlib_components(verbatim);
+        let formats: &[(&str, &str)] = if verbatim || default == ("lib", ".a") {
+            &[default]
+        } else {
+            &[default, ("lib", ".a")]
+        };
+        let found = formats.iter().any(|(prefix, suffix)| {
+            let file_name = format!("{prefix}{name}{suffix}");
+            search_dirs.iter().any(|dir| dir.join(&file_name).exists())
+        });
+        if !found {
+            return Some(format!(
+                "could not find native static library `{name}`, \
+                 perhaps an -L flag is missing? (rustc resolves \
+                 the local crate's bundled `#[link(kind = \
+                 \"static\")]` libraries when it creates an \
+                 rlib or staticlib output, searching the \
+                 session's native library paths for the \
+                 target's static-library file name)"
             ));
         }
     }
