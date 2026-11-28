@@ -231,7 +231,7 @@ fn run_mode_vec_as_ptr_after_huge_set_len() {
         "sparse",
         r#"
 fn main() {
-    let mut v = Vec::new();
+    let mut v = Vec::with_capacity(100_000);
     v.push(3);
     unsafe { v.set_len(100_000); }
     let p = v.as_ptr();

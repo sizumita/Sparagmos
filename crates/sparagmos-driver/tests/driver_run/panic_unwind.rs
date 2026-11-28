@@ -2861,6 +2861,79 @@ fn run_mode_nounwind_from_str_panic_message() {
     );
 }
 
+const VEC_SET_LEN_PAST_CAPACITY_SRC: &str = r#"
+fn main() {
+    let mut vec: Vec<i32> = Vec::with_capacity(5);
+    // Test set_len with length > capacity
+    unsafe {
+        vec.set_len(10);
+    }
+    println!("survived");
+}
+"#;
+
+#[test]
+fn run_mode_vec_set_len_past_capacity_aborts() {
+    // The `tests/ui/precondition-checks/vec-set-len.rs` shape:
+    // `Vec::set_len`'s UB precondition (`new_len <= capacity()`)
+    // is checked in the real body before the length write, and a
+    // violation is a non-unwinding panic — the guest crashes
+    // (exit 134) instead of running on with the length declared.
+    // The modelled `Vec::set_len` entry point performs the same
+    // check against the capacity the value model accounts.
+    let dir = temp_dir("vec-set-len-past-capacity");
+    let src = fixture(&dir, "case.rs", VEC_SET_LEN_PAST_CAPACITY_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(134),
+        "precondition violation must exit 134 (guest crash); stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "unsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()"
+        ),
+        "the check's message is reported: {stderr}"
+    );
+    assert!(
+        stderr.contains("guest crashed"),
+        "the crash marker is reported: {stderr}"
+    );
+    assert!(
+        out.stdout.is_empty(),
+        "nothing runs past the violation: {:?}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+const VEC_SET_LEN_WITHIN_CAPACITY_SRC: &str = r#"
+fn main() {
+    let mut vec: Vec<i32> = Vec::with_capacity(5);
+    unsafe {
+        vec.set_len(5);
+    }
+    println!("len {}", vec.len());
+    let mut zst: Vec<()> = Vec::new();
+    unsafe {
+        zst.set_len(2);
+    }
+    println!("zst len {}", zst.len());
+}
+"#;
+
+#[test]
+fn run_mode_vec_set_len_within_capacity_and_zst() {
+    // A length at the capacity boundary is not a violation, and
+    // a zero-sized element's capacity is `usize::MAX` by
+    // definition, so a fresh ZST vector takes any length.
+    run_ok(
+        "vec-set-len-within-capacity",
+        VEC_SET_LEN_WITHIN_CAPACITY_SRC,
+        "len 5\nzst len 2\n",
+    );
+}
+
 const PANIC_PAYLOAD_INTO_RAW_SRC: &str = r#"
 use std::panic;
 #[derive(Clone, Copy)]

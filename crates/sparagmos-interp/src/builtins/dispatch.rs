@@ -8700,6 +8700,47 @@ impl<'a> Interpreter<'a> {
                         ));
                     }
                 };
+                // The real body's UB precondition check
+                // (`assert_unsafe_precondition!`: `new_len <=
+                // capacity()`), performed before the length write:
+                // a violation raises `panic_nounwind_fmt` in std,
+                // a non-unwinding panic, so the guest aborts
+                // instead of continuing with the length declared.
+                // The capacity is the model's own account — the
+                // storage extent the value holds, which the
+                // `Vec::capacity` builtin also reports (the
+                // buffer chain's own slot for a vector in its
+                // real aggregate form). A zero-sized element's
+                // capacity is `usize::MAX` by definition, so no
+                // length violates the check there. A value whose
+                // capacity the model cannot name keeps the
+                // previous behaviour: the storage change below
+                // judges the shape.
+                let elem_tag = generic_args.first().map(String::as_str).unwrap_or("");
+                let zst = self.layout_of(elem_tag).is_some_and(|(size, _)| size == 0);
+                if !zst {
+                    let receiver = self.resolve_ref(frames, &vals[0])?;
+                    let capacity = if vec_real_aggregate_parts(&receiver).is_some() {
+                        Self::real_vec_cap(&receiver)
+                    } else {
+                        vec_stored_len(&receiver)
+                    };
+                    if let Some(capacity) = capacity {
+                        if (new_len as u128) > capacity {
+                            if !self.panic_report_suppressed() {
+                                self.push_error_output(
+                                    "unsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()\n\
+                                     This indicates a bug in the program. This Undefined Behavior check is optional, and cannot be relied on for safety.\n\
+                                     thread caused non-unwinding panic. aborting.\n",
+                                );
+                            }
+                            return Err(InterpError::Abort {
+                                message: "unsafe precondition(s) violated: Vec::set_len requires that new_len <= capacity()"
+                                    .to_string(),
+                            });
+                        }
+                    }
+                }
                 let target = self.deref_value(frames, &vals[0])?;
                 let uninit_elem = uninit_elem_value_for_tag(
                     generic_args.first().map(String::as_str).unwrap_or(""),

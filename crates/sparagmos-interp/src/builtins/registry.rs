@@ -1317,7 +1317,11 @@ pub enum Builtin {
     /// the capacity through the `RawVec` fields for its UB
     /// precondition check, a chain the value model answers in
     /// place resolution instead, so the entry point is modelled
-    /// here. The storage change is `vec_with_len`'s: growing
+    /// here — including the check itself: a `new_len` past the
+    /// capacity the model accounts for the value is the
+    /// non-unwinding precondition panic the real check raises,
+    /// reported as a guest abort. The storage change is
+    /// `vec_with_len`'s: growing
     /// pads with the element type's uninitialized form (sparsely past the
     /// materialisation limit), and shrinking keeps the tail
     /// elements in storage as spare capacity without dropping

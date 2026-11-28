@@ -58,7 +58,7 @@ fn main() {
     println!("tail {}", tail.len());
     let head = &s[..7];
     println!("head {}", head.len());
-    let mut w: Vec<u8> = Vec::with_capacity(16);
+    let mut w: Vec<u8> = Vec::with_capacity(1_000_000_000);
     w.extend_from_slice(&[1, 2, 3]);
     unsafe { w.set_len(1_000_000_000) }
     let win = &w[1..3];
