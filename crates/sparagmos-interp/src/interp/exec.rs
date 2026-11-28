@@ -1204,6 +1204,17 @@ impl<'a> Interpreter<'a> {
                             FnCallKind::AsyncCallOnce => {
                                 let value =
                                     self.eval_operand(frames, body, receiver)?;
+                                // A `dyn FnOnce` receiver (a boxed
+                                // async closure coerced to a trait
+                                // object) evaluates to the `DynRef`
+                                // itself: the closure value is the
+                                // value it denotes, as `dyn_callable`
+                                // reads it for the `Fn` dispatch.
+                                let value = if matches!(value, Value::DynRef { .. }) {
+                                    self.dyn_callable(&frames, &value)?.0
+                                } else {
+                                    value
+                                };
                                 match value {
                                     Value::Closure { env, .. } => {
                                         // The coroutine takes the
@@ -1279,6 +1290,23 @@ impl<'a> Interpreter<'a> {
                                     self.eval_operand(frames, body, receiver)?;
                                 let resolved = self.deref_value(&frames, &recv)?;
                                 let value = self.read_resolved(&frames, &resolved)?;
+                                // A `dyn Fn` / `dyn FnMut` receiver:
+                                // the value behind the reference is
+                                // the trait object itself, and the
+                                // callable is the value it denotes.
+                                // The environment reference the
+                                // captures are read through is the
+                                // one `dyn_callable` hands back for
+                                // the object, so the field references
+                                // below project through it onto the
+                                // closure value.
+                                let (value, recv) = if matches!(value, Value::DynRef { .. }) {
+                                    let (callable, env) =
+                                        self.dyn_callable(&frames, &value)?;
+                                    (callable, env)
+                                } else {
+                                    (value, recv)
+                                };
                                 match value {
                                     // A zero-sized async closure
                                     // behind the reference, as in
