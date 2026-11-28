@@ -1232,6 +1232,42 @@ impl<'a> Interpreter<'a> {
         let b = self.resolve_ref(frames, b)?;
         let a = unwrap_scalar_form(a, &b);
         let b = unwrap_scalar_form(b, &a);
+        // A one-field wrapper around a reference, against a
+        // scalar: the wrapper is the `MaybeUninit<T>` union
+        // form a `ptr::read` through a cast from
+        // `[MaybeUninit<T>; N]` to `[T; N]` leaves on an
+        // element whose `T` is a reference -- the element
+        // denotes the reference it holds, and the scalar
+        // partner is the pointee the other side's reference
+        // resolved to (the same denotation
+        // `unwrap_scalar_form` applies when the held field is
+        // the scalar itself). The comparison recurses on the
+        // held reference, whose own resolution reads the
+        // pointee. A wrapper around anything else, or a
+        // non-scalar partner, keeps the structural comparison
+        // below.
+        for (side, other) in [(&a, &b), (&b, &a)] {
+            if let Value::Enum {
+                variant: 0,
+                fields,
+            } = &**side
+            {
+                if fields.len() == 1
+                    && matches!(fields[0], Value::Ref(..))
+                    && matches!(
+                        &**other,
+                        Value::Int(_)
+                            | Value::Uint(_)
+                            | Value::Float(_)
+                            | Value::Float128(_)
+                            | Value::Bool(_)
+                    )
+                {
+                    let held = fields[0].clone();
+                    return self.values_equal(frames, &held, other);
+                }
+            }
+        }
         // A `VecDeque` value (the real aggregate: wrapped head,
         // length, ring buffer) compares by its logical element
         // sequence, as the type's own `PartialEq` does: the
