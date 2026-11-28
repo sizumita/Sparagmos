@@ -862,6 +862,16 @@ impl<'a> Interpreter<'a> {
             {
                 Ok(value)
             }
+            // An array value in its sparse repeated form (see
+            // Value::Repeated) is an array value: it stores
+            // into an array place of the same length as it
+            // stands, when the repeated element fits the
+            // element type.
+            (Some(Ty::Array(elem, n)), Value::Repeated { elem: rep_elem, len, .. })
+                if *len == u128::from(*n) && value_fits_ty(rep_elem, elem) =>
+            {
+                Ok(value)
+            }
             // A byte read through a `*const u8` / `*const i8`
             // whose pointee is a byte-string value: the pointer
             // denotes the storage's first byte (any displacement

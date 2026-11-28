@@ -4184,6 +4184,23 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     }
                 }
+                // A repeated array, as in project_value:
+                // the override stored for the slot lends its
+                // storage, and every other slot lends the
+                // repeated element itself.
+                Value::Repeated {
+                    elem,
+                    len,
+                    overrides,
+                } => {
+                    if *idx as u128 >= *len {
+                        return Err(index_oob(usize::try_from(*len).unwrap_or(usize::MAX), *idx));
+                    }
+                    cur = match overrides.iter().find(|(i, _)| *i == *idx as u128) {
+                        Some((_, v)) => v,
+                        None => elem.as_ref(),
+                    };
+                }
                 Value::Tuple(items) => {
                     cur = items.get(*idx).ok_or_else(|| index_oob(items.len(), *idx))?;
                 }
@@ -4353,6 +4370,25 @@ pub(crate) fn project_value_ref_ev<'a>(
                                     ))
                                 }
                             }
+                        }
+                    }
+                    // A repeated array, as in project_value:
+                    // the window stays repeated -- its element
+                    // is the base element and its overrides are
+                    // the base overrides inside the window,
+                    // shifted -- so a slice of a huge array is
+                    // not materialised either.
+                    Value::Repeated { elem, len: total, overrides } => {
+                        let total = usize::try_from(*total).unwrap_or(usize::MAX);
+                        check_subslice(total, start, *len)?;
+                        Value::Repeated {
+                            elem: elem.clone(),
+                            len: *len as u128,
+                            overrides: overrides
+                                .iter()
+                                .filter(|(i, _)| *i >= start as u128 && *i < end as u128)
+                                .map(|(i, v)| (i - start as u128, v.clone()))
+                                .collect(),
                         }
                     }
                     // A scalar value under a subslice: the
