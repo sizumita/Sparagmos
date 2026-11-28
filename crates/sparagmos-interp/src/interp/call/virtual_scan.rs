@@ -600,6 +600,22 @@ impl<'a> Interpreter<'a> {
             };
             value
         };
+        // A `dyn Fn` / `dyn FnOnce` receiver (a boxed async
+        // closure coerced to a trait object) reads as the
+        // `DynRef` itself: the callable is the value it points
+        // at, exactly as `dyn_callable` reads it for the call
+        // dispatch below.
+        let value = if matches!(value, Value::DynRef { .. }) {
+            let Ok(resolved) = self.deref_value(frames, &value) else {
+                return false;
+            };
+            let Ok(value) = self.read_resolved(frames, &resolved) else {
+                return false;
+            };
+            value
+        } else {
+            value
+        };
         match value {
             Value::Closure { def, .. } => {
                 self.program.async_closure_captures.contains_key(&def)

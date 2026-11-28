@@ -455,3 +455,75 @@ fn main() {{
     );
     assert_run("promoted-ref", &src, "ready: 42\n");
 }
+
+#[test]
+fn async_closure_called_through_dyn_fn_once() {
+    // Mirrors tests/ui/sanitizer/cfi/async-closures.rs: an async
+    // closure passed through a generic identity fn, called via
+    // `AsyncFn::async_call`, via the call sugar, and finally
+    // through a `Box<dyn FnOnce>` trait object. The dyn call
+    // stopped with "unknown function
+    // `async_closures::main::{closure#0}`": the receiver of the
+    // `FnOnce::call_once` CallTrait is the `DynRef` itself, the
+    // async-closure peek never read through it to the closure
+    // value it denotes, and the plain `Fn` dispatch then tried
+    // to start the closure's own (unconvertible) body.
+    let src = format!(
+        r#"#![feature(async_fn_traits)]
+{POLL_PRELUDE}
+use std::ops::AsyncFn;
+
+#[inline(never)]
+fn identity<T>(x: T) -> T {{ x }}
+
+fn main() {{
+    let f = identity(async || ());
+    let _ = f.async_call(());
+    let _ = f();
+    let g: Box<dyn FnOnce() -> _> = Box::new(f) as _;
+    let _ = g();
+    println!("cfi shape ok");
+}}
+"#
+    );
+    assert_run("dyn-fn-once-cfi", &src, "cfi shape ok\n");
+}
+
+#[test]
+fn async_closure_dyn_fn_calls_poll_futures() {
+    // The futures a dyn `FnOnce` / dyn `Fn` call of an async
+    // closure creates carry the closure's captures: a by-value
+    // capture for the `FnOnce` object (its environment moves
+    // into the future) and a by-reference capture for the `Fn`
+    // object (the future borrows it, so the same object can be
+    // called again).
+    let src = format!(
+        r#"{POLL_PRELUDE}
+fn main() {{
+    let x = 41;
+    let f = async move || x + 1;
+    let g: Box<dyn FnOnce() -> _> = Box::new(f) as _;
+    match poll_once(g()) {{
+        Poll::Ready(v) => println!("dyn once ready: {{}}", v),
+        Poll::Pending => println!("dyn once pending"),
+    }}
+    let y = 10;
+    let f2 = async || y * 2;
+    let h: Box<dyn Fn() -> _> = Box::new(f2) as _;
+    match poll_once(h()) {{
+        Poll::Ready(v) => println!("dyn fn ready: {{}}", v),
+        Poll::Pending => println!("dyn fn pending"),
+    }}
+    match poll_once(h()) {{
+        Poll::Ready(v) => println!("dyn fn again: {{}}", v),
+        Poll::Pending => println!("dyn fn pending"),
+    }}
+}}
+"#
+    );
+    assert_run(
+        "dyn-fn-poll",
+        &src,
+        "dyn once ready: 42\ndyn fn ready: 20\ndyn fn again: 20\n",
+    );
+}
