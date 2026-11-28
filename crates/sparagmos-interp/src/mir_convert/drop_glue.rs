@@ -1349,13 +1349,72 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                 }
             }
         }
+        // A saved field can be projected under one state's index
+        // only: the body accesses a live local through the state
+        // it is executing in, so a field another state also holds
+        // -- an upvar every state carries, a buffer under
+        // construction across several suspension points -- is
+        // evidenced in the states that project it and silent in
+        // the rest, where its plan would fall back to the run-time
+        // shape judgment that refuses ADT values. The driver's
+        // slot map names the cell each (state, field) pair lives
+        // in, and a cell holds the same saved local in every state
+        // that contains it, so the type evidenced for a cell under
+        // any state is that cell's type in all of them. Recover
+        // the missing (state, field) types from the other states'
+        // sightings of their cells; where one cell's sightings
+        // disagree, it keeps the unrecorded treatment.
+        let slot_key = crate::builtins::ty_tag(
+            &mir::Ty::Coroutine(def, args.to_vec()),
+            conv.names,
+        );
+        let mut slot_field_tys: HashMap<(u32, u32), mir::Ty> = HashMap::new();
+        if let Some(slots) = conv.coroutine_layouts.get(&slot_key) {
+            let mut by_slot: HashMap<u32, mir::Ty> = HashMap::new();
+            let mut disputed: std::collections::HashSet<u32> =
+                std::collections::HashSet::new();
+            for (v, fields) in slots.variants.iter().enumerate() {
+                for (f, slot) in fields.iter().enumerate() {
+                    if let Some(ty) =
+                        conv.adt_fields.get(def, args, v as u32, f as u32)
+                    {
+                        match by_slot.get(slot) {
+                            None => {
+                                by_slot.insert(*slot, ty.clone());
+                            }
+                            Some(prev) if prev == ty => {}
+                            Some(_) => {
+                                disputed.insert(*slot);
+                            }
+                        }
+                    }
+                }
+            }
+            for (v, fields) in slots.variants.iter().enumerate() {
+                for (f, slot) in fields.iter().enumerate() {
+                    if disputed.contains(slot) {
+                        continue;
+                    }
+                    if conv
+                        .adt_fields
+                        .get(def, args, v as u32, f as u32)
+                        .is_none()
+                    {
+                        if let Some(ty) = by_slot.get(slot) {
+                            slot_field_tys
+                                .insert((v as u32, f as u32), ty.clone());
+                        }
+                    }
+                }
+            }
+        }
         let mut plans = Vec::new();
         for v in 0..=max_v {
             if !variants.contains(&v) {
                 plans.push(P::Trivial);
                 continue;
             }
-            plans.push(self.one_variant_fields(def, args, v, false)?);
+            plans.push(self.one_variant_fields(def, args, v, false, &slot_field_tys)?);
         }
         // An async closure's future is a coroutine type carrying
         // the closure's own generic arguments: the closure kind
@@ -1644,7 +1703,13 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                 plans.push(P::Unknown);
                 continue;
             }
-            plans.push(self.one_variant_fields(def, args, v, true)?);
+            plans.push(self.one_variant_fields(
+                def,
+                args,
+                v,
+                true,
+                &HashMap::new(),
+            )?);
         }
         if plans.len() == 1 {
             Some(plans.pop().expect("one variant"))
@@ -1738,6 +1803,7 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
         args: &[mir::Ty],
         variant: u32,
         shape_fallback: bool,
+        recovered: &HashMap<(u32, u32), mir::Ty>,
     ) -> Option<ir::DropPlan> {
         let conv = self.conv;
         let count = conv.adt_aggregates.get(def, args, variant);
@@ -1771,17 +1837,21 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                         def, args, variant, f, &ty, plan,
                     ));
                 }
-                None => match shape_fields
-                    .as_ref()
-                    .and_then(|tys| tys.get(f as usize))
-                {
+                None => match recovered.get(&(variant, f)).or_else(|| {
+                    shape_fields
+                        .as_ref()
+                        .and_then(|tys| tys.get(f as usize))
+                }) {
                     Some(ty) => {
                         let ty = ty.clone();
-                        // A field only the shape accounts for:
-                        // plan its glue from the declared type. A
-                        // part the builder cannot account for keeps
-                        // the runtime judgment an unrecorded field
-                        // gets, rather than failing the whole glue.
+                        // A field only the fallback accounts for
+                        // (the declared shape, or -- for a coroutine
+                        // state -- the same storage cell evidenced
+                        // under another state): plan its glue from
+                        // that type. A part the builder cannot
+                        // account for keeps the runtime judgment an
+                        // unrecorded field gets, rather than failing
+                        // the whole glue.
                         let plan =
                             self.plan(&ty).unwrap_or(ir::DropPlan::Untyped);
                         fields.push(self.aligned_temp_wrap(
