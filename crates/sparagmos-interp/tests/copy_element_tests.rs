@@ -261,6 +261,7 @@ fn builtin_copy_with_array_element_fills_maybeuninit_place() {
             user_ty: None,
             ty: None,
             generic_type_ids: None,
+            generic_const_args: None,
         }),
         args: vec![copy(3), copy(4), const_usize(1)],
         destination: place(6),

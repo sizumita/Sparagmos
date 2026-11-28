@@ -1339,6 +1339,43 @@ impl<'a> Converter<'a> {
         c.generic_type_ids.clone()
     }
 
+    /// The shuffle index of a `simd_shuffle_const_generic`
+    /// call, as a constant tuple operand: the element constants
+    /// of the first sequence-shaped const generic argument the
+    /// driver decoded for the callee (see
+    /// `mir::Constant::generic_const_args`). The intrinsic's
+    /// index is declared as a `&'static [u32]`, which the
+    /// driver decodes to a slice value of `u32` scalars; a
+    /// tuple-shaped argument of scalars is the same index in
+    /// the other shape a declaration can spell. `None` when no
+    /// decoded argument has that shape, or an element does not
+    /// convert under the `u32` index type.
+    pub(super) fn shuffle_const_generic_index(
+        &self,
+        func: &mir::Operand,
+    ) -> Option<ir::Operand> {
+        let mir::Operand::Constant(c) = func else {
+            return None;
+        };
+        let values = c.generic_const_args.as_ref()?;
+        for value in values {
+            let elems = match value {
+                mir::ConstValue::SliceVal(elems)
+                | mir::ConstValue::Tuple(elems) => elems,
+                _ => continue,
+            };
+            let index_ty = mir::Ty::Uint(mir::UintTy::U32);
+            let mut consts = Vec::with_capacity(elems.len());
+            for elem in elems {
+                consts.push(
+                    self.convert_const_value(elem, Some(&index_ty)).ok()?,
+                );
+            }
+            return Some(ir::Operand::Constant(ir::Constant::Tuple(consts)));
+        }
+        None
+    }
+
     /// Whether `name` (a body key, possibly carrying an
     /// instance suffix) denotes one of the `Vec` collect
     /// specialization entries the `VecFromIterNested` builtin
@@ -2960,6 +2997,30 @@ impl<'a> Converter<'a> {
                             && args.last().is_some_and(is_caller_location_stamp)
                         {
                             ir_args.pop();
+                        }
+                        // `simd_shuffle_const_generic` takes its
+                        // index as a const generic argument, not a
+                        // runtime one: append the index the driver
+                        // decoded from the call's const arguments
+                        // (see `mir::Constant::generic_const_args`)
+                        // as a third argument, in exactly the shape
+                        // `simd_shuffle`'s runtime index argument
+                        // carries, so the one shuffle execution
+                        // serves both. A call whose index the
+                        // driver could not decode keeps its two
+                        // arguments; the builtin then reports the
+                        // missing index instead of shuffling by a
+                        // guessed one.
+                        if kind
+                            == crate::builtins::Builtin::SimdOp(
+                                crate::builtins::SimdOp::ShuffleConstGeneric,
+                            )
+                        {
+                            if let Some(index) =
+                                self.shuffle_const_generic_index(func)
+                            {
+                                ir_args.push(index);
+                            }
                         }
                         // An explicit `std::mem::drop` runs the
                         // dropped value's glue, exactly like a `Drop`

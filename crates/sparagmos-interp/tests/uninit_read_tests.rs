@@ -353,6 +353,7 @@ fn zst_const_through_black_box_keeps_adt_value() {
                             user_ty: None,
                             ty: None,
                             generic_type_ids: None,
+                            generic_const_args: None,
                         }),
                         args: vec![mir::Operand::constant(mir::Constant::from_value(
                             mir::ConstValue::Adt { variant: 0, fields: Vec::new() },

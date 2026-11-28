@@ -83,6 +83,7 @@ fn never_body_like_real_mir() {
             user_ty: None,
             ty: None,
             generic_type_ids: None,
+            generic_const_args: None,
         }),
         args: vec![],
         destination: p(2),

@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 
 use sparagmos_interp::builtins::{
-    canonical_name, lookup, BitOp, Builtin, FastFloatOp, FetchOp, RelOp, SatOp, SimdOp, TrimSide,
+    canonical_name, intrinsic_lookup, lookup, BitOp, Builtin, FastFloatOp, FetchOp, RelOp, SatOp,
+    SimdOp, TrimSide,
 };
 use sparagmos_interp::mir_convert::{interpret_mir, MirProgram};
 use sparagmos_interp::{InterpError, MirRunError, RefTarget, Value};
@@ -98,6 +99,7 @@ fn fndef(def: mir::DefId, generic_args: Vec<mir::Ty>) -> mir::Operand {
         user_ty: None,
         ty: None,
         generic_type_ids: None,
+        generic_const_args: None,
     })
 }
 
@@ -3990,6 +3992,16 @@ fn registry_covers_the_fetch_family_and_nonzero_bit_ops() {
             "lookup for {name}"
         );
     }
+    // A guest crate's own `#[rustc_intrinsic]` declaration of
+    // the const-generic shuffle is named by its declaration
+    // site's path, which the qualified registry never matches:
+    // the intrinsic lookup resolves it by its bare name, the
+    // same identity the conversion fallback and the driver's
+    // body-less-intrinsic accounting consult.
+    assert_eq!(
+        intrinsic_lookup("guest_crate::simd_shuffle_const_generic"),
+        Some(Builtin::SimdOp(SimdOp::ShuffleConstGeneric))
+    );
 }
 
 #[test]
@@ -4771,6 +4783,10 @@ fn registry_covers_simd_intrinsics() {
         (
             "core::intrinsics::simd::simd_shuffle",
             Builtin::SimdOp(SimdOp::Shuffle),
+        ),
+        (
+            "core::intrinsics::simd::simd_shuffle_const_generic",
+            Builtin::SimdOp(SimdOp::ShuffleConstGeneric),
         ),
         (
             "std::intrinsics::simd::simd_reduce_max",

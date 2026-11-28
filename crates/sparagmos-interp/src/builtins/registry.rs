@@ -2653,6 +2653,7 @@ pub enum SimdOp {
     Extract,
     Insert,
     Shuffle,
+    ShuffleConstGeneric,
     Cast,
     Bitmask,
     Select,
