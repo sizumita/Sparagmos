@@ -526,6 +526,23 @@ pub struct Converter {
     /// static a program names.
     foreign_static_defs:
         sparagmos_mir::FastMap<sm::DefId, Option<mir::mono::StaticDef>>,
+    /// Content index of the local statics' initialisers, for
+    /// identifying a detached constant allocation as a copy of
+    /// one static's storage (see `identify_static_copy` in
+    /// `statics`): keyed by the static's declared type, its
+    /// initialiser's alignment and its exact initialiser bytes,
+    /// with the definition as the value. A key two statics share
+    /// maps to `None`: such contents name no single static and a
+    /// copy of them is never identified. Built lazily on the
+    /// first qualifying reference decode and kept for the whole
+    /// conversion, since a program's statics and their
+    /// initialisers do not change while it converts.
+    static_copy_index: Option<
+        sparagmos_mir::FastMap<
+            (rustc_public::ty::Ty, u64, Vec<Option<u8>>),
+            Option<mir::mono::StaticDef>,
+        >,
+    >,
     /// Total bytes held in `alloc_cache` and `static_inits`.
     alloc_cache_bytes: usize,
     /// Memoised decodes of allocated constants, keyed by the

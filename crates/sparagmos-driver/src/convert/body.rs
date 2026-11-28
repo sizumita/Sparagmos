@@ -68,6 +68,7 @@ impl Converter {
             alloc_cache: sparagmos_mir::FastMap::default(),
             static_inits: sparagmos_mir::FastMap::default(),
             foreign_static_defs: sparagmos_mir::FastMap::default(),
+            static_copy_index: None,
             alloc_cache_bytes: 0,
             const_memo: sparagmos_mir::FastMap::default(),
             source_line_cache: sparagmos_mir::FastMap::default(),

@@ -471,6 +471,35 @@ impl Converter {
                 return None;
             }
         };
+        // A detached constant copy of a static's storage (see
+        // `identify_static_copy`): the provenance named a plain
+        // memory allocation, but the allocation is a byte copy
+        // of one local static's initialiser -- the shape a
+        // reference value takes after it passed through a const
+        // generic argument. Decoding it as the static restores
+        // the identity the materialisation lost, exactly as
+        // the static arm above decodes a direct reference. The
+        // pointee must fill the whole allocation: a reference
+        // denoting a prefix of a larger constant is a view into
+        // that constant, not a copy of a static.
+        let (target, static_def) = match static_def {
+            Some(_) => (target, static_def),
+            None if target_off == 0
+                && inner
+                    .layout()
+                    .map(|l| l.shape().size.bytes() as usize)
+                    == Ok(target.bytes.len()) =>
+            {
+                match self.identify_static_copy(inner, &target) {
+                    Some(def) => match self.static_initializer(&def) {
+                        Some(init) => (init, Some(def)),
+                        None => (target, None),
+                    },
+                    None => (target, None),
+                }
+            }
+            None => (target, None),
+        };
         match inner.kind() {
             TyKind::RigidTy(RigidTy::Str) => {
                 // The string's bytes are exactly the fat pointer's
