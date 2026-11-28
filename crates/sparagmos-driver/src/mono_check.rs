@@ -63,6 +63,15 @@
 //!   generation reads; named constants reach this check already
 //!   evaluated by the compiler's own constant conversion).
 //!
+//! - The LLVM-intrinsic declaration check of
+//!   `rustc_codegen_llvm`'s `intrinsic_fn` (see
+//!   `check_llvm_intrinsic_calls`): a called
+//!   `extern "llvm-intrinsic"` declaration whose link name
+//!   is unknown to LLVM, belongs to a different target
+//!   architecture, carries a signature LLVM's declaration
+//!   does not have, or names an auto-upgraded intrinsic
+//!   whose deprecation lint the declaration denies.
+//! 
 //! - Required constants of collected instances (rustc's E0080 at
 //!   monomorphization time): the mono collector evaluates every
 //!   required constant of every instance it collects — dead code
@@ -388,6 +397,615 @@ fn check_override_call(func: &Operand) -> Option<String> {
          but isn't (no backend shim serves this call)",
         intrinsic.fn_name()
     ))
+}
+
+/// The LLVM-intrinsic verdict over the converted bodies: a call
+/// to a function declared in an `extern "llvm-intrinsic"` block
+/// reaches, under rustc, the declaration check of
+/// `rustc_codegen_llvm`'s `intrinsic_fn` when code generation
+/// lowers the call. Conversion treats the declaration as an
+/// ordinary body-less foreign item, so the check never runs and
+/// failure-expecting tests flipped to "expected failure but
+/// conversion succeeded" (Issue #509: the
+/// `tests/ui/codegen/{unknown,incorrect-llvm-intrinsic-signature,
+/// incorrect-arch,deprecated}-llvm-intrinsic` family). The
+/// replay below mirrors `intrinsic_fn`'s decision order over
+/// the same evidence — the called declaration's link name and
+/// signature, and the session's target architecture:
+///
+/// - A name LLVM's auto-upgrade rewrites (its base name is in
+///   `LLVM_UPGRADED_INTRINSICS`) is not an error of itself:
+///   code generation replaces the call and reports the
+///   `deprecated_llvm_intrinsic` lint at the declaration. The
+///   replay reports it only when that lint is denied or
+///   forbidden at the declaration (an item-level
+///   `#[deny(deprecated_llvm_intrinsic)]` or
+///   `#[forbid(deprecated_llvm_intrinsic)]`, or the same at
+///   crate level), the only shape in which the reference
+///   compilation fails, and only for a local declaration,
+///   the only kind the lint is emitted for.
+/// - A target-specific name (its first segment is a target
+///   architecture's intrinsic prefix) whose architecture
+///   differs from the session target's is the fatal
+///   wrong-architecture error. A name for the session's own
+///   architecture is left alone: without LLVM's intrinsic
+///   table its existence and signature cannot be decided
+///   here, and the replay only reports positively-present
+///   shapes.
+/// - A generic name none of the known generic intrinsic
+///   families or base names covers is the fatal
+///   unknown-intrinsic error (LLVM's upgrade attempt is the
+///   auto-upgrade case above; a name lookup cannot resolve
+///   in any other way does not upgrade).
+/// - A generic name in `LLVM_INTRINSIC_SIGNATURES` — the
+///   non-overloaded intrinsics whose LLVM signature is
+///   fixed — whose declared signature differs is the fatal
+///   signature-mismatch error. Types render the way code
+///   generation sees them (integer width without sign,
+///   opaque pointers, SIMD vectors by lane count and
+///   element), and a type the rendering cannot decide (a
+///   struct, a string slice, …) suppresses the finding
+///   instead of guessing, the module's usual discipline.
+///
+/// Like the unshimmed-intrinsic verdict, this is a
+/// codegen-stage rejection: it is chained with the same
+/// check-mode diversion, so an executing compilation is
+/// decided by the interpreter, not by this replay.
+pub fn check_llvm_intrinsic_calls(bodies: &[Body]) -> Option<String> {
+    let tcx = crate::convert::compiler_tcx()?;
+    for body in bodies {
+        for bb in &body.blocks {
+            let TerminatorKind::Call { func, .. } = &bb.terminator.kind else {
+                continue;
+            };
+            if let Some(err) = check_llvm_intrinsic_call(tcx, func) {
+                return Some(err);
+            }
+        }
+    }
+    None
+}
+
+/// The verdict for one call: `Some` when the callee is an
+/// `extern "llvm-intrinsic"` declaration whose link name
+/// code generation would reject (or whose deprecation lint
+/// it would report at an error level).
+fn check_llvm_intrinsic_call(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    func: &Operand,
+) -> Option<String> {
+    let Operand::Constant(c) = func else {
+        return None;
+    };
+    let kind = guarded_ty_kind(&c.const_.ty())?;
+    let TyKind::RigidTy(RigidTy::FnDef(def, args)) = &kind else {
+        return None;
+    };
+    let (def, args) = (*def, args.clone());
+    // Only `extern "llvm-intrinsic"` declarations are
+    // checked: the declaration's own signature, in Stable
+    // MIR form, says so before any compiler-side evidence
+    // is gathered.
+    let sig = kind.fn_sig()?;
+    let sig = &sig.value;
+    if sig.abi != rustc_public::ty::Abi::LlvmIntrinsic {
+        return None;
+    }
+    let inst = Instance::resolve(def, &args).ok()?;
+    // All compiler-side evidence is gathered inside the
+    // containment the conversion passes use: a declaration
+    // the compiler cannot name here is "could not
+    // determine", never a failure.
+    let (evidence, _emitted) = crate::convert::with_instance_resolution_contained(|| {
+        llvm_intrinsic_evidence(tcx, inst)
+    });
+    let mut evidence = match evidence {
+        Ok(Some(evidence)) => evidence,
+        Ok(None) => return None,
+        Err(_payload) => {
+            let _ = crate::convert::take_captured_panic();
+            return None;
+        }
+    };
+    evidence.variadic = sig.c_variadic;
+    evidence.inputs = sig.inputs().iter().map(|ty| render_llvm_ty(tcx, *ty)).collect();
+    evidence.output = render_llvm_ty(tcx, sig.output());
+    llvm_intrinsic_verdict(&evidence)
+}
+
+/// The compiler-side evidence for one called declaration:
+/// its link name, whether it is local, whether the
+/// deprecation lint is denied there, and its signature
+/// rendered as LLVM types. `None` when the callee is not
+/// an `extern "llvm-intrinsic"` foreign item at all.
+struct LlvmIntrinsicEvidence {
+    name: String,
+    local: bool,
+    lint_denied: bool,
+    target_arch: rustc_target::spec::Arch,
+    variadic: bool,
+    inputs: Vec<LlvmTy>,
+    output: LlvmTy,
+}
+
+fn llvm_intrinsic_evidence(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    inst: Instance,
+) -> Option<LlvmIntrinsicEvidence> {
+    let internal = rustc_public::rustc_internal::internal(tcx, inst);
+    let def_id = internal.def_id();
+    if !tcx.is_foreign_item(def_id) {
+        return None;
+    }
+    // The declaration's link name is the intrinsic's name:
+    // `#[link_name]` when written (the shape every
+    // llvm-intrinsic declaration takes), the compiler's own
+    // symbol name for the declaration otherwise.
+    let name = tcx
+        .get_attrs(def_id, rustc_span::sym::link_name)
+        .find_map(|attr| attr.value_str())
+        .map(|name| name.as_str().to_string())
+        .unwrap_or_else(|| tcx.symbol_name(internal).name.to_string());
+    Some(LlvmIntrinsicEvidence {
+        name,
+        local: def_id.is_local(),
+        lint_denied: deprecated_llvm_intrinsic_denied(tcx, def_id),
+        target_arch: tcx.sess.target.arch.clone(),
+        variadic: false,
+        inputs: Vec::new(),
+        output: LlvmTy::Other,
+    })
+}
+
+/// Whether the `deprecated_llvm_intrinsic` lint is denied
+/// or forbidden for the declaration: an item-level
+/// `#[deny(deprecated_llvm_intrinsic)]` /
+/// `#[forbid(deprecated_llvm_intrinsic)]` on the
+/// declaration itself, or the same attribute at crate
+/// level. (A lint level inherited from an enclosing
+/// module or the command line is not replayed; the
+/// positively-present shapes above are the ones the
+/// verdict reports.)
+fn deprecated_llvm_intrinsic_denied(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    def_id: rustc_hir::def_id::DefId,
+) -> bool {
+    let mut scopes = vec![def_id];
+    if def_id.is_local() {
+        scopes.push(rustc_hir::def_id::LOCAL_CRATE.as_def_id());
+    }
+    scopes.iter().any(|&scope| {
+        [rustc_span::sym::deny, rustc_span::sym::forbid].iter().any(|&attr_name| {
+            tcx.get_attrs(scope, attr_name).any(|attr| {
+                attr.meta_item_list().is_some_and(|list| {
+                    list.iter().any(|item| {
+                        item.ident()
+                            .is_some_and(|ident| ident.name.as_str() == "deprecated_llvm_intrinsic")
+                    })
+                })
+            })
+        })
+    })
+}
+
+/// A type as LLVM code generation sees it, for the
+/// signature comparison: integers and floats by width
+/// (sign is not part of an LLVM integer type), opaque
+/// pointers, SIMD vectors by lane count and element, and
+/// `Other` for anything the comparison must not decide.
+#[derive(Clone, PartialEq)]
+enum LlvmTy {
+    Void,
+    Int(u32),
+    Float(u32),
+    Ptr,
+    Vector(u64, Box<LlvmTy>),
+    Other,
+}
+
+fn render_llvm_ty(tcx: rustc_middle::ty::TyCtxt<'_>, ty: Ty) -> LlvmTy {
+    use rustc_public::ty::{FloatTy, IntTy, UintTy};
+    let pointer_width = u32::from(tcx.sess.target.pointer_width);
+    let Some(kind) = guarded_ty_kind(&ty) else {
+        return LlvmTy::Other;
+    };
+    match &kind {
+        TyKind::RigidTy(RigidTy::Bool) => LlvmTy::Int(1),
+        TyKind::RigidTy(RigidTy::Char) => LlvmTy::Int(32),
+        TyKind::RigidTy(RigidTy::Int(int)) => LlvmTy::Int(match int {
+            IntTy::I8 => 8,
+            IntTy::I16 => 16,
+            IntTy::I32 => 32,
+            IntTy::I64 => 64,
+            IntTy::I128 => 128,
+            IntTy::Isize => pointer_width,
+        }),
+        TyKind::RigidTy(RigidTy::Uint(uint)) => LlvmTy::Int(match uint {
+            UintTy::U8 => 8,
+            UintTy::U16 => 16,
+            UintTy::U32 => 32,
+            UintTy::U64 => 64,
+            UintTy::U128 => 128,
+            UintTy::Usize => pointer_width,
+        }),
+        TyKind::RigidTy(RigidTy::Float(float)) => LlvmTy::Float(match float {
+            FloatTy::F16 => 16,
+            FloatTy::F32 => 32,
+            FloatTy::F64 => 64,
+            FloatTy::F128 => 128,
+        }),
+        TyKind::RigidTy(RigidTy::RawPtr(..))
+        | TyKind::RigidTy(RigidTy::Ref(..))
+        | TyKind::RigidTy(RigidTy::FnPtr(..)) => LlvmTy::Ptr,
+        TyKind::RigidTy(RigidTy::Never) => LlvmTy::Void,
+        TyKind::RigidTy(RigidTy::Tuple(tys)) if tys.is_empty() => LlvmTy::Void,
+        TyKind::RigidTy(RigidTy::Adt(..)) => match simd_shape(ty) {
+            Some((lanes, elem)) => LlvmTy::Vector(lanes, Box::new(render_llvm_ty(tcx, elem))),
+            None => LlvmTy::Other,
+        },
+        _ => LlvmTy::Other,
+    }
+}
+
+/// Render a signature the way rustc's mismatch diagnostic
+/// prints LLVM types: `void (i1)`, `ptr ()`, …
+fn render_llvm_sig(output: &LlvmTy, inputs: &[LlvmTy]) -> String {
+    fn render(ty: &LlvmTy) -> String {
+        match ty {
+            LlvmTy::Void => "void".to_string(),
+            LlvmTy::Int(width) => format!("i{width}"),
+            LlvmTy::Float(16) => "half".to_string(),
+            LlvmTy::Float(32) => "float".to_string(),
+            LlvmTy::Float(64) => "double".to_string(),
+            LlvmTy::Float(width) => format!("fp{width}"),
+            LlvmTy::Ptr => "ptr".to_string(),
+            LlvmTy::Vector(lanes, elem) => format!("<{lanes} x {}>", render(elem)),
+            LlvmTy::Other => "?".to_string(),
+        }
+    }
+    let args: Vec<String> = inputs.iter().map(render).collect();
+    format!("{} ({})", render(output), args.join(", "))
+}
+
+/// The verdict over one declaration's evidence, in
+/// `intrinsic_fn`'s decision order (auto-upgrade, then
+/// target architecture, then existence, then signature).
+fn llvm_intrinsic_verdict(evidence: &LlvmIntrinsicEvidence) -> Option<String> {
+    let name = &evidence.name;
+    let Some(bare) = name.strip_prefix("llvm.") else {
+        return Some(format!("unknown LLVM intrinsic `{name}`"));
+    };
+    // Auto-upgrade: a base name LLVM no longer ships, whose
+    // calls it rewrites to a current intrinsic. The rewrite
+    // itself is not a failure; the deprecation lint at the
+    // declaration is, at deny/forbid level, for a local
+    // declaration.
+    for (stem, replacement) in LLVM_UPGRADED_INTRINSICS {
+        if bare == *stem || bare.starts_with(&format!("{stem}.")) {
+            if evidence.local && evidence.lint_denied {
+                let upgraded = format!("llvm.{replacement}{}", &bare[stem.len()..]);
+                return Some(format!(
+                    "using deprecated intrinsic `{name}`, \
+                     `{upgraded}` can be used instead"
+                ));
+            }
+            return None;
+        }
+    }
+    let first = bare.split('.').next().unwrap_or("");
+    if LLVM_ARCH_PREFIXES.contains(&first) {
+        // Target-specific: the fatal shape is a prefix for
+        // a different architecture than the session's. The
+        // `systemz` spelling names the same architecture
+        // LLVM's table calls `s390`.
+        let correct = llvm_arch_for(evidence.target_arch.clone());
+        let wrong_arch = match correct {
+            Some(correct) => {
+                first != correct && !(correct == "s390" && first == "systemz")
+            }
+            None => false,
+        };
+        if wrong_arch {
+            return Some(format!(
+                "intrinsic `{name}` cannot be used with target arch `{}`",
+                evidence.target_arch.desc()
+            ));
+        }
+        return None;
+    }
+    if !known_generic_intrinsic(bare) {
+        return Some(format!("unknown LLVM intrinsic `{name}`"));
+    }
+    if let Some((args, ret)) = llvm_intrinsic_signature(bare) {
+        let decidable = evidence.output != LlvmTy::Other
+            && evidence.inputs.iter().all(|ty| *ty != LlvmTy::Other);
+        let mismatch = evidence.variadic
+            || evidence.inputs.len() != args.len()
+            || evidence.output != *ret
+            || evidence
+                .inputs
+                .iter()
+                .zip(args.iter())
+                .any(|(found, expected)| found != expected);
+        if decidable && mismatch {
+            return Some(format!(
+                "intrinsic signature mismatch for `{name}`: \
+                 expected signature `{}`, found `{}`",
+                render_llvm_sig(ret, args),
+                render_llvm_sig(&evidence.output, &evidence.inputs)
+            ));
+        }
+    }
+    None
+}
+
+/// Mirror of `llvm_arch_for` in
+/// `rustc_codegen_llvm::intrinsic`: the intrinsic-name
+/// architecture prefix for a target architecture, or
+/// `None` for an architecture LLVM names no prefix for
+/// (for which rustc skips the architecture check).
+fn llvm_arch_for(arch: rustc_target::spec::Arch) -> Option<&'static str> {
+    use rustc_target::spec::Arch;
+    Some(match arch {
+        Arch::AArch64 | Arch::Arm64EC => "aarch64",
+        Arch::AmdGpu => "amdgcn",
+        Arch::Arm => "arm",
+        Arch::Bpf => "bpf",
+        Arch::Hexagon => "hexagon",
+        Arch::LoongArch32 | Arch::LoongArch64 => "loongarch",
+        Arch::Mips | Arch::Mips32r6 | Arch::Mips64 | Arch::Mips64r6 => "mips",
+        Arch::Nvptx64 => "nvvm",
+        Arch::PowerPC | Arch::PowerPC64 => "ppc",
+        Arch::RiscV32 | Arch::RiscV64 => "riscv",
+        Arch::S390x => "s390",
+        Arch::SpirV => "spv",
+        Arch::Wasm32 | Arch::Wasm64 => "wasm",
+        Arch::X86 | Arch::X86_64 => "x86",
+        _ => return None,
+    })
+}
+
+/// The first segments that make an intrinsic name
+/// target-specific: every architecture prefix LLVM's
+/// intrinsic table uses (`llvm_arch_for`'s values and the
+/// remaining targets'), so a name under one of them is
+/// judged by the architecture rule, never as a generic
+/// name.
+const LLVM_ARCH_PREFIXES: &[&str] = &[
+    "aarch64", "amdgcn", "amdgpu", "arc", "arm", "avr", "bpf", "hexagon", "lanai", "loongarch",
+    "m68k", "mips", "msp430", "nvvm", "ppc", "riscv", "s390", "sparc", "spv", "systemz", "ve",
+    "wasm", "x86", "xcore", "xtensa",
+];
+
+/// Base names (the name after `llvm.`, before any
+/// overload suffix) that LLVM's auto-upgrade rewrites,
+/// with the base name of the intrinsic they upgrade to:
+/// the NEON `rbit` intrinsics, removed in favour of the
+/// generic `bitreverse` (the shape
+/// `tests/ui/codegen/deprecated-llvm-intrinsic.rs`
+/// exercises).
+const LLVM_UPGRADED_INTRINSICS: &[(&str, &str)] = &[
+    ("aarch64.neon.rbit", "bitreverse"),
+    ("arm.neon.rbit", "bitreverse"),
+];
+
+/// Whether a generic (non-target-specific) name is one
+/// LLVM ships: a whole family whose base names are too
+/// numerous to enumerate (`vp.*`, `experimental.*`, the
+/// masked/vector/coroutine families, …), or a base name
+/// in `LLVM_GENERIC_INTRINSICS` — a name is known when a
+/// base name equals it or prefixes it at a `.` boundary
+/// (the overload suffixes follow the base name).
+fn known_generic_intrinsic(bare: &str) -> bool {
+    let first = bare.split('.').next().unwrap_or("");
+    if matches!(
+        first,
+        "coro"
+            | "dbg"
+            | "eh"
+            | "experimental"
+            | "gc"
+            | "instrprof"
+            | "masked"
+            | "objc"
+            | "preserve"
+            | "vector"
+            | "vp"
+    ) {
+        return true;
+    }
+    LLVM_GENERIC_INTRINSICS
+        .iter()
+        .any(|base| bare == *base || bare.starts_with(&format!("{base}.")))
+}
+
+/// The generic LLVM intrinsics' base names, from LLVM's
+/// language reference (the standard intrinsics) and the
+/// names the pinned test suite and library declare.
+/// Overloaded intrinsics appear by their base name; the
+/// fixed-signature subset is in
+/// `LLVM_INTRINSIC_SIGNATURES`.
+const LLVM_GENERIC_INTRINSICS: &[&str] = &[
+    "abs",
+    "addressofreturnaddress",
+    "adjust.trampoline",
+    "allow.runtime.check",
+    "allow.ubsan.annotation",
+    "annotation",
+    "arith.fence",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "assume",
+    "bitreverse",
+    "bswap",
+    "canonicalize",
+    "ceil",
+    "clear_cache",
+    "copysign",
+    "cos",
+    "cosh",
+    "ctpop",
+    "ctlz",
+    "cttz",
+    "debugtrap",
+    "donothing",
+    "expect",
+    "expect.with.probability",
+    "exp",
+    "exp2",
+    "exp10",
+    "fabs",
+    "fake.use",
+    "floor",
+    "fma",
+    "fmuladd",
+    "fptosi.sat",
+    "fptoui.sat",
+    "frameaddress",
+    "frexp",
+    "fshl",
+    "fshr",
+    "gcroot",
+    "gcread",
+    "gcwrite",
+    "get.dynamic.area.offset",
+    "get.rounding",
+    "hwasan.check.memaccess",
+    "hwasan.check.memaccess.shortgranules",
+    "icall.branch.funnel",
+    "ifs",
+    "init.trampoline",
+    "invariant.end",
+    "invariant.group.barrier",
+    "invariant.start",
+    "is.constant",
+    "is.fpclass",
+    "launder.invariant.group",
+    "ldexp",
+    "lifetime.end",
+    "lifetime.start",
+    "load.relative.i32",
+    "load.relative.i64",
+    "localaddress",
+    "localescape",
+    "localrecover",
+    "log",
+    "log10",
+    "log2",
+    "loop.decrement",
+    "loop.decrement.reg",
+    "maximum",
+    "maxnum",
+    "memcmp",
+    "bcmp",
+    "memcpy",
+    "memcpy.inline",
+    "memmove",
+    "memset",
+    "memset.inline",
+    "minnum",
+    "minimum",
+    "modf",
+    "nearbyint",
+    "objectsize",
+    "pcmarker",
+    "pow",
+    "powi",
+    "prefetch",
+    "ptr.annotation",
+    "ptrmask",
+    "read_register",
+    "returnaddress",
+    "rint",
+    "round",
+    "roundeven",
+    "sadd.sat",
+    "sadd.with.overflow",
+    "seh.scope.begin",
+    "seh.scope.end",
+    "seh.try.begin",
+    "seh.try.end",
+    "set.rounding",
+    "sideeffect",
+    "sin",
+    "sincos",
+    "sinh",
+    "smax",
+    "smin",
+    "smul.with.overflow",
+    "sponentry",
+    "sqrt",
+    "ssa.copy",
+    "sshl.sat",
+    "ssub.sat",
+    "ssub.with.overflow",
+    "stackguard",
+    "stackprotector",
+    "stackrestore",
+    "stacksave",
+    "strip.invariant.group",
+    "tan",
+    "tanh",
+    "thread.pointer",
+    "threadlocal.address",
+    "trap",
+    "trunc",
+    "type.checked.load",
+    "type.test",
+    "uadd.sat",
+    "uadd.with.overflow",
+    "ubsantrap",
+    "umax",
+    "umin",
+    "umul.with.overflow",
+    "ushl.sat",
+    "usub.sat",
+    "usub.with.overflow",
+    "var.annotation",
+    "vscale",
+    "write_register",
+    "xray.customevent",
+    "xray.typedevent",
+];
+
+/// The non-overloaded generic intrinsics whose LLVM
+/// signature is fixed, as (arguments, return) in rendered
+/// LLVM types: the subset of `intrinsic_fn`'s signature
+/// check this replay can decide without LLVM's table.
+/// A name absent here is left alone by the signature
+/// rule, never guessed at.
+fn llvm_intrinsic_signature(bare: &str) -> Option<(&'static [LlvmTy], &'static LlvmTy)> {
+    use LlvmTy::*;
+    Some(match bare {
+        "assume" => (&[Int(1)], &Void),
+        "stacksave" => (&[], &Ptr),
+        "stackrestore" => (&[Ptr], &Void),
+        "returnaddress" => (&[Int(32)], &Ptr),
+        "frameaddress" => (&[Int(32)], &Ptr),
+        "addressofreturnaddress" => (&[], &Ptr),
+        "sponentry" => (&[], &Ptr),
+        "thread.pointer" => (&[], &Ptr),
+        "threadlocal.address" => (&[Ptr], &Ptr),
+        "prefetch" => (&[Ptr, Int(32), Int(32), Int(32)], &Void),
+        "trap" => (&[], &Void),
+        "debugtrap" => (&[], &Void),
+        "ubsantrap" => (&[Int(8)], &Void),
+        "donothing" => (&[], &Void),
+        "sideeffect" => (&[], &Void),
+        "pcmarker" => (&[Int(32)], &Void),
+        "clear_cache" => (&[Ptr, Ptr], &Void),
+        "init.trampoline" => (&[Ptr, Ptr, Ptr], &Void),
+        "adjust.trampoline" => (&[Ptr], &Ptr),
+        "stackguard" => (&[], &Ptr),
+        "eh.typeid.for" => (&[Ptr], &Int(32)),
+        "localrecover" => (&[Ptr, Ptr, Int(32)], &Ptr),
+        "localaddress" => (&[], &Ptr),
+        "get.rounding" => (&[], &Int(32)),
+        "set.rounding" => (&[Int(32)], &Void),
+        _ => return None,
+    })
 }
 
 /// Whether the named intrinsic is a compile-time

@@ -1830,7 +1830,9 @@ fn collect() -> ControlFlow<()> {
     // errors, so they come next), the unshimmed-intrinsic
     // verdict over the converted bodies (a codegen-stage
     // rejection, gated like the collector verdicts so it cannot
-    // pre-empt execution), and the
+    // pre-empt execution), the LLVM-intrinsic declaration
+    // verdict over the converted bodies (also a codegen-stage
+    // rejection, gated the same way), and the
     // checks of `sparagmos_driver::mono_check` over the converted
     // bodies (invalid SIMD intrinsic instantiations and SIMD
     // layouts, types too big for the target architecture), and
@@ -1862,6 +1864,11 @@ fn collect() -> ControlFlow<()> {
             }
             sparagmos_driver::mono_check::divert_check_mode(
                 sparagmos_driver::mono_check::check_intrinsic_overrides(&alias_sources),
+            )
+        })
+        .or_else(|| {
+            sparagmos_driver::mono_check::divert_check_mode(
+                sparagmos_driver::mono_check::check_llvm_intrinsic_calls(&alias_sources),
             )
         })
         .or_else(|| {
