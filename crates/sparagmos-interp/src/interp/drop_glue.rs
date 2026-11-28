@@ -1295,6 +1295,7 @@ impl<'a> Interpreter<'a> {
                                         in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
                                     });
                                     return Ok(());
                                 }
@@ -1569,6 +1570,7 @@ impl<'a> Interpreter<'a> {
                             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
                         });
                         return Ok(());
                     }
@@ -2031,6 +2033,7 @@ impl<'a> Interpreter<'a> {
                             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
                         });
                         return Ok(());
                     }

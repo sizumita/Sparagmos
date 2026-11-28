@@ -435,6 +435,19 @@ pub(crate) struct Frame {
     /// for frames entered any other way: their naked blocks
     /// start from a zeroed file defined only by the seedings.
     incoming_asm: Option<([u64; 48], [bool; 48])>,
+    /// Bytes a raw pointer wrote past the end of one of this
+    /// frame's locals, keyed by (local, byte position from the
+    /// local's storage start): native stack storage continues
+    /// past any single local (neighbouring slots, saved
+    /// registers, the return address), so a write through a
+    /// pointer displaced past the local's end lands in the
+    /// frame rather than failing to denote; the frame keeps
+    /// those bytes apart from the local's own value, and a
+    /// later byte-view read at the same position answers from
+    /// here (a position no write reached is the indeterminate
+    /// byte of the stack there). See `byte_view_write` and
+    /// `byte_view_read`.
+    past_end_bytes: std::collections::HashMap<(usize, usize), u8>,
 }
 
 impl Frame {
