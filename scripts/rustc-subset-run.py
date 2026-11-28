@@ -2238,6 +2238,38 @@ def sysroot_lib():
     return _SYSROOT_LIB
 
 
+_SYSROOT_BIN = None
+
+
+def sysroot_bin():
+    """The reference toolchain bin dir (the toolchain's own
+    executables and, on Windows, its shared libraries).
+
+    The windows-gnu sysroot keeps the DLLs a driver invocation
+    loads -- rustc_driver itself and the mingw runtime libraries
+    it depends on (libgcc_s_seh, libwinpthread, libstdc++) -- in
+    bin, not in the lib dir sysroot_lib() names (the layout the
+    msvc sysroot uses for rustc_driver). A driver invocation
+    whose library path carries only the lib dirs therefore
+    still cannot start on a windows-gnu host (exit 3221225781,
+    STATUS_DLL_NOT_FOUND) -- the death the only two
+    needs-dlltool compile-check records (raw-dylib/windows
+    dlltool-failed and invalid-dlltool) showed after the lib
+    dirs were added. On POSIX hosts the bin dir holds no shared
+    libraries the driver loads, so carrying it is inert.
+    """
+    global _SYSROOT_BIN
+    if _SYSROOT_BIN is None:
+        try:
+            out = subprocess.run(
+                rustc_cmd() + ["--print", "sysroot"],
+                capture_output=True, text=True, timeout=30)
+            _SYSROOT_BIN = str(Path(out.stdout.strip()) / "bin")
+        except Exception:
+            _SYSROOT_BIN = ""
+    return _SYSROOT_BIN
+
+
 CRATE_TYPE_RE = re.compile(r"crate_type\s*=\s*\"([^\"]+)\"")
 CRATE_NAME_RE = re.compile(r"crate_name\s*=\s*\"([^\"]+)\"")
 
@@ -3397,6 +3429,9 @@ def sparagmos_side(path, edition, driver_bin, cwd=None, rustc_args=(),
     slib = sysroot_lib()
     if slib:
         lib_dirs.append(slib)
+    sbin = sysroot_bin()
+    if sbin:
+        lib_dirs.append(sbin)
     facts = host_facts()
     if facts is not None and facts.target_lib_dir() is not None:
         lib_dirs.append(str(facts.target_lib_dir()))
@@ -4078,6 +4113,9 @@ def sparagmos_debug_side(path, edition, driver_bin, dialect, script_text,
         slib = sysroot_lib()
         if slib:
             lib_dirs.append(slib)
+        sbin = sysroot_bin()
+        if sbin:
+            lib_dirs.append(sbin)
         facts = host_facts()
         if facts is not None and facts.target_lib_dir() is not None:
             lib_dirs.append(str(facts.target_lib_dir()))
@@ -4614,6 +4652,9 @@ def coverage_side(driver_bin, mode, path, edition, cwd, rustc_args,
     slib = sysroot_lib()
     if slib:
         lib_dirs.append(slib)
+    sbin = sysroot_bin()
+    if sbin:
+        lib_dirs.append(sbin)
     facts = host_facts()
     if facts is not None and facts.target_lib_dir() is not None:
         lib_dirs.append(str(facts.target_lib_dir()))
@@ -6149,6 +6190,9 @@ def convert_side(path, edition, driver_bin, rustc_args=(), aux_specs=(),
     slib = sysroot_lib()
     if slib:
         lib_dirs.append(slib)
+    sbin = sysroot_bin()
+    if sbin:
+        lib_dirs.append(sbin)
     facts = host_facts()
     if facts is not None and facts.target_lib_dir() is not None:
         lib_dirs.append(str(facts.target_lib_dir()))
