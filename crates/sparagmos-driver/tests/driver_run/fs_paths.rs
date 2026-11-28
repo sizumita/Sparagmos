@@ -1825,3 +1825,38 @@ fn run_mode_iter_builtin_formed_path_refs_and_short_spans() {
          shortlens 1 0 2\n",
     );
 }
+
+const SET_PERMISSIONS_SRC: &str = r#"
+use std::os::unix::fs::PermissionsExt;
+fn main() {
+    let dir = std::env::temp_dir().join("sp-set-permissions");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("a.txt");
+    std::fs::write(&f, b"x").unwrap();
+    // A `Permissions` built by `PermissionsExt::from_mode`
+    // denominates as a single wrapper around the mode scalar.
+    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+    println!("from_mode {}", std::fs::metadata(&f).unwrap().permissions().mode() & 0o777);
+    // A `Permissions` copied out of a `Metadata`, mutated
+    // through `set_readonly`, keeps more of the wrapper chain.
+    let mut p = std::fs::metadata(&f).unwrap().permissions();
+    p.set_readonly(false);
+    std::fs::set_permissions(&f, p).unwrap();
+    println!("meta {}", std::fs::metadata(&f).unwrap().permissions().mode() & 0o777);
+    let p2 = std::fs::metadata(&f).unwrap().permissions();
+    std::fs::set_permissions(&f, p2).unwrap();
+    println!("done");
+}
+"#;
+
+#[test]
+fn run_mode_set_permissions_accepts_each_wrapper_depth() {
+    let dir = temp_dir("set-permissions");
+    let src = fixture(&dir, "perms.rs", SET_PERMISSIONS_SRC);
+    let out = run_driver(&src);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "from_mode 292\nmeta 438\ndone\n", "stdout={stdout}");
+}

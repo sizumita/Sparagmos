@@ -382,18 +382,24 @@ pub(super) fn metadata_value(md: &std::fs::Metadata) -> InterpResult<Value> {
     ))
 }
 
-/// The mode of a `std::fs::Permissions` value: `{ inner:
-/// { mode } }` in std's shape.
+/// The mode of a `std::fs::Permissions` value. std's shape
+/// is a chain of single-field wrappers - the public
+/// `Permissions { inner }`, the sys `Permissions`, and its
+/// `FilePermissions { mode }` - and how many of those layers
+/// a given construction denominates varies with the path
+/// that built the value: `Permissions::from_mode` arrives as
+/// one wrapper around the scalar, while a value copied out
+/// of a `Metadata` keeps more of the chain. Unwrap
+/// single-field wrappers until the scalar mode itself.
 fn permissions_mode(value: &Value) -> Option<u32> {
-    let Value::Enum { fields, .. } = value else {
-        return None;
-    };
-    let Value::Enum { fields, .. } = fields.first()? else {
-        return None;
-    };
-    match fields.first()? {
+    match value {
         Value::Uint(mode) => Some(*mode as u32),
         Value::Int(mode) => Some(*mode as u32),
+        Value::Enum { fields, .. } | Value::Tuple(fields)
+            if fields.len() == 1 =>
+        {
+            permissions_mode(&fields[0])
+        }
         _ => None,
     }
 }
