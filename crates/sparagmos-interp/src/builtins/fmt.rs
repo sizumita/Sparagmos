@@ -1924,6 +1924,27 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The pattern text an `assert_matches_failed::Pattern`
+    /// value wraps: the `&str` of its single field, resolved
+    /// through whatever reference shape the field travels in.
+    /// `None` when the value does not have that shape.
+    fn assert_matches_pattern_text(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        value: &Value,
+    ) -> InterpResult<Option<String>> {
+        let field = match value {
+            Value::Enum { fields, .. } if fields.len() == 1 => &fields[0],
+            Value::Tuple(fields) if fields.len() == 1 => &fields[0],
+            other => other,
+        };
+        match self.resolve_value(frames, field)? {
+            Value::Str(text) => Ok(Some(text)),
+            Value::Bytes(bytes) => Ok(String::from_utf8(bytes).ok()),
+            _ => Ok(None),
+        }
+    }
+
     /// Format one argument value through a formatting trait.
     /// `indent` is the current pretty-print (`{:#?}`) indent level.
     pub(super) fn format_value(
@@ -1960,6 +1981,22 @@ impl<'a> Interpreter<'a> {
         // name and position.
         if trait_ == FmtTrait::Debug && pointee_tag(ty) == "std::backtrace::BacktraceFrame" {
             return Ok(backtrace_frame_debug(value, options, indent));
+        }
+        // `core::panicking::assert_matches_failed`'s `Pattern`
+        // newtype (the right operand of a failed
+        // `assert_matches!`, erased to `&dyn Debug` for
+        // `assert_failed_inner`): its manual `Debug` writes the
+        // wrapped pattern text itself -- no quotes, no type
+        // name. The impl body is not available through Stable
+        // MIR (a non-generic core-internal function), so the
+        // engine cannot run it and the structural fallback
+        // would print the wrapper form (`Pattern("3")` for the
+        // pattern `3`). The rendering is a fixed function of
+        // the wrapped string, so it is served here.
+        if trait_ == FmtTrait::Debug && assert_matches_pattern_tag(pointee_tag(ty)) {
+            if let Some(text) = self.assert_matches_pattern_text(frames, value)? {
+                return Ok(pad_width(&text, options));
+            }
         }
         // std's `Debug` for `process::ExitStatus` is a manual
         // impl: it names the raw wait status the value holds
@@ -5720,6 +5757,16 @@ fn render_debug_tuple(
     } else {
         format!("{name}({})", fields.join(", "))
     }
+}
+
+/// Whether a type tag names
+/// `core::panicking::assert_matches_failed`'s `Pattern`
+/// newtype, under either crate spelling and with or without
+/// its lifetime argument.
+fn assert_matches_pattern_tag(tag: &str) -> bool {
+    let base = tag.split('<').next().unwrap_or(tag).trim();
+    base == "core::panicking::assert_matches_failed::Pattern"
+        || base == "std::panicking::assert_matches_failed::Pattern"
 }
 
 fn pad_width(s: &str, options: &FmtOptions) -> String {

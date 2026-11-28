@@ -4343,6 +4343,51 @@ fn run_mode_assert_matches_failure_panics_with_the_native_message() {
         stderr.contains("left: Ok(5)"),
         "the left operand formats through its Debug vtable: {stderr}"
     );
+    assert!(
+        stderr.contains("right: Ok(6)"),
+        "the right operand is the pattern text itself: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Pattern("),
+        "no wrapper form in the message: {stderr}"
+    );
+}
+
+const ASSERT_MATCHES_MSG_SRC: &str = r#"
+use std::assert_matches;
+fn main() {
+    assert_matches!(1 + 1, 3, "1 + 1 definitely should be 3");
+}
+"#;
+
+#[test]
+fn run_mode_assert_matches_msg_failure_renders_the_pattern_text() {
+    // The record shape
+    // (tests/ui/macros/assert-matches-macro-msg.rs): the right
+    // operand reaches `assert_failed_inner` as
+    // `assert_matches_failed`'s `Pattern` newtype over the
+    // pattern text, whose manual `Debug` writes the text
+    // itself. The guest report must carry `right: 3` (and the
+    // custom message), not the wrapper form `Pattern("3")`.
+    let dir = temp_dir("assert-matches-msg");
+    let src = fixture(&dir, "case.rs", ASSERT_MATCHES_MSG_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "a failed assert_matches! is a guest panic; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains(
+            "assertion `left matches right` failed: 1 + 1 definitely should be 3\n  left: 2\n right: 3"
+        ),
+        "the panic message is std's, pattern text included: {stderr}"
+    );
+    assert!(
+        !stderr.contains("Pattern("),
+        "no wrapper form in the message: {stderr}"
+    );
 }
 
 const ASSERT_MATCHES_OK_SRC: &str = r#"
