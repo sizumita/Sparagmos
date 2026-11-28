@@ -12607,6 +12607,8 @@ impl<'a> Interpreter<'a> {
             || self_ty.starts_with("std::iter::FlatMap<")
             || self_ty.starts_with("std::iter::Flatten<")
             || self_ty.starts_with("std::iter::adapters::flatten::FlattenCompat<")
+            || self_ty.starts_with("std::iter::adapters::GenericShunt<")
+            || self_ty.starts_with("core::iter::adapters::GenericShunt<")
             || self_ty.starts_with("std::io::Lines<")
             || self_ty.starts_with("std::io::Bytes<")
             || self_ty_is(self_ty, "std::str::Lines")
