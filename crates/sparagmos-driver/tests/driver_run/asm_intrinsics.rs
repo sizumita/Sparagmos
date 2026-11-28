@@ -1766,6 +1766,69 @@ fn main() {
 }
 "#;
 
+const ASM_NAKED_VARIADIC_AGGREGATE_SRC: &str = r#"
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+struct Data(i32, f64);
+
+#[unsafe(naked)]
+unsafe extern "sysv64" fn c_variadic_sysv64(_: ...) -> Data {
+    core::arch::naked_asm!(
+        "        sub     rsp, 96",
+        "        mov     QWORD PTR [rsp-88], rdi",
+        "        test    al, al",
+        "        je      .L7",
+        "        movaps  XMMWORD PTR [rsp-40], xmm0",
+        ".L7:",
+        "        lea     rax, [rsp+104]",
+        "        mov     rcx, QWORD PTR [rsp-40]",
+        "        mov     DWORD PTR [rsp-112], 0",
+        "        mov     QWORD PTR [rsp-104], rax",
+        "        lea     rax, [rsp-88]",
+        "        mov     QWORD PTR [rsp-96], rax",
+        "        movq    xmm0, rcx",
+        "        mov     eax, DWORD PTR [rsp-88]",
+        "        mov     DWORD PTR [rsp-108], 48",
+        "        add     rsp, 96",
+        "        ret",
+    )
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn c_variadic_c(_: ...) -> Data {
+    core::arch::naked_asm!(
+        "jmp {}",
+        sym c_variadic_sysv64,
+    )
+}
+
+fn main() {
+    unsafe {
+        assert_eq!(c_variadic_sysv64(1, 2.0), Data(1, 2.0));
+        assert_eq!(c_variadic_sysv64(123, 4.56), Data(123, 4.56));
+
+        assert_eq!(c_variadic_c(1, 2.0), Data(1, 2.0));
+        assert_eq!(c_variadic_c(123, 4.56), Data(123, 4.56));
+        println!("ok");
+    }
+}
+"#;
+
+#[test]
+fn run_mode_naked_variadic_aggregate_return() {
+    // The `tests/ui/c-variadic/naked.rs` shape: a variadic
+    // naked body whose return value is an aggregate the SysV64
+    // ABI passes back in two registers (the `i32` field in
+    // `rax`, the `f64` field in `xmm0`), reached both directly
+    // and through a second naked body whose whole program is a
+    // tail `jmp` to the first.
+    run_ok(
+        "asm-naked-variadic-aggregate",
+        ASM_NAKED_VARIADIC_AGGREGATE_SRC,
+        "ok\n",
+    );
+}
+
 #[test]
 fn run_mode_naked_variadic_stack_bodies() {
     // The `same-program-multiple-abis-x86_64` shapes: a SysV64

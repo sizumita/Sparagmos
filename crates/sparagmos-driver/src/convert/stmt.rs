@@ -494,9 +494,6 @@ impl Converter {
             .ok()
             .flatten()
         })?;
-        if sig.c_variadic {
-            return None;
-        }
         let abi = asm_abi_family(&sig.abi).or_else(|| {
             // An `extern "custom"` callee is by construction a
             // naked or `global_asm!` body: the call step forwards
@@ -510,8 +507,22 @@ impl Converter {
         })?;
         let (output, inputs) = sig.inputs_and_output.split_last()?;
         let mut params = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            params.push(asm_scalar(input)?);
+        for (pos, input) in inputs.iter().enumerate() {
+            match asm_scalar(input) {
+                Some(scalar) => params.push(scalar),
+                // A C-variadic signature's trailing input is
+                // the va-list itself, which has no register
+                // scalar: the fixed prefix is the signature's
+                // parameter list, and the tail travels in the
+                // register / stack state the call step forwards
+                // (a variadic callee reached from asm is by
+                // construction a naked body, whose incoming
+                // state is the forwarded register file). Any
+                // other non-scalar input stays outside the
+                // class.
+                None if sig.c_variadic && pos + 1 == inputs.len() => break,
+                None => return None,
+            }
         }
         let (mut ints, mut floats) = (0usize, 0usize);
         for param in &params {
@@ -538,7 +549,15 @@ impl Converter {
             // A diverging callee has no return register to
             // scatter: the call never comes back.
             TyKind::RigidTy(RigidTy::Never) => None,
-            _ => Some(asm_scalar(output)?),
+            _ => match asm_scalar(output) {
+                Some(scalar) => Some(scalar),
+                // A variadic callee's non-scalar return is not
+                // scattered by scalar: the callee is a naked
+                // body whose result travels in its outgoing
+                // register file, which the call step merges.
+                None if sig.c_variadic => None,
+                None => return None,
+            },
         };
         Some(sm::AsmCallSig {
             name: def.name(),
@@ -564,9 +583,6 @@ impl Converter {
             Some(guarded_ty_kind(ty)?.fn_sig()?.skip_binder())
         }))
         .ok()??;
-        if sig.c_variadic {
-            return None;
-        }
         let abi = asm_abi_family(&sig.abi).or_else(|| {
             if format!("{:?}", sig.abi).starts_with("Custom") {
                 Some(sm::AsmAbi::SysV64)
@@ -576,8 +592,22 @@ impl Converter {
         })?;
         let (output, inputs) = sig.inputs_and_output.split_last()?;
         let mut params = Vec::with_capacity(inputs.len());
-        for input in inputs {
-            params.push(asm_scalar(input)?);
+        for (pos, input) in inputs.iter().enumerate() {
+            match asm_scalar(input) {
+                Some(scalar) => params.push(scalar),
+                // A C-variadic signature's trailing input is
+                // the va-list itself, which has no register
+                // scalar: the fixed prefix is the signature's
+                // parameter list, and the tail travels in the
+                // register / stack state the call step forwards
+                // (a variadic callee reached from asm is by
+                // construction a naked body, whose incoming
+                // state is the forwarded register file). Any
+                // other non-scalar input stays outside the
+                // class.
+                None if sig.c_variadic && pos + 1 == inputs.len() => break,
+                None => return None,
+            }
         }
         let (mut ints, mut floats) = (0usize, 0usize);
         for param in &params {
@@ -604,7 +634,15 @@ impl Converter {
             // A diverging callee has no return register to
             // scatter: the call never comes back.
             TyKind::RigidTy(RigidTy::Never) => None,
-            _ => Some(asm_scalar(output)?),
+            _ => match asm_scalar(output) {
+                Some(scalar) => Some(scalar),
+                // A variadic callee's non-scalar return is not
+                // scattered by scalar: the callee is a naked
+                // body whose result travels in its outgoing
+                // register file, which the call step merges.
+                None if sig.c_variadic => None,
+                None => return None,
+            },
         };
         Some(sm::AsmCallSig {
             name: String::new(),

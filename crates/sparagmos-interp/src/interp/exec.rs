@@ -2381,7 +2381,7 @@ impl<'a> Interpreter<'a> {
                         body,
                         regs,
                         steps,
-                        *ret,
+                        ret.clone(),
                         arg_seeds,
                         target.is_none(),
                     )?;
