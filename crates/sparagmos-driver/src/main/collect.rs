@@ -1996,6 +1996,19 @@ fn collect() -> ControlFlow<()> {
         body_def_names.iter().map(|name| name.as_str()).collect();
     conv.note_init_constructors(&body_name_set);
 
+    // Bodies for the functions a `global_asm!` item defines
+    // (see `Converter::global_asm_bodies`): the item is the
+    // only definition those extern declarations have, so the
+    // synthesized naked-shaped bodies are appended here, past
+    // the local prefix the entry search scans.
+    let global_asm_existing: sparagmos_mir::FastSet<&str> =
+        bodies.iter().map(|(n, _)| n.as_str()).collect();
+    for (name, body, def_id, def_name) in conv.global_asm_bodies(&global_asm_existing) {
+        bodies.push((name, body));
+        body_def_ids.push(def_id);
+        body_def_names.push(def_name);
+    }
+
     let verdict_failed = compile_error.is_some();
 
     let entry_def_id = entry_point_def_id(&mut conv, &items, &body_def_ids);

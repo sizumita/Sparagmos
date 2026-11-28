@@ -478,7 +478,22 @@ impl Converter {
             let inst = resolve_instance_guarded(def, &GenericArgs(vec![]))?;
             Some(guarded_ty_kind(&inst.ty())?.fn_sig()?.skip_binder())
         }))
-        .ok()??;
+        .ok()
+        .flatten()
+        .or_else(|| {
+            // A trait method's definition does not resolve to
+            // an instance from empty arguments (its `Self` is
+            // unbound), but the call step needs only the
+            // declared signature's shape: take it from the
+            // definition itself. A signature still mentioning
+            // the unbound parameters classifies no scalars
+            // below and stays outside the class.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                guarded_ty_kind(&def.ty())?.fn_sig()?.skip_binder().into()
+            }))
+            .ok()
+            .flatten()
+        })?;
         if sig.c_variadic {
             return None;
         }
