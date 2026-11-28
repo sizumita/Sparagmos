@@ -576,7 +576,7 @@ def known_targets():
 
 
 def screen_flags(flags, targets=None, known=None, expectation=None,
-                 allow_print=False):
+                 allow_print=False, allow_output_location=False):
     """Why this flag set cannot be honoured here, or None.
 
     The driver forwards flags verbatim to its embedded rustc (and
@@ -617,6 +617,20 @@ def screen_flags(flags, targets=None, known=None, expectation=None,
     driver captures against the test's snapshot (see
     judge_print_stdout), so the printing itself is the verdict's
     evidence rather than an obstacle to one.
+
+    With `allow_output_location`, an `-o` / `--out-dir` request
+    does not refuse either: the caller forwards the flags to the
+    embedded rustc of the driver after its own scratch
+    `--out-dir`, and rustc honours the later request (an `-o`
+    naming a path in a directory that does not exist is itself
+    the clean compilation failure a failure-expecting test
+    asserts). The executing stages keep the refusal: they place
+    the program binary through their own `-o`, which a forwarded
+    output request would displace. A `-o -` (output to stdout)
+    request is never forwarded by such a caller -- under
+    `--emit=metadata` it would pour the metadata into the
+    stdout report of the driver -- so the caller drops it before
+    screening (see drop_stdout_output).
     """
     if targets is None:
         targets = installed_targets()
@@ -653,8 +667,10 @@ def screen_flags(flags, targets=None, known=None, expectation=None,
             return ("compile-flags specify --sysroot (the driver "
                     "pins the reference toolchain sysroot)")
         elif t in ("-o", "--out-dir") or t.startswith("--out-dir="):
-            return ("compile-flags specify an output location (the "
-                    "driver uses its own scratch output directory)")
+            if not allow_output_location:
+                return ("compile-flags specify an output location "
+                        "(the driver uses its own scratch output "
+                        "directory)")
         elif t.startswith("-Zunpretty") or (t == "-Z" and nxt is not None
                                              and nxt.startswith("unpretty")):
             if not allow_print:
@@ -715,6 +731,39 @@ def strip_unpretty(flags):
             i += 2
             continue
         if t.startswith("-Zunpretty"):
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def drop_stdout_output(flags):
+    """The flag tokens with every output-to-stdout request
+    removed (`-o -`, in the split, joined and `--output` forms).
+
+    `-o -` asks rustc to write its primary output to stdout.
+    Under the convert invocation of the driver (`--emit=metadata`)
+    that output is the metadata file itself, and writing it to
+    the stdout of the driver would corrupt the conversion report
+    the runner parses from that stream. The request decides
+    nothing for a compile verdict -- the one record that carries
+    it (tests/ui/unpretty/hir-tree.rs) directs its dump to stdout
+    only as the -Zunpretty print destination, and declares the
+    compiler stdout unchecked -- so the convert attempt drops
+    it and compiles the test itself. An `-o` naming a real path
+    is kept: writing there (or failing to) is the compilation
+    outcome the test asserts.
+    """
+    out = []
+    i = 0
+    while i < len(flags):
+        t = flags[i]
+        if t in ("-o", "--output") and i + 1 < len(flags) \
+                and flags[i + 1] == "-":
+            i += 2
+            continue
+        if t in ("-o-", "--output=-"):
             i += 1
             continue
         out.append(t)
@@ -5728,10 +5777,15 @@ def fill_result_revisions(rec, header, revs, path, driver_bin, out,
 # loaded by rustc itself and always forwarded, and a triple the
 # toolchain does not know is forwarded on failure-expecting tests,
 # whose asserted failure is rustc's rejection of the specification
-# itself), --print, --sysroot, an output location, and -Zunpretty
-# (dropped before screening only where the dump cannot take part
-# in the verdict — see unpretty_unchecked), and revision tests are
-# judged once per revision — with the revision's directive view,
+# itself), --print, --sysroot, and -Zunpretty (dropped before
+# screening only where the dump cannot take part in the verdict
+# — see unpretty_unchecked). An output location is not screened
+# out: it is forwarded to the embedded rustc, whose own attempt
+# to write there — or failure to — is the compilation outcome;
+# an output-to-stdout request is dropped before screening, as
+# it would pour the metadata into the stdout report of the
+# driver. Revision tests are judged once per revision — with
+# the revision's directive view,
 # its compile-flags, and the `--cfg <revision>` / `--check-cfg`
 # arguments compiletest adds. The record passes only when every revision that runs
 # passes; a revision removed by an ignore-/only- condition does not
@@ -6838,6 +6892,7 @@ def stage2_attempt(rec, view, path, driver_bin, revision, all_revisions,
     if has_unpretty(flags) and unpretty_unchecked(
             view, path, revision, expectation):
         flags = strip_unpretty(flags)
+    flags = drop_stdout_output(flags)
     print_view = print_invocation(rec["suite"], flags)
     # A pretty view's printing request is supplied by the runner
     # itself (pretty_unpretty_args), not by the view's flags, so
@@ -6846,7 +6901,8 @@ def stage2_attempt(rec, view, path, driver_bin, revision, all_revisions,
     pretty_view = rec["suite"] == "pretty"
     screened = screen_flags(flags, known=known_targets() or None,
                             expectation=expectation,
-                            allow_print=print_view)
+                            allow_print=print_view,
+                            allow_output_location=True)
     if screened:
         res["reason"] = screened
         res["bucket"] = "not attempted (compile-flags)"

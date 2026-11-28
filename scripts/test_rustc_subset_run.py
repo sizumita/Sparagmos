@@ -3365,6 +3365,37 @@ class ScreenFlagsTests(unittest.TestCase):
         self.assertIn("--sysroot", run.screen_flags(
             ["--print", "cfg", "--sysroot=/x"], allow_print=True))
 
+    def test_output_location_allowed_when_caller_forwards_it(self):
+        for flags in (["-o", "./does-not-exist/output"],
+                      ["--out-dir", "/x"], ["--out-dir=/x"]):
+            self.assertIsNone(run.screen_flags(
+                flags, allow_output_location=True))
+        # The executing stages keep the refusal by default.
+        self.assertIn("output", run.screen_flags(["-o", "prog"]))
+        # Other refusals still apply to an output-location caller.
+        self.assertIn("--sysroot", run.screen_flags(
+            ["-o", "prog", "--sysroot=/x"],
+            allow_output_location=True))
+
+    def test_drop_stdout_output(self):
+        self.assertEqual(run.drop_stdout_output(["-o", "-"]), [])
+        self.assertEqual(run.drop_stdout_output(["-o-"]), [])
+        self.assertEqual(
+            run.drop_stdout_output(["--output", "-", "-O"]), ["-O"])
+        self.assertEqual(run.drop_stdout_output(["--output=-"]), [])
+        # A real path is the compilation outcome and is kept.
+        self.assertEqual(
+            run.drop_stdout_output(["-o", "./does-not-exist/output"]),
+            ["-o", "./does-not-exist/output"])
+        self.assertEqual(
+            run.drop_stdout_output(["--out-dir", "/x"]),
+            ["--out-dir", "/x"])
+        # The hir-tree shape: the unpretty request is stripped
+        # first, then the stdout output destination drops, leaving
+        # the plain compilation.
+        flags = run.strip_unpretty(["-o", "-", "-Zunpretty=hir-tree"])
+        self.assertEqual(run.drop_stdout_output(flags), [])
+
 
 class CompileFlagsExpansionTests(unittest.TestCase):
     def test_expands_variables_when_bases_supplied(self):
