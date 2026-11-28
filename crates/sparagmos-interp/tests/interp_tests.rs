@@ -623,22 +623,32 @@ fn default_step_budget_admits_long_finite_loops() {
 
 #[test]
 fn call_depth_limit_stops_unbounded_recursion() {
-    // fn f() { call f() -> _0, goto bb1 } bb1: return
+    // fn f() { call f() -> _1, goto bb1 } bb1: _0 = _1; return
+    // The call is deliberately NOT in the rewritten tail-call
+    // shape (its destination is a temporary, and the block it
+    // continues into does more than return): a self-call in
+    // that shape executes by frame replacement (the `become`
+    // semantics) and is bounded by the step budget instead, so
+    // the depth limit's own guard is exercised here on an
+    // ordinary recursive call.
     let body = Body::new(
         "f",
         0,
-        vec![Ty::i64()],
+        vec![Ty::i64(), Ty::i64()],
         vec![
             bb(
                 vec![],
                 TerminatorKind::Call {
                     func: "f".into(),
                     args: vec![],
-                    destination: Place::from_index(0),
+                    destination: Place::from_index(1),
                     target: Some(BasicBlock(1)),
                 },
             ),
-            bb(vec![], ret()),
+            bb(
+                vec![assign(0, Rvalue::Use(Operand::copy_local(1)))],
+                ret(),
+            ),
         ],
     );
     let p = program_of(body);
