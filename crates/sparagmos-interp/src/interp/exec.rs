@@ -852,6 +852,19 @@ impl<'a> Interpreter<'a> {
                 // (not possible in a statement) or an error leaves sane state.
                 frames.last_mut().expect("frame").stmt += 1;
                 self.tick()?;
+                // A statement whose place resolution would have
+                // to compute the size or alignment of an extern
+                // type: code generation answers that computation
+                // with `panic_nounwind`, before the statement's
+                // own work runs.
+                if let Some(name) = self.statement_extern_offset_panic(
+                    body,
+                    &block.statements[stmt_idx],
+                ) {
+                    return Err(
+                        self.extern_type_size_align_abort(frames, &name)
+                    );
+                }
                 self.exec_dstmt(frames, body, dstmt)?;
                 continue;
             }

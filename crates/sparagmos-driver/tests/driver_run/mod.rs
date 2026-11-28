@@ -22,6 +22,7 @@ mod drop_box;
 mod dst_size_of_val;
 mod dyn_vtable;
 mod env_values;
+mod extern_types;
 mod feature_detect;
 mod ffi;
 mod fmt_body_place;
