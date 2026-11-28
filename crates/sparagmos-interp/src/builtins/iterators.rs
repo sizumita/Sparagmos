@@ -6736,8 +6736,8 @@ pub fn hash_collection_tag(self_ty: &str) -> bool {
         .strip_prefix("&mut ")
         .or_else(|| self_ty.strip_prefix('&'))
         .unwrap_or(self_ty);
-    inner.starts_with("sparagmos_mir::FastMap<")
-        || inner.starts_with("sparagmos_mir::FastSet<")
+    inner.starts_with("std::collections::HashMap<")
+        || inner.starts_with("std::collections::HashSet<")
         || hash_iterator_tag(inner)
         || hash_iterator_tag(self_ty)
 }
@@ -6844,8 +6844,8 @@ pub(super) fn ref_pointee_is_container(inner: &str) -> bool {
             "alloc::vec::Vec<",
             "std::collections::VecDeque<",
             "alloc::collections::VecDeque<",
-            "sparagmos_mir::FastMap<",
-            "sparagmos_mir::FastSet<",
+            "std::collections::HashMap<",
+            "std::collections::HashSet<",
             "std::collections::BTreeMap<",
             "std::collections::BTreeSet<",
             "std::collections::LinkedList<",

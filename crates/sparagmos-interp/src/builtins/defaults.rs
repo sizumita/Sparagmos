@@ -474,8 +474,8 @@ impl<'a> Interpreter<'a> {
                 }],
             });
         }
-        if tag.starts_with("sparagmos_mir::FastMap<")
-            || tag.starts_with("sparagmos_mir::FastSet<")
+        if tag.starts_with("std::collections::HashMap<")
+            || tag.starts_with("std::collections::HashSet<")
         {
             // `HashMap::default()` is `with_hasher(S::default())`
             // over an empty raw table; `HashSet::default()` wraps
@@ -485,11 +485,11 @@ impl<'a> Interpreter<'a> {
             // a value-target pointer, with zero mask, growth and
             // items.
             let inner = tag
-                .trim_start_matches("sparagmos_mir::FastMap<")
-                .trim_start_matches("sparagmos_mir::FastSet<");
+                .trim_start_matches("std::collections::HashMap<")
+                .trim_start_matches("std::collections::HashSet<");
             let inner = inner.strip_suffix('>')?;
             let args = split_top_level(inner);
-            let hasher_idx = if tag.starts_with("sparagmos_mir::FastSet<") {
+            let hasher_idx = if tag.starts_with("std::collections::HashSet<") {
                 1
             } else {
                 2
@@ -530,7 +530,7 @@ impl<'a> Interpreter<'a> {
             };
             // `HashSet` wraps the map in its own one-field `base`
             // struct on top of the map's.
-            let base = if tag.starts_with("sparagmos_mir::FastSet<") {
+            let base = if tag.starts_with("std::collections::HashSet<") {
                 Value::Enum {
                     variant: 0,
                     fields: vec![base],
@@ -553,8 +553,8 @@ impl<'a> Interpreter<'a> {
                 fields: vec![Value::Uint(u128::from(k0)), Value::Uint(u128::from(k1))],
             });
         }
-        if tag.starts_with("sparagmos_mir::FastMap<")
-            || tag.starts_with("sparagmos_mir::FastSet<")
+        if tag.starts_with("std::collections::HashMap<")
+            || tag.starts_with("std::collections::HashSet<")
         {
             return self.hash_collection_default(tag, depth);
         }
@@ -650,9 +650,9 @@ impl<'a> Interpreter<'a> {
     /// unsupported error.
     fn hash_collection_default(&self, tag: &str, depth: u32) -> Option<Value> {
         let (is_set, args) =
-            if let Some(args) = generic_args(tag, "sparagmos_mir::FastMap<") {
+            if let Some(args) = generic_args(tag, "std::collections::HashMap<") {
                 (false, args)
-            } else if let Some(args) = generic_args(tag, "sparagmos_mir::FastSet<") {
+            } else if let Some(args) = generic_args(tag, "std::collections::HashSet<") {
                 (true, args)
             } else {
                 return None;
@@ -988,7 +988,7 @@ pub(super) fn needs_drop_for_tag(tag: &str) -> Option<bool> {
         "std::string::String",
         "std::vec::Vec<",
         "std::boxed::Box<",
-        "sparagmos_mir::FastMap<",
+        "std::collections::HashMap<",
         "std::collections::BTreeMap<",
         "std::collections::VecDeque<",
         "std::cell::RefCell<",
