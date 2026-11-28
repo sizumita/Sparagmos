@@ -11,6 +11,16 @@ pub(crate) fn declared_crate_type(src: &str) -> Option<String> {
     declared_inner_attr(src, "crate_type")
 }
 
+/// Every crate type an auxiliary source declares for itself, in
+/// declaration order. A source may declare several crate types
+/// (rustc builds one artifact per declared type): the
+/// dylib-dep helper declares `cdylib` and then `rlib`, so the
+/// first declaration alone does not decide whether the build
+/// produced a linkable artifact.
+pub(crate) fn declared_crate_types(src: &str) -> Vec<String> {
+    declared_inner_attrs(src, "crate_type")
+}
+
 /// The crate name an auxiliary source declares for itself
 /// (`#![crate_name = "..."]`), if any. When a source declares one,
 /// the declaration is the crate's name (compiletest links the crate
@@ -29,6 +39,11 @@ pub(crate) fn declared_crate_name(src: &str) -> Option<String> {
 /// it as a declaration made the driver look for an artifact under
 /// a namespaced name the build never produced).
 fn declared_inner_attr(src: &str, attr: &str) -> Option<String> {
+    declared_inner_attrs(src, attr).into_iter().next()
+}
+
+fn declared_inner_attrs(src: &str, attr: &str) -> Vec<String> {
+    let mut values = Vec::new();
     for line in src.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with("//") {
@@ -46,10 +61,12 @@ fn declared_inner_attr(src: &str, attr: &str) -> Option<String> {
         let Some(rest) = rest.trim_start().strip_prefix('"') else {
             continue;
         };
-        let end = rest.find('"')?;
-        return Some(rest[..end].to_string());
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        values.push(rest[..end].to_string());
     }
-    None
+    values
 }
 
 /// First `error` line of a compiler's stderr, for failure reasons.
@@ -885,10 +902,30 @@ pub(crate) fn compile_aux(
     let src_text = std::fs::read_to_string(src_path)
         .map_err(|e| format!("cannot read auxiliary source {src_path}: {e}"))?;
     let declared = declared_crate_type(&src_text);
-    let effective_type = declared
-        .as_deref()
-        .or(spec.crate_type.as_deref())
-        .unwrap_or("rlib");
+    // A source declaring several crate types builds one artifact
+    // per type; the one a dependent compilation can link against
+    // is the first linkable declared type (the subset runner's
+    // native auxiliary builds resolve the same way). Taking the
+    // first declaration verbatim made the dylib-dep helper --
+    // cdylib followed by rlib -- an unbound cdylib: its rlib
+    // artifact was discarded, and the main compilation failed
+    // with E0463 (can't find crate). A cdylib-only auxiliary
+    // stays unbound, as before.
+    let declared_types = declared_crate_types(&src_text);
+    let effective_type_owned;
+    let effective_type = match declared_types
+        .iter()
+        .find(|t| matches!(t.as_str(), "rlib" | "lib" | "dylib" | "proc-macro"))
+    {
+        Some(linkable) => {
+            effective_type_owned = linkable.clone();
+            effective_type_owned.as_str()
+        }
+        None => declared
+            .as_deref()
+            .or(spec.crate_type.as_deref())
+            .unwrap_or("rlib"),
+    };
     let declared_name = declared_crate_name(&src_text);
     // The build name: the declared `#![crate_name]`, else the file
     // stem with dashes as underscores (compiletest's
