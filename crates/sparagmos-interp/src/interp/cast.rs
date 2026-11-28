@@ -63,7 +63,13 @@ impl<'a> Interpreter<'a> {
     /// It applies only when exactly one field's unsizing
     /// changes that field -- with two candidate fields the
     /// value alone cannot say which one the coercion targets,
-    /// and the aggregate keeps the previous behaviour.
+    /// and the aggregate keeps the previous behaviour. The
+    /// search considers only fields that may carry a
+    /// trait-object pointer ([`may_carry_dyn_pointer`]): a
+    /// plain payload aggregate is never the `dyn` position,
+    /// and wrapping it as one would corrupt the aggregate
+    /// that holds it (a fabricated box's inline pointee, say).
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn unsize_to_dyn(
         &self,
@@ -82,6 +88,19 @@ impl<'a> Interpreter<'a> {
                 let mut changed: Option<(usize, Value)> = None;
                 let mut ambiguous = false;
                 for (i, field) in fields.iter().enumerate() {
+                    // Only a field that may carry a
+                    // trait-object pointer can be the
+                    // coercion's `dyn` position. Descending
+                    // into a plain payload aggregate (the
+                    // pointee a fabricated box holds inline,
+                    // say) lets the whole-value arm below wrap
+                    // the payload itself into a trait object,
+                    // and the rebuild then replaces the payload
+                    // with it -- the box no longer denotes its
+                    // pointee.
+                    if !may_carry_dyn_pointer(field) {
+                        continue;
+                    }
                     let Ok(resized) = self.unsize_to_dyn(
                         frames,
                         field.clone(),
@@ -745,4 +764,24 @@ pub(crate) fn wrapper_chain_bottom(value: &Value) -> (usize, &Value) {
         bottom = first;
     }
     (depth, bottom)
+}
+
+/// Whether a value may carry a trait-object pointer: a
+/// trait-object pointer itself, a reference or fat reference,
+/// an aggregate that IS a pointer (a built `Box`, an `Rc` /
+/// `Arc` handle, a wrapper chain bottoming out at an
+/// allocation pointer), or an aggregate with a field that
+/// may. A plain payload aggregate -- two integers in a
+/// struct, say -- cannot be the `dyn` position of a
+/// coercion, however the aggregate around it is used.
+pub(crate) fn may_carry_dyn_pointer(value: &Value) -> bool {
+    match value {
+        Value::DynRef { .. } | Value::Ref(_) | Value::FatRef { .. } => true,
+        Value::Enum { fields, .. } => {
+            rc_handle_id(value).is_some()
+                || wrapper_alloc_pointer(value).is_some()
+                || fields.iter().any(may_carry_dyn_pointer)
+        }
+        _ => false,
+    }
 }
