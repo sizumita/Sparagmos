@@ -2203,6 +2203,24 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // The reverse denotation: a string value under a
+        // byte-slice tag (a `&str` a transmute or cast
+        // re-denominated as a `&[u8]`) denotes the byte
+        // sequence, and `Debug` -- the only trait a slice
+        // defines -- renders that sequence, not the quoted
+        // string the value's birth form would print. The
+        // guard is the tag, not the value form: a genuine
+        // `&str` reaches here under a `str` tag and keeps
+        // the string rendering below.
+        if trait_ == FmtTrait::Debug {
+            if let Value::Str(_) = value {
+                if slice_elem_tag(pointee_tag(ty)) == "u8" {
+                    return self.format_debug_seq(
+                        frames, value, options, indent, '[', ']', "u8",
+                    );
+                }
+            }
+        }
         // `ThinBox<T>`'s `Display` and `Debug` impls forward
         // to the pointee through `Deref` (they are the type's
         // only fmt impls): format the dereferenced value with
