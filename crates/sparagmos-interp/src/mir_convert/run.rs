@@ -15,10 +15,11 @@ use super::program::*;
 use super::resolve::*;
 
 
-/// Resource bound on `Rvalue::Repeat` element counts, mirroring the
-/// interpreter's step / call-depth limits: past this many elements the
-/// aggregate is not materialised and the rvalue converts to an
-/// explicit unsupported error instead of aborting on allocation.
+/// Materialisation bound on `Rvalue::Repeat` element counts: at or
+/// below it the repeat is materialised as an ordinary aggregate; past
+/// it the rvalue converts to [`ir::Rvalue::Repeat`], whose evaluation
+/// builds a sparse repeated array instead of an element per slot, so
+/// a huge count neither aborts on allocation nor is refused.
 pub(super) const MAX_REPEAT_ELEMENTS: u64 = 1_000_000;
 
 /// Reduce a raw `SwitchInt` target value to the canonical form the

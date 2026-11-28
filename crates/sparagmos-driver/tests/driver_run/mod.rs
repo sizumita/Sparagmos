@@ -25,6 +25,7 @@ mod env_values;
 mod ffi;
 mod fs_paths;
 mod generics;
+mod huge_stacks;
 mod io;
 mod libtest;
 mod mono;

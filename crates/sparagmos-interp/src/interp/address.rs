@@ -457,7 +457,8 @@ fn rvalue_liveness(rv: &Rvalue, uses: &mut [u64], n: usize) {
         | Rvalue::IntToPtrWrapped { operand: op, .. }
         | Rvalue::ScalarToPtrWrapped { operand: op, .. }
         | Rvalue::EnumToPtrWrapped { operand: op, .. }
-        | Rvalue::IntToEnumWrapped { operand: op, .. } => {
+        | Rvalue::IntToEnumWrapped { operand: op, .. }
+        | Rvalue::Repeat(op, _) => {
             operand_liveness(op, uses, n);
         }
         Rvalue::BinaryOp(_, pair) | Rvalue::CheckedBinaryOp(_, pair) => {

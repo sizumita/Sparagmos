@@ -3045,6 +3045,14 @@ impl<'a> Interpreter<'a> {
                     items.push(self.eval_operand(frames, body, op)?);
                 }
                 Ok(Value::Tuple(items))            }
+            Rvalue::Repeat(operand, count) => {
+                let elem = self.eval_operand(frames, body, operand)?;
+                Ok(Value::Repeated {
+                    elem: Box::new(elem),
+                    len: u128::from(*count),
+                    overrides: Vec::new(),
+                })
+            }
             Rvalue::AggregateAdt {
                 variant,
                 operands,

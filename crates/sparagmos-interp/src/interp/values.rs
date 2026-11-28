@@ -404,6 +404,9 @@ pub(crate) fn value_tree_has_scalar(value: &Value) -> bool {
         Value::Tuple(items) => items.iter().any(value_tree_has_scalar),
         Value::Enum { fields, .. } => fields.iter().any(value_tree_has_scalar),
         Value::SparseVec { elems, .. } => elems.iter().any(value_tree_has_scalar),
+        Value::Repeated { elem, overrides, .. } => {
+            value_tree_has_scalar(elem) || overrides.iter().any(|(_, v)| value_tree_has_scalar(v))
+        }
         Value::FmtArg { target, .. } => value_tree_has_scalar(target),
         // An erased constant block is the verbatim storage of a
         // real allocation: its bytes are scalar content, and so
@@ -908,6 +911,16 @@ impl<'a> Interpreter<'a> {
             (Some(Ty::Array(_, n)), Value::Tuple(items)) if items.len() as u64 == *n => Ok(value),
             (Some(Ty::Array(elem, n)), Value::Bytes(b))
                 if **elem == Ty::Uint(UintTy::U8) && b.len() as u64 == *n =>
+            {
+                Ok(value)
+            }
+            // An array value in its sparse repeated form (see
+            // Value::Repeated) is an array value: it stores
+            // into an array place of the same length as it
+            // stands, when the repeated element fits the
+            // element type.
+            (Some(Ty::Array(elem, n)), Value::Repeated { elem: rep_elem, len, .. })
+                if *len == u128::from(*n) && value_fits_ty(rep_elem, elem) =>
             {
                 Ok(value)
             }
