@@ -5392,6 +5392,7 @@ mod panic_report_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
         }
     }
 
@@ -5606,6 +5607,7 @@ mod ptr_equality_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
         }
     }
 

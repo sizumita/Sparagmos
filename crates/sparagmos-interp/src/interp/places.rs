@@ -4509,6 +4509,7 @@ mod resolved_route_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
         }
     }
 
@@ -4547,6 +4548,7 @@ mod resolved_route_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
         }];
         let target = Resolved::Place {
             frame_pos: 0,
@@ -5097,6 +5099,7 @@ mod resolved_route_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
+            past_end_bytes: std::collections::HashMap::new(),
         }];
         // The unwritten second field must not read as the
         // first field's contents.

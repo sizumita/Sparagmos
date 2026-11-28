@@ -1410,6 +1410,81 @@ impl<'a> Interpreter<'a> {
         Some(Ok(()))
     }
 
+    /// Whether the storage a byte-view target roots at is a
+    /// union's: a union's byte view is its bounded storage
+    /// image (a byte write composes that image, and a position
+    /// outside it has no image to compose into), so a position
+    /// past a union's end keeps the Outside verdict instead of
+    /// denoting the frame's stack past the local the way a
+    /// plain local's past-end position does (see
+    /// `record_past_end_byte`).
+    fn base_is_union(&self, base_ty: &Ty) -> bool {
+        let Ty::Adt(name) = base_ty else {
+            return false;
+        };
+        let key = self.adt_instance_key(name).unwrap_or_else(|| name.clone());
+        self.adt_is_union(&key)
+    }
+
+    /// Record a byte a raw pointer wrote at `pos`, past the
+    /// end of the storage of the local a place target roots
+    /// at, in the owning frame's past-end bytes (see the
+    /// `Frame::past_end_bytes` field): the write denotes the
+    /// frame's stack past the local, not the local's own
+    /// value, so it neither replaces nor errors against the
+    /// local. `None` when the target is not a frame place, or
+    /// when the storage it roots at is a union's (see
+    /// `base_is_union`).
+    fn record_past_end_byte(
+        &self,
+        frames: &mut Vec<Frame>,
+        target: &Resolved,
+        base_ty: &Ty,
+        pos: usize,
+        byte: u8,
+    ) -> Option<()> {
+        if self.base_is_union(base_ty) {
+            return None;
+        }
+        let Resolved::Place {
+            frame_pos, local, ..
+        } = target
+        else {
+            return None;
+        };
+        frames
+            .get_mut(*frame_pos)?
+            .past_end_bytes
+            .insert((*local, pos), byte);
+        Some(())
+    }
+
+    /// The past-end byte at `pos` of the local a place target
+    /// roots at (see [`Self::record_past_end_byte`]): the
+    /// outer `None` is a target that is not a frame place, or
+    /// a root storage that is a union's (see
+    /// `base_is_union`); inside, the byte a past-end write
+    /// left there, or `None` for a position no write reached.
+    fn past_end_byte(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        base_ty: &Ty,
+        pos: usize,
+    ) -> Option<Option<u8>> {
+        if self.base_is_union(base_ty) {
+            return None;
+        }
+        let Resolved::Place {
+            frame_pos, local, ..
+        } = target
+        else {
+            return None;
+        };
+        let frame = frames.get(*frame_pos)?;
+        Some(frame.past_end_bytes.get(&(*local, pos)).copied())
+    }
+
     /// The error a judged byte-view verdict reports.
     fn byte_view_error(
         &self,
@@ -2033,6 +2108,24 @@ impl<'a> Interpreter<'a> {
             match self.splice_storage_byte(&mut base, &layout, pos + k, byte)? {
                 Ok(()) => {}
                 Err(ByteVerdict::Padding(_)) => {}
+                Err(ByteVerdict::Outside(p)) => {
+                    // Past the base local's storage the write
+                    // denotes the frame's stack past the local
+                    // (see `record_past_end_byte`); a target
+                    // that is not a frame place keeps the
+                    // verdict.
+                    if self
+                        .record_past_end_byte(frames, target, &base_ty, p, byte)
+                        .is_none()
+                    {
+                        return Some(Err(self.byte_view_error(
+                            ByteVerdict::Outside(p),
+                            &func,
+                            &place_desc,
+                            false,
+                        )));
+                    }
+                }
                 Err(verdict) => {
                     return Some(Err(self.byte_view_error(
                         verdict,
@@ -2177,6 +2270,27 @@ impl<'a> Interpreter<'a> {
             // yields the model's indeterminate value, which a
             // later use judges like any uninitialised read.
             Ok(StorageByte::Padding) => Some(Ok(Value::Uninit)),
+            Err(ByteVerdict::Outside(p)) => {
+                // A position past a frame local's storage is
+                // the frame's stack past the local (see
+                // `record_past_end_byte`): a byte a write left
+                // there answers, and a position no write
+                // reached is the indeterminate byte of the
+                // stack there, as a padding byte is above.
+                // Any other target keeps the verdict.
+                match self.past_end_byte(frames, target, &base_ty, p) {
+                    Some(Some(byte)) => {
+                        Some(Ok(Value::Uint(u128::from(byte))))
+                    }
+                    Some(None) => Some(Ok(Value::Uninit)),
+                    None => Some(Err(self.byte_view_error(
+                        ByteVerdict::Outside(p),
+                        &func,
+                        &place_desc,
+                        true,
+                    ))),
+                }
+            }
             Err(verdict) => {
                 Some(Err(self.byte_view_error(verdict, &func, &place_desc, true)))
             }
@@ -2235,6 +2349,24 @@ impl<'a> Interpreter<'a> {
             match self.splice_storage_byte(&mut base, &layout, pos + i, *b)? {
                 Ok(()) => {}
                 Err(ByteVerdict::Padding(_)) => {}
+                Err(ByteVerdict::Outside(p)) => {
+                    // As in the shaped store: past a frame
+                    // local's storage the write denotes the
+                    // frame's stack past the local (see
+                    // `record_past_end_byte`); any other
+                    // target keeps the verdict.
+                    if self
+                        .record_past_end_byte(frames, target, &base_ty, p, *b)
+                        .is_none()
+                    {
+                        return Some(Err(self.byte_view_error(
+                            ByteVerdict::Outside(p),
+                            &func,
+                            &place_desc,
+                            false,
+                        )));
+                    }
+                }
                 Err(verdict) => {
                     return Some(Err(self.byte_view_error(
                         verdict,
@@ -2447,7 +2579,31 @@ impl<'a> Interpreter<'a> {
         let layout = self.byte_layout_of_ty(&base_ty)?;
         let mut bytes = Vec::with_capacity(size);
         for i in 0..size {
-            match self.foreign_byte(&base, &layout, pos + i)? {
+            let foreign = match self.foreign_byte(&base, &layout, pos + i) {
+                Some(f) => f,
+                None => {
+                    // The byte view cannot judge the position:
+                    // past a frame local's storage it is the
+                    // frame's stack past the local (see
+                    // `record_past_end_byte`) -- a byte a
+                    // write left there answers, and a position
+                    // no write reached is undetermined, as a
+                    // padding byte is. Any other target keeps
+                    // the decline.
+                    match self.past_end_byte(frames, target, &base_ty, pos + i) {
+                        Some(Some(b)) => {
+                            bytes.push(Some(b));
+                            continue;
+                        }
+                        Some(None) => {
+                            bytes.push(None);
+                            continue;
+                        }
+                        None => return None,
+                    }
+                }
+            };
+            match foreign {
                 ForeignByte::Byte(b) => bytes.push(Some(b)),
                 ForeignByte::Padding => bytes.push(None),
                 ForeignByte::Uninit => {
@@ -2553,6 +2709,21 @@ impl<'a> Interpreter<'a> {
             // byte-wise copies over an aggregate write its
             // padding bytes along with its fields.
             Err(ByteVerdict::Padding(_)) => Ok(()),
+            // Past a frame local's storage the byte denotes
+            // the frame's stack past the local (see
+            // `record_past_end_byte`); any other target keeps
+            // the verdict.
+            Err(ByteVerdict::Outside(p)) => {
+                match self.record_past_end_byte(frames, target, &base_ty, p, byte) {
+                    Some(()) => Ok(()),
+                    None => Err(self.byte_view_error(
+                        ByteVerdict::Outside(p),
+                        &func,
+                        &place_desc,
+                        false,
+                    )),
+                }
+            }
             Err(verdict) => Err(self.byte_view_error(verdict, &func, &place_desc, false)),
         })
     }
