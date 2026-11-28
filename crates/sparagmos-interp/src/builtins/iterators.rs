@@ -4334,6 +4334,70 @@ impl<'a> Interpreter<'a> {
                     None => none_value(),
                 },
             )
+        } else if self_ty_is(self_ty, "std::str::EncodeUtf16")
+            || self_ty_is(self_ty, "core::str::EncodeUtf16")
+        {
+            // The state is core's real shape: `EncodeUtf16 {
+            // chars, extra }` -- the wrapped `Chars` state and
+            // the pending low surrogate of a split surrogate
+            // pair (0 when none is pending). A step first
+            // drains the pending unit; otherwise it steps the
+            // `Chars` once and encodes the char as UTF-16 with
+            // the host's own encoding, parking the low
+            // surrogate in `extra` when the char needs a pair.
+            if fields.len() != 2 {
+                return Err(InterpError::type_mismatch(
+                    "EncodeUtf16 state",
+                    "[Chars, extra]",
+                    format!("{} field(s)", fields.len()),
+                ));
+            }
+            let extra = match &fields[1] {
+                Value::Uint(v) => *v as u16,
+                Value::Int(v) => *v as u16,
+                other => {
+                    return Err(InterpError::type_mismatch(
+                        "EncodeUtf16 extra",
+                        "a u16 code unit",
+                        other.kind_name(),
+                    ))
+                }
+            };
+            if extra != 0 {
+                (
+                    vec![fields[0].clone(), Value::Uint(0)],
+                    some_value(Value::Uint(extra as u128)),
+                )
+            } else {
+                let (new_chars, item) =
+                    step_str_iter(&fields[0], "std::str::Chars", false)?;
+                match item {
+                    None => (fields.clone(), none_value()),
+                    Some(Value::Uint(cp)) => {
+                        let c = char::from_u32(cp as u32).ok_or_else(|| {
+                            InterpError::type_mismatch(
+                                "EncodeUtf16 step",
+                                "a valid char from the wrapped Chars",
+                                format!("code point {cp}"),
+                            )
+                        })?;
+                        let mut buf = [0u16; 2];
+                        let encoded = c.encode_utf16(&mut buf);
+                        let new_extra = if encoded.len() == 2 { buf[1] } else { 0 };
+                        (
+                            vec![new_chars, Value::Uint(new_extra as u128)],
+                            some_value(Value::Uint(buf[0] as u128)),
+                        )
+                    }
+                    Some(other) => {
+                        return Err(InterpError::type_mismatch(
+                            "EncodeUtf16 step",
+                            "a char from the wrapped Chars",
+                            other.kind_name(),
+                        ))
+                    }
+                }
+            }
         } else if self_ty.starts_with("std::array::IntoIter<")
             || self_ty.starts_with("std::boxed::BoxedArrayIntoIter<")
             || self_ty.starts_with("std::vec::IntoIter<")
@@ -6215,6 +6279,34 @@ impl<'a> Interpreter<'a> {
             }
             return Ok(hint(bytes, Some(bytes)));
         }
+        if self_ty_is(self_ty, "std::str::EncodeUtf16")
+            || self_ty_is(self_ty, "core::str::EncodeUtf16")
+        {
+            // std's `EncodeUtf16::size_hint`: the remaining
+            // byte length of the wrapped `Chars` bounds the
+            // code-unit count -- the highest bytes:units ratio
+            // is 3 (a 3-byte char is one unit), so the lower
+            // bound is the byte count divided by 3 rounded up
+            // and the upper bound is the byte count itself; a
+            // pending low surrogate in `extra` adds one unit
+            // to both bounds.
+            if fields.len() != 2 {
+                return Err(InterpError::type_mismatch(
+                    "EncodeUtf16 state",
+                    "[Chars, extra]",
+                    format!("{} field(s)", fields.len()),
+                ));
+            }
+            let inner = str_iter_inner(&fields[0], "std::str::Chars")?;
+            let (cur, end) = slice_iter_bounds(&inner, self_ty)?;
+            let len = end.saturating_sub(cur) as u128;
+            let pending = matches!(&fields[1], Value::Uint(v) if *v != 0)
+                || matches!(&fields[1], Value::Int(v) if *v != 0);
+            if pending {
+                return Ok(hint(len.div_ceil(3) + 1, Some(len + 1)));
+            }
+            return Ok(hint(len.div_ceil(3), Some(len)));
+        }
         if self_ty.starts_with("std::array::IntoIter<") {
             // The real layout (see `array_iter_real_parts`):
             // the remaining count is the alive range's length.
@@ -6969,6 +7061,8 @@ pub fn iterator_next_modelled(self_ty: &str) -> bool {
         || self_ty_is(self_ty, "core::str::Chars")
         || self_ty_is(self_ty, "std::str::Bytes")
         || self_ty_is(self_ty, "core::str::Bytes")
+        || self_ty_is(self_ty, "std::str::EncodeUtf16")
+        || self_ty_is(self_ty, "core::str::EncodeUtf16")
         || is_char_escape_ty(self_ty)
         || is_str_escape_ty(self_ty)
 }

@@ -6385,3 +6385,41 @@ Some(        ())
         "unit Debug output matches native"
     );
 }
+
+const ENCODE_UTF16_SRC: &str = r#"
+fn main() {
+    let units: Vec<u16> = "a\u{e9}\u{1d11e}b".encode_utf16().collect();
+    println!("{:?}", units);
+    let wide: Vec<u16> = "Hi".encode_utf16().chain([0]).collect();
+    println!("{:?}", wide);
+    let mut it = "x\u{1d11e}".encode_utf16();
+    println!("{:?}", it.size_hint());
+    println!("{:?}", it.next());
+    println!("{:?}", it.size_hint());
+    println!("{:?}", it.next());
+    println!("{:?}", it.next());
+    println!("{:?}", it.next());
+    println!("{}", "a\u{e9}\u{1d11e}b".encode_utf16().count());
+    let owned = String::from("s\u{1d11e}");
+    let units2: Vec<u16> = owned.encode_utf16().collect();
+    println!("{:?}", units2);
+}
+"#;
+
+#[test]
+fn run_mode_str_encode_utf16_iterator() {
+    // `str::encode_utf16` steps the wrapped `Chars` and
+    // encodes each char as one or two u16 code units, parking
+    // a surrogate pair's low half in the iterator's `extra`
+    // slot between steps (U+1D11E = D834 DD1E). The expected
+    // values are native output.
+    let dir = temp_dir("str-encode-utf16");
+    let src = fixture(&dir, "str_encode_utf16.rs", ENCODE_UTF16_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[97, 233, 55348, 56606, 98]\n[72, 105, 0]\n(2, Some(5))\nSome(120)\n(2, Some(4))\nSome(55348)\nSome(56606)\nNone\n5\n[115, 55348, 56606]\n"
+    );
+}
