@@ -69,6 +69,15 @@ impl<'a> Interpreter<'a> {
     /// plain payload aggregate is never the `dyn` position,
     /// and wrapping it as one would corrupt the aggregate
     /// that holds it (a fabricated box's inline pointee, say).
+    /// A field that already holds a trait-object pointer for
+    /// this very coercion in its subtree ([`already_unsized_for`])
+    /// is not a candidate either: it already denotes the trait
+    /// object, so it cannot be the position this coercion has
+    /// to change. Counting it would mistake the recursion's
+    /// re-wrap of the buried pointer's aggregate for a change
+    /// and rebuild the aggregate around a second `DynRef`
+    /// layered over the live one, instead of letting the
+    /// whole-value arm form the one pointer the place expects.
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn unsize_to_dyn(
@@ -99,6 +108,20 @@ impl<'a> Interpreter<'a> {
                     // with it -- the box no longer denotes its
                     // pointee.
                     if !may_carry_dyn_pointer(field) {
+                        continue;
+                    }
+                    // A field that already denotes this
+                    // coercion's trait object (a downcast's
+                    // rebuilt box still carries the original
+                    // fat pointer at the bottom of its
+                    // `Unique`, say) is not the position to
+                    // change: the recursion would only re-wrap
+                    // the aggregate around the buried pointer,
+                    // and counting that as the one change
+                    // rebuilds the aggregate around the extra
+                    // layer instead of forming the trait-object
+                    // pointer at the top.
+                    if already_unsized_for(field, concrete, traits, type_id) {
                         continue;
                     }
                     let Ok(resized) = self.unsize_to_dyn(
@@ -774,6 +797,45 @@ pub(crate) fn wrapper_chain_bottom(value: &Value) -> (usize, &Value) {
 /// may. A plain payload aggregate -- two integers in a
 /// struct, say -- cannot be the `dyn` position of a
 /// coercion, however the aggregate around it is used.
+/// Whether `value` already holds, somewhere in its aggregate
+/// subtree, a trait-object pointer for exactly this coercion:
+/// the same concrete type, the same bounds, and (where both
+/// sides record one) the same type identity. Such a field
+/// already denotes the trait object, so it is never the
+/// position an unsizing coercion has to change.
+fn already_unsized_for(
+    value: &Value,
+    concrete: &Option<String>,
+    traits: &[String],
+    type_id: Option<(u64, u64)>,
+) -> bool {
+    match value {
+        Value::DynRef {
+            concrete: existing,
+            traits: existing_traits,
+            type_id: existing_id,
+            ..
+        } => {
+            concrete.as_deref() == Some(existing.as_str())
+                && existing_traits.len() == traits.len()
+                && existing_traits.iter().all(|t| traits.contains(t))
+                && (type_id.is_none()
+                    || existing_id.is_none()
+                    || type_id == *existing_id)
+        }
+        Value::Enum { fields, .. } => fields
+            .iter()
+            .any(|f| already_unsized_for(f, concrete, traits, type_id)),
+        Value::Tuple(items) => items
+            .iter()
+            .any(|f| already_unsized_for(f, concrete, traits, type_id)),
+        Value::FatRef { base, .. } => {
+            already_unsized_for(base, concrete, traits, type_id)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn may_carry_dyn_pointer(value: &Value) -> bool {
     match value {
         Value::DynRef { .. } | Value::Ref(_) | Value::FatRef { .. } => true,
