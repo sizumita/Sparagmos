@@ -26,6 +26,13 @@ pub(crate) struct ThreadSlot {
     /// (see [`crate::InterpConfig::thread_stack_size`]).
     pub stack_limit: Option<u64>,
     pub callable: Option<Value>,
+    /// The child-side spawn-hook results to run in this thread
+    /// before its callable (the values the spawner's hooks
+    /// returned for this thread, in the order std runs them),
+    /// and the spawn-hook list this thread inherits from its
+    /// spawner (installed as its own list when it first runs).
+    pub hook_results: Vec<Value>,
+    pub inherited_hooks: Vec<Value>,
     /// The frames of a run suspended at a quantum boundary, or
     /// blocked on a channel operation no other thread could
     /// satisfy (see [`InterpError::Suspended`]), if this thread

@@ -4867,9 +4867,7 @@ fn run_mode_spawn_hook_registration_completes() {
     // slot and a wrapper field -- a shape the reference-count
     // machinery did not recognise. The machinery now finds the
     // inner through those steps, so registration and the chain
-    // drop complete. (Running the hooks at thread spawn is a
-    // separate mechanism: the full reentrancy record still
-    // stops there, with the hook count at 0.)
+    // drop complete.
     let dir = temp_dir("spawn-hook-registration");
     let src = fixture(&dir, "case.rs", SPAWN_HOOK_SRC);
     let out = run_driver_extra(&src, &["--edition", "2024"]);
@@ -4883,6 +4881,139 @@ fn run_mode_spawn_hook_registration_completes() {
         String::from_utf8_lossy(&out.stdout),
         "registered\n",
         "hook registration stdout mismatch; stderr={stderr}"
+    );
+}
+
+
+const SPAWN_HOOK_EXEC_SRC: &str = r#"
+#![feature(thread_spawn_hook)]
+use std::sync::atomic::{AtomicU32, Ordering};
+static COUNT: AtomicU32 = AtomicU32::new(0);
+fn spawn_and_join() {
+    std::thread::scope(|scope| {
+        scope.spawn(|| {});
+    });
+}
+fn main() {
+    std::thread::add_spawn_hook(|_| || _ = COUNT.fetch_add(1, Ordering::Relaxed));
+    std::thread::add_spawn_hook(|_| || _ = COUNT.fetch_add(1, Ordering::Relaxed));
+    spawn_and_join();
+    spawn_and_join();
+    assert_eq!(COUNT.load(Ordering::Relaxed), 4);
+    // A spawned thread inherits the hooks: its own spawn runs
+    // them again (2 for the outer spawn, 2 for the inner).
+    std::thread::spawn(|| {
+        std::thread::spawn(|| {}).join().unwrap();
+    })
+    .join()
+    .unwrap();
+    println!("count={}", COUNT.load(Ordering::Relaxed));
+}
+"#;
+
+#[test]
+fn run_mode_spawn_hook_executes_on_spawn() {
+    // The hooks registered by `add_spawn_hook` run at thread
+    // spawn: the parent-side hook runs on the spawner and the
+    // closure it returns runs in the spawned thread, so the
+    // shared counter observes every spawn (including a nested
+    // spawn through the inherited hook list).
+    let dir = temp_dir("spawn-hook-exec");
+    let src = fixture(&dir, "case.rs", SPAWN_HOOK_EXEC_SRC);
+    let out = run_driver_extra(&src, &["--edition", "2024"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "spawn hooks must execute on thread spawn; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "count=8\n",
+        "spawn hook execution stdout mismatch; stderr={stderr}"
+    );
+}
+
+const SPAWN_HOOK_REENTRANCY_SRC: &str = r#"
+#![feature(alloc_error_hook, thread_spawn_hook)]
+
+use std::{
+    alloc::{GlobalAlloc, Layout, System, set_alloc_error_hook},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    thread,
+};
+
+struct FailingGlobalAlloc;
+unsafe impl GlobalAlloc for FailingGlobalAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if FAIL_NEXT_ALLOC.swap(false, Ordering::Relaxed) {
+            return std::ptr::null_mut();
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+#[global_allocator]
+static ALLOC: FailingGlobalAlloc = FailingGlobalAlloc;
+
+static FAIL_NEXT_ALLOC: AtomicBool = AtomicBool::new(false);
+
+fn spawn_and_join() {
+    thread::scope(|scope| {
+        scope.spawn(|| {});
+    });
+}
+
+fn main() {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+
+    thread::add_spawn_hook(|_| || _ = COUNT.fetch_add(1, Ordering::Relaxed));
+    thread::add_spawn_hook(|_| || _ = COUNT.fetch_add(1, Ordering::Relaxed));
+
+    spawn_and_join();
+    spawn_and_join();
+    assert_eq!(COUNT.swap(0, Ordering::Relaxed), 4);
+
+    set_alloc_error_hook(|_| {
+        spawn_and_join();
+        assert_eq!(COUNT.swap(0, Ordering::Relaxed), 2);
+        panic!()
+    });
+
+    FAIL_NEXT_ALLOC.store(true, Ordering::Relaxed);
+    std::panic::catch_unwind(|| {
+        std::thread::add_spawn_hook(|_| || {});
+    })
+    .unwrap_err();
+
+    spawn_and_join();
+    assert_eq!(COUNT.swap(0, Ordering::Relaxed), 2);
+    println!("reentrancy ok");
+}
+"#;
+
+#[test]
+fn run_mode_spawn_hook_reentrancy_record() {
+    // The full record (tests/ui/std/
+    // add-spawn-hook-reentrancy-159923.rs): a registration whose
+    // allocation fails must run the alloc-error hook (which
+    // itself spawns, observing the two previously registered
+    // hooks) and leave the hook list untouched.
+    let dir = temp_dir("spawn-hook-reentrancy");
+    let src = fixture(&dir, "case.rs", SPAWN_HOOK_REENTRANCY_SRC);
+    let out = run_driver_extra(&src, &["--edition", "2024"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "spawn hook reentrancy record must run to completion; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "reentrancy ok\n",
+        "spawn hook reentrancy stdout mismatch; stderr={stderr}"
     );
 }
 

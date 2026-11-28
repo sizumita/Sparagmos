@@ -745,6 +745,11 @@ pub enum Builtin {
     /// callable as a pending thread (cooperative model, see
     /// `interp.rs`) and return its join handle.
     ThreadSpawn,
+    /// `std::thread::add_spawn_hook(hook)`: register `hook` in
+    /// the interpreter's per-thread spawn-hook list (see
+    /// `Interpreter::register_spawn_hook`); the hooks run at
+    /// thread spawn (see `Interpreter::spawn_callable`).
+    SpawnHookAdd,
     /// `std::sync::Barrier::new(n)`: register a barrier in
     /// the interpreter's barrier table; the handle value
     /// carries its id (see `barrier_value`).

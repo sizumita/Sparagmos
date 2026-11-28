@@ -72,6 +72,8 @@ impl<'a> Interpreter<'a> {
                 name: None,
                 stack_limit: None,
                 callable: Some(callable),
+                hook_results: Vec::new(),
+                inherited_hooks: Vec::new(),
                 parked: None,
                 outcome: None,
             },
@@ -80,6 +82,49 @@ impl<'a> Interpreter<'a> {
         // be activated (see the `pending_threads` field).
         self.pending_threads.borrow_mut().insert(id);
         id
+    }
+
+    /// Register a spawn hook for the currently executing thread
+    /// (see the `SpawnHookAdd` builtin): hooks run in reverse
+    /// registration order at spawn time.
+    pub(crate) fn register_spawn_hook(&self, hook: Value) {
+        self.spawn_hooks
+            .borrow_mut()
+            .entry(self.current_thread_id())
+            .or_default()
+            .push(hook);
+    }
+
+    /// The spawn hooks registered for the currently executing
+    /// thread, in registration order.
+    pub(crate) fn spawn_hooks_snapshot(&self) -> Vec<Value> {
+        self.spawn_hooks
+            .borrow()
+            .get(&self.current_thread_id())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Attach the child-side spawn-hook results and the inherited
+    /// hook list to a freshly spawned thread's slot.
+    pub(crate) fn set_thread_hook_results(
+        &self,
+        id: u64,
+        hook_results: Vec<Value>,
+        inherited_hooks: Vec<Value>,
+    ) {
+        if let Some(slot) = self.threads.borrow_mut().get_mut(&id) {
+            slot.hook_results = hook_results;
+            slot.inherited_hooks = inherited_hooks;
+        }
+    }
+
+    /// Discard a freshly spawned thread that never started (a
+    /// spawn hook panicked on the spawner, so std never creates
+    /// the thread).
+    pub(crate) fn discard_thread(&self, id: u64) {
+        self.threads.borrow_mut().remove(&id);
+        self.pending_threads.borrow_mut().remove(&id);
     }
 
     /// Record the name a `std::thread::Builder` gave the thread
@@ -203,7 +248,7 @@ impl<'a> Interpreter<'a> {
         id: u64,
     ) -> InterpResult<ThreadRun> {
         enum Start {
-            Fresh(Value),
+            Fresh(Value, Vec<Value>, Vec<Value>),
             Resume(Vec<Frame>),
         }
         let base = frames.len();
@@ -227,7 +272,9 @@ impl<'a> Interpreter<'a> {
                     return Ok(ThreadRun::NotRunnable);
                 }
             } else if let Some(callable) = slot.callable.take() {
-                Start::Fresh(callable)
+                let hook_results = std::mem::take(&mut slot.hook_results);
+                let inherited_hooks = std::mem::take(&mut slot.inherited_hooks);
+                Start::Fresh(callable, hook_results, inherited_hooks)
             } else {
                 self.pending_threads.borrow_mut().remove(&id);
                 return Ok(ThreadRun::Finished);
@@ -258,8 +305,32 @@ impl<'a> Interpreter<'a> {
         let previous_nesting = self.sync_nesting.get();
         self.sync_nesting.set(0);
         let result = match start {
-            Start::Fresh(callable) => {
-                self.call_callable_impl(frames, &callable, Vec::new())
+            Start::Fresh(callable, hook_results, inherited_hooks) => {
+                // The thread inherits its spawner's spawn hooks
+                // (the snapshot taken at spawn time), and the
+                // child-side hook results run in this thread,
+                // before its callable, as std's
+                // `ChildSpawnHooks::inherit_and_run` does at the
+                // start of a native thread. A panic in a hook
+                // result is this thread's outcome, exactly as a
+                // panic inside the native catch_unwind there.
+                self.spawn_hooks
+                    .borrow_mut()
+                    .insert(id, inherited_hooks);
+                let mut prologue = Ok(Value::Unit);
+                for hook_result in &hook_results {
+                    prologue =
+                        self.call_callable_impl(frames, hook_result, Vec::new());
+                    if prologue.is_err() {
+                        break;
+                    }
+                }
+                match prologue {
+                    Ok(_) => {
+                        self.call_callable_impl(frames, &callable, Vec::new())
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Start::Resume(parked_frames) => {
                 frames.extend(parked_frames);
