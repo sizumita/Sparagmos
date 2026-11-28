@@ -185,6 +185,13 @@ pub(crate) fn wrapper_alloc_pointer(value: &Value) -> Option<(u64, Vec<RefProj>)
 /// (`Box::into_boxed_slice` reinterprets a `Box<T>` allocation
 /// as a `[T; 1]`). Anything else has no slice length.
 pub(crate) fn unsized_tail_len(pointee: &Value) -> Option<u128> {
+    // A vector in its real aggregate form is a slice of its
+    // recorded length over its buffer (a collected child
+    // output past the aggregate limit takes that form; see
+    // collected_bytes_value in the process builtins).
+    if let Some((_, len)) = crate::builtins::vec_real_aggregate_parts(pointee) {
+        return Some(len as u128);
+    }
     match pointee {
         Value::Tuple(items) => Some(items.len() as u128),
         Value::Bytes(b) => Some(b.len() as u128),
@@ -207,6 +214,9 @@ pub(crate) fn unsized_tail_len(pointee: &Value) -> Option<u128> {
 /// distinction the ADT field search in `unsize_to_slice` ranks
 /// candidates by.
 pub(crate) fn unsized_tail_is_array(pointee: &Value) -> bool {
+    if crate::builtins::vec_real_aggregate_parts(pointee).is_some() {
+        return true;
+    }
     match pointee {
         Value::Tuple(_)
         | Value::Bytes(_)

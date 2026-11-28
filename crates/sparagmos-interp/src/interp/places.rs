@@ -488,6 +488,37 @@ impl<'a> Interpreter<'a> {
                     fat_skip = 0;
                     fat_anchor = None;
                     let idx = self.read_index_local(frames, body, *local, place)?;
+                    // An index step through a fat dereference
+                    // onto a vector in its real aggregate form:
+                    // the position holds the vector aggregate,
+                    // whose fields are its bookkeeping, not its
+                    // elements -- the elements live behind the
+                    // buffer pointer, so the step denotes the
+                    // buffer element directly (the shape a
+                    // collected child output past the aggregate
+                    // limit takes; see the process builtins).
+                    if fat_cap.is_some() {
+                        if let Ok(held) = self.read_resolved_peek(frames, &cur) {
+                            if crate::builtins::vec_real_aggregate_parts(&held).is_some() {
+                                if let Some(Value::Ref(RefTarget::Alloc {
+                                    id,
+                                    projection,
+                                })) = Self::real_vec_buffer_ptr(&held)
+                                {
+                                    let mut projection = projection;
+                                    projection.push(RefProj::Index(idx));
+                                    cur = Resolved::Alloc {
+                                        id,
+                                        projection,
+                                    };
+                                    fat_cap = None;
+                                    fat_elem_string = None;
+                                    fat_elem_ty = None;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let via_fat = fat_cap.is_some_and(|cap| {
                         !self.deref_denotes_storage(frames, &cur, cap, fat_elem_ty.as_ref(), fat_elem_string)
                     });
@@ -2598,7 +2629,7 @@ impl<'a> Interpreter<'a> {
                     });
                 if !adt_element
                     && matches!(&*value, Value::Enum { .. } | Value::SparseVec { .. })
-                    && value.len() == Some(fat_len)
+                    && (crate::interp::vec_value_len(&value) == Some(fat_len) || value.len() == Some(fat_len))
                 {
                     return true;
                 }
@@ -2667,7 +2698,7 @@ impl<'a> Interpreter<'a> {
                         &*value,
                         Value::Tuple(_) | Value::Enum { .. } | Value::SparseVec { .. }
                     )
-                    && value.len() == Some(fat_len)
+                    && (crate::interp::vec_value_len(&value) == Some(fat_len) || value.len() == Some(fat_len))
             }
             Err(_) => false,
         }
