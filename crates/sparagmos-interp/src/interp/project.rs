@@ -2200,6 +2200,29 @@ fn fat_base_terminator(base: &Value, idx: usize, fat_len: u128) -> bool {
     text_len == Some(idx)
 }
 
+/// The byte an index step at `idx` over a byte string
+/// (a `str` or byte-string value) reads, or `None` when the
+/// position is outside the string. A position exactly at
+/// the string's length is its terminator: the byte there
+/// is the NUL the string's allocation ends with. An index
+/// step naming that position is formed only through the
+/// unchecked routes (raw-pointer arithmetic over the
+/// string, a raw-parts formation whose length covers the
+/// terminator -- the C-string form `Location::file_as_c_str`
+/// builds over the file name, whose allocation carries the
+/// trailing NUL the string value itself does not hold);
+/// checked accesses panic at their own site before any
+/// projection is evaluated (see `index_oob`). Any position
+/// past the terminator is the ordinary out-of-bounds
+/// verdict of the arm that calls this.
+fn byte_string_byte(bytes: &[u8], idx: usize) -> Option<u8> {
+    match bytes.get(idx) {
+        Some(byte) => Some(*byte),
+        None if idx == bytes.len() => Some(0),
+        None => None,
+    }
+}
+
 pub(crate) fn project_value(
     value: Value,
     projection: &[RefProj],
@@ -2721,14 +2744,11 @@ pub(crate) fn project_value_ev(
                     .get(*idx)
                     .cloned()
                     .ok_or_else(|| index_oob(items.len(), *idx))?,
-                Value::Bytes(ref b) => b
-                    .get(*idx)
-                    .map(|byte| Value::Uint(*byte as u128))
+                Value::Bytes(ref b) => byte_string_byte(b, *idx)
+                    .map(|byte| Value::Uint(u128::from(byte)))
                     .ok_or_else(|| index_oob(b.len(), *idx))?,
-                Value::Str(ref s) => s
-                    .as_bytes()
-                    .get(*idx)
-                    .map(|byte| Value::Uint(*byte as u128))
+                Value::Str(ref s) => byte_string_byte(s.as_bytes(), *idx)
+                    .map(|byte| Value::Uint(u128::from(byte)))
                     .ok_or_else(|| index_oob(s.len(), *idx))?,
                 // A single-field aggregate whose only field is
                 // an array is layout-identical to the array
@@ -4308,16 +4328,15 @@ pub(crate) fn project_value_ref_ev<'a>(
                     cur = fields.get(*idx).ok_or_else(|| index_oob(fields.len(), *idx))?;
                 }
                 Value::Bytes(b) => {
-                    let byte = b.get(*idx).ok_or_else(|| index_oob(b.len(), *idx))?;
-                    let v = Value::Uint(*byte as u128);
+                    let byte =
+                        byte_string_byte(b, *idx).ok_or_else(|| index_oob(b.len(), *idx))?;
+                    let v = Value::Uint(u128::from(byte));
                     return Ok(Cow::Owned(project_value(v, rest, func, place)?));
                 }
                 Value::Str(text) => {
-                    let byte = text
-                        .as_bytes()
-                        .get(*idx)
+                    let byte = byte_string_byte(text.as_bytes(), *idx)
                         .ok_or_else(|| index_oob(text.len(), *idx))?;
-                    let v = Value::Uint(*byte as u128);
+                    let v = Value::Uint(u128::from(byte));
                     return Ok(Cow::Owned(project_value(v, rest, func, place)?));
                 }
                 Value::Bool(_)

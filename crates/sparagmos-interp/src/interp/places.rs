@@ -2973,6 +2973,25 @@ impl<'a> Interpreter<'a> {
                 })
             }
             Resolved::Value(base, projection) => {
+                // A field-0 step at the first-element position
+                // of a byte string: the step descends a
+                // transparent wrapper over the pointer that
+                // denotes the position (the `NonNull` / raw
+                // pointer wrapper the `Location` file-name
+                // chain carries around the string's data
+                // pointer), so the position does not move.
+                // Evaluating the projection here would collapse
+                // the string to the byte at that position and
+                // lose the sequence the following index steps
+                // range over (the shaped load that reads the
+                // file name's terminator byte addresses it by
+                // an absolute byte index over the string).
+                if matches!(step, RefProj::Field(0))
+                    && matches!(base, Value::Str(_) | Value::Bytes(_))
+                    && matches!(projection.as_slice(), [RefProj::Index(_)])
+                {
+                    return Ok(Resolved::Value(base, projection));
+                }
                 let func = frames
                     .last()
                     .map(|f| f.func.clone())
