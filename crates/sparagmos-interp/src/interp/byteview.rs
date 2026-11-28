@@ -2120,6 +2120,41 @@ impl<'a> Interpreter<'a> {
         }
         let (projection, base, base_ty, func, place_desc) =
             self.byte_view_base(frames, target)?;
+        // A sequence access over a target that denotes the
+        // sequence's base itself (no byte displacement and no
+        // element step in its projection): the caller's index
+        // already denominates in bytes from the base, which is
+        // the position the byte view prices. (Element-stepped
+        // targets keep the displaced-position rule below:
+        // their index denominates in the sequence's elements,
+        // which `seq_element_target` composes.)
+        if seq
+            && !projection
+                .iter()
+                .any(|s| matches!(s, RefProj::ByteOffset(_) | RefProj::Index(_)))
+        {
+            let layout = self.byte_layout_of_ty(&base_ty)?;
+            if matches!(layout, ByteLayout::Scalar(_)) {
+                return None;
+            }
+            if extra < 0 {
+                return Some(Err(InterpError::UnsupportedProjection {
+                    kind: format!(
+                        "read through a pointer displaced {extra} bytes from a value boundary"
+                    ),
+                }));
+            }
+            let pos = usize::try_from(extra).ok()?;
+            return match self.storage_byte(&base, &layout, pos)? {
+                Ok(StorageByte::Byte(byte)) => {
+                    Some(Ok(Value::Uint(u128::from(byte))))
+                }
+                Ok(StorageByte::Padding) => Some(Ok(Value::Uninit)),
+                Err(verdict) => {
+                    Some(Err(self.byte_view_error(verdict, &func, &place_desc, true)))
+                }
+            };
+        }
         let pos = match self.byte_view_position(&base_ty, projection, extra)? {
             Ok(p) => p,
             Err(neg) => {
@@ -3011,6 +3046,16 @@ impl<'a> Interpreter<'a> {
         };
         match target_elem_size {
             Some(t) if t > 0 && elem_size % t == 0 => (elem_size / t) as usize,
+            // An access element narrower than the sequence's
+            // slots spans no whole slot: the stride is zero,
+            // and the composed access in `seq_element_target`
+            // declines on it, leaving the position to the byte
+            // view, which denominates in bytes. (Answering 1
+            // here priced a byte position as an element
+            // position, so a byte copy over a wider-element
+            // array read its elements as its bytes and ran
+            // past the stored value at the array's length.)
+            Some(t) if t > 0 && elem_size < t => 0,
             _ => 1,
         }
     }
@@ -3332,6 +3377,13 @@ impl<'a> Interpreter<'a> {
         // the composed step advances by whole elements of the
         // access, priced in the sequence's own slots.
         let stride = self.seq_slot_stride(frames, target, head, elem);
+        if stride == 0 {
+            // The access's elements are narrower than the
+            // sequence's slots (see `seq_slot_stride`): no
+            // whole-slot composition denominates the position,
+            // so the caller's byte view owns the access.
+            return Ok(None);
+        }
         match self.read_resolved(frames, target) {
             // Whatever value sits at the position — a structured
             // element included — the target denotes that element
