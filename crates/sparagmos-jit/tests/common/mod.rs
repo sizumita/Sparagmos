@@ -21,7 +21,7 @@ pub fn interp_program(
 ) -> sparagmos_interp::MirProgram {
     let mut program = sparagmos_interp::MirProgram::new();
     program.functions = functions;
-    program.fn_names = fn_names;
+    program.fn_names = fn_names.into_iter().collect();
     program.adt_discriminants = adt_discriminants;
     program
 }

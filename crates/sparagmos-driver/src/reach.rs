@@ -289,8 +289,8 @@ thread_local! {
     /// [`clear_expanded_size_cache`]), so handles from an
     /// earlier compilation in the same process are never
     /// read back.
-    static EXPANDED_SIZE_CACHE: std::cell::RefCell<std::collections::HashMap<Ty, usize>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
+    static EXPANDED_SIZE_CACHE: std::cell::RefCell<sparagmos_mir::FastMap<Ty, usize>> =
+        std::cell::RefCell::new(sparagmos_mir::FastMap::default());
 }
 
 /// Drop every memoized expanded size (see
@@ -575,15 +575,15 @@ impl<B> Frontier<B> {
 pub fn collect_reachable(
     conv: &mut Converter,
     seeds: &[mir::Body],
-    local_defs: &HashSet<rustc_public::DefId>,
+    local_defs: &sparagmos_mir::FastSet<rustc_public::DefId>,
     cap: usize,
     order: CollectionOrder,
     entry_seeds: &[mir::Body],
 ) -> CollectedFns {
     let mut records: Vec<Record> = Vec::new();
-    let mut by_instance: HashMap<(rustc_public::DefId, Instance), ()> = HashMap::new();
-    let mut unresolved_seen: HashSet<(rustc_public::DefId, String)> = HashSet::new();
-    let mut builtin_seen: HashSet<rustc_public::DefId> = HashSet::new();
+    let mut by_instance: sparagmos_mir::FastMap<(rustc_public::DefId, Instance), ()> = sparagmos_mir::FastMap::default();
+    let mut unresolved_seen: sparagmos_mir::FastSet<(rustc_public::DefId, String)> = sparagmos_mir::FastSet::default();
+    let mut builtin_seen: sparagmos_mir::FastSet<rustc_public::DefId> = sparagmos_mir::FastSet::default();
     let mut frontier = Frontier::new(order);
     for body in entry_seeds {
         frontier.push(0, Demand::Call, body.clone());
@@ -981,7 +981,7 @@ pub fn collect_reachable(
     // name call sites and coverage tooling use); other instances
     // are suffixed with their instance name. If nothing converted,
     // the first record of the definition carries the plain name.
-    let mut plain_owner: HashMap<rustc_public::DefId, usize> = HashMap::new();
+    let mut plain_owner: sparagmos_mir::FastMap<rustc_public::DefId, usize> = sparagmos_mir::FastMap::default();
     for (i, rec) in records.iter().enumerate() {
         let rank = if converted[i].is_some() {
             0
@@ -1950,7 +1950,7 @@ fn consumer_instance_tra_specialized(
 ) -> bool {
     let mut queue: VecDeque<(rustc_public::ty::FnDef, GenericArgs)> =
         VecDeque::from([(def.clone(), args.clone())]);
-    let mut visited: HashSet<String> = HashSet::new();
+    let mut visited: sparagmos_mir::FastSet<String> = sparagmos_mir::FastSet::default();
     let mut scanned = 0usize;
     while let Some((d, a)) = queue.pop_front() {
         if scanned >= 16 {

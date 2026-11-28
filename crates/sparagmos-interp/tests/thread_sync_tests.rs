@@ -227,7 +227,7 @@ fn program(main: mir::Body, closures: &[(mir::DefId, &str, mir::Body)]) -> MirPr
     for (def, name, body) in closures {
         prog.add_with_def_id(*name, *def, body.clone());
     }
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     prog
 }
 

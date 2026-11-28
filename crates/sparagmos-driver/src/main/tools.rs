@@ -88,7 +88,7 @@ pub(crate) struct ToolRegistry {
     /// with a different tree gets a different directory.
     /// The value is the materialised root file's path.
     snapshot_files:
-        std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, std::path::PathBuf)>>,
+        std::sync::Mutex<sparagmos_mir::FastMap<std::path::PathBuf, (u64, std::path::PathBuf)>>,
 }
 
 /// A detached copy of one recorded artifact: the registry
@@ -422,8 +422,8 @@ impl ToolRegistry {
         // the same path under different attributes is a
         // distinct build too: its artifact would stand
         // under the same file name).
-        let mut by_name: std::collections::HashMap<&str, Vec<usize>> =
-            std::collections::HashMap::new();
+        let mut by_name: sparagmos_mir::FastMap<&str, Vec<usize>> =
+            sparagmos_mir::FastMap::default();
         for (i, spec) in specs.iter().enumerate() {
             by_name
                 .entry(spec.split('=').next().unwrap_or(""))
@@ -431,7 +431,7 @@ impl ToolRegistry {
                 .push(i);
         }
         for idxs in by_name.values() {
-            let distinct: std::collections::HashSet<&str> =
+            let distinct: sparagmos_mir::FastSet<&str> =
                 idxs.iter().map(|&i| out[i].as_str()).collect();
             if distinct.len() > 1 {
                 for &i in idxs {
@@ -538,15 +538,15 @@ impl ToolRegistry {
         &self,
         artifact: &ToolArtifact,
     ) -> Option<std::path::PathBuf> {
-        let mut seen: std::collections::HashSet<std::path::PathBuf> =
-            std::collections::HashSet::new();
+        let mut seen: sparagmos_mir::FastSet<std::path::PathBuf> =
+            sparagmos_mir::FastSet::default();
         self.missing_dynamic_dependency_in(artifact, &mut seen)
     }
 
     fn missing_dynamic_dependency_in(
         &self,
         artifact: &ToolArtifact,
-        seen: &mut std::collections::HashSet<std::path::PathBuf>,
+        seen: &mut sparagmos_mir::FastSet<std::path::PathBuf>,
     ) -> Option<std::path::PathBuf> {
         // The names this build bound, in the order the
         // loader reaches them: the recorded order reversed,
@@ -1148,7 +1148,7 @@ fn crate_root_has_main(root: &std::path::Path, root_text: &str) -> bool {
         .iter()
         .map(|rel| base.join(rel))
         .collect();
-    let mut seen: std::collections::HashSet<std::path::PathBuf> =
+    let mut seen: sparagmos_mir::FastSet<std::path::PathBuf> =
         frontier.iter().cloned().collect();
     let mut steps = 0;
     while let Some(path) = frontier.pop() {
@@ -1309,8 +1309,8 @@ pub(crate) fn tool_run(
     // scan-added binding for the same name would shadow a
     // forwarded path the session must judge on its own (a
     // nonexistent or non-crate file among them).
-    let mut explicit_extern_names: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut explicit_extern_names: sparagmos_mir::FastSet<String> =
+        sparagmos_mir::FastSet::default();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].clone();

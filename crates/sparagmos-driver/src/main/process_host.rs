@@ -22,7 +22,7 @@ pub(crate) struct DriverProcessHost {
     pub(crate) aux_specs: Vec<String>,
     pub(crate) aux_lib_specs: Vec<String>,
     pub(crate) children: std::sync::Mutex<
-        std::collections::HashMap<u64, HostChild>,
+        sparagmos_mir::FastMap<u64, HostChild>,
     >,
     pub(crate) next: std::sync::Mutex<u64>,
     /// (length, content hash) of this executable, computed

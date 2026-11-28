@@ -36,7 +36,7 @@ pub type DiscriminantValues = Vec<i128>;
 /// `DefId` of the ADT. The driver fills one entry per enum it
 /// converts; the interpreter reads them when evaluating
 /// `Discriminant` rvalues.
-pub type AdtDiscriminants = std::collections::HashMap<AdtDefId, DiscriminantValues>;
+pub type AdtDiscriminants = crate::fast_hash::FastMap<AdtDefId, DiscriminantValues>;
 
 /// One thread-local static of a program: its declared type and its
 /// decoded initializer — the value each thread's storage starts
@@ -57,7 +57,7 @@ pub struct ThreadLocalDef {
 
 /// Thread-local static definitions of a program, keyed by the
 /// `DefId` of the static item.
-pub type ThreadLocals = std::collections::HashMap<DefId, ThreadLocalDef>;
+pub type ThreadLocals = crate::fast_hash::FastMap<DefId, ThreadLocalDef>;
 
 /// One driver-recorded seed of a static no converted body
 /// references: its declared type and its decoded initializer,
@@ -78,7 +78,7 @@ pub struct StaticSeedDef {
 
 /// Driver-recorded static seeds, keyed by the static's name
 /// (see [`StaticSeedDef`]).
-pub type ExtraStaticSeeds = std::collections::HashMap<String, StaticSeedDef>;
+pub type ExtraStaticSeeds = crate::fast_hash::FastMap<String, StaticSeedDef>;
 
 /// Declared types of a program's statics, keyed by the `DefId`
 /// of the static item. The interpreter consults a static's
@@ -88,7 +88,7 @@ pub type ExtraStaticSeeds = std::collections::HashMap<String, StaticSeedDef>;
 /// does not carry the element width. Statics the driver could
 /// not record (foreign items) have no entry and keep the
 /// value-shape behaviour.
-pub type StaticTys = std::collections::HashMap<DefId, Ty>;
+pub type StaticTys = crate::fast_hash::FastMap<DefId, Ty>;
 
 /// Declared alignments of a program's statics, in bytes, keyed
 /// by the `DefId` of the static item: the alignment the item's
@@ -98,7 +98,7 @@ pub type StaticTys = std::collections::HashMap<DefId, Ty>;
 /// alignment is its type's. The interpreter prices a static's
 /// synthetic address from the greater of the two, as a native
 /// linker places the storage at the greater alignment.
-pub type StaticAligns = std::collections::HashMap<DefId, u64>;
+pub type StaticAligns = crate::fast_hash::FastMap<DefId, u64>;
 
 /// Layout of one monomorphic ADT instance: `(size, align)` in bytes,
 /// as computed by the compiler's own layout query (so `repr(C)`,
@@ -112,7 +112,7 @@ pub type StaticAligns = std::collections::HashMap<DefId, u64>;
 /// types whose layout is not computable (generic parameters, trait
 /// objects) get no entry and stay explicitly unsupported in the
 /// interpreter.
-pub type AdtLayouts = std::collections::HashMap<String, (u64, u64)>;
+pub type AdtLayouts = crate::fast_hash::FastMap<String, (u64, u64)>;
 
 /// Per-variant field byte layouts of the monomorphic ADT
 /// instances in a program: `variants[v][f]` is the (byte
@@ -128,7 +128,7 @@ pub type AdtLayouts = std::collections::HashMap<String, (u64, u64)>;
 /// a position inside one field's span is that field's byte,
 /// and a position in the padding between fields has no byte
 /// to read.
-pub type AdtFieldLayouts = std::collections::HashMap<String, Vec<Vec<(u64, u64)>>>;
+pub type AdtFieldLayouts = crate::fast_hash::FastMap<String, Vec<Vec<(u64, u64)>>>;
 
 /// How the interpreter composes the layout of one dynamically
 /// sized ADT instance (a struct or union whose one unsized
@@ -169,7 +169,7 @@ pub struct AdtDstLayout {
 
 /// Per-instance dynamically-sized ADT layout descriptors,
 /// keyed like [`AdtLayouts`] (see [`AdtDstLayout`]).
-pub type AdtDstLayouts = std::collections::HashMap<String, AdtDstLayout>;
+pub type AdtDstLayouts = crate::fast_hash::FastMap<String, AdtDstLayout>;
 
 /// Storage layouts of the monomorphic tuple types in a
 /// program: the tuple's total storage size in bytes and, per
@@ -185,7 +185,7 @@ pub type AdtDstLayouts = std::collections::HashMap<String, AdtDstLayout>;
 /// one entry per tuple type it converts whose layout the
 /// compiler can give; generic or unsized tuple types get no
 /// entry.
-pub type TupleLayouts = std::collections::HashMap<String, (u64, Vec<(u64, u64)>)>;
+pub type TupleLayouts = crate::fast_hash::FastMap<String, (u64, Vec<(u64, u64)>)>;
 
 /// The stored discriminant tag of one monomorphic enum
 /// instance whose layout uses the direct tag encoding: the
@@ -212,7 +212,7 @@ pub struct EnumTag {
 }
 
 /// Per-instance direct tag layouts, keyed like [`AdtLayouts`].
-pub type AdtTagLayouts = std::collections::HashMap<String, EnumTag>;
+pub type AdtTagLayouts = crate::fast_hash::FastMap<String, EnumTag>;
 
 /// The storage-slot map of one monomorphic coroutine instance:
 /// which slot of the interpreter's flat coroutine field vector
@@ -258,7 +258,7 @@ pub struct CoroutineSlots {
 
 /// Storage-slot maps of a program's coroutine instances (see
 /// [`CoroutineSlots`]).
-pub type CoroutineLayouts = std::collections::HashMap<String, CoroutineSlots>;
+pub type CoroutineLayouts = crate::fast_hash::FastMap<String, CoroutineSlots>;
 
 /// The derived-`Debug` shape of one monomorphic ADT instance: the
 /// names and field structure a `#[derive(Debug)]` expansion prints,
@@ -275,7 +275,7 @@ pub type CoroutineLayouts = std::collections::HashMap<String, CoroutineSlots>;
 /// unsupported in the formatter. Unions get no entry: `Debug` is
 /// never derived for them, so formatting a union value is always a
 /// handwritten impl, which this table does not model.
-pub type AdtDebugShapes = std::collections::HashMap<String, AdtDebugShape>;
+pub type AdtDebugShapes = crate::fast_hash::FastMap<String, AdtDebugShape>;
 
 /// Derived-`Debug` shape of one ADT instance (see
 /// [`AdtDebugShapes`]).
@@ -309,7 +309,7 @@ pub struct AdtDebugVariant {
 /// `None` name. An instance with no entry stays unrenderable
 /// in the debugger, exactly as an ADT with no debug shape stays
 /// unformattable.
-pub type EnvDebugShapes = std::collections::HashMap<String, EnvDebugShape>;
+pub type EnvDebugShapes = crate::fast_hash::FastMap<String, EnvDebugShape>;
 
 /// Debugger shape of one closure/coroutine instance (see
 /// [`EnvDebugShapes`]).
@@ -394,7 +394,7 @@ pub struct EnumNiche {
 }
 
 /// Per-instance niche encodings, keyed like [`AdtLayouts`].
-pub type AdtNiches = std::collections::HashMap<String, EnumNiche>;
+pub type AdtNiches = crate::fast_hash::FastMap<String, EnumNiche>;
 
 /// The kind of an ADT, for shape purposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -420,7 +420,7 @@ pub struct AdtShape {
 
 /// ADT shape tables for a program, keyed by the `DefId` of the ADT
 /// (see [`AdtShape`]).
-pub type AdtShapes = std::collections::HashMap<AdtDefId, AdtShape>;
+pub type AdtShapes = crate::fast_hash::FastMap<AdtDefId, AdtShape>;
 
 /// Declared field types of one *monomorphic instance* of an ADT,
 /// keyed by the rendered instance name (the same key as
@@ -434,7 +434,7 @@ pub type AdtShapes = std::collections::HashMap<AdtDefId, AdtShape>;
 /// compiler's own instantiation of the declared fields with the
 /// instance's arguments, which normalizes such projections to the
 /// concrete types they denote.
-pub type AdtInstanceShapes = std::collections::HashMap<String, AdtShape>;
+pub type AdtInstanceShapes = crate::fast_hash::FastMap<String, AdtShape>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntTy {

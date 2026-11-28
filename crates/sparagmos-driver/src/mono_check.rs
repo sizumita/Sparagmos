@@ -297,8 +297,8 @@ use crate::convert::guarded_ty_kind;
 /// and return the first monomorphization failure rustc would have
 /// reported, if any.
 pub fn check_bodies(bodies: &[Body]) -> Option<String> {
-    let mut layout_memo: std::collections::HashMap<(Ty, bool), Option<String>> =
-        std::collections::HashMap::new();
+    let mut layout_memo: sparagmos_mir::FastMap<(Ty, bool), Option<String>> =
+        sparagmos_mir::FastMap::default();
     for body in bodies {
         if let Some(err) = check_body(body, &mut layout_memo) {
             return Some(err);
@@ -583,7 +583,7 @@ pub fn intrinsic_served_without_body(name: &str) -> bool {
 
 fn check_body(
     body: &Body,
-    layout_memo: &mut std::collections::HashMap<(Ty, bool), Option<String>>,
+    layout_memo: &mut sparagmos_mir::FastMap<(Ty, bool), Option<String>>,
 ) -> Option<String> {
     for local in body.locals() {
         let ty = local.ty;
@@ -622,7 +622,7 @@ fn check_body(
 /// bodies repeat the same types heavily.
 fn layout_too_big(
     ty: Ty,
-    memo: &mut std::collections::HashMap<(Ty, bool), Option<String>>,
+    memo: &mut sparagmos_mir::FastMap<(Ty, bool), Option<String>>,
     bypass_screen: bool,
 ) -> Option<String> {
     if let Some(hit) = memo.get(&(ty, bypass_screen)) {
@@ -685,7 +685,7 @@ fn raw_layout_too_big(ty: Ty, bypass_screen: bool) -> Option<String> {
 /// a context at least as strict (non-tail occurrences are
 /// always walked before the tail occurrence).
 fn layout_query_safe(ty: Ty) -> bool {
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = sparagmos_mir::FastSet::default();
     walk_layout_type(ty, &[], true, &mut visited, 0)
 }
 
@@ -699,7 +699,7 @@ fn walk_layout_type(
     ty: Ty,
     frames: &[rustc_public::ty::GenericArgs],
     tail: bool,
-    visited: &mut std::collections::HashSet<Ty>,
+    visited: &mut sparagmos_mir::FastSet<Ty>,
     depth: usize,
 ) -> bool {
     if depth > 256 {
@@ -801,7 +801,7 @@ fn walk_layout_type(
 /// for the type's layout.
 fn check_measured_call(
     func: &Operand,
-    layout_memo: &mut std::collections::HashMap<(Ty, bool), Option<String>>,
+    layout_memo: &mut sparagmos_mir::FastMap<(Ty, bool), Option<String>>,
 ) -> Option<String> {
     let Operand::Constant(c) = func else {
         return None;
@@ -1683,7 +1683,7 @@ pub fn check_required_consts() -> Option<String> {
         if let Some(finding) = generic_export_finding(tcx) {
             return Some(finding);
         }
-        let roots_only = std::collections::HashSet::new();
+        let roots_only = sparagmos_mir::FastSet::default();
         for finding in [
             duplicate_symbol_finding(tcx, &roots_only),
             common_linkage_finding(tcx),
@@ -1702,9 +1702,9 @@ pub fn check_required_consts() -> Option<String> {
     }
     let mut walk = RequiredConstWalk {
         tcx,
-        visited: std::collections::HashSet::new(),
-        visited_allocs: std::collections::HashSet::new(),
-        demanded_from_local: std::collections::HashSet::new(),
+        visited: sparagmos_mir::FastSet::default(),
+        visited_allocs: sparagmos_mir::FastSet::default(),
+        demanded_from_local: sparagmos_mir::FastSet::default(),
         processing_local: true,
         queue: std::collections::VecDeque::new(),
         finding: None,
@@ -1714,7 +1714,7 @@ pub fn check_required_consts() -> Option<String> {
         recursion_limit_finding: None,
         mono_finding: None,
         force_abandoned: false,
-        child_depths: std::rc::Rc::new(std::collections::HashMap::new()),
+        child_depths: std::rc::Rc::new(sparagmos_mir::FastMap::default()),
     };
     walk.collect_roots();
     walk.run();
@@ -1934,7 +1934,7 @@ fn generic_export_finding<'tcx>(
 /// no part in the check.
 fn duplicate_symbol_finding<'tcx>(
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
-    visited: &std::collections::HashSet<rustc_middle::ty::Instance<'tcx>>,
+    visited: &sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>>,
 ) -> Option<String> {
     // The item set, deduplicated by item (an item the walk
     // reached and an exported root below are the same mono
@@ -1945,7 +1945,7 @@ fn duplicate_symbol_finding<'tcx>(
     // the exported items as well as at the entry point, so an
     // exported function is a mono item even in a library crate
     // that nothing calls.
-    let mut items: std::collections::HashSet<rustc_middle::ty::Instance<'tcx>> =
+    let mut items: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>> =
         visited.clone();
     for local_def_id in tcx.iter_local_def_id() {
         let def_id = local_def_id.to_def_id();
@@ -1980,7 +1980,7 @@ fn duplicate_symbol_finding<'tcx>(
             }
         }
     }
-    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: sparagmos_mir::FastSet<String> = sparagmos_mir::FastSet::default();
     let mut duplicate: Option<String> = None;
     for instance in &items {
         if !tcx.should_codegen_locally(*instance) {
@@ -2360,7 +2360,7 @@ fn dump_symbol_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
 /// soft-float-target shape exit 0 under both.)
 fn packed_stack_finding<'tcx>(
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
-    visited: &std::collections::HashSet<rustc_middle::ty::Instance<'tcx>>,
+    visited: &sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>>,
 ) -> Option<String> {
     if tcx.sess.target.arch != rustc_target::spec::Arch::S390x
         || !tcx.sess.opts.unstable_opts.packed_stack
@@ -2377,7 +2377,7 @@ fn packed_stack_finding<'tcx>(
     // collection at the exported items, so an exported
     // function is a mono item even in a library crate
     // that nothing calls (the record's shape).
-    let mut items: std::collections::HashSet<rustc_middle::ty::Instance<'tcx>> =
+    let mut items: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>> =
         visited.clone();
     for local_def_id in tcx.iter_local_def_id() {
         let def_id = local_def_id.to_def_id();
@@ -2550,8 +2550,8 @@ fn dynamic_linkage_list(
     // With `rustc_private`, a crate some dylib statically
     // requires is linked inside that dylib and is not swept
     // as a dylib in its own right.
-    let mut upstream_in_dylibs: std::collections::HashSet<CrateNum> =
-        std::collections::HashSet::new();
+    let mut upstream_in_dylibs: sparagmos_mir::FastSet<CrateNum> =
+        sparagmos_mir::FastSet::default();
     if tcx.features().rustc_private() {
         for &cnum in &all_dylibs {
             for &(depnum, style) in tcx.dylib_dependency_formats(cnum) {
@@ -2561,8 +2561,8 @@ fn dynamic_linkage_list(
             }
         }
     }
-    let mut formats: std::collections::HashMap<CrateNum, LinkagePreference> =
-        std::collections::HashMap::new();
+    let mut formats: sparagmos_mir::FastMap<CrateNum, LinkagePreference> =
+        sparagmos_mir::FastMap::default();
     let mut conflict: Option<CrateNum> = None;
     let mut add_library = |cnum: CrateNum, link: LinkagePreference| {
         if let Some(&existing) = formats.get(&cnum) {
@@ -2751,7 +2751,7 @@ fn instance_types_normalize<'tcx>(
         let mut work: Vec<rustc_middle::ty::Ty<'tcx>> =
             vec![instance.ty(tcx, typing_env)];
         work.extend(instance.args.iter().filter_map(|arg| arg.as_type()));
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = sparagmos_mir::FastSet::default();
         while let Some(ty) = work.pop() {
             if !seen.insert(ty) {
                 continue;
@@ -2789,15 +2789,15 @@ fn instance_types_normalize<'tcx>(
 
 struct RequiredConstWalk<'tcx> {
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
-    visited: std::collections::HashSet<rustc_middle::ty::Instance<'tcx>>,
-    visited_allocs: std::collections::HashSet<rustc_middle::mir::interpret::AllocId>,
+    visited: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>>,
+    visited_allocs: sparagmos_mir::FastSet<rustc_middle::mir::interpret::AllocId>,
     /// Instances some local-crate processing demanded (a
     /// mention, a constant chase or a root of the local
     /// crate): the missing-MIR verdict's demand-origin
     /// evidence (see `missing_mir_finding`). An instance
     /// demanded only through another upstream crate's bodies
     /// is not in this set.
-    demanded_from_local: std::collections::HashSet<rustc_middle::ty::Instance<'tcx>>,
+    demanded_from_local: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>>,
     /// Whether the instance currently being processed is a
     /// local-crate instance; `enqueue` reads it to maintain
     /// `demanded_from_local`. True while the roots are
@@ -2805,7 +2805,7 @@ struct RequiredConstWalk<'tcx> {
     processing_local: bool,
     queue: std::collections::VecDeque<(
         rustc_middle::ty::Instance<'tcx>,
-        std::rc::Rc<std::collections::HashMap<rustc_span::def_id::DefId, usize>>,
+        std::rc::Rc<sparagmos_mir::FastMap<rustc_span::def_id::DefId, usize>>,
     )>,
     finding: Option<String>,
     /// The record of a compiler-bug panic a force of this
@@ -2873,7 +2873,7 @@ struct RequiredConstWalk<'tcx> {
     /// empty map; `run` replaces this with the popped
     /// instance's child map before processing it.
     child_depths:
-        std::rc::Rc<std::collections::HashMap<rustc_span::def_id::DefId, usize>>,
+        std::rc::Rc<sparagmos_mir::FastMap<rustc_span::def_id::DefId, usize>>,
 }
 
 impl<'tcx> RequiredConstWalk<'tcx> {
@@ -2987,7 +2987,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
     fn beyond_recursion_limit(
         &self,
         instance: rustc_middle::ty::Instance<'tcx>,
-        depths: &std::collections::HashMap<rustc_span::def_id::DefId, usize>,
+        depths: &sparagmos_mir::FastMap<rustc_span::def_id::DefId, usize>,
     ) -> bool {
         let def_id = instance.def_id();
         let depth = depths.get(&def_id).copied().unwrap_or(0);
@@ -4142,17 +4142,17 @@ fn exposed_through_reexports(
         krate: def_id.krate,
         index: rustc_span::def_id::CRATE_DEF_INDEX,
     };
-    let mut exposed: std::collections::HashSet<rustc_span::def_id::DefId> =
-        std::collections::HashSet::new();
-    let mut entered: std::collections::HashSet<rustc_span::def_id::DefId> =
-        std::collections::HashSet::new();
+    let mut exposed: sparagmos_mir::FastSet<rustc_span::def_id::DefId> =
+        sparagmos_mir::FastSet::default();
+    let mut entered: sparagmos_mir::FastSet<rustc_span::def_id::DefId> =
+        sparagmos_mir::FastSet::default();
     let mut worklist = vec![root];
     entered.insert(root);
     while let Some(module) = worklist.pop() {
         let mut consider =
             |child: &rustc_middle::middle::resolve::ModChild,
-             exposed: &mut std::collections::HashSet<rustc_span::def_id::DefId>,
-             entered: &mut std::collections::HashSet<rustc_span::def_id::DefId>,
+             exposed: &mut sparagmos_mir::FastSet<rustc_span::def_id::DefId>,
+             entered: &mut sparagmos_mir::FastSet<rustc_span::def_id::DefId>,
              worklist: &mut Vec<rustc_span::def_id::DefId>| {
                 if !matches!(child.vis, rustc_middle::ty::Visibility::Public) {
                     return;

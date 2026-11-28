@@ -167,6 +167,9 @@ impl<'a> Interpreter<'a> {
             Err(e) => Err(e),
         };
         self.entry_frame_id.set(None);
+        if std::env::var_os("SPARAGMOS_STEPS").is_some() {
+            eprintln!("DEBUG steps_used={}", self.steps);
+        }
         result
     }
 

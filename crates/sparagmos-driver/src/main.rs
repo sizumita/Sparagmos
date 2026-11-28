@@ -1189,7 +1189,7 @@ fn driver_main_inner() {
                 aux_specs,
                 aux_lib_specs,
                 children: std::sync::Mutex::new(
-                    std::collections::HashMap::new(),
+                    sparagmos_mir::FastMap::default(),
                 ),
                 next: std::sync::Mutex::new(1),
                 exe_fingerprint: std::sync::OnceLock::new(),
@@ -1456,8 +1456,8 @@ fn driver_main_inner() {
     // library, a caller --extern) keeps that binding.
     {
         let main_text = std::fs::read_to_string(&input).unwrap_or_default();
-        let mut bound: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut bound: sparagmos_mir::FastSet<String> =
+            sparagmos_mir::FastSet::default();
         let mut args_iter = args.iter();
         while let Some(a) = args_iter.next() {
             if a == "--extern" {

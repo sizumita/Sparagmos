@@ -190,8 +190,8 @@ pub(crate) fn extern_spec_crate_name(spec: &str) -> &str {
 /// name — that second binding silently undoes the modifiers
 /// (tests/ui/extern-flag/multiple-opts.rs relies on the prelude
 /// NOT containing the crate).
-pub(crate) fn declared_binding_names(src_text: &str) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
+pub(crate) fn declared_binding_names(src_text: &str) -> sparagmos_mir::FastSet<String> {
+    let mut names = sparagmos_mir::FastSet::default();
     for line in src_text.lines() {
         let Some(at) = line.find("//@") else { continue };
         let rest = line[at + 3..].trim_start();
@@ -221,8 +221,8 @@ pub(crate) fn declared_binding_names(src_text: &str) -> std::collections::HashSe
 /// union over revisions is what a caller that does not track
 /// revisions can bind, and it is still exactly the set the file
 /// declares somewhere — never unrelated crates.
-pub(crate) fn declared_aux_binding_names(src_text: &str) -> std::collections::HashSet<String> {
-    let mut names = std::collections::HashSet::new();
+pub(crate) fn declared_aux_binding_names(src_text: &str) -> sparagmos_mir::FastSet<String> {
+    let mut names = sparagmos_mir::FastSet::default();
     for line in src_text.lines() {
         if let Some(name) = extern_crate_item_name(line) {
             names.insert(name);
@@ -411,8 +411,8 @@ pub(crate) fn sysroot_extern_pins(
     sysroot: &str,
     src_text: &str,
 ) -> Vec<(String, std::path::PathBuf, std::path::PathBuf)> {
-    let mut declared: std::collections::HashSet<String> =
-        std::collections::HashSet::new();
+    let mut declared: sparagmos_mir::FastSet<String> =
+        sparagmos_mir::FastSet::default();
     for line in src_text.lines() {
         if let Some(name) = extern_crate_item_name(line) {
             declared.insert(name);
@@ -422,10 +422,10 @@ pub(crate) fn sysroot_extern_pins(
         return Vec::new();
     }
     // crate name -> hash -> (lib dir, has rmeta, has rlib)
-    let mut by_name: std::collections::HashMap<
+    let mut by_name: sparagmos_mir::FastMap<
         String,
-        std::collections::HashMap<String, (std::path::PathBuf, bool, bool)>,
-    > = std::collections::HashMap::new();
+        sparagmos_mir::FastMap<String, (std::path::PathBuf, bool, bool)>,
+    > = sparagmos_mir::FastMap::default();
     // Only the host target's lib dir is scanned: a toolchain
     // carrying std for many targets offers a complete
     // candidate for the name under most of them, and the
@@ -774,8 +774,8 @@ fn binding_names_for(built: &AuxBuilt) -> [&str; 2] {
 /// modified binding (rustc matches them by crate name).
 pub(crate) fn bind_names_for<'a>(
     built: &'a AuxBuilt,
-    declared: &std::collections::HashSet<String>,
-    binding_declared: &std::collections::HashSet<String>,
+    declared: &sparagmos_mir::FastSet<String>,
+    binding_declared: &sparagmos_mir::FastSet<String>,
 ) -> Vec<&'a str> {
     if binding_declared.contains(&built.extern_name) {
         return vec![built.extern_name.as_str()];
@@ -976,8 +976,8 @@ pub(crate) fn compile_aux(
     binding_declared.extend(locator_extern_names(&own_flags));
     // For each name the previous builds provide, the
     // last build providing it (see `binding_decision`).
-    let mut last_provider: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut last_provider: sparagmos_mir::FastMap<String, usize> =
+        sparagmos_mir::FastMap::default();
     for (idx, prev) in previous.iter().enumerate() {
         if prev.artifact.is_some() {
             for bind in bind_names_for(prev, &deps, &binding_declared) {
@@ -1238,8 +1238,8 @@ fn entry_stamp(entry: &std::fs::DirEntry) -> DirStamp {
 /// The entries of `dir` by file name, stamped as `entry_stamp`
 /// describes. An unreadable directory snapshots as empty, in
 /// which case every post-build entry counts as produced.
-fn snapshot_dir(dir: &std::path::Path) -> std::collections::HashMap<String, DirStamp> {
-    let mut out = std::collections::HashMap::new();
+fn snapshot_dir(dir: &std::path::Path) -> sparagmos_mir::FastMap<String, DirStamp> {
+    let mut out = sparagmos_mir::FastMap::default();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             out.insert(

@@ -896,10 +896,27 @@ impl<'a> Interpreter<'a> {
                                         if (is_last || next_is_structural)
                                             && projection.is_empty()
                                             && self.is_elem_block(*id)
-                                            && matches!(
-                                                self.alloc_base(*id).ok().as_ref(),
-                                                Some(Value::Tuple(_) | Value::Bytes(_))
-                                            ) =>
+                                            && {
+                                                // Only the block's shape
+                                                // is judged here, so the
+                                                // store is borrowed for
+                                                // the check: cloning the
+                                                // block's whole contents
+                                                // (a raw table's bucket
+                                                // array, say) to learn
+                                                // that it is a tuple would
+                                                // price every dereference
+                                                // of its base pointer at
+                                                // the block's full size.
+                                                let store = self.allocs.borrow();
+                                                matches!(
+                                                    store.get(id),
+                                                    Some(
+                                                        Value::Tuple(_)
+                                                            | Value::Bytes(_),
+                                                    )
+                                                )
+                                            } =>
                                     {
                                         Resolved::Alloc {
                                             id: *id,
@@ -4344,9 +4361,9 @@ mod resolved_route_tests {
             vec![Ty::Unit, Ty::Adt("probe::S2".to_string())],
             vec![],
         );
-        let mut zst1 = std::collections::HashMap::new();
+        let mut zst1 = sparagmos_mir::FastMap::default();
         zst1.insert(vec![ZstPathStep::Field(1)], Value::Unit);
-        body.zst_fields = vec![std::collections::HashMap::new(), zst1];
+        body.zst_fields = vec![sparagmos_mir::FastMap::default(), zst1];
         program.add_function(body);
         program
     }
@@ -4490,12 +4507,12 @@ mod resolved_route_tests {
             vec![Ty::Unit, Ty::Adt("probe::E".to_string())],
             vec![],
         );
-        let mut zst1 = std::collections::HashMap::new();
+        let mut zst1 = sparagmos_mir::FastMap::default();
         zst1.insert(
             vec![ZstPathStep::Downcast(0), ZstPathStep::Field(1)],
             Value::Unit,
         );
-        body.zst_fields = vec![std::collections::HashMap::new(), zst1];
+        body.zst_fields = vec![sparagmos_mir::FastMap::default(), zst1];
         program.add_function(body);
         program
     }

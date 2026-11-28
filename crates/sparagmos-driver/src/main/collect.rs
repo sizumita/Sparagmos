@@ -205,7 +205,7 @@ fn collect() -> ControlFlow<()> {
     let mut bodies: Vec<(String, Body)> = Vec::new();
     let mut body_def_ids: Vec<sparagmos_mir::DefId> = Vec::new();
     let mut body_def_names: Vec<String> = Vec::new();
-    let local_defs: std::collections::HashSet<rustc_public::DefId> =
+    let local_defs: sparagmos_mir::FastSet<rustc_public::DefId> =
         rustc_public::all_local_items()
             .iter()
             .map(|i| i.def_id())
@@ -1023,9 +1023,9 @@ fn collect() -> ControlFlow<()> {
     // instances the closure demand passes do, and a body may
     // enter the program only once under its DefId (report
     // entries only once under their display name).
-    let mut collected_ids: HashSet<sparagmos_mir::DefId> =
+    let mut collected_ids: sparagmos_mir::FastSet<sparagmos_mir::DefId> =
         body_def_ids.iter().copied().collect();
-    let mut report_names: HashSet<String> =
+    let mut report_names: sparagmos_mir::FastSet<String> =
         report.functions.iter().map(|f| f.name.clone()).collect();
     // Convert the demanded instances of closures defined in
     // generic contexts: the converted local bodies and the
@@ -1118,12 +1118,12 @@ fn collect() -> ControlFlow<()> {
     // reachability seeds, so the functions they call are
     // collected too. The state is shared with the fixpoint rounds
     // below, which rescan the bodies those rounds convert.
-    let deferred_def_set: HashSet<rustc_public::DefId> =
+    let deferred_def_set: sparagmos_mir::FastSet<rustc_public::DefId> =
         deferred.iter().map(|d| d.def).collect();
-    let mut dyn_credited: HashMap<
+    let mut dyn_credited: sparagmos_mir::FastMap<
         rustc_public::DefId,
         (usize, (usize, usize, usize)),
-    > = HashMap::new();
+    > = sparagmos_mir::FastMap::default();
     let mut dyn_demanded = 0usize;
     // A recursion-limit failure recorded by the demand passes
     // seals the compilation verdict (the demand state's slot is
@@ -1899,8 +1899,8 @@ fn collect() -> ControlFlow<()> {
             // exactly this body list). Coverage records link to
             // bodies by that key, so a statement's record is
             // resolved under the name the executing body carries.
-            let mut name_counts: std::collections::HashMap<&str, usize> =
-                std::collections::HashMap::new();
+            let mut name_counts: sparagmos_mir::FastMap<&str, usize> =
+                sparagmos_mir::FastMap::default();
             for (name, _) in bodies.iter() {
                 *name_counts.entry(name.as_str()).or_default() += 1;
             }
@@ -1915,15 +1915,15 @@ fn collect() -> ControlFlow<()> {
                     }
                 })
                 .collect();
-            let mut by_idx: std::collections::HashMap<u32, &str> =
-                std::collections::HashMap::new();
+            let mut by_idx: sparagmos_mir::FastMap<u32, &str> =
+                sparagmos_mir::FastMap::default();
             for (i, id) in body_def_ids.iter().enumerate() {
                 by_idx.insert(id.index, body_keys[i].as_str());
             }
-            let mut converted: std::collections::HashMap<
+            let mut converted: sparagmos_mir::FastMap<
                 String,
                 Vec<String>,
-            > = std::collections::HashMap::new();
+            > = sparagmos_mir::FastMap::default();
             for ((_, inst), &idx) in conv.instance_ids() {
                 if let Some(name) = by_idx.get(&idx) {
                     converted
@@ -1932,7 +1932,7 @@ fn collect() -> ControlFlow<()> {
                         .push(name.to_string());
                 }
             }
-            let instances: std::collections::HashMap<
+            let instances: sparagmos_mir::FastMap<
                 u32,
                 rustc_public::mir::mono::Instance,
             > = conv
@@ -1940,7 +1940,7 @@ fn collect() -> ControlFlow<()> {
                 .iter()
                 .map(|((_, inst), &idx)| (idx, inst.clone()))
                 .collect();
-            let all_body_names: std::collections::HashSet<String> =
+            let all_body_names: sparagmos_mir::FastSet<String> =
                 body_keys.iter().cloned().collect();
             sparagmos_driver::coverage::capture(
                 tcx,
@@ -1958,7 +1958,7 @@ fn collect() -> ControlFlow<()> {
     // emits the increment (see `coverage::fill_coverage_owners`).
     if !coverage.functions.is_empty() {
         if let Some(tcx) = sparagmos_driver::convert::compiler_tcx() {
-            let instances: std::collections::HashMap<
+            let instances: sparagmos_mir::FastMap<
                 u32,
                 rustc_public::mir::mono::Instance,
             > = conv
@@ -1992,7 +1992,7 @@ fn collect() -> ControlFlow<()> {
     // `Converter::note_init_constructors`): recorded for
     // every compilation, naming only bodies the collection
     // above holds.
-    let body_name_set: std::collections::HashSet<&str> =
+    let body_name_set: sparagmos_mir::FastSet<&str> =
         body_def_names.iter().map(|name| name.as_str()).collect();
     conv.note_init_constructors(&body_name_set);
 

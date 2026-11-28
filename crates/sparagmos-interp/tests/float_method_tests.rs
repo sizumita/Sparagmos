@@ -120,7 +120,9 @@ fn run_method(name: &str, ret_ty: mir::Ty, args: Vec<mir::Operand>) -> Value {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = HashMap::from([(METHOD_DEF, name.to_string())]);
+    prog.fn_names = HashMap::from([(METHOD_DEF, name.to_string())])
+        .into_iter()
+        .collect();
     interpret_mir(&prog, "main", vec![])
         .unwrap_or_else(|e| panic!("{name} must run: {e}"))
 }
@@ -502,7 +504,9 @@ fn unmodelled_float_method_call_is_an_error_not_a_silent_value() {
     prog.fn_names = HashMap::from([(
         METHOD_DEF,
         "std::f64::<impl f64>::maximum".to_string(),
-    )]);
+    )])
+    .into_iter()
+    .collect();
     assert!(interpret_mir(&prog, "main", vec![]).is_err());
 }
 

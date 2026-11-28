@@ -20,7 +20,7 @@ thread_local! {
     /// the running compilation, built once (see
     /// `trait_has_impls`).
     pub(crate) static TRAITS_WITH_IMPLS: std::cell::RefCell<
-        Option<HashSet<rustc_public::DefId>>,
+        Option<sparagmos_mir::FastSet<rustc_public::DefId>>,
     > = const { std::cell::RefCell::new(None) };
 }
 
@@ -33,7 +33,7 @@ fn trait_has_impls(trait_def: rustc_public::DefId) -> bool {
     TRAITS_WITH_IMPLS.with(|cache| {
         let mut cache = cache.borrow_mut();
         let set = cache.get_or_insert_with(|| {
-            let mut set: HashSet<rustc_public::DefId> = HashSet::new();
+            let mut set: sparagmos_mir::FastSet<rustc_public::DefId> = sparagmos_mir::FastSet::default();
             for impl_def in rustc_public::all_trait_impls() {
                 set.insert(impl_def.trait_impl().value.def_id.def_id());
             }
@@ -46,7 +46,7 @@ fn trait_has_impls(trait_def: rustc_public::DefId) -> bool {
 thread_local! {
     /// Per-trait memo for `trait_is_compiler_implemented`.
     static COMPILER_IMPLEMENTED_TRAITS: std::cell::RefCell<
-        Option<HashMap<rustc_public::DefId, bool>>,
+        Option<sparagmos_mir::FastMap<rustc_public::DefId, bool>>,
     > = const { std::cell::RefCell::new(None) };
 }
 
@@ -76,7 +76,7 @@ thread_local! {
 fn trait_is_compiler_implemented(trait_def: rustc_public::DefId) -> bool {
     COMPILER_IMPLEMENTED_TRAITS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let memo = cache.get_or_insert_with(HashMap::new);
+        let memo = cache.get_or_insert_with(sparagmos_mir::FastMap::default);
         if let Some(&known) = memo.get(&trait_def) {
             return known;
         }
@@ -313,7 +313,7 @@ thread_local! {
     /// The running compilation's implementations grouped
     /// by trait, built once (see `impls_of_trait`).
     static IMPLS_BY_TRAIT: std::cell::RefCell<
-        Option<HashMap<rustc_public::DefId, Vec<ImplDef>>>,
+        Option<sparagmos_mir::FastMap<rustc_public::DefId, Vec<ImplDef>>>,
     > = const { std::cell::RefCell::new(None) };
 }
 
@@ -327,7 +327,7 @@ fn impls_of_trait(trait_def: rustc_public::DefId) -> Vec<ImplDef> {
     IMPLS_BY_TRAIT.with(|cache| {
         let mut cache = cache.borrow_mut();
         let map = cache.get_or_insert_with(|| {
-            let mut map: HashMap<rustc_public::DefId, Vec<ImplDef>> = HashMap::new();
+            let mut map: sparagmos_mir::FastMap<rustc_public::DefId, Vec<ImplDef>> = sparagmos_mir::FastMap::default();
             for impl_def in rustc_public::all_trait_impls() {
                 map.entry(impl_def.trait_impl().value.def_id.def_id())
                     .or_default()
@@ -370,7 +370,7 @@ struct ImplScanEntry {
 /// already paid for.
 struct TraitImplScan {
     generic: Vec<ImplScanEntry>,
-    by_head: HashMap<rustc_public::DefId, Vec<ImplScanEntry>>,
+    by_head: sparagmos_mir::FastMap<rustc_public::DefId, Vec<ImplScanEntry>>,
 }
 
 thread_local! {
@@ -378,7 +378,7 @@ thread_local! {
     /// scans, built lazily (see `impl_scan_entries`),
     /// kept for the compilation like `IMPLS_BY_TRAIT`.
     static TRAIT_IMPL_SCANS: std::cell::RefCell<
-        Option<HashMap<rustc_public::DefId, TraitImplScan>>,
+        Option<sparagmos_mir::FastMap<rustc_public::DefId, TraitImplScan>>,
     > = const { std::cell::RefCell::new(None) };
 }
 
@@ -392,11 +392,11 @@ fn impl_scan_entries(
 ) -> Vec<ImplScanEntry> {
     TRAIT_IMPL_SCANS.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let scans = cache.get_or_insert_with(HashMap::new);
+        let scans = cache.get_or_insert_with(sparagmos_mir::FastMap::default);
         let scan = scans.entry(trait_def).or_insert_with(|| {
             let mut scan = TraitImplScan {
                 generic: Vec::new(),
-                by_head: HashMap::new(),
+                by_head: sparagmos_mir::FastMap::default(),
             };
             for impl_def in impls_of_trait(trait_def) {
                 let tref = impl_def.trait_impl().value;
@@ -486,7 +486,7 @@ fn projection_impl_assigned_ty(
         if alias.args.0.len() < entry.args.0.len() {
             continue;
         }
-        let mut bindings: HashMap<u32, GenericArgKind> = HashMap::new();
+        let mut bindings: sparagmos_mir::FastMap<u32, GenericArgKind> = sparagmos_mir::FastMap::default();
         if !match_impl_self_ty(
             &entry.self_ty,
             &resolved_self,
@@ -629,7 +629,7 @@ fn impl_is_conditional(impl_def: &ImplDef) -> bool {
 /// guessing.
 fn impl_instantiation_args(
     impl_def: &ImplDef,
-    bindings: &HashMap<u32, GenericArgKind>,
+    bindings: &sparagmos_mir::FastMap<u32, GenericArgKind>,
 ) -> Option<GenericArgs> {
     let generics = impl_def.generics_of();
     let mut args = Vec::with_capacity(generics.params.len());
@@ -871,7 +871,7 @@ fn match_impl_self_ty(
     impl_self: &Ty,
     target: &Ty,
     ambient: Option<&GenericArgs>,
-    bindings: &mut HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
     depth: usize,
 ) -> bool {
     let Some(ikind) = guarded_ty_kind(impl_self) else {
@@ -1089,7 +1089,7 @@ fn match_impl_dynamic_preds(
     ipreds: &[rustc_public::ty::Binder<rustc_public::ty::ExistentialPredicate>],
     tpreds: &[rustc_public::ty::Binder<rustc_public::ty::ExistentialPredicate>],
     ambient: Option<&GenericArgs>,
-    bindings: &mut HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
     depth: usize,
 ) -> bool {
     // The auto traits must agree as a multiset (see the
@@ -1170,7 +1170,7 @@ fn match_impl_args(
     iargs: &GenericArgs,
     targs: &GenericArgs,
     ambient: Option<&GenericArgs>,
-    bindings: &mut HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
     depth: usize,
 ) -> bool {
     iargs.0.len() == targs.0.len()
@@ -1188,7 +1188,7 @@ fn match_impl_arg(
     iarg: &GenericArgKind,
     targ: &GenericArgKind,
     ambient: Option<&GenericArgs>,
-    bindings: &mut HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
     depth: usize,
 ) -> bool {
     match (iarg, targ) {
@@ -1283,7 +1283,7 @@ fn match_impl_const(
     iconst: &TyConst,
     tconst: &TyConst,
     ambient: Option<&GenericArgs>,
-    bindings: &mut HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
     depth: usize,
 ) -> bool {
     let resolved;
@@ -1326,7 +1326,7 @@ fn match_impl_const(
 /// requiring agreement with any earlier binding of the
 /// same parameter.
 fn bind_impl_arg(
-    bindings: &mut HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
     index: u32,
     arg: GenericArgKind,
     ambient: Option<&GenericArgs>,
@@ -1361,7 +1361,7 @@ fn bind_impl_arg(
                     && matches!(guarded_ty_kind(prev_ty), Some(TyKind::RigidTy(_)))
                     && matches!(guarded_ty_kind(arg_ty), Some(TyKind::RigidTy(_)))
                 {
-                    let mut scratch: HashMap<u32, GenericArgKind> = HashMap::new();
+                    let mut scratch: sparagmos_mir::FastMap<u32, GenericArgKind> = sparagmos_mir::FastMap::default();
                     if match_impl_self_ty(prev_ty, arg_ty, ambient, &mut scratch, depth + 1)
                     {
                         return true;
@@ -1417,7 +1417,7 @@ fn bind_impl_arg(
 /// The types one screen question has already walked clean,
 /// keyed by the shallowest depth at which a walk of the type
 /// completed (see `projection_screen_ty`).
-type ScreenVisited = HashMap<Ty, usize>;
+type ScreenVisited = sparagmos_mir::FastMap<Ty, usize>;
 
 /// Walk a type for a projection that cannot normalize (see
 /// `unnormalizable_projection_in_instance`), memoizing clean
@@ -1731,7 +1731,7 @@ pub fn unnormalizable_projection_in_instance(
     inst: &Instance,
 ) -> Option<String> {
     screen_question(|| {
-        let mut visited = HashMap::new();
+        let mut visited = sparagmos_mir::FastMap::default();
         projection_screen_ty(&inst.ty(), None, 0, &mut visited)
             .or_else(|| projection_screen_args(&inst.args(), None, 0, &mut visited))
     })
@@ -1759,7 +1759,7 @@ pub fn unnormalizable_projection_in_body(
 fn unnormalizable_projection_in_body_walk(
     body: &mir::Body,
 ) -> Option<String> {
-    let mut visited = HashMap::new();
+    let mut visited = sparagmos_mir::FastMap::default();
     for local in body.locals() {
         if let Some(reason) = projection_screen_ty(&local.ty, None, 0, &mut visited) {
             return Some(reason);

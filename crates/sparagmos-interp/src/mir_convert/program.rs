@@ -29,7 +29,7 @@ pub struct MirProgram {
     /// knows, including functions and types without converted bodies
     /// (std callees, ADT types). Used to name ADT locals and to
     /// resolve calls into runtime support.
-    pub fn_names: HashMap<mir::DefId, String>,
+    pub fn_names: sparagmos_mir::FastMap<mir::DefId, String>,
     /// Debugger display names of the program's resolved
     /// function instances, as recorded by the driver (see
     /// `ir::Program::fn_display_names`): `(display name,
@@ -49,7 +49,7 @@ pub struct MirProgram {
     /// Consulted for a naked function's asm block: its incoming
     /// arguments arrive in the registers of the function's ABI
     /// (see `asm_arg_seed_plan`).
-    pub fn_abis: HashMap<mir::DefId, mir::Abi>,
+    pub fn_abis: sparagmos_mir::FastMap<mir::DefId, mir::Abi>,
     /// Discriminant values of the enum ADTs in the program, keyed by
     /// `DefId` (variant index -> discriminant value), as recorded by
     /// the driver. `Discriminant` rvalues are evaluated with these
@@ -74,7 +74,7 @@ pub struct MirProgram {
     /// Converted into the interpreter's table (see
     /// `ir::Program::vtable_identities`).
     pub vtable_identities:
-        HashMap<u64, (mir::Ty, Vec<String>, Option<(u64, u64)>, Vec<String>)>,
+        sparagmos_mir::FastMap<u64, (mir::Ty, Vec<String>, Option<(u64, u64)>, Vec<String>)>,
     /// Per-variant field byte layouts of the monomorphic ADT
     /// instances in the program, as recorded by the driver
     /// (see [`mir::AdtFieldLayouts`]). Consulted by the
@@ -156,7 +156,7 @@ pub struct MirProgram {
     /// type's `Debug` rendering. Consulted when a pointer cast
     /// is converted: a cast whose operand may be a type-erased
     /// constant allocation becomes a materialising cast.
-    pub mat_plans: HashMap<String, ir::MatPlan>,
+    pub mat_plans: sparagmos_mir::FastMap<String, ir::MatPlan>,
     /// The source-file table the bodies' source lines index into
     /// (see `mir::Body::source_lines`), as recorded by the driver.
     /// Handed to the interpreter program for the debugger
@@ -176,7 +176,7 @@ pub struct MirProgram {
     /// Consulted for an ADT with no converted destructor body:
     /// certification covers the whole tree, fields included, so
     /// the trivial plan is exact for these types.
-    pub drop_trivial_adts: std::collections::HashSet<String>,
+    pub drop_trivial_adts: sparagmos_mir::FastSet<String>,
     /// ADT instantiations the driver certifies have no `Drop`
     /// impl at all (its crate — the only one the orphan rule
     /// allows an impl in — defines none for the type). Keyed
@@ -185,7 +185,7 @@ pub struct MirProgram {
     /// its field-evidence plan for a foreign type it would
     /// otherwise have to refuse (an unrecorded impl cannot be
     /// ruled out for an uncertified foreign type).
-    pub drop_no_impl_adts: std::collections::HashSet<String>,
+    pub drop_no_impl_adts: sparagmos_mir::FastSet<String>,
     /// The compiler's verdict for every type a collected
     /// body's `core::mem::needs_drop` call asks about, as
     /// recorded by the driver (it resolves each asked type's
@@ -194,7 +194,7 @@ pub struct MirProgram {
     /// rendered tag, the key the `MemNeedsDrop` builtin
     /// receives. Converted into the interpreter's table (see
     /// `ir::Program::needs_drop_verdicts`).
-    pub needs_drop_verdicts: std::collections::HashMap<String, bool>,
+    pub needs_drop_verdicts: sparagmos_mir::FastMap<String, bool>,
     /// Destructor bodies the driver demanded for specific ADT
     /// instantiations, keyed by the `Debug` rendering of the
     /// instantiation's type (the certification tables' key) with
@@ -204,13 +204,13 @@ pub struct MirProgram {
     /// the compiler's instance names for every argument shape
     /// (a closure argument is the case that forced this table);
     /// the driver knows the exact name it demanded.
-    pub dtor_bodies: std::collections::HashMap<String, String>,
+    pub dtor_bodies: sparagmos_mir::FastMap<String, String>,
 
     /// Definition-location stamps of the program's
     /// `#[track_caller]` instances, keyed by the instance's
     /// `DefId`, as recorded by the driver (see
     /// `Converter::track_caller_defs` in the driver crate).
-    pub track_caller_defs: HashMap<mir::DefId, mir::ConstValue>,
+    pub track_caller_defs: sparagmos_mir::FastMap<mir::DefId, mir::ConstValue>,
     /// The location stamps of the `Fn` / `FnMut` / `FnOnce`
     /// vtable shims (index 0 is `call`, 1 is `call_mut`, 2 is
     /// `call_once`), as recorded by the driver.
@@ -229,7 +229,7 @@ pub struct MirProgram {
     /// body-less extern declaration binds to the unique
     /// converted body exporting the same symbol (see
     /// `Converter::link_symbol_route`).
-    pub link_symbols: HashMap<mir::DefId, String>,
+    pub link_symbols: sparagmos_mir::FastMap<mir::DefId, String>,
     /// Sparagmos ids of the definitions the compiler classifies
     /// as compiler intrinsics, as recorded by the driver (see
     /// `Converter::note_intrinsic` in the driver crate). The
@@ -238,7 +238,7 @@ pub struct MirProgram {
     /// an ordinary function whose body the driver skipped (or
     /// whose conversion failed) keeps that failure even when
     /// its name matches an intrinsic's.
-    pub intrinsic_defs: std::collections::HashSet<mir::DefId>,
+    pub intrinsic_defs: sparagmos_mir::FastSet<mir::DefId>,
     /// Definitions of coroutine closures (async closures) the
     /// driver met while converting, keyed like the bodies.
     /// An async closure's own body cannot be converted (it
@@ -249,7 +249,7 @@ pub struct MirProgram {
     /// coroutine, for the `Fn` trait family exactly as for
     /// the `AsyncFn` family. Populated from type mentions,
     /// creation aggregates and zero-sized closure constants.
-    pub async_closure_defs: std::collections::HashSet<mir::DefId>,
+    pub async_closure_defs: sparagmos_mir::FastSet<mir::DefId>,
     /// Program key of the body the compiler designated the
     /// crate graph's `panic_handler` lang item, when the
     /// driver recorded one and its body was collected. The
@@ -319,11 +319,11 @@ impl MirProgram {
 }
 
 pub(super) fn program_keys(program: &MirProgram) -> Result<Vec<String>, ConvertError> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
+    let mut counts: sparagmos_mir::FastMap<&str, usize> = sparagmos_mir::FastMap::default();
     for f in &program.functions {
         *counts.entry(f.name.as_str()).or_default() += 1;
     }
-    let mut used: HashSet<String> = HashSet::new();
+    let mut used: sparagmos_mir::FastSet<String> = sparagmos_mir::FastSet::default();
     let mut keys = Vec::with_capacity(program.functions.len());
     for f in &program.functions {
         let key = if counts[f.name.as_str()] == 1 {
@@ -380,7 +380,7 @@ pub fn program_key_of(program: &MirProgram, func: &MirFunction) -> String {
 /// converted it, so merging is idempotent, and a later round
 /// can only upgrade a static's seed, never downgrade it.
 pub(super) fn merge_static_seeds(
-    dst: &mut HashMap<String, (u8, ir::Constant)>,
+    dst: &mut sparagmos_mir::FastMap<String, (u8, ir::Constant)>,
     conv: &Converter,
 ) {
     for (name, (priority, seed)) in conv.static_seeds.borrow().iter() {

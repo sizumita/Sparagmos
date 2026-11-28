@@ -334,9 +334,9 @@ pub(super) fn closure_body_alias(f: &MirFunction) -> Option<mir::DefId> {
 #[derive(Default)]
 struct ResolutionConsult {
     /// Keys tested against the round's unconverted set.
-    unconverted_keys: HashSet<String>,
+    unconverted_keys: sparagmos_mir::FastSet<String>,
     /// Keys tested against the round's clean-target set.
-    target_keys: HashSet<String>,
+    target_keys: sparagmos_mir::FastSet<String>,
 }
 
 /// Compute one body's resolution consultations under `conv` (any
@@ -346,7 +346,7 @@ struct ResolutionConsult {
 fn body_consultations(
     conv: &Converter,
     func: &MirFunction,
-    impl_cache: &mut HashMap<String, Option<String>>,
+    impl_cache: &mut sparagmos_mir::FastMap<String, Option<String>>,
 ) -> ResolutionConsult {
     let mut consult = ResolutionConsult::default();
     for bb in &func.body.basic_blocks {
@@ -382,7 +382,7 @@ fn body_consultations(
 fn impl_callee_cached(
     conv: &Converter,
     callee: &mir::Operand,
-    cache: &mut HashMap<String, Option<String>>,
+    cache: &mut sparagmos_mir::FastMap<String, Option<String>>,
 ) -> Option<String> {
     let (name, tags, raw_generic_args) = conv.resolve_external_callee(callee)?;
     let self_name = raw_generic_args
@@ -412,8 +412,8 @@ type ConsultAnswers = (Vec<String>, Vec<String>);
 
 fn consult_answers(
     consult: &ResolutionConsult,
-    targets: &HashSet<String>,
-    unconverted: &HashMap<String, String>,
+    targets: &sparagmos_mir::FastSet<String>,
+    unconverted: &sparagmos_mir::FastMap<String, String>,
 ) -> ConsultAnswers {
     let mut unconverted_hits: Vec<String> = consult
         .unconverted_keys
@@ -452,9 +452,9 @@ fn lazy_resolution_rounds(
     keys: &[String],
     probe: &Converter,
     out: &mut ir::Program,
-    all_static_seeds: &mut HashMap<String, (u8, ir::Constant)>,
+    all_static_seeds: &mut sparagmos_mir::FastMap<String, (u8, ir::Constant)>,
 ) {
-    let mut impl_cache: HashMap<String, Option<String>> = HashMap::new();
+    let mut impl_cache: sparagmos_mir::FastMap<String, Option<String>> = sparagmos_mir::FastMap::default();
     let consultations: Vec<ResolutionConsult> = program
         .functions
         .iter()
@@ -464,7 +464,7 @@ fn lazy_resolution_rounds(
     // Phase 1 ran with resolution off — empty inputs, so the empty
     // answer vectors.
     let mut last_answers: Vec<ConsultAnswers> = vec![(Vec::new(), Vec::new()); keys.len()];
-    let mut used: Option<(HashSet<String>, HashMap<String, String>)> = None;
+    let mut used: Option<(sparagmos_mir::FastSet<String>, sparagmos_mir::FastMap<String, String>)> = None;
     for _ in 0..MAX_RESOLUTION_ROUNDS {
         let targets = clean_targets(out);
         let unconverted = unconverted_bodies(program, keys, out);
@@ -508,9 +508,9 @@ fn eager_resolution_rounds(
     program: &MirProgram,
     keys: &[String],
     out: &mut ir::Program,
-    all_static_seeds: &mut HashMap<String, (u8, ir::Constant)>,
+    all_static_seeds: &mut sparagmos_mir::FastMap<String, (u8, ir::Constant)>,
 ) {
-    let mut used: Option<(HashSet<String>, HashMap<String, String>)> = None;
+    let mut used: Option<(sparagmos_mir::FastSet<String>, sparagmos_mir::FastMap<String, String>)> = None;
     for _ in 0..MAX_RESOLUTION_ROUNDS {
         let targets = clean_targets(out);
         let unconverted = unconverted_bodies(program, keys, out);
@@ -576,9 +576,9 @@ pub fn conversions_performed() -> usize {
 fn impl_tag_bodies(
     program: &MirProgram,
     keys: &[String],
-    converted: &HashMap<String, ir::Body>,
-) -> HashMap<(String, String, String), String> {
-    let mut table: HashMap<(String, String, String), Option<String>> = HashMap::new();
+    converted: &sparagmos_mir::FastMap<String, ir::Body>,
+) -> sparagmos_mir::FastMap<(String, String, String), String> {
+    let mut table: sparagmos_mir::FastMap<(String, String, String), Option<String>> = sparagmos_mir::FastMap::default();
     for (f, key) in program.functions.iter().zip(keys) {
         if !converted.contains_key(key) {
             continue;
@@ -624,7 +624,7 @@ fn impl_tag_bodies(
 
 pub(super) fn convert_all(
     program: &MirProgram,
-) -> Result<(ir::Program, HashMap<String, ConvertError>), ConvertError> {
+) -> Result<(ir::Program, sparagmos_mir::FastMap<String, ConvertError>), ConvertError> {
     convert_all_with(program, false)
 }
 
@@ -634,21 +634,21 @@ pub(super) fn convert_all(
 /// re-conversion work differs.
 pub(super) fn convert_all_lazy(
     program: &MirProgram,
-) -> Result<(ir::Program, HashMap<String, ConvertError>), ConvertError> {
+) -> Result<(ir::Program, sparagmos_mir::FastMap<String, ConvertError>), ConvertError> {
     convert_all_with(program, true)
 }
 
 fn convert_all_with(
     program: &MirProgram,
     lazy: bool,
-) -> Result<(ir::Program, HashMap<String, ConvertError>), ConvertError> {
+) -> Result<(ir::Program, sparagmos_mir::FastMap<String, ConvertError>), ConvertError> {
     let keys = program_keys(program)?;
     // First phase: convert every body with trait-impl call
     // resolution off (the historical behaviour), learning which
     // bodies convert at all.
     let conv = Converter::new(program, &keys);
     let (mut out, mut failures) = convert_each(&conv, program, &keys);
-    let mut all_static_seeds: HashMap<String, (u8, ir::Constant)> = HashMap::new();
+    let mut all_static_seeds: sparagmos_mir::FastMap<String, (u8, ir::Constant)> = sparagmos_mir::FastMap::default();
     merge_static_seeds(&mut all_static_seeds, &conv);
     out.union_tables = conv.union_tables.clone();
     out.async_closure_captures = conv.async_closure_captures.clone();
@@ -1040,7 +1040,7 @@ fn unconverted_bodies(
     program: &MirProgram,
     keys: &[String],
     out: &ir::Program,
-) -> HashMap<String, String> {
+) -> sparagmos_mir::FastMap<String, String> {
     program
         .functions
         .iter()
@@ -1075,11 +1075,11 @@ fn unconverted_bodies(
 /// target is chosen from the receiver's value at run time.
 /// Computed as a fixpoint: uncleanliness propagates backwards
 /// along call and destructor edges until nothing changes.
-fn clean_targets(program: &ir::Program) -> HashSet<String> {
+fn clean_targets(program: &ir::Program) -> sparagmos_mir::FastSet<String> {
     // Direct edges from each body to the program bodies it can
     // enter, plus the bodies that are unclean on their own.
-    let mut edges: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut unclean: HashSet<&str> = HashSet::new();
+    let mut edges: sparagmos_mir::FastMap<&str, Vec<&str>> = sparagmos_mir::FastMap::default();
+    let mut unclean: sparagmos_mir::FastSet<&str> = sparagmos_mir::FastSet::default();
     for (key, body) in &program.functions {
         let mut targets: Vec<&str> = Vec::new();
         for block in &body.blocks {
@@ -1162,7 +1162,7 @@ pub(super) fn glue_calls_dtor(glue: &ir::DropGlue, key: &str) -> bool {
         plan: &ir::DropPlan,
         glue: &ir::DropGlue,
         key: &str,
-        seen: &mut std::collections::HashSet<usize>,
+        seen: &mut sparagmos_mir::FastSet<usize>,
     ) -> bool {
         use ir::DropPlan as P;
         match plan {
@@ -1190,7 +1190,7 @@ pub(super) fn glue_calls_dtor(glue: &ir::DropGlue, key: &str) -> bool {
             _ => false,
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = sparagmos_mir::FastSet::default();
     walk(&glue.root, glue, key, &mut seen)
 }
 
@@ -1203,7 +1203,7 @@ fn drop_glue_edges<'a>(glue: &'a ir::DropGlue, targets: &mut Vec<&'a str>) -> bo
         plan: &'a ir::DropPlan,
         adts: &'a [ir::DropPlan],
         targets: &mut Vec<&'a str>,
-        seen: &mut HashSet<usize>,
+        seen: &mut sparagmos_mir::FastSet<usize>,
     ) -> bool {
         match plan {
             ir::DropPlan::Trivial => true,
@@ -1275,7 +1275,7 @@ fn drop_glue_edges<'a>(glue: &'a ir::DropGlue, targets: &mut Vec<&'a str>) -> bo
             }
         }
     }
-    let mut seen = HashSet::new();
+    let mut seen = sparagmos_mir::FastSet::default();
     if !walk(&glue.root, &glue.adts, targets, &mut seen) {
         return false;
     }
@@ -1295,11 +1295,11 @@ fn convert_each(
     conv: &Converter,
     program: &MirProgram,
     keys: &[String],
-) -> (ir::Program, HashMap<String, ConvertError>) {
+) -> (ir::Program, sparagmos_mir::FastMap<String, ConvertError>) {
     let mut out = ir::Program::new();
     out.source_files = program.source_files.clone();
     out.coverage = program.coverage.clone();
-    let mut failures: HashMap<String, ConvertError> = HashMap::new();
+    let mut failures: sparagmos_mir::FastMap<String, ConvertError> = sparagmos_mir::FastMap::default();
     for (func, key) in program.functions.iter().zip(keys) {
         match conv.convert_body(func, key) {
             Ok(body) => {

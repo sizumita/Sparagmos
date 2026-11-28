@@ -1550,7 +1550,7 @@ impl Converter {
             | TyKind::RigidTy(RigidTy::RawPtr(inner, _)) => inner,
             _ => return,
         };
-        let mut active = HashSet::new();
+        let mut active = sparagmos_mir::FastSet::default();
         let plan = self.mat_plan(&rustc_pointee, 0, &mut active);
         self.mat_plans.insert(key, plan);
     }
@@ -1568,7 +1568,7 @@ impl Converter {
         &mut self,
         ty: &rustc_public::ty::Ty,
         depth: usize,
-        active: &mut HashSet<rustc_public::ty::Ty>,
+        active: &mut sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     ) -> sparagmos_interp::ir::MatPlan {
         use sparagmos_interp::ir::MatPlan;
         if depth > MAX_CONST_DEPTH {
@@ -1600,7 +1600,7 @@ impl Converter {
         &mut self,
         ty: &rustc_public::ty::Ty,
         depth: usize,
-        active: &mut HashSet<rustc_public::ty::Ty>,
+        active: &mut sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     ) -> sparagmos_interp::ir::MatPlan {
         use sparagmos_interp::ir::MatPlan;
         match ty.kind() {
@@ -1704,7 +1704,7 @@ impl Converter {
         args: &GenericArgs,
         ty: &rustc_public::ty::Ty,
         depth: usize,
-        active: &mut HashSet<rustc_public::ty::Ty>,
+        active: &mut sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     ) -> sparagmos_interp::ir::MatPlan {
         use sparagmos_interp::ir::{MatField, MatPlan, MatTag};
         let Ok(layout) = ty.layout() else {
@@ -1864,7 +1864,7 @@ impl Converter {
         args: &GenericArgs,
         offsets: &[usize],
         depth: usize,
-        active: &mut HashSet<rustc_public::ty::Ty>,
+        active: &mut sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     ) -> Option<Vec<sparagmos_interp::ir::MatField>> {
         let fields = variant.fields();
         if fields.len() != offsets.len() {

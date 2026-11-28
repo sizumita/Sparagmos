@@ -194,7 +194,7 @@ impl LldbFormats {
 /// interpreter for the length of one session run.
 pub(crate) struct DebugControl {
     /// Breakpoint positions as (file id, line).
-    breakpoints: HashSet<(u32, u32)>,
+    breakpoints: sparagmos_mir::FastSet<(u32, u32)>,
     /// The commands not yet consumed.
     script: VecDeque<DebugCommand>,
     /// The current stop plan.
@@ -217,7 +217,7 @@ pub(crate) struct DebugControl {
     /// value is the bound (block, statement) position and
     /// whether the binding is armed, i.e. execution has left
     /// the bound position since the last stop there.
-    bp_bindings: HashMap<(u64, u32, u32), ((usize, usize), bool)>,
+    bp_bindings: sparagmos_mir::FastMap<(u64, u32, u32), ((usize, usize), bool)>,
     /// The frame expressions evaluate in, counted from the
     /// innermost frame (0).
     pub(super) selected_frame: usize,
@@ -240,7 +240,7 @@ pub(crate) struct DebugControl {
     /// The transcript lines emitted so far.
     transcript: Vec<String>,
     /// Source text by file id, for rendering stop lines.
-    source_text: HashMap<u32, Vec<String>>,
+    source_text: sparagmos_mir::FastMap<u32, Vec<String>>,
     /// The output dialect.
     pub(super) dialect: DebugDialect,
     /// Whether gdb prints render through the sysroot Rust
@@ -258,12 +258,12 @@ pub(crate) struct DebugControl {
     /// Frame ids a function breakpoint has already stopped in:
     /// a function breakpoint stops once per frame instance, at
     /// the first position that frame executes.
-    fn_bp_stopped: HashSet<u64>,
+    fn_bp_stopped: sparagmos_mir::FastSet<u64>,
     /// The program's statics' initializer constants, by static
     /// key (see [`collect_static_seeds`]): the seeds a print of
     /// a static evaluates to reach its storage before the
     /// program itself has touched it.
-    pub(super) static_seeds: HashMap<String, crate::ir::Constant>,
+    pub(super) static_seeds: sparagmos_mir::FastMap<String, crate::ir::Constant>,
     /// The session's lldb type-format registrations.
     pub(super) lldb_formats: LldbFormats,
     /// Whether the program was compiled with limited debug
@@ -279,9 +279,9 @@ pub struct DebugSession {
     entry: String,
     args: Vec<Value>,
     config: crate::InterpConfig,
-    breakpoints: HashSet<(u32, u32)>,
+    breakpoints: sparagmos_mir::FastSet<(u32, u32)>,
     fn_breakpoints: Vec<String>,
-    source_text: HashMap<u32, Vec<String>>,
+    source_text: sparagmos_mir::FastMap<u32, Vec<String>>,
     pretty_printers: bool,
     lldb_formats: LldbFormats,
     hide_locals: bool,
@@ -299,9 +299,9 @@ impl DebugSession {
             entry,
             args,
             config,
-            breakpoints: HashSet::new(),
+            breakpoints: sparagmos_mir::FastSet::default(),
             fn_breakpoints: Vec::new(),
-            source_text: HashMap::new(),
+            source_text: sparagmos_mir::FastMap::default(),
             pretty_printers: false,
             lldb_formats: LldbFormats::default(),
             hide_locals: false,
@@ -426,13 +426,13 @@ impl DebugSession {
         let mut ctl = DebugControl {
             breakpoints: std::mem::take(&mut self.breakpoints),
             fn_breakpoints: std::mem::take(&mut self.fn_breakpoints),
-            fn_bp_stopped: HashSet::new(),
+            fn_bp_stopped: sparagmos_mir::FastSet::default(),
             static_seeds: collect_static_seeds(&self.program),
             script,
             plan: StopPlan::Breakpoints,
             last_pos: None,
             current_pos: None,
-            bp_bindings: HashMap::new(),
+            bp_bindings: sparagmos_mir::FastMap::default(),
             selected_frame: 0,
             print_count: 0,
             history: Vec::new(),
@@ -559,7 +559,7 @@ fn exec_session_command(
 /// at all.
 fn collect_static_seeds(
     program: &Program,
-) -> HashMap<String, crate::ir::Constant> {
+) -> sparagmos_mir::FastMap<String, crate::ir::Constant> {
     program.static_seeds.clone()
 }
 

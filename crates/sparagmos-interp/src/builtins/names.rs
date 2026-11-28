@@ -185,7 +185,7 @@ fn is_lifetime_list(inner: &str) -> bool {
 /// Render a `sparagmos-mir` type as the source-like tag the builtin
 /// dispatch keys on, e.g. `i32`, `&str`, `std::ops::Range<usize>`,
 /// `[i32; 4]`. ADT names come from the driver's name table.
-pub fn ty_tag(ty: &mir::Ty, names: &HashMap<mir::DefId, String>) -> String {
+pub fn ty_tag(ty: &mir::Ty, names: &sparagmos_mir::FastMap<mir::DefId, String>) -> String {
     ty_tag_impl(ty, names, false)
 }
 
@@ -200,11 +200,11 @@ pub fn ty_tag(ty: &mir::Ty, names: &HashMap<mir::DefId, String>) -> String {
 /// still renders without its binder: conversion drops the binder,
 /// so the two spellings of a bound region are erased alike — a
 /// documented limit of the type model.)
-pub fn ty_tag_full(ty: &mir::Ty, names: &HashMap<mir::DefId, String>) -> String {
+pub fn ty_tag_full(ty: &mir::Ty, names: &sparagmos_mir::FastMap<mir::DefId, String>) -> String {
     ty_tag_impl(ty, names, true)
 }
 
-fn ty_tag_impl(ty: &mir::Ty, names: &HashMap<mir::DefId, String>, full: bool) -> String {
+fn ty_tag_impl(ty: &mir::Ty, names: &sparagmos_mir::FastMap<mir::DefId, String>, full: bool) -> String {
     use mir::Ty as T;
     // A type in a nested position (a pointer's pointee, a
     // generic argument, a tuple element, a signature part):
@@ -212,7 +212,7 @@ fn ty_tag_impl(ty: &mir::Ty, names: &HashMap<mir::DefId, String>, full: bool) ->
     // the debuginfo spelling (`Box<(dyn Send + Sync)>`,
     // `&(dyn Trait + Send)`), where a bare `dyn` at the top
     // level is not.
-    fn nested(ty: &mir::Ty, names: &HashMap<mir::DefId, String>, full: bool) -> String {
+    fn nested(ty: &mir::Ty, names: &sparagmos_mir::FastMap<mir::DefId, String>, full: bool) -> String {
         match ty {
             T::Dynamic(bounds, ..) if bounds.len() > 1 => {
                 format!("({})", ty_tag_impl(ty, names, full))

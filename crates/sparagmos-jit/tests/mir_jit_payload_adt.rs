@@ -209,7 +209,7 @@ fn outer_ty() -> mir::Ty {
 }
 
 fn tables() -> mir::AdtDiscriminants {
-    let mut t = mir::AdtDiscriminants::new();
+    let mut t = mir::AdtDiscriminants::default();
     t.insert(def(51), vec![5, 9, 13]);
     t
 }

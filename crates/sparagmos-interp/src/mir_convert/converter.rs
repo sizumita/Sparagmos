@@ -28,18 +28,18 @@ pub(super) enum FnResolution {
 
 pub(super) struct Converter<'a> {
     /// Program key -> body, for callee argument typing.
-    pub(super) bodies: HashMap<String, &'a mir::Body>,
+    pub(super) bodies: sparagmos_mir::FastMap<String, &'a mir::Body>,
     /// `DefId` -> program key, for resolving `FnDef` call operands.
-    pub(super) def_names: HashMap<mir::DefId, String>,
+    pub(super) def_names: sparagmos_mir::FastMap<mir::DefId, String>,
     /// `DefId` -> name for every named item (the driver's table,
     /// including body-less callees and ADT types).
-    pub(super) names: &'a HashMap<mir::DefId, String>,
+    pub(super) names: &'a sparagmos_mir::FastMap<mir::DefId, String>,
     /// Declared ABIs of the program's function instances (see
     /// `MirProgram::fn_abis`).
-    fn_abis: &'a HashMap<mir::DefId, mir::Abi>,
+    fn_abis: &'a sparagmos_mir::FastMap<mir::DefId, mir::Abi>,
     /// Definitions the compiler classifies as intrinsics (see
     /// `MirProgram::intrinsic_defs`).
-    pub(super) intrinsic_defs: &'a std::collections::HashSet<mir::DefId>,
+    pub(super) intrinsic_defs: &'a sparagmos_mir::FastSet<mir::DefId>,
     /// Declared ADT field types recovered from `Field` projections
     /// across the whole program (see [`AdtFieldTys`]).
     pub(super) adt_fields: AdtFieldTys,
@@ -58,7 +58,7 @@ pub(super) struct Converter<'a> {
     /// field type. Computed in `Converter::new` from the
     /// program-wide field-type scan, so every conversion round
     /// assigns the same slots.
-    pub(super) coroutine_zst_slots: HashMap<String, HashMap<String, u32>>,
+    pub(super) coroutine_zst_slots: sparagmos_mir::FastMap<String, sparagmos_mir::FastMap<String, u32>>,
     /// ADT instance layouts of the program (see `MirProgram`).
     pub(super) adt_layouts: &'a mir::AdtLayouts,
     /// Runtime layout descriptors of the program's dynamically
@@ -77,13 +77,13 @@ pub(super) struct Converter<'a> {
     pub(super) adt_tag_layouts: &'a mir::AdtTagLayouts,
     /// ADT instantiations with compiler-certified empty drop
     /// glue (see `MirProgram::drop_trivial_adts`).
-    pub(super) drop_trivial_adts: &'a std::collections::HashSet<String>,
+    pub(super) drop_trivial_adts: &'a sparagmos_mir::FastSet<String>,
     /// ADT instantiations certified to have no `Drop` impl
     /// (see `MirProgram::drop_no_impl_adts`).
-    pub(super) drop_no_impl_adts: &'a std::collections::HashSet<String>,
+    pub(super) drop_no_impl_adts: &'a sparagmos_mir::FastSet<String>,
     /// Demanded destructor bodies by instantiation
     /// (see `MirProgram::dtor_bodies`).
-    pub(super) dtor_bodies: &'a std::collections::HashMap<String, String>,
+    pub(super) dtor_bodies: &'a sparagmos_mir::FastMap<String, String>,
     /// Operand counts of ADT aggregate constructions (see
     /// [`AdtAggregateCounts`]).
     pub(super) adt_aggregates: AdtAggregateCounts,
@@ -96,13 +96,13 @@ pub(super) struct Converter<'a> {
     /// `resolve_impl_callee`): `None` disables resolution (the
     /// first conversion phase in `convert_all`), `Some` restricts
     /// it to the named bodies (later fixpoint rounds).
-    pub(super) impl_targets: Option<HashSet<String>>,
+    pub(super) impl_targets: Option<sparagmos_mir::FastSet<String>>,
     /// The bodies that failed conversion in the previous fixpoint
     /// round, keyed by program key with the function's plain name:
     /// a call naming one of them is served another way when it
     /// honestly can be (see `resolve_body_callee`). Empty in the
     /// first conversion phase.
-    pub(super) unconverted: HashMap<String, String>,
+    pub(super) unconverted: sparagmos_mir::FastMap<String, String>,
     /// The guest's allocation shims, when the program defines a
     /// `#[global_allocator]`: symbol (`__rust_alloc`, ...) ->
     /// program key of the shim body (`<crate>::_::__rust_alloc`,
@@ -112,10 +112,10 @@ pub(super) struct Converter<'a> {
     /// `__rust_alloc_error_handler` entry (the shim a
     /// `#[alloc_error_handler]` generates) rides along for the
     /// allocation-error model; no call resolution reads it.
-    pub(super) alloc_shims: HashMap<String, String>,
+    pub(super) alloc_shims: sparagmos_mir::FastMap<String, String>,
     /// Link symbols of the program's instances (see
     /// `MirProgram::link_symbols`).
-    pub(super) link_symbols: &'a HashMap<mir::DefId, String>,
+    pub(super) link_symbols: &'a sparagmos_mir::FastMap<mir::DefId, String>,
     /// Declared types of the program's statics (see
     /// `MirProgram::static_tys`).
     pub(super) static_tys: &'a mir::StaticTys,
@@ -125,7 +125,7 @@ pub(super) struct Converter<'a> {
     /// seed). Behind a `RefCell` because constant conversion
     /// takes `&self`; `convert_all` merges each round's table
     /// into the program's (see `ir::Program::static_seeds`).
-    pub(super) static_seeds: std::cell::RefCell<HashMap<String, (u8, ir::Constant)>>,
+    pub(super) static_seeds: std::cell::RefCell<sparagmos_mir::FastMap<String, (u8, ir::Constant)>>,
     /// Payload types of the program's `panic_any` call sites,
     /// keyed by the call's payload type tag (the first
     /// generic-argument tag the call records, which is the
@@ -134,18 +134,18 @@ pub(super) struct Converter<'a> {
     /// `&self`; the glue itself is built in `convert_all`,
     /// once conversion has settled (see
     /// `ir::Program::payload_drop_glues`).
-    pub(super) payload_tys: std::cell::RefCell<HashMap<String, mir::Ty>>,
+    pub(super) payload_tys: std::cell::RefCell<sparagmos_mir::FastMap<String, mir::Ty>>,
     /// The bodies a body-less extern declaration can bind to,
     /// by link symbol: symbol -> program key, holding only the
     /// symbols exactly one converted body exports (a symbol
     /// two bodies claim binds nothing, as a duplicate symbol
     /// is a link error natively). See `link_symbol_route`.
-    pub(super) link_exports: HashMap<String, String>,
+    pub(super) link_exports: sparagmos_mir::FastMap<String, String>,
     /// Coverage record index by mangled symbol, from the
     /// program's coverage table: a coverage statement the driver
     /// attributed to an inlined-from instance counts against
     /// that instance's record.
-    pub(super) coverage_by_symbol: HashMap<String, u32>,
+    pub(super) coverage_by_symbol: sparagmos_mir::FastMap<String, u32>,
     /// Scalar-shape tables of the program's union instances (see
     /// [`ir::Program::union_tables`]), interned in
     /// `Converter::new` by [`Self::compute_union_tables`]: every
@@ -159,20 +159,20 @@ pub(super) struct Converter<'a> {
     /// computed in `Converter::new` from the creation aggregates:
     /// a pure function of the program, so every conversion round
     /// computes the same table.
-    pub(super) async_closure_captures: HashMap<String, Vec<ir::AsyncCapture>>,
+    pub(super) async_closure_captures: sparagmos_mir::FastMap<String, Vec<ir::AsyncCapture>>,
     /// Materialisation plans of the program (see
     /// [`MirProgram::mat_plans`]), interned in `Converter::new`
     /// into `mat_table` in sorted-key order: every conversion
     /// round interns the same table, so the indices baked into
     /// converted casts agree across rounds.
-    mat_table_ids: HashMap<String, usize>,
+    mat_table_ids: sparagmos_mir::FastMap<String, usize>,
     pub(super) mat_table: Vec<ir::MatPlan>,
 }
 
 impl<'a> Converter<'a> {
     pub(super) fn new(program: &'a MirProgram, keys: &[String]) -> Self {
-        let mut bodies = HashMap::new();
-        let mut def_names = HashMap::new();
+        let mut bodies = sparagmos_mir::FastMap::default();
+        let mut def_names = sparagmos_mir::FastMap::default();
         let mut adt_fields = AdtFieldTys::default();
         let mut adt_aggregates = AdtAggregateCounts::default();
         for (f, key) in program.functions.iter().zip(keys) {
@@ -200,7 +200,7 @@ impl<'a> Converter<'a> {
             .iter()
             .find(|f| f.name == "main" || f.name.ends_with("::main"))
             .map(|f| f.name.split("::").next().unwrap_or("").to_string());
-        let mut alloc_shims: HashMap<String, String> = HashMap::new();
+        let mut alloc_shims: sparagmos_mir::FastMap<String, String> = sparagmos_mir::FastMap::default();
         for key in keys {
             for symbol in [
                 "__rust_alloc",
@@ -222,7 +222,7 @@ impl<'a> Converter<'a> {
                 }
             }
         }
-        let mut link_exports: HashMap<String, Option<String>> = HashMap::new();
+        let mut link_exports: sparagmos_mir::FastMap<String, Option<String>> = sparagmos_mir::FastMap::default();
         for (f, key) in program.functions.iter().zip(keys) {
             let Some(def) = f.def_id else { continue };
             let Some(symbol) = program.link_symbols.get(&def) else {
@@ -238,7 +238,7 @@ impl<'a> Converter<'a> {
                 _ => {}
             }
         }
-        let link_exports: HashMap<String, String> = link_exports
+        let link_exports: sparagmos_mir::FastMap<String, String> = link_exports
             .into_iter()
             .filter_map(|(symbol, key)| key.map(|key| (symbol, key)))
             .collect();
@@ -268,8 +268,8 @@ impl<'a> Converter<'a> {
             alloc_shims,
             link_symbols: &program.link_symbols,
             static_tys: &program.static_tys,
-            static_seeds: std::cell::RefCell::new(HashMap::new()),
-            payload_tys: std::cell::RefCell::new(HashMap::new()),
+            static_seeds: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            payload_tys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             link_exports,
             coverage_by_symbol: program
                 .coverage
@@ -279,11 +279,11 @@ impl<'a> Converter<'a> {
                 .map(|(i, f)| (f.symbol.clone(), i as u32))
                 .collect(),
             impl_targets: None,
-            unconverted: HashMap::new(),
+            unconverted: sparagmos_mir::FastMap::default(),
             union_tables: Vec::new(),
             union_table_ids: Vec::new(),
-            async_closure_captures: HashMap::new(),
-            mat_table_ids: HashMap::new(),
+            async_closure_captures: sparagmos_mir::FastMap::default(),
+            mat_table_ids: sparagmos_mir::FastMap::default(),
             mat_table: Vec::new(),
         };
         conv.compute_union_tables(program);
@@ -301,8 +301,8 @@ impl<'a> Converter<'a> {
     pub(super) fn with_resolution(
         program: &'a MirProgram,
         keys: &[String],
-        targets: HashSet<String>,
-        unconverted: HashMap<String, String>,
+        targets: sparagmos_mir::FastSet<String>,
+        unconverted: sparagmos_mir::FastMap<String, String>,
     ) -> Self {
         let mut conv = Self::new(program, keys);
         conv.impl_targets = Some(targets);
@@ -735,7 +735,7 @@ impl<'a> Converter<'a> {
             .local_decls
             .iter()
             .map(|decl| {
-                let mut layouts = std::collections::HashMap::new();
+                let mut layouts = sparagmos_mir::FastMap::default();
                 let mut budget = 4096usize;
                 self.collect_field_layouts(
                     &decl.ty,
@@ -756,7 +756,7 @@ impl<'a> Converter<'a> {
             .local_decls
             .iter()
             .map(|decl| {
-                let mut sizes = std::collections::HashMap::new();
+                let mut sizes = sparagmos_mir::FastMap::default();
                 let mut budget = 4096usize;
                 self.collect_field_elem_sizes(
                     &decl.ty,
@@ -916,7 +916,7 @@ impl<'a> Converter<'a> {
             .local_decls
             .iter()
             .map(|decl| {
-                let mut map = std::collections::HashMap::new();
+                let mut map = sparagmos_mir::FastMap::default();
                 // The walk budget bounds the conversion cost on
                 // bodies whose types are enormous (iterator chains
                 // with type lengths in the millions): the paths it
@@ -1004,7 +1004,7 @@ impl<'a> Converter<'a> {
         &self,
         ty: &mir::Ty,
         path: &mut Vec<usize>,
-        out: &mut std::collections::HashMap<Vec<usize>, (u64, u64)>,
+        out: &mut sparagmos_mir::FastMap<Vec<usize>, (u64, u64)>,
         depth: u32,
         budget: &mut usize,
     ) {
@@ -1051,7 +1051,7 @@ impl<'a> Converter<'a> {
         &self,
         ty: &mir::Ty,
         path: &mut Vec<usize>,
-        out: &mut std::collections::HashMap<Vec<usize>, u64>,
+        out: &mut sparagmos_mir::FastMap<Vec<usize>, u64>,
         depth: u32,
         budget: &mut usize,
     ) {
@@ -1111,7 +1111,7 @@ impl<'a> Converter<'a> {
         &self,
         ty: &mir::Ty,
         path: &mut Vec<ir::ZstPathStep>,
-        out: &mut std::collections::HashMap<Vec<ir::ZstPathStep>, Value>,
+        out: &mut sparagmos_mir::FastMap<Vec<ir::ZstPathStep>, Value>,
         depth: u32,
         budget: &mut usize,
     ) {
@@ -1193,7 +1193,7 @@ impl<'a> Converter<'a> {
         &self,
         fields: &[mir::Ty],
         path: &mut Vec<ir::ZstPathStep>,
-        out: &mut std::collections::HashMap<Vec<ir::ZstPathStep>, Value>,
+        out: &mut sparagmos_mir::FastMap<Vec<ir::ZstPathStep>, Value>,
         depth: u32,
         budget: &mut usize,
     ) {
@@ -1220,7 +1220,7 @@ impl<'a> Converter<'a> {
         &self,
         elem: &mir::Ty,
         path: &mut Vec<ir::ZstPathStep>,
-        out: &mut std::collections::HashMap<Vec<ir::ZstPathStep>, Value>,
+        out: &mut sparagmos_mir::FastMap<Vec<ir::ZstPathStep>, Value>,
         depth: u32,
         budget: &mut usize,
     ) {
@@ -1447,9 +1447,9 @@ impl<'a> Converter<'a> {
 fn coroutine_zst_slot_map(
     program: &MirProgram,
     adt_fields: &AdtFieldTys,
-) -> HashMap<String, HashMap<String, u32>> {
-    let mut by_instance: HashMap<String, std::collections::BTreeSet<String>> =
-        HashMap::new();
+) -> sparagmos_mir::FastMap<String, sparagmos_mir::FastMap<String, u32>> {
+    let mut by_instance: sparagmos_mir::FastMap<String, std::collections::BTreeSet<String>> =
+        sparagmos_mir::FastMap::default();
     for (key, field_ty) in &adt_fields.entries {
         let coroutine_ty = mir::Ty::Coroutine(key.def, key.generic_args.clone());
         let tag = crate::builtins::ty_tag(&coroutine_ty, &program.fn_names);
@@ -1464,7 +1464,7 @@ fn coroutine_zst_slot_map(
             .or_default()
             .insert(crate::builtins::ty_tag(field_ty, &program.fn_names));
     }
-    let mut out = HashMap::new();
+    let mut out = sparagmos_mir::FastMap::default();
     for (tag, field_tys) in by_instance {
         let slots = &program.coroutine_layouts[&tag];
         let mut next = slots
@@ -1474,7 +1474,7 @@ fn coroutine_zst_slot_map(
             .max()
             .map(|max| *max + 1)
             .unwrap_or(0);
-        let mut inner = HashMap::new();
+        let mut inner = sparagmos_mir::FastMap::default();
         for field_ty in field_tys {
             inner.insert(field_ty, next);
             next += 1;
@@ -1495,7 +1495,7 @@ fn coroutine_zst_slot_map(
 fn ty_proven_zero_sized(
     ty: &mir::Ty,
     adt_layouts: &mir::AdtLayouts,
-    names: &HashMap<mir::DefId, String>,
+    names: &sparagmos_mir::FastMap<mir::DefId, String>,
 ) -> bool {
     match ty {
         mir::Ty::Never => true,

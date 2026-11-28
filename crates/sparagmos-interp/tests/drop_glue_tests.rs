@@ -208,7 +208,7 @@ fn run_main(main: mir::Body, extra: &[(&str, mir::Body)]) -> Result<Value, MirRu
     for (name, body) in extra {
         prog.add(*name, body.clone());
     }
-    prog.fn_names = probe_names();
+    prog.fn_names = probe_names().into_iter().collect();
     interpret_mir(&prog, "probe::main", vec![])
 }
 
@@ -625,7 +625,7 @@ fn generic_dtor_without_a_body_stays_unsupported() {
         mir::DefId::new(0, 217),
         "<probe::G<T> as std::ops::Drop>::drop".to_string(),
     );
-    prog.fn_names = names;
+    prog.fn_names = names.into_iter().collect();
     let err = interpret_mir(&prog, "probe::main", vec![]).expect_err("must stay unsupported");
     assert!(
         matches!(
@@ -661,7 +661,7 @@ fn foreign_type_that_might_hide_an_impl_stays_unsupported() {
     );
     let mut prog = MirProgram::new();
     prog.add("probe::main", main);
-    prog.fn_names = probe_names();
+    prog.fn_names = probe_names().into_iter().collect();
     let err = interpret_mir(&prog, "probe::main", vec![]).expect_err("must stay unsupported");
     assert!(
         matches!(

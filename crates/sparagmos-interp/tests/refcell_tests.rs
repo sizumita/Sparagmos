@@ -286,7 +286,7 @@ fn program(main: mir::Body, extra: &[(&str, mir::Body)]) -> MirProgram {
     for (name, body) in extra {
         prog.add(*name, body.clone());
     }
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     prog
 }
 
@@ -727,7 +727,7 @@ fn guard_dropped_at_callee_frame_end_releases_the_caller_cell() {
     let mut prog = MirProgram::new();
     prog.add("main", main);
     prog.add_with_def_id("probe::touch", TOUCH_FN, touch);
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     let value = interpret_mir(&prog, "main", vec![]).expect("run");
     assert_eq!(value, Value::Int(66));
 }

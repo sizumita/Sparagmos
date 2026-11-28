@@ -3494,7 +3494,7 @@ let inner = match (&src, target) {
                 } else {
                     (1u128 << niche.tag_bits) - 1
                 };
-                let mut seen = std::collections::HashSet::new();
+                let mut seen = sparagmos_mir::FastSet::default();
                 if discriminants.is_empty()
                     || !discriminants
                         .iter()
@@ -3714,7 +3714,7 @@ let inner = match (&src, target) {
         } else {
             (1u128 << want) - 1
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = sparagmos_mir::FastSet::default();
         if !discriminants
             .iter()
             .all(|d| seen.insert((*d as u128) & mask))

@@ -64,7 +64,7 @@ pub(crate) fn snapshot_source_tree(root: &std::path::Path) -> SourceTree {
             return tree;
         }
     }
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = sparagmos_mir::FastSet::default();
     tree.retain(|(rel, _)| seen.insert(rel.clone()));
     tree.sort();
     tree
@@ -151,7 +151,7 @@ pub(crate) fn source_tree_intact(root: &std::path::Path, tree: &SourceTree) -> b
     }) {
         return false;
     }
-    let recorded: std::collections::HashSet<&std::path::Path> =
+    let recorded: sparagmos_mir::FastSet<&std::path::Path> =
         tree.iter().map(|(rel, _)| rel.as_path()).collect();
     let mut budget = SOURCE_TREE_MAX_FILES;
     !tree_has_added_source_file(base, base, 0, &recorded, &mut budget)
@@ -176,7 +176,7 @@ fn tree_has_added_source_file(
     base: &std::path::Path,
     dir: &std::path::Path,
     depth: usize,
-    recorded: &std::collections::HashSet<&std::path::Path>,
+    recorded: &sparagmos_mir::FastSet<&std::path::Path>,
     budget: &mut usize,
 ) -> bool {
     if depth > SOURCE_TREE_MAX_DEPTH {
