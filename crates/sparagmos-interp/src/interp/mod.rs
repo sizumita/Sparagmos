@@ -662,6 +662,23 @@ pub struct Interpreter<'a> {
     /// `getpid` answer with this id for the duration of
     /// the run. `None` outside a `pre_exec` run.
     pre_exec_pid: std::cell::Cell<Option<u32>>,
+    /// Whether this process is the child copy of a guest
+    /// `libc::fork` (see `exec_libc_fork` in
+    /// `builtins::process`): the host fork duplicated this
+    /// process, interpreter state included, and this copy
+    /// continues as the child. The run's caller reads the
+    /// flag when the run ends and applies the child's own
+    /// death (a crash stays a signal death) instead of the
+    /// standing exit codes.
+    forked_child: std::cell::Cell<bool>,
+    /// The process ids of the children a guest
+    /// `libc::fork` created and the guest has not yet
+    /// waited on (see `exec_libc_waitpid` in
+    /// `builtins::process`): `waitpid` is served only for
+    /// these ids, so a guest wait can never reap a child
+    /// the process host started for a `Command` spawn,
+    /// whose status the host tracks itself.
+    fork_children: std::cell::RefCell<Vec<i32>>,
     /// The guest's recorded resource limits, by resource
     /// number: `(soft, hard)` pairs set through the
     /// `setrlimit` model (see `builtins::libc_sys`). The
@@ -1867,6 +1884,8 @@ impl<'a> Interpreter<'a> {
             vtable_words: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             stdout_buffer_modelled: std::cell::Cell::new(false),
             pre_exec_pid: std::cell::Cell::new(None),
+            forked_child: std::cell::Cell::new(false),
+            fork_children: std::cell::RefCell::new(Vec::new()),
             guest_rlimits: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),
@@ -2206,6 +2225,51 @@ impl<'a> Interpreter<'a> {
     /// [`Self::pre_exec_pid`]).
     pub(crate) fn set_pre_exec_pid(&self, pid: Option<u32>) {
         self.pre_exec_pid.set(pid);
+    }
+
+    /// Whether this process is the child copy of a guest
+    /// `libc::fork` (see the `forked_child` field).
+    pub(crate) fn forked_child(&self) -> bool {
+        self.forked_child.get()
+    }
+
+    /// Mark (or clear) this process as the child copy of
+    /// a guest `libc::fork` (see [`Self::forked_child`]).
+    pub(crate) fn set_forked_child(&self, forked: bool) {
+        self.forked_child.set(forked);
+    }
+
+    /// Record a child a guest `libc::fork` created (see
+    /// the `fork_children` field).
+    pub(crate) fn note_fork_child(&self, pid: i32) {
+        self.fork_children.borrow_mut().push(pid);
+    }
+
+    /// Whether `pid` names a recorded fork child, removing
+    /// the record when `reap` is set (a completed wait).
+    pub(crate) fn fork_child_recorded(&self, pid: i32, reap: bool) -> bool {
+        let mut children = self.fork_children.borrow_mut();
+        match children.iter().position(|child| *child == pid) {
+            Some(index) => {
+                if reap {
+                    children.remove(index);
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The sole recorded fork child, when exactly one is
+    /// outstanding: the target a `waitpid(-1)` may serve
+    /// without reaping a child the process host owns.
+    pub(crate) fn sole_fork_child(&self) -> Option<i32> {
+        let children = self.fork_children.borrow();
+        if children.len() == 1 {
+            children.first().copied()
+        } else {
+            None
+        }
     }
 
     /// A snapshot of the guest's recorded resource

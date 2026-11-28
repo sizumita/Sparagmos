@@ -258,3 +258,51 @@ fn pre_exec_setrlimit_child_still_runs() {
     let stdout = run_ok("rlimit", "pre_exec_rlimit.rs", RLIMIT_GUEST);
     assert_eq!(stdout, "pre-exec-rlimit-ok\n");
 }
+
+/// A `pre_exec` closure that panics aborts its child
+/// before the program starts (the
+/// `process-panic-after-fork` shape): the spawn does
+/// not fail, and `status` reports the child's SIGABRT
+/// death.
+#[test]
+fn pre_exec_panic_child_dies_by_signal() {
+    let src = r#"
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::Command;
+
+fn main() {
+    let mut command = Command::new("echo");
+    unsafe {
+        command.pre_exec(|| panic!("crash now!"));
+    }
+    let status = command.status().expect("failed to get command status");
+    assert_eq!(status.signal(), Some(6));
+    println!("pre-exec panic status ok");
+}
+"#;
+    let stdout = run_ok("pre-exec-panic", "pre_exec_panic.rs", src);
+    assert_eq!(stdout, "pre-exec panic status ok\n");
+}
+
+/// The same death through `spawn` + `wait`: the handle
+/// answers with the settled end.
+#[test]
+fn pre_exec_panic_spawned_child_wait() {
+    let src = r#"
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::Command;
+
+fn main() {
+    let mut command = Command::new("echo");
+    unsafe {
+        command.pre_exec(|| panic!("crash now!"));
+    }
+    let mut child = command.spawn().expect("failed to spawn");
+    let status = child.wait().expect("failed to wait");
+    assert_eq!(status.signal(), Some(6));
+    println!("pre-exec panic wait ok");
+}
+"#;
+    let stdout = run_ok("pre-exec-panic-wait", "pre_exec_panic_wait.rs", src);
+    assert_eq!(stdout, "pre-exec panic wait ok\n");
+}

@@ -2972,8 +2972,20 @@ impl<'a> Interpreter<'a> {
                         // answers `spawn` itself.
                         if name == "std::process::Command::status" {
                             check_stdio_modelled(&state)?;
-                            let outcome =
-                                self.tool_or_host_outcome(&state, false)?;
+                            // A `pre_exec` run that ended the
+                            // child settles the status itself:
+                            // the program never started, and
+                            // the closures' bytes (prepended
+                            // below) are its whole output.
+                            let outcome = if let Some(end) = pre.child_end {
+                                Some(Ok(crate::interp::ToolRunOutcome {
+                                    exit_code: end,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                }))
+                            } else {
+                                self.tool_or_host_outcome(&state, false)?
+                            };
                             match outcome {
                                 Some(Ok(mut outcome)) => {
                                     pre.prepend_to(&mut outcome);
@@ -3037,6 +3049,15 @@ impl<'a> Interpreter<'a> {
                         // host starts a real child and hands the
                         // guest its `Child` handle.
                         if name == "std::process::Command::spawn" {
+                            // A `pre_exec` run that ended the
+                            // child: the handle answers with
+                            // the settled end (see
+                            // `pre_exec_dead_child`).
+                            if let Some(result) =
+                                self.pre_exec_dead_child(&state, &pre)
+                            {
+                                return Ok(result);
+                            }
                             if let Some(result) = self.host_spawn(&state)? {
                                 // The closures' bytes are the
                                 // child's first stream bytes:
@@ -3164,8 +3185,18 @@ impl<'a> Interpreter<'a> {
                         let mut state = state;
                         pre.apply_to(&mut state);
                         check_stdio_modelled(&state)?;
-                        let outcome =
-                            self.tool_or_host_outcome(&state, true)?;
+                        // A `pre_exec` run that ended the
+                        // child settles the output itself
+                        // (see the `status` path).
+                        let outcome = if let Some(end) = pre.child_end {
+                            Some(Ok(crate::interp::ToolRunOutcome {
+                                exit_code: end,
+                                stdout: Vec::new(),
+                                stderr: Vec::new(),
+                            }))
+                        } else {
+                            self.tool_or_host_outcome(&state, true)?
+                        };
                         match outcome {
                             Some(Ok(mut outcome)) => {
                                 pre.prepend_to(&mut outcome);
@@ -3256,6 +3287,13 @@ impl<'a> Interpreter<'a> {
                         let pre = self.run_pre_exec(frames, &state)?;
                         if let Some(error) = pre.error {
                             return Ok(error);
+                        }
+                        // A `pre_exec` run that ended the
+                        // child ends the run: the replacing
+                        // process is that child, and its
+                        // program never started.
+                        if let Some(end) = pre.child_end {
+                            return Err(child_end_error(end));
                         }
                         let mut state = state;
                         pre.apply_to(&mut state);
@@ -12040,6 +12078,14 @@ impl<'a> Interpreter<'a> {
             Builtin::LibcExecve => {
                 arity(3)?;
                 self.exec_libc_execve(frames, &vals)
+            }
+            Builtin::LibcFork => {
+                arity(0)?;
+                self.exec_libc_fork(frames, name)
+            }
+            Builtin::LibcWaitpid => {
+                arity(3)?;
+                self.exec_libc_waitpid(frames, name, &vals)
             }
             Builtin::LibcNftwLegacy => {
                 arity(4)?;

@@ -2153,6 +2153,23 @@ pub enum Builtin {
     /// A start failure is the call's normal return: -1
     /// with the OS error recorded in the errno cell.
     LibcExecve,
+    /// `libc::fork() -> pid_t`: duplicate the guest
+    /// process (see `exec_libc_fork` in
+    /// `builtins::process`): the host call forks this
+    /// process, interpreter state included, so the child
+    /// copy continues the guest from the call with the
+    /// answer 0 and the parent copy answers the child's
+    /// process id. The child copy's run ends with the
+    /// child's own death, which the driver applies.
+    LibcFork,
+    /// `libc::waitpid(pid, status, options) -> pid_t`:
+    /// wait on a child of `libc::fork` through the host
+    /// call (see `exec_libc_waitpid` in
+    /// `builtins::process`) and write the raw status word
+    /// the host reports through the status pointer,
+    /// unchanged -- the encoding the guest's
+    /// `ExitStatus::from_raw` reads.
+    LibcWaitpid,
     /// `std::sys::io::error::unix::errno_location()
     /// -> *mut c_int` (and the libc crate's own
     /// `__errno_location`): the address of the guest's

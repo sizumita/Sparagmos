@@ -110,6 +110,147 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// `libc::fork() -> pid_t`: duplicate the guest
+    /// process. The guest runs in-process, so the host
+    /// `fork` duplicates this process -- interpreter
+    /// state, guest memory and the call stack included --
+    /// exactly as it duplicates a native program's: the
+    /// parent copy answers the child's process id and
+    /// goes on, the child copy answers 0, is marked as a
+    /// forked child (see `Interpreter::forked_child`) and
+    /// goes on as its own run, whose end the driver
+    /// applies as the child's own death. `process::id` /
+    /// `getpid` in the child answer with the child copy's
+    /// own process id, as they answer from
+    /// `std::process::id` on every host.
+    ///
+    /// The duplication is the host process's, so state
+    /// the host holds outside the interpreter follows
+    /// fork semantics, not the guest's models: a host
+    /// thread does not survive into the child (the pipe
+    /// relays a spawn started are host threads), and a
+    /// descriptor the file model holds open stays open in
+    /// both copies. A guest with live modelled threads is
+    /// unaffected -- those are interpreter state and copy
+    /// with everything else.
+    ///
+    /// With no process host configured the run has no
+    /// licence to duplicate its process (the same licence
+    /// a spawn needs), and the call is the standing
+    /// unsupported error; on a host without `fork` the
+    /// platform seam names it unsupported the same way. A
+    /// failed host call is the call's normal return: -1
+    /// with the OS error in the errno cell.
+    pub(super) fn exec_libc_fork(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+    ) -> InterpResult<Value> {
+        if self.process_host().is_none() {
+            return Err(unsupported(format!(
+                "call to {name}: fork is not runtime-supported \
+                 without a process host"
+            )));
+        }
+        match crate::platform::host_fork() {
+            Some(pid) if pid > 0 => {
+                self.note_fork_child(pid);
+                Ok(Value::Int(i128::from(pid)))
+            }
+            Some(0) => {
+                self.set_forked_child(true);
+                Ok(Value::Int(0))
+            }
+            Some(_) => {
+                let code = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(ERRNO_NOT_FOUND);
+                self.set_errno(frames, code)?;
+                Ok(Value::Int(-1))
+            }
+            None => Err(unsupported(format!(
+                "call to {name}: fork is not modelled on this \
+                 host platform"
+            ))),
+        }
+    }
+
+    /// `libc::waitpid(pid, status, options) -> pid_t`:
+    /// wait on a child of `libc::fork` through the host
+    /// call and write the raw status word it reports
+    /// through the status pointer (a null pointer takes
+    /// no write), unchanged -- the encoding the guest's
+    /// `ExitStatus::from_raw` reads, signal deaths
+    /// included: a forked child's crash is a real signal
+    /// death of its driver copy, so the word the host
+    /// reports is already the native one.
+    ///
+    /// Only the children the guest itself forked are
+    /// served: a `Command` child's status belongs to the
+    /// process host that started it, and a host wait on
+    /// its id would reap it out from under the host. An
+    /// id that names no recorded fork child -- or `-1`
+    /// with no single outstanding fork child -- is the
+    /// call's normal failure: -1 with `ECHILD` in the
+    /// errno cell, as a native wait on a non-child
+    /// answers. A host failure (an interrupted wait, a
+    /// child already reaped) is likewise -1 with the OS
+    /// error recorded.
+    pub(super) fn exec_libc_waitpid(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        let requested = as_i128(&vals[0], name)? as i32;
+        let options = as_i128(&vals[2], name)? as i32;
+        let pid = if requested > 0 {
+            if self.fork_child_recorded(requested, false) {
+                Some(requested)
+            } else {
+                None
+            }
+        } else if requested == -1 {
+            self.sole_fork_child()
+        } else {
+            None
+        };
+        let Some(pid) = pid else {
+            self.set_errno(frames, ERRNO_NO_CHILD)?;
+            return Ok(Value::Int(-1));
+        };
+        let mut status: std::ffi::c_int = 0;
+        match crate::platform::host_waitpid(pid, &mut status, options) {
+            Some(result) if result > 0 => {
+                self.fork_child_recorded(result, true);
+                if !matches!(
+                    vals[1],
+                    Value::Ref(RefTarget::Null) | Value::Int(0) | Value::Uint(0)
+                ) {
+                    let target = self.deref_value(frames, &vals[1])?;
+                    self.write_resolved(
+                        frames,
+                        &target,
+                        Value::Int(i128::from(status)),
+                    )?;
+                }
+                Ok(Value::Int(i128::from(result)))
+            }
+            Some(0) => Ok(Value::Int(0)),
+            Some(_) => {
+                let code = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(ERRNO_NOT_FOUND);
+                self.set_errno(frames, code)?;
+                Ok(Value::Int(-1))
+            }
+            None => Err(unsupported(format!(
+                "call to {name}: waitpid is not modelled on \
+                 this host platform"
+            ))),
+        }
+    }
+
     /// `libc::execve(path, argv, envp) -> c_int`: replace
     /// the guest process with the program the invocation
     /// denotes, the raw-pointer twin of `Command::exec`
@@ -364,6 +505,20 @@ impl<'a> Interpreter<'a> {
     /// run: std reports that error as the spawn's own
     /// failure and the child never execs, which the
     /// outcome's `error` carries back.
+    ///
+    /// A closure that ends in a guest outcome ends the
+    /// child the same way, before its program starts: a
+    /// panic aborts the child (std's child setup does not
+    /// unwind out of a `pre_exec` closure), an abort dies
+    /// on its signal, and a `process::exit` ends the
+    /// child with its code. The spawn itself does not
+    /// fail -- natively the fork succeeded and the error
+    /// pipe reports no failure -- so the outcome's
+    /// `child_end` carries the end, in the exit-code
+    /// convention of a finished child (negative for a
+    /// signal death), and each spawn path reports it as
+    /// the child's own end. An interpreter failure is not
+    /// a guest outcome and still propagates.
     pub(super) fn run_pre_exec(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -408,7 +563,10 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(_) => {}
                 Err(e) => {
-                    run_result = Err(e);
+                    match pre_exec_child_end(&e) {
+                        Some(end) => outcome.child_end = Some(end),
+                        None => run_result = Err(e),
+                    }
                     break;
                 }
             }
@@ -467,6 +625,35 @@ impl<'a> Interpreter<'a> {
     /// and register the child, returning the guest's
     /// `io::Result<Child>` value. `None` when no host is
     /// configured (the caller keeps the standing answer).
+    /// Register the child a `pre_exec` run ended before
+    /// its program started (see `run_pre_exec`): the
+    /// spawn hands the guest a handle whose waits answer
+    /// with the settled end and whose collected streams
+    /// are the closures' own bytes, as a host child's
+    /// would be. `None` when the run settled no end.
+    pub(super) fn pre_exec_dead_child(
+        &self,
+        state: &crate::interp::CommandState,
+        pre: &PreExecOutcome,
+    ) -> Option<Value> {
+        let end = pre.child_end?;
+        let id = self.new_child(crate::interp::ChildState {
+            host_id: 0,
+            pid: std::process::id().wrapping_add(1),
+            stdout_stdio: state.stdout_stdio,
+            stderr_stdio: state.stderr_stdio,
+            stdin_file: None,
+            stdout_file: None,
+            stderr_file: None,
+            finished: Some(end),
+            relayed: false,
+            stdout: pre.stdout.clone(),
+            stderr: pre.stderr.clone(),
+            drains: Vec::new(),
+        });
+        Some(ok_result(child_value(id, None, None, None)))
+    }
+
     pub(super) fn host_spawn(
         &self,
         state: &crate::interp::CommandState,
@@ -995,6 +1182,9 @@ pub(super) fn command_handle_id(value: &Value) -> Option<u64> {
 pub(super) const ERROR_KIND_INVALID_INPUT: u32 = 20;
 /// The `errno` for a missing file or directory.
 const ERRNO_NOT_FOUND: i32 = 2;
+/// The `errno` for a wait on a process that is not a
+/// child of the caller.
+const ERRNO_NO_CHILD: i32 = 10;
 /// The `errno` for a permission failure.
 const ERRNO_PERMISSION_DENIED: i32 = 13;
 /// The `errno` for a path component that is not a directory.
@@ -1422,7 +1612,11 @@ pub(super) enum ChildWait {
 /// stdout and stderr before its program starts, the
 /// resource limits they set for the child, and the
 /// `io::Error` value of the first closure that failed
-/// -- the spawn's own failure, when it is set.
+/// -- the spawn's own failure, when it is set -- and
+/// the child's own end when a closure's guest outcome
+/// ended it before its program started, in the
+/// exit-code convention of a finished child (negative
+/// for a signal death).
 #[derive(Default)]
 pub(super) struct PreExecOutcome {
     pub cwd: Option<Vec<u8>>,
@@ -1430,6 +1624,44 @@ pub(super) struct PreExecOutcome {
     pub stderr: Vec<u8>,
     pub rlimits: Vec<(i32, u64, u64)>,
     pub error: Option<Value>,
+    pub child_end: Option<i32>,
+}
+
+/// The end a `pre_exec` closure's error settles for
+/// its child (see `run_pre_exec`), when the error is a
+/// guest outcome: a panic aborts the child (SIGABRT,
+/// 6), an abort dies on the signal its message names
+/// (SIGABRT when it names none), and a
+/// `process::exit` ends the child with its code. An
+/// interpreter failure settles nothing and propagates
+/// as the run's error, as before.
+fn pre_exec_child_end(error: &InterpError) -> Option<i32> {
+    match error {
+        InterpError::Panic { .. } => Some(-6),
+        InterpError::Abort { message } => {
+            let signal = message
+                .strip_prefix("guest terminated by signal ")
+                .and_then(|rest| rest.trim().parse::<i32>().ok())
+                .unwrap_or(6);
+            Some(-signal)
+        }
+        InterpError::ProcessExit { code } => Some(*code),
+        _ => None,
+    }
+}
+
+/// The run error a child end settles for an `exec`:
+/// the replacing process is the child, so its death is
+/// the run's -- a signal death as an abort outcome
+/// naming the signal, an exit as a process exit.
+pub(super) fn child_end_error(end: i32) -> InterpError {
+    if end < 0 {
+        InterpError::Abort {
+            message: format!("guest terminated by signal {}", -end),
+        }
+    } else {
+        InterpError::ProcessExit { code: end }
+    }
 }
 
 impl PreExecOutcome {
