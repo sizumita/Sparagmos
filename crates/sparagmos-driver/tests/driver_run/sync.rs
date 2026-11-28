@@ -2073,6 +2073,41 @@ fn main() {
 }
 "#;
 
+
+const ONCE_POISON_TRACK_CALLER_SRC: &str = r#"use std::sync::Once;
+use std::panic;
+
+fn main() {
+    let o = Once::new();
+    let _ = panic::catch_unwind(|| {
+        o.call_once(|| panic!("Here Once instance is poisoned."));
+    });
+    o.call_once(|| {});
+}
+"#;
+
+#[test]
+fn run_mode_once_poisoned_panic_reports_the_call_once_site() {
+    // The poisoned second `call_once` panics through two
+    // `#[track_caller]` layers (the public `call_once` and the
+    // sys `call` this builtin models), so its report names the
+    // guest's second call site (9:7), not the poisoning
+    // closure's panic site (7:24) that the first report names.
+    let dir = temp_dir("once-poison-track-caller");
+    let src = fixture(&dir, "case.rs", ONCE_POISON_TRACK_CALLER_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(101), "stderr={stderr}");
+    assert!(
+        stderr.contains(":7:24:\nHere Once instance is poisoned."),
+        "the first panic reports the closure panic site: {stderr}"
+    );
+    assert!(
+        stderr.contains(":9:7:\nOnce instance has previously been poisoned"),
+        "the poisoned panic reports the call_once call site: {stderr}"
+    );
+}
+
 #[test]
 fn run_mode_once_call_once_force_observes_the_poison() {
     run_ok(

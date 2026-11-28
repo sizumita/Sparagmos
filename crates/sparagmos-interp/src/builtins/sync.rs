@@ -555,6 +555,20 @@ impl<'a> Interpreter<'a> {
             match state {
                 COMPLETE => return Ok(Value::Unit),
                 POISONED if !ignore_poisoning => {
+                    // The poison panic is std's `panic!` inside
+                    // the `#[track_caller]` sys `call` (reached
+                    // through the equally `#[track_caller]`
+                    // public `call_once`): its reported location
+                    // is the location those track-caller frames
+                    // received -- the guest's `call_once` call
+                    // site -- not the location of any earlier
+                    // panic (the poisoning closure's own panic
+                    // left its stamp recorded, and this modelled
+                    // panic raises no panic-entry call that would
+                    // replace it). Stamp it afresh, as a modelled
+                    // operation's panic does (see
+                    // `bounds_check_panic`).
+                    self.note_call_site_stamp(frames);
                     return Err(InterpError::panic_str_payload(
                         "Once instance has previously been poisoned",
                     ));
