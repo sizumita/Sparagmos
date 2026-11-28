@@ -7343,6 +7343,10 @@ impl<'a> Interpreter<'a> {
                 arity(1)?;
                 self.exec_hashbrown_capacity_overflow(frames, &vals[0])
             }
+            Builtin::StdDetectCacheDetectAndInitialize => {
+                arity(0)?;
+                self.exec_std_detect_cache_detect_and_initialize(frames)
+            }
             Builtin::AllocErrorHookSet => {
                 arity(1)?;
                 self.set_alloc_error_hook(vals[0].clone());

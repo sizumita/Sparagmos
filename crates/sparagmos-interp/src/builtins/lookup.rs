@@ -679,6 +679,7 @@ pub fn lookup(canonical: &str) -> Option<Builtin> {
         .or_else(|| int_inherent_lookup(canonical))
         .or_else(|| from_str_lookup(canonical))
         .or_else(|| alloc_lookup(canonical))
+        .or_else(|| feature_detect_lookup(canonical))
         .or_else(|| libc_alloc_lookup(canonical))
         .or_else(|| signals_lookup(canonical))
         .or_else(|| libc_io_lookup(canonical))

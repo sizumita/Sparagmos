@@ -2018,6 +2018,17 @@ pub enum Builtin {
     /// `Infallible` panics with `Hash table capacity
     /// overflow`. See `builtins::alloc_error`.
     HashbrownCapacityOverflow,
+    /// `std_detect::detect::cache::detect_and_initialize()
+    /// -> cache::Initializer`: the runtime CPU-feature
+    /// detection entry point behind every
+    /// `is_<arch>_feature_detected!` macro. `#[cold]` and
+    /// not `#[inline]`, so Stable MIR ships no body for it;
+    /// the collected body of `cache::test` bottoms out in
+    /// it. The model performs the detection on the host CPU
+    /// (a transcription of std_detect's x86 CPUID walk) and
+    /// returns the `Initializer` bitset. See
+    /// `builtins::feature_detect`.
+    StdDetectCacheDetectAndInitialize,
     /// `libc::unix::malloc(size) -> *mut u8`: the bottom of the
     /// system allocator's call chain — a fresh uninitialised
     /// block of `size` bytes in the allocation store, the same
