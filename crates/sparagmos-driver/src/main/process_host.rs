@@ -56,6 +56,11 @@ pub(crate) struct HostChild {
     /// see `guest_stderr_stream`); removed once the child's
     /// end has been observed.
     stderr_file: Option<std::path::PathBuf>,
+    /// A self-child's guest-environment file (see
+    /// `assemble`): the complete assignment the nested
+    /// run applies after its conversion, removed once
+    /// the child's end has been observed.
+    env_file: Option<std::path::PathBuf>,
     self_run: bool,
     /// The exit code once the end has been observed, so
     /// repeated waits answer the same, as std's cached
@@ -229,6 +234,7 @@ struct RunChild {
     stdout: Option<std::thread::JoinHandle<Vec<u8>>>,
     stderr: Option<std::thread::JoinHandle<Vec<u8>>>,
     stderr_file: Option<std::path::PathBuf>,
+    env_file: Option<std::path::PathBuf>,
     self_run: bool,
 }
 
@@ -368,6 +374,9 @@ impl DriverProcessHost {
         if let Some(file) = &entry.stderr_file {
             let _ = std::fs::remove_file(file);
         }
+        if let Some(file) = &entry.env_file {
+            let _ = std::fs::remove_file(file);
+        }
         if let Some(reason) = self_run_failure(exit_code, &drained) {
             return Err(HostErr::Failed(reason));
         }
@@ -413,6 +422,7 @@ impl DriverProcessHost {
         (
             std::process::Command,
             bool,
+            Option<std::path::PathBuf>,
             Option<std::path::PathBuf>,
         ),
         sparagmos_interp::ProcessHostError,
@@ -469,6 +479,7 @@ impl DriverProcessHost {
             let _ = (request.uid, request.gid);
         }
         let mut stderr_file = None;
+        let mut env_file = None;
         if self_run {
             static NEXT_FILE: std::sync::atomic::AtomicU64 =
                 std::sync::atomic::AtomicU64::new(0);
@@ -506,6 +517,54 @@ impl DriverProcessHost {
             for arg in &request.args {
                 cmd.arg("--guest-arg").arg(os(arg));
             }
+            // The child's environment goes to the nested
+            // run as a complete assignment in a file, not
+            // as this command's own environment: the
+            // nested driver applies it after its
+            // conversion is done (see `--guest-env-file`),
+            // so the conversion runs under the environment
+            // this process was spawned with -- the
+            // compilation environment a feature-gated
+            // source needs -- while the program's own
+            // environment reads see exactly the
+            // environment the invocation prescribes,
+            // a cleared one included. (Applying a cleared
+            // environment to the command itself would
+            // starve the conversion of it.)
+            let mut guest_env: Vec<(Vec<u8>, Vec<u8>)> =
+                if request.env_clear {
+                    Vec::new()
+                } else {
+                    std::env::vars_os()
+                        .map(|(k, v)| {
+                            (
+                                k.as_encoded_bytes().to_vec(),
+                                v.as_encoded_bytes().to_vec(),
+                            )
+                        })
+                        .collect()
+                };
+            for (key, value) in &request.envs {
+                match value {
+                    Some(v) => {
+                        if let Some(slot) =
+                            guest_env.iter_mut().find(|(k, _)| k == key)
+                        {
+                            slot.1 = v.clone();
+                        } else {
+                            guest_env.push((key.clone(), v.clone()));
+                        }
+                    }
+                    None => guest_env.retain(|(k, _)| k != key),
+                }
+            }
+            match crate::tools::write_guest_env_file(&guest_env) {
+                Ok(path) => {
+                    cmd.arg("--guest-env-file").arg(&path);
+                    env_file = Some(path);
+                }
+                Err(e) => return Err(HostErr::Io(e)),
+            }
             stderr_file = Some(file);
         } else {
             if let Some(argv0) = &request.argv0 {
@@ -527,16 +586,18 @@ impl DriverProcessHost {
                 cmd.arg(os(arg));
             }
         }
-        if request.env_clear {
-            cmd.env_clear();
-        }
-        for (key, value) in &request.envs {
-            match value {
-                Some(v) => {
-                    cmd.env(os(key), os(v));
-                }
-                None => {
-                    cmd.env_remove(os(key));
+        if !self_run {
+            if request.env_clear {
+                cmd.env_clear();
+            }
+            for (key, value) in &request.envs {
+                match value {
+                    Some(v) => {
+                        cmd.env(os(key), os(v));
+                    }
+                    None => {
+                        cmd.env_remove(os(key));
+                    }
                 }
             }
         }
@@ -600,7 +661,7 @@ impl DriverProcessHost {
                 });
             }
         }
-        Ok((cmd, self_run, stderr_file))
+        Ok((cmd, self_run, stderr_file, env_file))
     }
 
     /// Settle a spawned child's observed end: the exit code
@@ -629,6 +690,9 @@ impl DriverProcessHost {
                 .map(|t| t.join().unwrap_or_default())
                 .unwrap_or_default();
             if let Some(file) = &entry.stderr_file {
+                let _ = std::fs::remove_file(file);
+            }
+            if let Some(file) = &entry.env_file {
                 let _ = std::fs::remove_file(file);
             }
             if join_relay {
@@ -676,7 +740,7 @@ impl sparagmos_interp::ProcessHostOps for DriverProcessHost {
         sparagmos_interp::ProcessHostError,
     > {
         use sparagmos_interp::ProcessHostError as HostErr;
-        let (mut cmd, self_run, stderr_file) =
+        let (mut cmd, self_run, stderr_file, env_file) =
             self.assemble(&request)?;
         cmd.stdin(wire_stdio(request.stdin));
         // A stream the guest wired to a file is wired into
@@ -795,6 +859,7 @@ impl sparagmos_interp::ProcessHostOps for DriverProcessHost {
                 diag,
                 relay,
                 stderr_file,
+                env_file,
                 self_run,
                 exit: None,
             },
@@ -816,7 +881,7 @@ impl sparagmos_interp::ProcessHostOps for DriverProcessHost {
         sparagmos_interp::ProcessHostError,
     > {
         use sparagmos_interp::ProcessHostError as HostErr;
-        let (mut cmd, self_run, stderr_file) =
+        let (mut cmd, self_run, stderr_file, env_file) =
             self.assemble(&request)?;
         cmd.stdin(wire_stdio(request.stdin));
         // A stream the guest wired to a file is wired into
@@ -869,6 +934,7 @@ impl sparagmos_interp::ProcessHostOps for DriverProcessHost {
             stdout,
             stderr,
             stderr_file,
+            env_file,
             self_run,
         };
         self.finalize(&mut entry, status)

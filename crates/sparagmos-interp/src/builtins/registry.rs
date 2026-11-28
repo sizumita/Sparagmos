@@ -2133,6 +2133,16 @@ pub enum Builtin {
     /// recorded in the errno cell, as the host call's
     /// failure does.
     LibcWrite,
+    /// `libc::execve(path, argv, envp) -> c_int`: replace
+    /// the guest process with the program the invocation
+    /// denotes (see `exec_libc_execve` in
+    /// `builtins::process`): the invocation runs to
+    /// completion through the process model, its streams
+    /// join the guest's own, and the run ends with its
+    /// exit code -- a successful `execve` never returns.
+    /// A start failure is the call's normal return: -1
+    /// with the OS error recorded in the errno cell.
+    LibcExecve,
     /// `std::sys::io::error::unix::errno_location()
     /// -> *mut c_int` (and the libc crate's own
     /// `__errno_location`): the address of the guest's
