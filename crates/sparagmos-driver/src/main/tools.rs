@@ -1276,6 +1276,19 @@ pub(crate) fn tool_run(
     // Translate the guest's rustc arguments.
     let mut input: Option<String> = None;
     let mut edition: Option<String> = None;
+    // The invocation's own `--sysroot`, when it names one:
+    // the recipe chose the sysroot this compilation is to
+    // resolve against (a staged sysroot, a symlink farm, or
+    // a path that must not resolve at all). It is not a
+    // forwarded rustc argument -- the conversion subprocess
+    // is itself a rustc invocation, and the driver's own
+    // `--sysroot` (which it always adds) plus a forwarded
+    // second one is exactly the duplicate rustc rejects
+    // ("Option 'sysroot' given more than once"). It travels
+    // to the subprocess as the driver's `--sysroot` option
+    // instead, so the compilation resolves against the
+    // sysroot the recipe named, as under real rustc.
+    let mut sysroot: Option<String> = None;
     let mut crate_name: Option<String> = None;
     let mut crate_types: Vec<String> = Vec::new();
     let mut test_crate = false;
@@ -1355,6 +1368,7 @@ pub(crate) fn tool_run(
                 forward.push(arg.clone());
             }
             "--edition" => edition = take_value(inline, &mut i),
+            "--sysroot" => sysroot = take_value(inline, &mut i),
             "--crate-name" => crate_name = take_value(inline, &mut i),
             "--crate-type" => {
                 if let Some(v) = take_value(inline, &mut i) {
@@ -1490,6 +1504,10 @@ pub(crate) fn tool_run(
             }
         };
         let mut tail = vec![input];
+        if let Some(sysroot) = &sysroot {
+            tail.push("--sysroot".to_string());
+            tail.push(absolutize(&cwd, sysroot).display().to_string());
+        }
         for spec in registry.pinned_aux_specs(&aux, &aux_pins) {
             tail.push("--aux".to_string());
             tail.push(spec);
@@ -1591,6 +1609,10 @@ pub(crate) fn tool_run(
         "--edition".to_string(),
         edition.clone(),
     ];
+    if let Some(sysroot) = &sysroot {
+        tail.push("--sysroot".to_string());
+        tail.push(absolutize(&cwd, sysroot).display().to_string());
+    }
     let (bound_specs, aux_binds) =
         registry.designated_aux_specs(&aux, &aux_pins, &top_level);
     for spec in &bound_specs {
