@@ -309,6 +309,16 @@ pub(crate) fn parse_coroutine_tag(tag: &str) -> Option<(String, String, Vec<Stri
     Some((parent.to_string(), seg.to_string(), args))
 }
 
+/// A program key with its trailing `#DefId(..)`
+/// disambiguator suffix (see `program_keys`) removed, or the
+/// key unchanged when it carries no such suffix.
+pub(crate) fn strip_defid_suffix(key: &str) -> &str {
+    match key.rfind("#DefId(") {
+        Some(i) if key.ends_with(')') => &key[..i],
+        _ => key,
+    }
+}
+
 /// The parts of a coroutine body *key*: the enclosing
 /// definition's plain path and its instance arguments (see
 /// [`strip_generic_groups`]), plus the `{closure#N}` segment.
