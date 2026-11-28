@@ -4,7 +4,7 @@
 
 use crate::error::{InterpError, InterpResult};
 use crate::interp::{
-    Frame, Interpreter,
+    Frame, Interpreter, Resolved,
 };
 use crate::value::{RefTarget, Value};
 
@@ -108,6 +108,168 @@ impl<'a> Interpreter<'a> {
                 Err(unsupported(reason))
             }
         }
+    }
+
+    /// `libc::execve(path, argv, envp) -> c_int`: replace
+    /// the guest process with the program the invocation
+    /// denotes, the raw-pointer twin of `Command::exec`
+    /// (see `Builtin::ProcessCommandExec`): the path, the
+    /// NULL-terminated argument vector and the
+    /// NULL-terminated environment vector are read out of
+    /// the guest's memory, the invocation runs to
+    /// completion through the same outcome path a command
+    /// exec takes (tool interception first, the process
+    /// host for the rest), the program's streams join the
+    /// guest's own, and the run ends with the program's
+    /// exit code -- a successful execve never returns, so
+    /// the call does not either. The environment replaces
+    /// the guest's whole environment, as execve's envp
+    /// does: an entry with no `=` carries no key/value
+    /// pair a Rust program can observe (std's environment
+    /// iteration skips such entries), so it is recorded
+    /// as a removal, which under the cleared environment
+    /// is its absence. A failure to start the program is
+    /// the call's normal return: -1, with the OS error
+    /// recorded in the errno cell, as the host call's
+    /// failure leaves it. With no outcome path configured
+    /// the replacement is the standing unsupported error,
+    /// exactly as a command exec's is.
+    pub(super) fn exec_libc_execve(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        let path = self.read_c_str(frames, &vals[0])?;
+        let argv = self.read_c_str_array(frames, &vals[1])?;
+        let envp = self.read_c_str_array(frames, &vals[2])?;
+        let mut state = command_state_new(path);
+        if let Some((argv0, args)) = argv.split_first() {
+            state.argv0 = Some(argv0.clone());
+            state.args = args.to_vec();
+        }
+        state.env_clear = true;
+        state.envs = envp
+            .iter()
+            .map(|entry| match entry.iter().position(|b| *b == b'=') {
+                Some(eq) => (entry[..eq].to_vec(), Some(entry[eq + 1..].to_vec())),
+                None => (entry.clone(), None),
+            })
+            .collect();
+        if let Some(error) = spawn_gate_error(self.tool_interception(), &state) {
+            return self.execve_failed(frames, &error);
+        }
+        check_stdio_modelled(&state)?;
+        let outcome = match tool_outcome(self.tool_interception(), &state, false)? {
+            Some(outcome) => Some(Ok(outcome)),
+            None => self.host_outcome(&state, false)?,
+        };
+        match outcome {
+            Some(Ok(outcome)) => {
+                match stdio_route(state.stdout_stdio, false) {
+                    StdioRoute::Relay => {
+                        let _ = self.write_stdout(&outcome.stdout);
+                    }
+                    StdioRoute::File => {
+                        self.write_stdio_file(state.stdout_stdio, &outcome.stdout);
+                    }
+                    _ => {}
+                }
+                match stdio_route(state.stderr_stdio, false) {
+                    StdioRoute::Relay => {
+                        self.push_error_output(&String::from_utf8_lossy(&outcome.stderr));
+                    }
+                    StdioRoute::File => {
+                        self.write_stdio_file(state.stderr_stdio, &outcome.stderr);
+                    }
+                    _ => {}
+                }
+                Err(InterpError::ProcessExit {
+                    code: outcome.exit_code,
+                })
+            }
+            Some(Err(error)) => self.execve_failed(frames, &error),
+            None => Err(unsupported(format!(
+                "replacing the process with program `{}` is not runtime-supported (the process model does not start child processes)",
+                String::from_utf8_lossy(&state.program)
+            ))),
+        }
+    }
+
+    /// The return a failed `execve` makes: -1, with the
+    /// OS error the failure value carries recorded in
+    /// the errno cell. A failure value holding a bare
+    /// `ErrorKind` instead of an OS error (the model's
+    /// own preparation failures) records `EINVAL`, the
+    /// errno those failures carry at the host call.
+    fn execve_failed(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        error: &Value,
+    ) -> InterpResult<Value> {
+        let code = match io_error_tagged_word(error) {
+            Some(word) if word & 0b11 == 0b10 => (word >> 32) as u32 as i32,
+            _ => 22,
+        };
+        self.set_errno(frames, code)?;
+        Ok(Value::Int(-1))
+    }
+
+    /// The strings of a NULL-terminated vector of C
+    /// string pointers (an `execve` argument or
+    /// environment vector): each element is read as the
+    /// C string it points at (see `read_c_str`), and the
+    /// first null pointer ends the vector. A vector with
+    /// no terminator in its storage errors through the
+    /// element reads, never a silently truncated list;
+    /// the scan is capped so a cyclic vector cannot run
+    /// the host out of memory.
+    fn read_c_str_array(
+        &self,
+        frames: &[Frame],
+        ptr: &Value,
+    ) -> InterpResult<Vec<Vec<u8>>> {
+        let target = self.deref_value(frames, ptr)?;
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        loop {
+            // A vector of constant elements can be folded
+            // to the single element the pointer denotes (a
+            // `Resolved::Value` holding the element itself,
+            // not an aggregate): element 0 is that value,
+            // and no later element survives the fold, so a
+            // scan reaching one is an explicit error.
+            let elem = match &target {
+                Resolved::Value(base, projection)
+                    if projection.is_empty()
+                        && matches!(
+                            base,
+                            Value::Ref(_)
+                                | Value::Uint(_)
+                                | Value::Int(_)
+                        ) =>
+                {
+                    if out.is_empty() {
+                        base.clone()
+                    } else {
+                        return Err(unsupported(
+                            "execve argument/environment vector past a folded constant element",
+                        ));
+                    }
+                }
+                _ => self.read_seq_at(frames, &target, out.len())?,
+            };
+            match &elem {
+                Value::Ref(RefTarget::Null) => break,
+                Value::Uint(0) | Value::Int(0) => break,
+                _ => {}
+            }
+            out.push(self.read_c_str(frames, &elem)?);
+            if out.len() >= 8192 {
+                return Err(unsupported(
+                    "execve argument/environment vector with no terminator in 8192 entries",
+                ));
+            }
+        }
+        Ok(out)
     }
 
     /// The outcome of running this command to completion,

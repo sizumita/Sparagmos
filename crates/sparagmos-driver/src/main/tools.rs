@@ -957,7 +957,7 @@ fn create_private_temp_file(tag: &str) -> std::io::Result<(std::path::PathBuf, s
 /// stands in the shared temporary directory for the run's
 /// whole duration. Returns the file's path; the caller
 /// removes it once the run is over.
-fn write_guest_env_file(env: &[(Vec<u8>, Vec<u8>)]) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn write_guest_env_file(env: &[(Vec<u8>, Vec<u8>)]) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write as _;
     let mut buf = Vec::new();
     for (key, value) in env {

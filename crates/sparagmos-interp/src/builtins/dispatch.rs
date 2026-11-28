@@ -12037,6 +12037,10 @@ impl<'a> Interpreter<'a> {
                 }
                 self.exec_libc_fcntl(frames, name, &vals)
             }
+            Builtin::LibcExecve => {
+                arity(3)?;
+                self.exec_libc_execve(frames, &vals)
+            }
             Builtin::LibcNftwLegacy => {
                 arity(4)?;
                 self.exec_libc_nftw(frames, name, &vals, true)

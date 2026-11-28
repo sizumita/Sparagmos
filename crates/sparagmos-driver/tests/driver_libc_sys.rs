@@ -499,3 +499,95 @@ fn main() {
         "credentials ok\n",
     );
 }
+
+/// `execve` replaces the guest with the program it
+/// names: a self execve under a cleared environment
+/// whose only entry carries no `=` (the
+/// `env-funky-keys` shape) re-runs the guest with one
+/// argument and an environment std's iteration cannot
+/// observe, and the run ends with the child's own end.
+#[test]
+fn libc_execve_replaces_with_self() {
+    let aux = r#"
+#![feature(rustc_private)]
+extern crate libc;
+
+pub fn execve(
+    path: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) -> i32 {
+    unsafe { libc::execve(path, argv, envp) }
+}
+"#;
+    let main = r#"
+extern crate libcaux;
+use std::env;
+use std::ffi::CString;
+use std::os::unix::prelude::*;
+use std::ptr;
+
+fn main() {
+    if env::args_os().count() == 2 {
+        for (key, _value) in env::vars_os() {
+            panic!("found env value {:?}", key);
+        }
+        println!("execve-child-ok");
+        return;
+    }
+    let current_exe =
+        CString::new(env::current_exe().unwrap().as_os_str().as_bytes()).unwrap();
+    let filename = current_exe.as_ptr();
+    let argv: &[*const i8] = &[filename, filename, ptr::null()];
+    let envp: &[*const i8] = &[c"FOOBAR".as_ptr(), ptr::null()];
+    let rc = libcaux::execve(filename, &argv[0], &envp[0]);
+    panic!("execve returned {rc}");
+}
+"#;
+    run_ok_args(
+        "execve-self",
+        aux,
+        main,
+        &["--guest-process-host"],
+        "execve-child-ok\n",
+    );
+}
+
+/// A failed `execve` is the call's normal return: -1
+/// with the OS error in the errno cell, and the guest
+/// runs on.
+#[test]
+fn libc_execve_missing_program() {
+    let aux = r#"
+#![feature(rustc_private)]
+extern crate libc;
+
+pub fn execve(
+    path: *const libc::c_char,
+    argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
+) -> i32 {
+    unsafe { libc::execve(path, argv, envp) }
+}
+
+pub fn errno() -> i32 {
+    unsafe { *libc::__errno_location() }
+}
+"#;
+    let main = r#"
+extern crate libcaux;
+use std::ptr;
+
+fn main() {
+    let path: &[u8] = b"/path/to/nowhere\0";
+    let p = path.as_ptr() as *const i8;
+    let argv: &[*const i8] = &[p, ptr::null()];
+    let envp: &[*const i8] = &[ptr::null()];
+    let rc = libcaux::execve(p, &argv[0], &envp[0]);
+    assert_eq!(rc, -1);
+    assert_eq!(libcaux::errno(), 2, "ENOENT must be recorded");
+    println!("execve-enoent-ok");
+}
+"#;
+    run_ok("execve-missing", aux, main, "execve-enoent-ok\n");
+}

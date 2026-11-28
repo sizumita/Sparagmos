@@ -753,6 +753,7 @@ pub(crate) fn libc_sys_lookup(canonical: &str) -> Option<Builtin> {
         "libc::close" | "libc::unix::close" => Builtin::LibcClose,
         "libc::pipe" | "libc::unix::pipe" => Builtin::LibcPipe,
         "libc::fcntl" | "libc::unix::fcntl" => Builtin::LibcFcntl,
+        "libc::execve" | "libc::unix::execve" => Builtin::LibcExecve,
         _ => return None,
     })
 }
