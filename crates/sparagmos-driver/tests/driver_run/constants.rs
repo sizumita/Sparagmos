@@ -1381,6 +1381,111 @@ fn run_mode_completed_future_drops_capture_once() {
 }
 
 
+const SUSPENDED_FUTURE_DROP_SRC: &str = r#"
+use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+
+struct Track(Rc<RefCell<Vec<&'static str>>>, &'static str);
+impl Drop for Track {
+    fn drop(&mut self) {
+        self.0.borrow_mut().push(self.1);
+    }
+}
+
+struct Defer<T> {
+    ready: bool,
+    value: Option<T>,
+}
+impl<T: Unpin> Future for Defer<T> {
+    type Output = T;
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut Context) -> Poll<T> {
+        if self.ready {
+            Poll::Ready(self.value.take().unwrap())
+        } else {
+            self.ready = true;
+            Poll::Pending
+        }
+    }
+}
+
+async fn with_upvar(rc: Rc<Track>, log: Rc<RefCell<Vec<&'static str>>>) {
+    Defer { ready: false, value: Some(()) }.await;
+    let _saved = Track(log.clone(), "saved");
+    Defer { ready: false, value: Some(()) }.await;
+    let _again = rc.clone();
+    log.borrow_mut().push("resumed");
+}
+
+async fn build_vec(log: Rc<RefCell<Vec<&'static str>>>) {
+    let v = vec![
+        Defer { ready: false, value: Some(Track(log.clone(), "e0")) }.await,
+        Defer { ready: false, value: Some(Track(log.clone(), "e1")) }.await,
+        Defer { ready: false, value: Some(Track(log.clone(), "e2")) }.await,
+    ];
+    println!("built {}", v.len());
+}
+
+fn main() {
+    let mut cx = Context::from_waker(Waker::noop());
+    let log = Rc::new(RefCell::new(Vec::new()));
+    {
+        let rc = Rc::new(Track(log.clone(), "upvar"));
+        let mut fut = Box::pin(with_upvar(rc.clone(), log.clone()));
+        drop(rc);
+        let _ = fut.as_mut().poll(&mut cx);
+        let _ = fut.as_mut().poll(&mut cx);
+        drop(fut);
+    }
+    {
+        let mut fut = Box::pin(build_vec(log.clone()));
+        let _ = fut.as_mut().poll(&mut cx);
+        let _ = fut.as_mut().poll(&mut cx);
+        let _ = fut.as_mut().poll(&mut cx);
+        drop(fut);
+    }
+    for entry in log.borrow().iter() {
+        println!("log: {}", entry);
+    }
+    println!("done");
+}
+"#;
+
+#[test]
+fn run_mode_suspended_future_drops_shared_state() {
+    // Dropping a future suspended at an await must run the glue
+    // of everything its state holds: a saved local, the upvar
+    // `Rc` (whose pointee drops when this last handle goes away),
+    // and a `vec!` buffer still under construction across the
+    // suspension points (a `Box<MaybeUninit<[T; N]>>` whose
+    // produced elements are separate state fields). A state field
+    // is only ever projected under some states' indices -- the
+    // upvar and the buffer are silent in the suspended states
+    // they are dropped from -- so their glue is planned from the
+    // same storage cell evidenced under another state (see
+    // `coroutine_plan`). Before that recovery the suspended drop
+    // met the untyped plan and the run failed with
+    // `unsupported terminator: Drop` (the shape
+    // tests/ui/drop/dynamic-drop-async.rs pins end to end).
+    let dir = temp_dir("suspended_future_drop");
+    let src = fixture(&dir, "suspended_future_drop.rs", SUSPENDED_FUTURE_DROP_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a suspended future drops its shared state; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "log: saved\nlog: upvar\nlog: e2\nlog: e1\nlog: e0\ndone\n",
+        "every held value drops exactly once, in reverse order"
+    );
+}
+
+
 #[test]
 fn run_mode_uncalled_async_closure_runs() {
     // Defining an async closure and borrowing the value never
