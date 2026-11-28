@@ -430,6 +430,25 @@ fn drop_candidates(
     out: &mut Vec<(Ty, rustc_public::ty::AdtDef, GenericArgs)>,
     seen: &mut sparagmos_mir::FastSet<Ty>,
 ) {
+    // The dedup key is the type value itself, never a debug
+    // rendering: rendering a `Ty` asks its kind, which panics
+    // for the types this walk must tolerate (a coroutine-closure
+    // type nested in the arguments). The interned identity is
+    // exact for this purpose. Every type is deduped, not just
+    // ADTs: the walk's result is a set of ADT instantiations,
+    // and re-walking a type this walk has already visited can
+    // only re-find candidates already collected, so skipping
+    // the re-walk changes nothing it reports. It changes
+    // everything about its cost on shared type trees: a closure
+    // type spells its captured type twice in its arguments, so
+    // a chain of nested closures (each level's type mentioning
+    // the previous level's twice) is a DAG with a handful of
+    // distinct types whose tree expansion doubles per level -
+    // walking it by occurrence is exponential in the nesting
+    // depth, walking it by identity is linear.
+    if !seen.insert(*ty) {
+        return;
+    }
     // The walk reaches every type in the dropped places' trees,
     // including types whose kind rustc_public cannot answer for
     // (coroutine-closure types panic inside `Ty::kind`); the
@@ -442,14 +461,6 @@ fn drop_candidates(
     };
     match kind {
         TyKind::RigidTy(RigidTy::Adt(def, args)) => {
-            // The dedup key is the type value itself, never a
-            // debug rendering: rendering a `Ty` asks its kind,
-            // which panics for the types this walk must tolerate
-            // (a coroutine-closure type nested in the arguments).
-            // The interned identity is exact for this purpose.
-            if !seen.insert(*ty) {
-                return;
-            }
             out.push((*ty, def, args.clone()));
             for a in &args.0 {
                 if let GenericArgKind::Type(t) = a {

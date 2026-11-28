@@ -667,6 +667,20 @@ thread_local! {
     pub(crate) static TY_MENTIONS_PARAM_CACHE: std::cell::RefCell<
         sparagmos_mir::FastMap<rustc_public::ty::Ty, bool>,
     > = std::cell::RefCell::new(sparagmos_mir::FastMap::default());
+
+    /// Memoized results of `ty_mentions_param_strict`, the
+    /// strict companion of [`ty_mentions_param`]: a pure
+    /// function of the interned type like its companion, and
+    /// re-walked per candidate instance by the same demand
+    /// passes, so it takes the same memo. Without it a shared
+    /// type tree whose expansion doubles per nesting level (a
+    /// closure type spelling its captured type twice) is
+    /// re-expanded once per occurrence - exponential in the
+    /// nesting depth where the memoized companion is linear.
+    /// Cleared together with [`TY_MENTIONS_PARAM_CACHE`].
+    pub(crate) static TY_MENTIONS_PARAM_STRICT_CACHE: std::cell::RefCell<
+        sparagmos_mir::FastMap<rustc_public::ty::Ty, bool>,
+    > = std::cell::RefCell::new(sparagmos_mir::FastMap::default());
 }
 
 /// The DWARF name of a closure/coroutine environment type: the

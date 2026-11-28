@@ -1348,6 +1348,19 @@ fn const_mentions_param_strict(konst: &rustc_public::ty::TyConst) -> bool {
 }
 
 fn ty_mentions_param_strict(ty: &Ty) -> bool {
+    if let Some(cached) =
+        TY_MENTIONS_PARAM_STRICT_CACHE.with(|cache| cache.borrow().get(ty).copied())
+    {
+        return cached;
+    }
+    let result = ty_mentions_param_strict_walk(ty);
+    TY_MENTIONS_PARAM_STRICT_CACHE.with(|cache| {
+        cache.borrow_mut().insert(*ty, result);
+    });
+    result
+}
+
+fn ty_mentions_param_strict_walk(ty: &Ty) -> bool {
     // A type whose kind cannot be asked passes through a
     // coroutine-closure type; see the note on
     // `args_mention_params_strict` for why this walk counts

@@ -104,12 +104,17 @@ fn nested_dup_closures_src(depth: usize) -> String {
 #[test]
 fn convert_mode_nested_closure_type_explosion_is_bounded() {
     // Thirty levels of nesting spell a type tree of ~2^30
-    // nodes for the final binding. No single demand trips the
-    // collection size cap before conversion starts
-    // materializing that tree, so the conversion size limit is
-    // what stops it: the run completes with `main` skipped for
-    // that reason instead of growing until the runner's memory
-    // bound kills the process (Issue #481).
+    // nodes for the final binding. The tree is a DAG in the
+    // compiler (a handful of distinct types, each spelling the
+    // previous twice), and conversion now treats it that way:
+    // the over-limit types are erased where they stand instead
+    // of materialized, the demand passes walk shared types by
+    // identity, and the oversized flat demands the chain makes
+    // are simply not collected - so `main` converts whole and
+    // the run completes with a normal report instead of
+    // growing until the runner's memory bound kills the
+    // process (Issue #481) or being skipped for the size
+    // limit (the earlier bounded-failure shape).
     let dir = temp_dir("nested-closure-type-explosion");
     let src = fixture(&dir, "nested.rs", &nested_dup_closures_src(30));
     let out = summarize_driver(&src);
@@ -120,21 +125,38 @@ fn convert_mode_nested_closure_type_explosion_is_bounded() {
         out.status
     );
     assert!(
-        stdout.contains("expanded type tree exceeds the conversion size limit"),
-        "main must be skipped by the conversion size limit:\n{stdout}"
+        stdout.contains("::main: blocks=") && stdout.contains("[converted]"),
+        "main must convert:\n{stdout}"
     );
-    // The refusal happens once, up front: the body pre-scan in
-    // `convert_body` rejects the body for its over-limit local
-    // before any local or statement is converted. Without it,
-    // every mention of the doubling types was converted (and
-    // refused) separately — the same reason reported 52 times
-    // and gigabytes materialized for a body that can only ever
-    // be skipped (Issue #481).
     assert!(
-        stdout.contains(
-            "SKIPPED (expanded type tree exceeds the conversion size limit (2097152 nodes) x1)"
-        ),
-        "main must be refused exactly once, by the body pre-scan:\n{stdout}"
+        stdout.contains("target-crate converted:") && stdout.contains("skipped: 0"),
+        "no target-crate function may be skipped:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("conversion size limit"),
+        "no function may be refused for the size limit:\n{stdout}"
+    );
+}
+
+#[test]
+fn run_mode_nested_closure_type_explosion_is_a_named_unsupported() {
+    // The erased types that let convert mode complete are not
+    // executable: the interpreter's own gate rejects a body
+    // whose locals carry the placeholder type, with the named
+    // unsupported outcome (exit 2), instead of running on a
+    // type whose structure was never materialized.
+    let dir = temp_dir("nested-closure-type-explosion-run");
+    let src = fixture(&dir, "nested.rs", &nested_dup_closures_src(30));
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "run mode must refuse the erased types by name; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("unsupported type in local"),
+        "the refusal must name the placeholder-typed local; stderr={stderr}"
     );
 }
 

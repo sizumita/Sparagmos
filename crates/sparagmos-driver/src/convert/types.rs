@@ -66,14 +66,23 @@ impl Converter {
         };
         if !crate::reach::ty_within_expanded_size(ty, crate::reach::MAX_TY_EXPANDED_SIZE) {
             // The type's expanded tree is past the conversion
-            // size limit (see `MAX_TY_EXPANDED_SIZE`): refuse it
-            // here, before any of it is materialized, and let
-            // the body carrying it fail with this reason like
-            // any other unsupported construct.
-            self.err(format!(
-                "expanded type tree exceeds the conversion size limit ({} nodes)",
-                crate::reach::MAX_TY_EXPANDED_SIZE
-            ));
+            // size limit (see `MAX_TY_EXPANDED_SIZE`): erase it
+            // here, before any of it is materialized. The type
+            // is a finite type the compiler itself accepted -
+            // its tree is enormous only because shared subtrees
+            // are spelled per occurrence (a closure type spells
+            // its captured type twice) - so the body carrying
+            // it is not an unsupported construct: it converts
+            // with this type in the placeholder form, exactly
+            // as a body carrying an unaskable coroutine-closure
+            // type converts with the unit placeholder above.
+            // No layout, env shape or debug shape is recorded
+            // for the erased type (those recordings walk the
+            // tree this guard exists to keep unmaterialized),
+            // and a value of the type is created and consumed
+            // through the constructs that carry their own
+            // definitions (closure aggregates, function items),
+            // not through the erased spelling.
             return sm::Ty::Error;
         }
         let converted = self.ty_inner(ty);
