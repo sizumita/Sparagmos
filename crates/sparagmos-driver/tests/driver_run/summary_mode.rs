@@ -633,6 +633,48 @@ fn summary_mode_dyn_trait_default_method_is_converted() {
     );
 }
 
+const DYN_PARAM_SRC: &str = r#"
+trait T {
+    fn a(&self) -> i32 { 1 }
+    fn b(&self) -> i32 { self.a() + 1 }
+}
+struct S;
+impl T for S {}
+fn concrete(s: &S) -> i32 { s.a() + s.b() }
+fn via_dyn(d: &dyn T) -> i32 { d.a() }
+fn main() { assert_eq!(concrete(&S), 3); }
+"#;
+
+#[test]
+fn summary_mode_dyn_param_virtual_demand_does_not_skip_converted_default_method() {
+    // A trait default method demanded both concretely (its
+    // instance converts) and virtually (a `&dyn Trait` parameter
+    // body calls it, where no vtable is formed anywhere in the
+    // program) is converted: the virtual instance has no body of
+    // its own, and its dispatch targets are the concrete
+    // instances, so the virtual demand must not stand as a skip
+    // against the definition (the `lint-stability-deprecated`
+    // shape, census B-6).
+    let dir = temp_dir("dyn-param-summary");
+    let src = fixture(&dir, "dyn_param.rs", DYN_PARAM_SRC);
+    let out = summarize_driver(&src);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for name in ["::T::a:", "::T::b:"] {
+        let line = stdout
+            .lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("summary lists {name}: {stdout}"));
+        assert!(
+            line.contains("[converted]"),
+            "the trait default method {name} is converted: {line}"
+        );
+    }
+    assert!(
+        !stdout.contains("target-crate unsupported:"),
+        "no target-crate function stays skipped: {stdout}"
+    );
+}
+
 #[test]
 fn summary_mode_generic_context_anon_consts_are_converted() {
     // An anonymous constant inside a generic function requires
