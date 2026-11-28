@@ -2962,6 +2962,25 @@ class ConvertSideTests(unittest.TestCase):
             run.run_cmd = orig
         return seen[0], out
 
+    def test_sysroot_bin_is_the_sysroot_bin_dir(self):
+        # The windows-gnu sysroot keeps rustc_driver and the
+        # mingw runtime DLLs in bin; sysroot_bin() names that
+        # dir from the same sysroot query sysroot_lib() uses.
+        orig = run._SYSROOT_BIN
+        orig_run = run.subprocess.run
+
+        class Out:
+            stdout = "/tc\n"
+
+        run._SYSROOT_BIN = None
+        run.subprocess.run = lambda *a, **kw: Out()
+        try:
+            self.assertEqual(run.sysroot_bin(),
+                             str(Path("/tc") / "bin"))
+        finally:
+            run._SYSROOT_BIN = orig
+            run.subprocess.run = orig_run
+
     def test_convert_env_carries_driver_library_path(self):
         # The driver links the toolchain's shared rustc_driver
         # library; on Windows the loader resolves it through
@@ -2970,16 +2989,21 @@ class ConvertSideTests(unittest.TestCase):
         # run side does -- without it the staged driver cannot
         # start on a Windows host at all (exit 3221225781,
         # STATUS_DLL_NOT_FOUND).
-        orig_lib, orig_facts = run.sysroot_lib, run.host_facts
+        orig_lib, orig_bin = run.sysroot_lib, run.sysroot_bin
+        orig_facts = run.host_facts
         run.sysroot_lib = lambda: "/tc/lib"
+        run.sysroot_bin = lambda: "/tc/bin"
         run.host_facts = lambda: None
         try:
             with unittest.mock.patch.dict(
                     os.environ, {"LD_LIBRARY_PATH": "/prev"}):
                 env, out = self.run_env()
         finally:
-            run.sysroot_lib, run.host_facts = orig_lib, orig_facts
-        self.assertEqual(env["LD_LIBRARY_PATH"], "/tc/lib:/prev")
+            run.sysroot_lib = orig_lib
+            run.sysroot_bin = orig_bin
+            run.host_facts = orig_facts
+        self.assertEqual(env["LD_LIBRARY_PATH"],
+                         "/tc/lib:/tc/bin:/prev")
 
     def test_not_demanded_lines_are_parsed(self):
         out = self.run_stdout(
@@ -3109,7 +3133,8 @@ class DebugSideTests(unittest.TestCase):
         # start the driver on a Windows host (exit 3221225781,
         # STATUS_DLL_NOT_FOUND).
         orig = run.run_cmd
-        orig_lib, orig_facts = run.sysroot_lib, run.host_facts
+        orig_lib, orig_bin = run.sysroot_lib, run.sysroot_bin
+        orig_facts = run.host_facts
         seen = []
 
         def stub(argv, *, timeout, cwd=None, env_extra=None,
@@ -3120,6 +3145,7 @@ class DebugSideTests(unittest.TestCase):
 
         run.run_cmd = stub
         run.sysroot_lib = lambda: "/tc/lib"
+        run.sysroot_bin = lambda: "/tc/bin"
         run.host_facts = lambda: None
         try:
             with unittest.mock.patch.dict(
@@ -3129,10 +3155,12 @@ class DebugSideTests(unittest.TestCase):
                     "gdb", "run\n")
         finally:
             run.run_cmd = orig
-            run.sysroot_lib, run.host_facts = orig_lib, orig_facts
+            run.sysroot_lib = orig_lib
+            run.sysroot_bin = orig_bin
+            run.host_facts = orig_facts
         self.assertEqual(out[1], "result")
         self.assertEqual(seen[0]["LD_LIBRARY_PATH"],
-                         "/tc/lib:/prev")
+                         "/tc/lib:/tc/bin:/prev")
 
 
 class ProcessStage2AuxTests(unittest.TestCase):
