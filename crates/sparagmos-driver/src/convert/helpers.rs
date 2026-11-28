@@ -850,9 +850,11 @@ pub(crate) fn borrow_kind(b: &mir::BorrowKind) -> sm::BorrowKind {
 }
 
 /// The width in bits of an inline-asm operand type: a plain
-/// integer type, `bool` (8), `char` (32) or a raw pointer (64).
-/// 0 for anything else (floats, aggregates), which keeps the
-/// terminator outside the evaluable class. `isize`/`usize` are 64 on the
+/// integer type, `bool` (8), `char` (32), a raw pointer (64) or
+/// a float type (`f16` 16, `f32` 32, `f64` 64 — the widths the
+/// AArch64 `fcvt` form converts between). 0 for anything else
+/// (aggregates, `f128`), which keeps the terminator outside
+/// the evaluable class. `isize`/`usize` are 64 on the
 /// x86_64 target Sparagmos aims at.
 pub(crate) fn asm_type_width(ty: &Ty) -> u32 {
     match ty.kind() {
@@ -872,6 +874,12 @@ pub(crate) fn asm_type_width(ty: &Ty) -> u32 {
         },
         TyKind::RigidTy(RigidTy::Bool) => 8,
         TyKind::RigidTy(RigidTy::Char) => 32,
+        TyKind::RigidTy(RigidTy::Float(t)) => match t {
+            rustc_public::ty::FloatTy::F16 => 16,
+            rustc_public::ty::FloatTy::F32 => 32,
+            rustc_public::ty::FloatTy::F64 => 64,
+            rustc_public::ty::FloatTy::F128 => 0,
+        },
         // A raw pointer occupies a full register: an asm block
         // may materialize one (a `lea` of a static's address) or
         // pass one through a register it never dereferences.
@@ -881,11 +889,14 @@ pub(crate) fn asm_type_width(ty: &Ty) -> u32 {
 }
 
 /// The explicit register name of an asm operand's raw
-/// representation (`reg: Reg(X86(ax))`), when the operand is
-/// bound to one architectural register rather than a register
-/// class.
+/// representation (`reg: Reg(X86(ax))`, `reg: Reg(AArch64(w0))`),
+/// when the operand is bound to one architectural register
+/// rather than a register class.
 pub(crate) fn asm_raw_reg_name(raw: &str) -> Option<String> {
-    let rest = raw.split("reg: Reg(X86(").nth(1)?;
+    let rest = raw
+        .split("reg: Reg(X86(")
+        .nth(1)
+        .or_else(|| raw.split("reg: Reg(AArch64(").nth(1))?;
     let name = rest.split(')').next()?;
     Some(name.to_string())
 }
@@ -1454,7 +1465,27 @@ fn ty_mentions_param_walk(ty: &Ty) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::asm_const_literal;
+    use super::{asm_const_literal, asm_raw_reg_name};
+
+    #[test]
+    fn asm_raw_reg_name_reads_x86_and_aarch64_registers() {
+        assert_eq!(
+            asm_raw_reg_name("Out { reg: Reg(X86(ax)), place: _1 }").as_deref(),
+            Some("ax")
+        );
+        assert_eq!(
+            asm_raw_reg_name("Out { reg: Reg(AArch64(w0)), place: _1 }").as_deref(),
+            Some("w0")
+        );
+        assert_eq!(
+            asm_raw_reg_name("Out { reg: Reg(AArch64(x20)), place: _2 }").as_deref(),
+            Some("x20")
+        );
+        assert_eq!(
+            asm_raw_reg_name("In { reg: RegClass(AArch64(reg)), value: _1 }"),
+            None
+        );
+    }
 
     #[test]
     fn asm_const_literal_narrow_widths_mask_to_width() {
