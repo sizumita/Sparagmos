@@ -137,3 +137,45 @@ fn run_mode_pow_and_from_str_parse() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
+
+const GEN_FN_DYN_ITER_SRC: &str = r#"
+#![feature(gen_blocks)]
+
+gen fn gen_fn() -> u8 {
+    yield 6;
+    yield 7;
+}
+
+fn main() {
+    // The record shape (tests/ui/sanitizer/cfi/coroutine.rs):
+    // a  coroutine boxed as a trait-object iterator.
+    // Stepping it resumes the coroutine in its own storage:
+    // each yield is one item, and completion ends iteration.
+    let f: fn() -> Box<dyn Iterator<Item = u8>> = || Box::new(gen_fn());
+    let mut it = f();
+    assert_eq!(it.next(), Some(6));
+    assert_eq!(it.next(), Some(7));
+    assert_eq!(it.next(), None);
+    assert_eq!(it.next(), None);
+    // The same coroutine stepped directly, without the box.
+    let mut direct = gen_fn();
+    assert_eq!(direct.next(), Some(6));
+    assert_eq!(direct.next(), Some(7));
+    assert_eq!(direct.next(), None);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_gen_fn_coroutine_as_dyn_iterator() {
+    let dir = temp_dir("gen-fn-dyn-iter");
+    let src = fixture(&dir, "gen_fn_dyn_iter.rs", GEN_FN_DYN_ITER_SRC);
+    let out = run_driver_extra(&src, &["--edition", "2024"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
