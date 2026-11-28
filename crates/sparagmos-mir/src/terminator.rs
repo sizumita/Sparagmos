@@ -602,6 +602,19 @@ pub enum AsmCond {
     Np,
 }
 
+/// A memory operand of a classified asm program: a base
+/// register (an operand slot or an architectural register), an
+/// optional index register (scale 1) and a signed displacement,
+/// accessed at `size` bytes (the width a size prefix such as
+/// `qword ptr` spelled, or the destination's width).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AsmMem {
+    pub base: AsmSrc,
+    pub index: Option<AsmSrc>,
+    pub disp: i64,
+    pub size: u32,
+}
+
 /// One instruction of a classified asm program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AsmStep {
@@ -710,6 +723,46 @@ pub enum AsmStep {
         static_name: String,
     },
     Ret,
+    /// A local label definition (`.L7:`): a no-op step a
+    /// `JumpLabel` step may transfer control to.
+    Label { name: String },
+    /// A jump to a local label of the same template, taken
+    /// unconditionally (`jmp`) or when `cond` holds over the
+    /// current flag state (`je`, `jae`, ...).
+    JumpLabel { cond: Option<AsmCond>, label: String },
+    /// A load: read `mem.size` bytes at the effective address
+    /// and write them (zero-extended) to the destination.
+    Load { dst: AsmDst, mem: AsmMem },
+    /// A store: write the low `mem.size` bytes of the source
+    /// at the effective address.
+    Store { mem: AsmMem, src: AsmSrc },
+    /// A 128-bit vector store (`movaps`): write the source
+    /// register's low 64 bits at the effective address and zero
+    /// in the high 64 bits (the register file models only the
+    /// low half of a vector register).
+    StoreVec { mem: AsmMem, src: AsmSrc },
+    /// A binary operation whose source is memory: the
+    /// destination is read, combined with the loaded value at
+    /// the destination's width, and written back.
+    BinMem { op: AsmBinOp, dst: AsmDst, mem: AsmMem },
+    /// A `lea` over a base register, an optional index register
+    /// and a displacement.
+    LeaFull {
+        dst: AsmDst,
+        base: AsmSrc,
+        index: Option<AsmSrc>,
+        disp: i64,
+    },
+    /// A `push`: decrement `rsp` by 8 and store the source
+    /// there.
+    Push { src: AsmSrc },
+    /// A `pop`: load 8 bytes at `rsp`, write the destination
+    /// and increment `rsp` by 8.
+    Pop { dst: AsmDst },
+    /// A `jmp` to the function a `sym` operand denotes: a tail
+    /// call through its register-passing signature; the
+    /// enclosing function returns whatever the callee leaves.
+    TailCall { sig: AsmCallSig },
 }
 
 /// An inline-asm template classified as evaluable by
@@ -1153,6 +1206,129 @@ fn asm_writable(operands: &[InlineAsmOperand], src: &AsmSrc) -> bool {
     }
 }
 
+
+/// Whether `text` is a local label name (`.L7`, `.LBB0_1`, or a
+/// plain identifier): letters, digits, `_`, `.` and `$`, not
+/// starting with a digit unless it starts with `.`.
+fn asm_label_name(text: &str) -> bool {
+    let t = text.trim();
+    !t.is_empty()
+        && t.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))
+        && (t.starts_with('.') || t.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_'))
+}
+
+/// Split a bracket expression into signed terms, like
+/// `asm_lea_base` does, returning the register terms and the
+/// summed displacement. At most two register terms (base and
+/// index, scale 1) are admitted.
+fn asm_mem_terms(
+    inner: &str,
+    operands: &[InlineAsmOperand],
+) -> Option<(Vec<AsmSrc>, i64)> {
+    let mut regs: Vec<AsmSrc> = Vec::new();
+    let mut disp: i64 = 0;
+    let mut terms: Vec<(bool, String)> = Vec::new();
+    let mut cur = String::new();
+    let mut neg = false;
+    for c in inner.chars() {
+        if c == '+' || c == '-' {
+            if !cur.trim().is_empty() {
+                terms.push((neg, std::mem::take(&mut cur)));
+            } else if !terms.is_empty() {
+                return None;
+            }
+            neg = c == '-';
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.trim().is_empty() {
+        terms.push((neg, cur));
+    }
+    if terms.is_empty() {
+        return None;
+    }
+    for (neg, term) in terms {
+        let term = term.trim();
+        match asm_src(term, operands)? {
+            AsmSrc::Imm(bits) => {
+                let v = bits as i64;
+                disp = if neg { disp.wrapping_sub(v) } else { disp.wrapping_add(v) };
+            }
+            src @ (AsmSrc::Reg(..) | AsmSrc::Arch(_)) => {
+                if neg || regs.len() >= 2 {
+                    return None;
+                }
+                regs.push(src);
+            }
+        }
+    }
+    Some((regs, disp))
+}
+
+/// Parse a memory operand token: an optional size prefix
+/// (`byte ptr`, `word ptr`, `dword ptr`, `qword ptr` or
+/// `xmmword ptr`, any case) followed by a bracket expression.
+/// A token without a size prefix takes `default_size`.
+fn asm_mem(
+    token: &str,
+    operands: &[InlineAsmOperand],
+    default_size: u32,
+) -> Option<AsmMem> {
+    let token = token.trim();
+    let lower = token.to_ascii_lowercase();
+    let (size, rest) = if let Some(r) = lower.strip_prefix("byte ptr ") {
+        (1, r)
+    } else if let Some(r) = lower.strip_prefix("word ptr ") {
+        (2, r)
+    } else if let Some(r) = lower.strip_prefix("dword ptr ") {
+        (4, r)
+    } else if let Some(r) = lower.strip_prefix("qword ptr ") {
+        (8, r)
+    } else if let Some(r) = lower.strip_prefix("xmmword ptr ") {
+        (16, r)
+    } else {
+        (default_size, lower.as_str())
+    };
+    let rest = rest.trim();
+    // The bracket text is sliced from the lowercased copy: size
+    // prefixes and register names are case-insensitive in the
+    // templates this class admits, and placeholders never appear
+    // inside a bracket in them.
+    let inner = rest.strip_prefix('[')?.strip_suffix(']')?.trim();
+    let (regs, disp) = asm_mem_terms(inner, operands)?;
+    // Memory through an operand-slot register stays outside
+    // the class (the existing boundary): the modelled memory
+    // is the stack area the architectural register file
+    // addresses, so base and index must be architectural
+    // registers.
+    if regs.iter().any(|r| matches!(r, AsmSrc::Reg(..))) {
+        return None;
+    }
+    let mut regs = regs.into_iter();
+    let base = regs.next()?;
+    let index = regs.next();
+    if regs.next().is_some() {
+        return None;
+    }
+    Some(AsmMem { base, index, disp, size })
+}
+
+/// The destination a token names, as an `AsmDst`.
+fn asm_dst(token: &str, operands: &[InlineAsmOperand]) -> Option<AsmDst> {
+    match asm_src(token, operands)? {
+        AsmSrc::Reg(idx, m) => {
+            if !asm_writable(operands, &AsmSrc::Reg(idx, m)) {
+                return None;
+            }
+            Some(AsmDst::Operand(idx, m))
+        }
+        AsmSrc::Arch(reg) => Some(AsmDst::Arch(reg)),
+        AsmSrc::Imm(_) => None,
+    }
+}
+
 /// Parse one instruction of the stream. `None` for anything
 /// outside the supported class.
 fn asm_step(
@@ -1160,6 +1336,13 @@ fn asm_step(
     operands: &[InlineAsmOperand],
     targets: &[BasicBlock],
 ) -> Option<AsmStep> {
+    let trimmed = text.trim();
+    if let Some(name) = trimmed.strip_suffix(':') {
+        if asm_label_name(name) {
+            return Some(AsmStep::Label { name: name.trim().to_string() });
+        }
+        return None;
+    }
     let mut segments = text.split(',');
     let first = segments.next()?.trim();
     let mut words = first.splitn(2, char::is_whitespace);
@@ -1193,7 +1376,20 @@ fn asm_step(
                 None
             }
         }
-        "mov" | "movd" | "movq" => {
+        "mov" | "movd" | "movq" | "movabs" => {
+            if args.len() == 2 {
+                if let Some(mem) = asm_mem(args[0], operands, 8) {
+                    let src = asm_src(args[1], operands)?;
+                    if mem.size == 16 && matches!(src, AsmSrc::Arch(r) if r.index >= 16) {
+                        return Some(AsmStep::StoreVec { mem, src });
+                    }
+                    return Some(AsmStep::Store { mem, src });
+                }
+                if let Some(mem) = asm_mem(args[1], operands, 8) {
+                    let dst = asm_dst(args[0], operands)?;
+                    return Some(AsmStep::Load { dst, mem });
+                }
+            }
             let (dst, src) = dst_src(&args)?;
             let src = asm_mov_src(src, &mnemonic);
             match dst {
@@ -1216,7 +1412,51 @@ fn asm_step(
                 AsmSrc::Imm(_) => None,
             }
         }
+        "movaps" => {
+            if args.len() != 2 {
+                return None;
+            }
+            if let Some(mem) = asm_mem(args[0], operands, 16) {
+                let src = asm_src(args[1], operands)?;
+                return Some(AsmStep::StoreVec { mem, src });
+            }
+            if let Some(mem) = asm_mem(args[1], operands, 16) {
+                let dst = asm_dst(args[0], operands)?;
+                return Some(AsmStep::Load { dst, mem });
+            }
+            None
+        }
+        "push" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let src = asm_src(args[0], operands)?;
+            Some(AsmStep::Push { src })
+        }
+        "pop" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let dst = asm_dst(args[0], operands)?;
+            Some(AsmStep::Pop { dst })
+        }
         "add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" | "sar" => {
+            if args.len() == 2 {
+                if let Some(mem) = asm_mem(args[1], operands, 8) {
+                    let op = match mnemonic.as_str() {
+                        "add" => AsmBinOp::Add,
+                        "sub" => AsmBinOp::Sub,
+                        "and" => AsmBinOp::And,
+                        "or" => AsmBinOp::Or,
+                        "xor" => AsmBinOp::Xor,
+                        "shl" => AsmBinOp::Shl,
+                        "shr" => AsmBinOp::Shr,
+                        _ => AsmBinOp::Sar,
+                    };
+                    let dst = asm_dst(args[0], operands)?;
+                    return Some(AsmStep::BinMem { op, dst, mem });
+                }
+            }
             let (dst, src) = dst_src(&args)?;
             let op = match mnemonic.as_str() {
                 "add" => AsmBinOp::Add,
@@ -1280,6 +1520,17 @@ fn asm_step(
         "lea" => {
             if args.len() != 2 {
                 return None;
+            }
+            if let Some(mem) = asm_mem(args[1], operands, 8) {
+                if mem.index.is_some() {
+                    let dst = asm_dst(args[0], operands)?;
+                    return Some(AsmStep::LeaFull {
+                        dst,
+                        base: mem.base,
+                        index: mem.index,
+                        disp: mem.disp,
+                    });
+                }
             }
             // The `[rip + {sym}]` form: the destination receives
             // the address of the static the sym operand denotes.
@@ -1347,13 +1598,51 @@ fn asm_step(
             if args.len() != 1 {
                 return None;
             }
+            if asm_label_name(args[0]) {
+                return Some(AsmStep::JumpLabel {
+                    cond: None,
+                    label: args[0].trim().to_string(),
+                });
+            }
             let idx = asm_placeholder_idx(args[0])?;
             let op = operands.get(idx)?;
+            if op.kind == AsmOperandKind::Sym {
+                let sig = op.call_sig.clone()?;
+                return Some(AsmStep::TailCall { sig });
+            }
             if op.kind != AsmOperandKind::Label {
                 return None;
             }
             let target = targets.get(op.label_index?)?;
             Some(AsmStep::Jump { target: *target })
+        }
+        _ if mnemonic.starts_with('j') => {
+            if args.len() != 1 || !asm_label_name(args[0]) {
+                return None;
+            }
+            let cond = match mnemonic.as_str() {
+                "je" | "jz" => AsmCond::E,
+                "jne" | "jnz" => AsmCond::Ne,
+                "jb" | "jc" | "jnae" => AsmCond::B,
+                "jae" | "jnb" | "jnc" => AsmCond::Ae,
+                "jl" | "jnge" => AsmCond::L,
+                "jge" | "jnl" => AsmCond::Ge,
+                "jle" | "jng" => AsmCond::Le,
+                "jg" | "jnle" => AsmCond::G,
+                "ja" | "jnbe" => AsmCond::A,
+                "jbe" | "jna" => AsmCond::Be,
+                "js" => AsmCond::S,
+                "jns" => AsmCond::Ns,
+                "jo" => AsmCond::O,
+                "jno" => AsmCond::No,
+                "jp" | "jpe" => AsmCond::P,
+                "jnp" | "jpo" => AsmCond::Np,
+                _ => return None,
+            };
+            Some(AsmStep::JumpLabel {
+                cond: Some(cond),
+                label: args[0].trim().to_string(),
+            })
         }
         "call" => {
             if args.len() != 1 {
@@ -1561,6 +1850,17 @@ pub fn inline_asm_program(
             }
         }
     }
+    // `push` / `pop` are in the class only for destination-less
+    // (naked) programs: in a block with a continuation they
+    // would unbalance the caller's stack, which the register
+    // model does not track.
+    if has_destination
+        && steps
+            .iter()
+            .any(|t| matches!(t, AsmStep::Push { .. } | AsmStep::Pop { .. }))
+    {
+        return None;
+    }
     // A jump is always the program's last step: the class has no
     // conditional control flow, so nothing may precede one but
     // straight-line steps, and nothing may follow one.
@@ -1585,9 +1885,38 @@ pub fn inline_asm_program(
             returns: false,
         });
     }
+    // Local labels: every label jump must name a label the
+    // template itself defines.
+    let has_local = steps.iter().any(|t| {
+        matches!(
+            t,
+            AsmStep::Label { .. } | AsmStep::JumpLabel { .. }
+        )
+    });
+    if has_local {
+        for t in &steps {
+            if let AsmStep::JumpLabel { label, .. } = t {
+                if !steps
+                    .iter()
+                    .any(|l| matches!(l, AsmStep::Label { name } if name == label))
+                {
+                    return None;
+                }
+            }
+        }
+    }
+    let tail_ok = matches!(steps.last(), Some(AsmStep::TailCall { .. }))
+        && !steps[..steps.len() - 1]
+            .iter()
+            .any(|t| matches!(t, AsmStep::TailCall { .. }));
     let rets = steps.iter().filter(|t| matches!(t, AsmStep::Ret)).count();
-    if rets > 0 {
-        if has_destination || rets > 1 || !matches!(steps.last(), Some(AsmStep::Ret)) {
+    if rets > 0 || tail_ok {
+        if has_destination {
+            return None;
+        }
+        if !has_local && !tail_ok
+            && (rets != 1 || !matches!(steps.last(), Some(AsmStep::Ret)))
+        {
             return None;
         }
         return Some(AsmProgram {
@@ -2082,6 +2411,67 @@ mod tests {
     }
 
     #[test]
+    fn inline_asm_program_stack_memory_and_labels() {
+        // The c-variadic naked shape: spill a register to a
+        // stack slot, branch over a vector spill on a flag test,
+        // and read the slot back, with a local label.
+        let prog = inline_asm_program(
+            "sub rsp, 96\n mov QWORD PTR [rsp-88], rdi\n test al, al\n je .L7\n movaps XMMWORD PTR [rsp-40], xmm0\n.L7:\n mov rcx, QWORD PTR [rsp-40]\n add rsp, 96\n ret",
+            "",
+            &[],
+            &[],
+            false,
+        )
+        .expect("stack-memory labelled program is in the class");
+        assert!(prog.returns);
+        assert!(prog.steps.iter().any(|t| matches!(t, AsmStep::Store { .. })));
+        assert!(prog.steps.iter().any(|t| matches!(t, AsmStep::StoreVec { .. })));
+        assert!(prog.steps.iter().any(|t| matches!(t, AsmStep::Load { .. })));
+        assert!(prog
+            .steps
+            .iter()
+            .any(|t| matches!(t, AsmStep::JumpLabel { cond: Some(AsmCond::E), label } if label == ".L7")));
+        assert!(prog
+            .steps
+            .iter()
+            .any(|t| matches!(t, AsmStep::Label { name } if name == ".L7")));
+        // Multiple `ret`s on labelled paths are in the class.
+        let prog = inline_asm_program(
+            "cmp rdx, 41\n jae .L1\n ret\n.L1:\n mov eax, 1\n ret",
+            "",
+            &[],
+            &[],
+            false,
+        )
+        .expect("multi-ret labelled program is in the class");
+        assert!(prog.returns);
+        // A jump to an undefined label stays out.
+        assert!(inline_asm_program("je .L9\n ret", "", &[], &[], false).is_none());
+        // push/pop and a base+index load and `movabs`.
+        let prog = inline_asm_program(
+            "push rax\n movabs rax, 206158430216\n mov eax, dword ptr [rax + rdx]\n pop rcx\n ret",
+            "",
+            &[],
+            &[],
+            false,
+        )
+        .expect("push/pop and indexed load are in the class");
+        assert!(prog.steps.iter().any(|t| matches!(t, AsmStep::Push { .. })));
+        assert!(prog.steps.iter().any(|t| matches!(t, AsmStep::Pop { .. })));
+        // A memory operand through a placeholder register stays
+        // out (the modelled memory is addressed by architectural
+        // registers only).
+        assert!(inline_asm_program(
+            "mov {0}, [{1}]",
+            "",
+            &[asm_op(AsmOperandKind::Out, 64), asm_op(AsmOperandKind::In, 64)],
+            &[],
+            true,
+        )
+        .is_none());
+    }
+
+    #[test]
     fn inline_asm_program_goto() {
         use AsmOperandKind::*;
         let mut label = asm_op(Label, 0);
@@ -2220,8 +2610,11 @@ mod tests {
         // Outside the class:
         // memory reference
         assert!(inline_asm_program("mov {}, [{}]", "", &[out32.clone(), in32.clone()], &[], true).is_none());
-        // a memory reference through a literal register name
-        assert!(inline_asm_program("mov eax, [rcx]", "", &[], &[], true).is_none());
+        // a memory reference through a literal register name is
+        // in the class since the stack-memory shapes (its
+        // executor models the memory an architectural register
+        // addresses); a placeholder base stays outside (above).
+        assert!(inline_asm_program("mov eax, [rcx]", "", &[], &[], true).is_some());
         // control flow / calls / unknown mnemonics
         assert!(inline_asm_program("call {}", "", &[in32.clone()], &[], true).is_none());
         assert!(inline_asm_program("jmp {}", "", &[in32.clone()], &[], true).is_none());

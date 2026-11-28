@@ -3693,7 +3693,19 @@ impl<'a> Converter<'a> {
                         let mut arg_seeds = Vec::new();
                         let mut seeds_ok = true;
                         if program.returns && body.arg_count > 0 {
-                            match asm_arg_seed_plan(body, fn_abi) {
+                            let va_tail = body
+                                .local_decls
+                                .get(body.arg_count)
+                                .and_then(|d| match &d.ty {
+                                    mir::Ty::Adt(def, _) => self.names.get(def),
+                                    _ => None,
+                                })
+                                .is_some_and(|n| {
+                                    n == "std::ffi::VaList"
+                                        || n == "core::ffi::VaList"
+                                        || n.ends_with("::VaList")
+                                });
+                            match asm_arg_seed_plan(body, fn_abi, va_tail) {
                                 Some(plan) => arg_seeds = plan,
                                 None => {
                                     if program

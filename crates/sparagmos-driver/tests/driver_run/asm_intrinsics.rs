@@ -1668,3 +1668,111 @@ fn main() {
 fn run_mode_inline_asm_cmp_setcc_operands() {
     run_ok("asm-cmp-setcc", ASM_CMP_SETCC_SRC, "1 0\n");
 }
+
+// ----- stack-memory / labelled naked bodies (census B-5 remainder) ----------
+
+const ASM_NAKED_STACK_SRC: &str = r#"
+use std::arch::naked_asm;
+
+#[unsafe(naked)]
+pub extern "sysv64" fn spill_add(a: u64, b: u64) -> u64 {
+    naked_asm!(
+        "push rbx",
+        "mov rbx, rdi",
+        "sub rsp, 16",
+        "mov qword ptr [rsp], rsi",
+        "mov rax, qword ptr [rsp]",
+        "add rax, rbx",
+        "add rsp, 16",
+        "pop rbx",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+pub extern "sysv64" fn branch_save(a: u64, b: u64) -> u64 {
+    naked_asm!(
+        "sub rsp, 24",
+        "mov qword ptr [rsp], rdi",
+        "test rsi, rsi",
+        "je .Lskip",
+        "mov qword ptr [rsp + 8], rsi",
+        "jmp .Ldone",
+        ".Lskip:",
+        "mov qword ptr [rsp + 8], 100",
+        ".Ldone:",
+        "mov rax, qword ptr [rsp]",
+        "add rax, qword ptr [rsp + 8]",
+        "add rsp, 24",
+        "ret",
+    );
+}
+
+fn main() {
+    println!("{} {}", spill_add(40, 2), branch_save(1, 0) + branch_save(1, 5));
+}
+"#;
+
+#[test]
+fn run_mode_naked_stack_memory_and_labels() {
+    // A naked body that spills registers to stack slots, reads
+    // them back, and branches over a store on a flag test with
+    // local labels: the stack-memory / labelled shape of the
+    // c-variadic naked bodies.
+    run_ok("asm-naked-stack", ASM_NAKED_STACK_SRC, "42 107\n");
+}
+
+const ASM_NAKED_VARIADIC_SRC: &str = r#"
+use std::arch::naked_asm;
+
+#[unsafe(naked)]
+unsafe extern "sysv64" fn vsum3(_: u32, _: ...) -> u32 {
+    naked_asm!(
+        "sub rsp, 88",
+        "test al, al",
+        "je .L7",
+        "movaps xmmword ptr [rsp - 48], xmm0",
+        ".L7:",
+        "mov qword ptr [rsp - 88], rsi",
+        "mov qword ptr [rsp - 80], rdx",
+        "mov eax, edi",
+        "add eax, dword ptr [rsp - 88]",
+        "add eax, dword ptr [rsp - 80]",
+        "add rsp, 88",
+        "ret",
+    );
+}
+
+#[unsafe(naked)]
+unsafe extern "win64" fn vsum3w(_: u32, _: ...) -> u32 {
+    naked_asm!(
+        "push rax",
+        "mov qword ptr [rsp + 40], r9",
+        "mov qword ptr [rsp + 24], rdx",
+        "mov qword ptr [rsp + 32], r8",
+        "lea rax, [rsp + 40]",
+        "mov qword ptr [rsp], rax",
+        "lea eax, [rdx + rcx]",
+        "add eax, r8d",
+        "pop rcx",
+        "ret",
+    );
+}
+
+fn main() {
+    unsafe {
+        println!("{} {}", vsum3(1, 2, 3), vsum3w(1, 2, 3));
+    }
+}
+"#;
+
+#[test]
+fn run_mode_naked_variadic_stack_bodies() {
+    // The `same-program-multiple-abis-x86_64` shapes: a SysV64
+    // variadic naked body that saves its register area to the
+    // stack under a `test al, al` branch, and a Win64 variadic
+    // naked body that builds its stack area with push/lea.
+    // The variadic tails arrive through the va-list expansion
+    // seeding (registers, `al`, and stack slots).
+    run_ok("asm-naked-variadic", ASM_NAKED_VARIADIC_SRC, "6 6\n");
+}
