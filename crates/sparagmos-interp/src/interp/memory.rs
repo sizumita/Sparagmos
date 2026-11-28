@@ -2708,7 +2708,33 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Cow<'x, Value>> {
         match target {
             Resolved::Value(base, projection) => {
-                let value = self.value_target_value(base, projection)?;
+                let value = match self.value_target_value(base, projection) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        // A place of a zero-sized type holds the
+                        // type's single value, whatever shape the
+                        // storage took (see `normalize_for_ty`):
+                        // a slice over a storage-less base -- a
+                        // `Vec` of zero-sized elements, whose data
+                        // pointer is dangling by construction --
+                        // has no element storage for the projector
+                        // to index, so an index step over the
+                        // base pointer is a type mismatch there,
+                        // while the read's own verdict is the
+                        // element type's one value. Only a type
+                        // mismatch is rescued, and only for a type
+                        // with a provably single value; every
+                        // other outcome is the projector's.
+                        if matches!(e, InterpError::TypeMismatch { .. }) {
+                            if let Some(single) =
+                                ty.and_then(|t| self.zst_single_value(t))
+                            {
+                                return Ok(Cow::Owned(single));
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
                 if value == Value::Uninit {
                     return self
                         .uninit_read_value(
@@ -3003,7 +3029,24 @@ impl<'a> Interpreter<'a> {
         }
         match target {
             Resolved::Value(base, projection) => {
-                let value = self.value_target_value(base, projection)?;
+                // The zero-sized rescue of the borrowing read
+                // (see `read_resolved_ref_typed`): a place of a
+                // zero-sized type holds the type's single value
+                // even when the storage-less base gives the
+                // projector nothing to index.
+                let value = match self.value_target_value(base, projection) {
+                    Ok(value) => value,
+                    Err(e) => {
+                        if matches!(e, InterpError::TypeMismatch { .. }) {
+                            if let Some(single) =
+                                ty.and_then(|t| self.zst_single_value(t))
+                            {
+                                return Ok(single);
+                            }
+                        }
+                        return Err(e);
+                    }
+                };
                 if value == Value::Uninit {
                     return self.uninit_read_value(
                         ty,
