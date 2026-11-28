@@ -1891,6 +1891,108 @@ impl<'a> Interpreter<'a> {
     /// range start the drain's creation set, and the drain's
     /// own destructor body performs the tail move when the
     /// drain value is dropped, exactly as it does natively.
+    /// One step of a `GenericShunt` (core's `try_process`
+    /// adapter, the iterator `collect` builds when the target
+    /// collection's `FromIterator` is fallible -- an `Option`
+    /// or `Result` collection): the state is `[inner,
+    /// residual]`, where `residual` is the `&mut Option<R>`
+    /// the shunt stores a `Try::branch` break into. A step
+    /// pulls one item from the inner iterator: an inner
+    /// `None` ends the iteration; a `Try` item in its
+    /// `Continue` form yields the payload; a `Break` item
+    /// writes the residual through the stored reference
+    /// (`Some(None)` for an `Option` item -- its residual is
+    /// `Option<Infallible>` in the `None` form -- and the
+    /// `Err` value itself for a `Result` item, whose residual
+    /// is that same `Err`) and ends the iteration. A step
+    /// taken after a break was stored answers `None` without
+    /// touching the inner iterator, as core's `size_hint`
+    /// accounting already assumes.
+    fn generic_shunt_next_state(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        self_ty: &str,
+        state: Value,
+    ) -> InterpResult<(Value, Value)> {
+        let fields = iterator_fields(&state, self_ty)?;
+        if fields.len() != 2 {
+            return Err(InterpError::type_mismatch(
+                "GenericShunt state",
+                "[inner iterator, residual reference]",
+                format!("{} field(s)", fields.len()),
+            ));
+        }
+        let residual_ref = fields[1].clone();
+        let residual_target = self.deref_value(frames, &residual_ref)?;
+        let residual = self.read_resolved(frames, &residual_target)?;
+        if matches!(residual, Value::Enum { variant: 1, .. }) {
+            return Ok((state, none_value()));
+        }
+        let type_args = generic_args_of(self_ty);
+        let inner_ty = type_args.first().map(String::as_str).unwrap_or("");
+        let (new_inner, item) =
+            self.iterator_next_state(frames, inner_ty, fields[0].clone())?;
+        let new_state = rebuild_state(&state, vec![new_inner, residual_ref]);
+        let Some(try_value) = option_payload_opt(item) else {
+            return Ok((new_state, none_value()));
+        };
+        // The item's `Try` shape is named by the shunt's
+        // residual type argument (the second generic
+        // argument): an `Option` item's residual is
+        // `Option<Infallible>` and a `Result` item's is
+        // `Result<Infallible, E>`. (The inner item type
+        // itself is not a function of the inner tag -- a
+        // `Map`'s item is its closure's return type.)
+        let residual_ty = type_args.get(1).map(String::as_str).unwrap_or("");
+        let is_option = residual_ty.starts_with("std::option::Option<")
+            || residual_ty.starts_with("core::option::Option<");
+        let is_result = residual_ty.starts_with("std::result::Result<")
+            || residual_ty.starts_with("core::result::Result<");
+        let (continue_variant, break_residual) = match &try_value {
+            Value::Enum { variant, fields } if is_option => {
+                if *variant == 1 && fields.len() == 1 {
+                    (Some(fields[0].clone()), None)
+                } else if *variant == 0 {
+                    (None, Some(none_value()))
+                } else {
+                    return Err(InterpError::type_mismatch(
+                        "GenericShunt inner item",
+                        "an Option value",
+                        try_value.kind_name(),
+                    ));
+                }
+            }
+            Value::Enum { variant, fields } if is_result => {
+                if *variant == 0 && fields.len() == 1 {
+                    (Some(fields[0].clone()), None)
+                } else if *variant == 1 {
+                    (None, Some(try_value.clone()))
+                } else {
+                    return Err(InterpError::type_mismatch(
+                        "GenericShunt inner item",
+                        "a Result value",
+                        try_value.kind_name(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(unsupported(format!(
+                    "Iterator::next for {self_ty}: the residual type \
+                     {residual_ty} is not a modelled Try shape"
+                )))
+            }
+        };
+        if let Some(residual_value) = break_residual {
+            self.write_resolved(
+                frames,
+                &residual_target,
+                some_value(residual_value),
+            )?;
+            return Ok((new_state, none_value()));
+        }
+        Ok((new_state, some_value(continue_variant.expect("continue or break"))))
+    }
+
     fn drain_next_state(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -2374,6 +2476,11 @@ impl<'a> Interpreter<'a> {
                 },
                 item,
             ));
+        }
+        if self_ty.starts_with("std::iter::adapters::GenericShunt<")
+            || self_ty.starts_with("core::iter::adapters::GenericShunt<")
+        {
+            return self.generic_shunt_next_state(frames, self_ty, state);
         }
         if self_ty.starts_with("std::io::Lines<") {
             return self.io_lines_next(frames, state);
@@ -6512,6 +6619,81 @@ impl<'a> Interpreter<'a> {
         target: &str,
         mut state: Value,
     ) -> InterpResult<Value> {
+        // A fallible target (`Option<C>` / `Result<C, E>`):
+        // std's `FromIterator` for these runs the source
+        // through `try_process` (a `GenericShunt`), so each
+        // item is a `Try` value -- a `Continue` payload is
+        // collected into the inner collection and a `Break`
+        // item ends the collect with the residual form
+        // (`None`, or the `Err` value itself).
+        let fallible = if target.starts_with("std::option::Option<")
+            || target.starts_with("core::option::Option<")
+        {
+            Some(true)
+        } else if target.starts_with("std::result::Result<")
+            || target.starts_with("core::result::Result<")
+        {
+            Some(false)
+        } else {
+            None
+        };
+        if let Some(is_option) = fallible {
+            let Some(inner_target) = first_generic_arg(target) else {
+                return Err(unsupported(format!(
+                    "collect into {target} is not runtime-supported"
+                )));
+            };
+            let mut items = Vec::new();
+            let mut break_value: Option<Value> = None;
+            loop {
+                self.tick_step()?;
+                let (next_state, item) =
+                    self.iterator_next_state(frames, self_ty, state)?;
+                state = next_state;
+                let Some(try_value) = option_payload(item)? else {
+                    break;
+                };
+                match try_value {
+                    Value::Enum { variant, fields }
+                        if (is_option && variant == 1 && fields.len() == 1)
+                            || (!is_option && variant == 0 && fields.len() == 1) =>
+                    {
+                        items.push(fields.into_iter().next().expect("length checked"));
+                    }
+                    Value::Enum { variant, .. }
+                        if (is_option && variant == 0)
+                            || (!is_option && variant == 1) =>
+                    {
+                        break_value = Some(if is_option {
+                            none_value()
+                        } else {
+                            try_value
+                        });
+                        break;
+                    }
+                    other => {
+                        return Err(InterpError::type_mismatch(
+                            "collect into a fallible target",
+                            "an Option or Result item",
+                            other.kind_name(),
+                        ))
+                    }
+                }
+            }
+            self.note_consumed_iter_final(state);
+            if let Some(value) = break_value {
+                return Ok(value);
+            }
+            let inner = self.build_collected(frames, &inner_target, items)?;
+            return Ok(if is_option {
+                some_value(inner)
+            } else {
+                Value::Enum {
+                    variant: 0,
+                    fields: vec![inner],
+                }
+            });
+        }
         let mut items = Vec::new();
         loop {
             self.tick_step()?;
@@ -6523,6 +6705,17 @@ impl<'a> Interpreter<'a> {
             }
         }
         self.note_consumed_iter_final(state);
+        self.build_collected(frames, target, items)
+    }
+
+    /// Build the collection value `exec_collect`'s target
+    /// names out of the drained items.
+    fn build_collected(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        target: &str,
+        items: Vec<Value>,
+    ) -> InterpResult<Value> {
         if target.starts_with("std::vec::Vec<") || target.starts_with("alloc::vec::Vec<") {
             return Ok(Value::Enum {
                 variant: 0,
@@ -7409,6 +7602,8 @@ fn into_iter_identity(ty: &str) -> bool {
         || ty.starts_with("std::iter::FlatMap<")
         || ty.starts_with("std::iter::Flatten<")
         || ty.starts_with("std::iter::adapters::flatten::FlattenCompat<")
+        || ty.starts_with("std::iter::adapters::GenericShunt<")
+        || ty.starts_with("core::iter::adapters::GenericShunt<")
         || ty.starts_with("std::io::Lines<")
         || ty.starts_with("std::io::Bytes<")
         || self_ty_is(ty, "std::str::Lines")

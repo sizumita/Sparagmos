@@ -1592,3 +1592,41 @@ fn run_mode_enumerate_over_guest_iterator_generic_consumer() {
         "enum [(0, 1), (1, 2), (2, 3)]\n",
     );
 }
+
+const GENERIC_SHUNT_COLLECT_SRC: &str = r#"
+fn main() {
+    // Mirrors tests/ui/closures/call-boxed-closure-no-args.rs:
+    // collecting a `Map` over boxed `Fn` trait objects into an
+    // `Option<Vec<()>>` runs core's `try_process`, which hands
+    // the map to the collection builder through a
+    // `GenericShunt`.
+    let functions: [Box<dyn Fn() -> Option<()>>; 1] = [Box::new(|| None)];
+    let collected: Option<Vec<()>> = functions.iter().map(|f| (*f)()).collect();
+    println!("boxed {:?}", collected.map(|v| v.len()));
+    let functions: [Box<dyn Fn() -> Option<()>>; 1] = [Box::new(|| Some(()))];
+    let collected: Option<Vec<()>> = functions.iter().map(|f| (*f)()).collect();
+    println!("boxed2 {:?}", collected.map(|v| v.len()));
+
+    let some: Option<Vec<i32>> = vec![Some(1), Some(2), Some(3)]
+        .into_iter()
+        .collect();
+    println!("some {some:?}");
+    let none: Option<Vec<i32>> = vec![Some(1), None, Some(3)].into_iter().collect();
+    println!("none {none:?}");
+    let ok: Result<Vec<i32>, &str> = vec![Ok(1), Ok(2)].into_iter().collect();
+    println!("ok {ok:?}");
+    let err: Result<Vec<i32>, &str> = vec![Ok(1), Err("boom"), Ok(3)]
+        .into_iter()
+        .collect();
+    println!("err {err:?}");
+}
+"#;
+
+#[test]
+fn run_mode_generic_shunt_try_collect() {
+    run_ok(
+        "generic-shunt-collect",
+        GENERIC_SHUNT_COLLECT_SRC,
+        "boxed None\nboxed2 Some(1)\nsome Some([1, 2, 3])\nnone None\nok Ok([1, 2])\nerr Err(\"boom\")\n",
+    );
+}
