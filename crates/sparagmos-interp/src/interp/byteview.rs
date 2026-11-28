@@ -1410,20 +1410,42 @@ impl<'a> Interpreter<'a> {
         Some(Ok(()))
     }
 
+    /// Whether the storage a byte-view target roots at is a
+    /// union's: a union's byte view is its bounded storage
+    /// image (a byte write composes that image, and a position
+    /// outside it has no image to compose into), so a position
+    /// past a union's end keeps the Outside verdict instead of
+    /// denoting the frame's stack past the local the way a
+    /// plain local's past-end position does (see
+    /// `record_past_end_byte`).
+    fn base_is_union(&self, base_ty: &Ty) -> bool {
+        let Ty::Adt(name) = base_ty else {
+            return false;
+        };
+        let key = self.adt_instance_key(name).unwrap_or_else(|| name.clone());
+        self.adt_is_union(&key)
+    }
+
     /// Record a byte a raw pointer wrote at `pos`, past the
     /// end of the storage of the local a place target roots
     /// at, in the owning frame's past-end bytes (see the
     /// `Frame::past_end_bytes` field): the write denotes the
     /// frame's stack past the local, not the local's own
     /// value, so it neither replaces nor errors against the
-    /// local. `None` when the target is not a frame place.
+    /// local. `None` when the target is not a frame place, or
+    /// when the storage it roots at is a union's (see
+    /// `base_is_union`).
     fn record_past_end_byte(
         &self,
         frames: &mut Vec<Frame>,
         target: &Resolved,
+        base_ty: &Ty,
         pos: usize,
         byte: u8,
     ) -> Option<()> {
+        if self.base_is_union(base_ty) {
+            return None;
+        }
         let Resolved::Place {
             frame_pos, local, ..
         } = target
@@ -1439,15 +1461,20 @@ impl<'a> Interpreter<'a> {
 
     /// The past-end byte at `pos` of the local a place target
     /// roots at (see [`Self::record_past_end_byte`]): the
-    /// outer `None` is a target that is not a frame place;
-    /// inside, the byte a past-end write left there, or
-    /// `None` for a position no write reached.
+    /// outer `None` is a target that is not a frame place, or
+    /// a root storage that is a union's (see
+    /// `base_is_union`); inside, the byte a past-end write
+    /// left there, or `None` for a position no write reached.
     fn past_end_byte(
         &self,
         frames: &[Frame],
         target: &Resolved,
+        base_ty: &Ty,
         pos: usize,
     ) -> Option<Option<u8>> {
+        if self.base_is_union(base_ty) {
+            return None;
+        }
         let Resolved::Place {
             frame_pos, local, ..
         } = target
@@ -2088,7 +2115,7 @@ impl<'a> Interpreter<'a> {
                     // that is not a frame place keeps the
                     // verdict.
                     if self
-                        .record_past_end_byte(frames, target, p, byte)
+                        .record_past_end_byte(frames, target, &base_ty, p, byte)
                         .is_none()
                     {
                         return Some(Err(self.byte_view_error(
@@ -2216,7 +2243,7 @@ impl<'a> Interpreter<'a> {
                 // reached is the indeterminate byte of the
                 // stack there, as a padding byte is above.
                 // Any other target keeps the verdict.
-                match self.past_end_byte(frames, target, p) {
+                match self.past_end_byte(frames, target, &base_ty, p) {
                     Some(Some(byte)) => {
                         Some(Ok(Value::Uint(u128::from(byte))))
                     }
@@ -2294,7 +2321,7 @@ impl<'a> Interpreter<'a> {
                     // `record_past_end_byte`); any other
                     // target keeps the verdict.
                     if self
-                        .record_past_end_byte(frames, target, p, *b)
+                        .record_past_end_byte(frames, target, &base_ty, p, *b)
                         .is_none()
                     {
                         return Some(Err(self.byte_view_error(
@@ -2528,7 +2555,7 @@ impl<'a> Interpreter<'a> {
                     // no write reached is undetermined, as a
                     // padding byte is. Any other target keeps
                     // the decline.
-                    match self.past_end_byte(frames, target, pos + i) {
+                    match self.past_end_byte(frames, target, &base_ty, pos + i) {
                         Some(Some(b)) => {
                             bytes.push(Some(b));
                             continue;
@@ -2652,7 +2679,7 @@ impl<'a> Interpreter<'a> {
             // `record_past_end_byte`); any other target keeps
             // the verdict.
             Err(ByteVerdict::Outside(p)) => {
-                match self.record_past_end_byte(frames, target, p, byte) {
+                match self.record_past_end_byte(frames, target, &base_ty, p, byte) {
                     Some(()) => Ok(()),
                     None => Err(self.byte_view_error(
                         ByteVerdict::Outside(p),
