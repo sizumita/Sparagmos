@@ -2033,6 +2033,7 @@ fn run_mode_termination_report_unwind_drop_and_streaming() {
              \u{20}  0:     0x555555554000 - __rustc::rust_begin_unwind\n\
              \u{20}  1:     0x555555554010 - core::panicking::panic_fmt\n\
              \u{20}  2:     0x555555554020 - <err_fmt_panic_drop_panics::E as std::ops::Drop>::drop\n\
+             \u{20}            at {0}:11:9\n\
              \nthread 'main' (1) panicked at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panicking.rs:233:5:\n\
              panic in a destructor during cleanup\n\
              thread caused non-unwinding panic. aborting.\n\
@@ -2246,6 +2247,7 @@ fn run_mode_termination_report_fmt_error_panics() {
              \u{20}  0:     0x555555554000 - __rustc::rust_begin_unwind\n\
              \u{20}  1:     0x555555554010 - core::panicking::panic_fmt\n\
              \u{20}  2:     0x555555554020 - <err_fmt_error_drop_panics::E as std::ops::Drop>::drop\n\
+             \u{20}            at {0}:11:9\n\
              \nthread 'main' (1) panicked at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panicking.rs:233:5:\n\
              panic in a destructor during cleanup\n\
              thread caused non-unwinding panic. aborting.\n\
@@ -3176,6 +3178,83 @@ fn run_mode_backtrace_capture_follows_the_environment() {
     assert_eq!(stdout, "disabled backtrace\n");
 }
 
+const BACKTRACE_DEBUGINFO_SRC: &str = r#"
+use std::env;
+use std::process::Command;
+
+macro_rules! pos {
+    () => {
+        (file!(), line!())
+    };
+}
+
+type Pos = (&'static str, u32);
+
+fn base(pos: Pos) -> String {
+    let name = pos.0.rsplit(&['/', '\\'][..]).next().unwrap();
+    format!("{}:{}", name, pos.1)
+}
+
+#[inline(never)]
+fn inner(main_pos: Pos, outer_pos: Pos) {
+    println!("{}", base(outer_pos));
+    println!("{}", base(main_pos));
+    panic!("explicit panic");
+}
+
+#[inline(never)]
+fn outer(main_pos: Pos) {
+    inner(main_pos, pos!());
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 {
+        outer(pos!());
+        println!("done.");
+    } else {
+        let out = Command::new(&args[0])
+            .env("RUST_BACKTRACE", "full")
+            .arg("case")
+            .output()
+            .unwrap();
+        let output = String::from_utf8(out.stdout).unwrap();
+        let error = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            error.contains("stack backtrace"),
+            "no backtrace found in stderr:\n{error}"
+        );
+        let mut remaining: Vec<&str> =
+            output.lines().map(|l| l.trim()).rev().collect();
+        for line in error.lines() {
+            if !remaining.is_empty() && line.contains(remaining.last().unwrap()) {
+                remaining.pop();
+            }
+        }
+        assert!(
+            remaining.is_empty(),
+            "trace does not match position list; still need {remaining:?}\n--- stderr\n{error}"
+        );
+        println!("trace-ok");
+    }
+}
+"#;
+
+#[test]
+fn run_mode_full_backtrace_frames_carry_caller_positions() {
+    // The `tests/ui/runtime/backtrace-debuginfo.rs` shape: a
+    // guest re-runs itself with `RUST_BACKTRACE=full`, panics
+    // in a nested call, and judges the panic report's trace by
+    // the caller positions (`file:line`) it must contain, in
+    // order. The full shape renders each guest frame's
+    // recorded position as an `at` line under the frame.
+    run_ok(
+        "backtrace-debuginfo",
+        BACKTRACE_DEBUGINFO_SRC,
+        "trace-ok\n",
+    );
+}
+
 const SHORT_BACKTRACE_SRC: &str = r#"
 #[inline(never)]
 fn __rust_begin_short_backtrace<T, F: FnOnce() -> T>(f: F) -> T {
@@ -3346,14 +3425,23 @@ fn run_mode_full_backtrace_keeps_the_marked_region() {
              \u{20}  0:     0x555555554000 - __rustc::rust_begin_unwind\n\
              \u{20}  1:     0x555555554010 - core::panicking::panic_fmt\n\
              \u{20}  2:     0x555555554020 - short_backtrace::fourth\n\
+             \u{20}            at {0}:27:5\n\
              \u{20}  3:     0x555555554030 - short_backtrace::third::{{closure#0}}\n\
+             \u{20}            at {0}:23:37\n\
              \u{20}  4:     0x555555554040 - short_backtrace::__rust_begin_short_backtrace\n\
+             \u{20}            at {0}:4:18\n\
              \u{20}  5:     0x555555554050 - short_backtrace::third\n\
+             \u{20}            at {0}:23:5\n\
              \u{20}  6:     0x555555554060 - short_backtrace::second\n\
+             \u{20}            at {0}:19:5\n\
              \u{20}  7:     0x555555554070 - short_backtrace::first::{{closure#0}}\n\
+             \u{20}            at {0}:15:35\n\
              \u{20}  8:     0x555555554080 - short_backtrace::__rust_end_short_backtrace\n\
+             \u{20}            at {0}:10:18\n\
              \u{20}  9:     0x555555554090 - short_backtrace::first\n\
-             \u{20}  10:     0x5555555540a0 - short_backtrace::main\n",
+             \u{20}            at {0}:15:5\n\
+             \u{20}  10:     0x5555555540a0 - short_backtrace::main\n\
+             \u{20}            at {0}:31:5\n",
             src.display()
         )
         .as_str()
@@ -3398,7 +3486,9 @@ fn run_mode_double_fail_reports_destructor_during_cleanup() {
              \u{20}  0:     0x555555554000 - __rustc::rust_begin_unwind\n\
              \u{20}  1:     0x555555554010 - core::panicking::panic_fmt\n\
              \u{20}  2:     0x555555554020 - <double_fail::main::Double as std::ops::Drop>::drop\n\
+             \u{20}            at {0}:6:13\n\
              \u{20}  3:     0x555555554030 - double_fail::main\n\
+             \u{20}            at {0}:13:1\n\
              \nthread 'main' (1) panicked at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panicking.rs:233:5:\n\
              panic in a destructor during cleanup\n\
              thread caused non-unwinding panic. aborting.\n\

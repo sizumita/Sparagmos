@@ -592,6 +592,32 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The source position a frame currently sits at, from
+    /// the body's recorded source lines: the statement the
+    /// frame is executing, or -- for a caller frame suspended
+    /// at a call, whose statement index sits past the block's
+    /// statements -- the block terminator's position, which
+    /// is that call's site. `None` when conversion recorded
+    /// no position for the frame (hand-built bodies, spans
+    /// the driver could not resolve).
+    fn frame_source_position(
+        &self,
+        frame: &Frame,
+    ) -> Option<(String, u32, u32)> {
+        let body = self.program.get(&frame.func)?;
+        let lines = body.source_lines.get(frame.block)?;
+        let sl = if frame.stmt < lines.statements.len() {
+            lines.statements[frame.stmt]
+        } else {
+            lines.terminator
+        };
+        if !sl.is_known() {
+            return None;
+        }
+        let file = self.program.source_files.get(sl.file as usize)?;
+        Some((file.clone(), sl.line, sl.col))
+    }
+
     /// Render the guest's stack as a backtrace in std's print
     /// shape for the style: the panic-machinery frames the
     /// panic's entry path implies, then the guest frames from
@@ -602,10 +628,13 @@ impl<'a> Interpreter<'a> {
     /// short printer shows below the entry. The short shape
     /// also elides the frames inside a short-backtrace region
     /// the way std's own printer does (see the `Short` arm).
-    /// Frame source positions are not rendered (std prints one
-    /// `at` line under each frame; the model's judging surface
-    /// does not read them, and the snapshots that compare
-    /// traces normalize them away).
+    /// In the full shape each guest frame whose current
+    /// position conversion recorded is followed by std's `at`
+    /// line for that position (the frame's suspended call site,
+    /// or the statement it is executing): a guest that reads
+    /// its own panic trace (the backtrace-debuginfo shape)
+    /// judges the trace by those lines. The short shape keeps
+    /// the name-only form the model's snapshots pin.
     fn render_backtrace(
         &self,
         frames: &[Frame],
@@ -613,47 +642,75 @@ impl<'a> Interpreter<'a> {
         origin: &Option<PanicOrigin>,
     ) -> String {
         let mut names: Vec<String> = Vec::new();
+        // The source position under each name in `names`,
+        // parallel to it: `None` for the panic-machinery and
+        // shim frames (the model records no position for them)
+        // and for guest frames conversion left unpositioned.
+        let mut positions: Vec<Option<(String, u32, u32)>> = Vec::new();
         match origin {
             Some(PanicOrigin::BeginPanic(ty)) => {
                 names.push(format!("std::panicking::begin_panic::<{ty}>"));
+                positions.push(None);
             }
             Some(PanicOrigin::PanicAny(ty)) => {
                 names.push(format!("std::panicking::begin_panic::<{ty}>"));
+                positions.push(None);
                 names.push(format!("std::panic::panic_any::<{ty}>"));
+                positions.push(None);
             }
             Some(PanicOrigin::PanicFmt) => {
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
             }
             Some(PanicOrigin::ExpectFailed) => {
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_display::<&str>".to_string());
+                positions.push(None);
                 names.push("core::option::expect_failed".to_string());
+                positions.push(None);
             }
             Some(PanicOrigin::OptionUnwrap) => {
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic".to_string());
+                positions.push(None);
                 names.push("core::option::unwrap_failed".to_string());
+                positions.push(None);
             }
             Some(PanicOrigin::ResultUnwrap) => {
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
                 names.push("core::result::unwrap_failed".to_string());
+                positions.push(None);
             }
             Some(PanicOrigin::AssertFailed(frame)) => {
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
                 names.push("core::panicking::assert_failed_inner".to_string());
+                positions.push(None);
                 if !frame.is_empty() {
                     names.push(frame.clone());
+                    positions.push(None);
                 }
             }
             Some(PanicOrigin::Assert(check)) => {
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
                 names.push(check.to_string());
+                positions.push(None);
             }
             Some(PanicOrigin::PanicFn) | None => {
                 // `core::panicking::panic` raises through
@@ -662,8 +719,11 @@ impl<'a> Interpreter<'a> {
                 // the separate `std::panicking::begin_panic`
                 // origin below.
                 names.push("__rustc::rust_begin_unwind".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic_fmt".to_string());
+                positions.push(None);
                 names.push("core::panicking::panic".to_string());
+                positions.push(None);
             }
         }
         let base = self.thread_stack_base.get().min(frames.len());
@@ -677,6 +737,7 @@ impl<'a> Interpreter<'a> {
                 continue;
             }
             names.push(frame.func.clone());
+            positions.push(self.frame_source_position(frame));
         }
         // Below the entry frame sits the shim `lang_start`
         // calls the entry function pointer through: std's own
@@ -713,6 +774,7 @@ impl<'a> Interpreter<'a> {
                 "<fn() as core::ops::function::FnOnce<()>>::call_once"
                     .to_string(),
             );
+            positions.push(None);
         }
         let mut out = String::from("stack backtrace:
 ");
@@ -784,6 +846,11 @@ impl<'a> Interpreter<'a> {
                     let addr = 0x5555_5555_4000u64 + (i as u64) * 0x10;
                     out.push_str(&format!("   {i}:     0x{addr:x} - {name}
 "));
+                    if let Some(Some((file, line, col))) = positions.get(i) {
+                        out.push_str(&format!(
+                            "             at {file}:{line}:{col}\n"
+                        ));
+                    }
                 }
             }
             _ => {}
