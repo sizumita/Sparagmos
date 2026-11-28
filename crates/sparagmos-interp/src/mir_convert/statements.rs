@@ -3713,7 +3713,9 @@ impl<'a> Converter<'a> {
                     } else {
                         // A naked block's return value is read
                         // out of the register file, so its return
-                        // type must be a plain scalar shape.
+                        // type must be a register shape: a plain
+                        // scalar, or an aggregate the ABI passes
+                        // back in registers.
                         let mut ret = None;
                         let mut shape_ok = true;
                         if program.returns {
@@ -3721,7 +3723,12 @@ impl<'a> Converter<'a> {
                                 .steps
                                 .iter()
                                 .any(|st| !matches!(st, mir::AsmStep::Ret));
-                            match asm_return_shape(body) {
+                            match asm_return_shape(
+                                body,
+                                self.adt_shapes,
+                                self.adt_field_layouts,
+                                self.names,
+                            ) {
                                 Some(shape) => {
                                     // A bare-`ret` block reads
                                     // nothing of its own: the

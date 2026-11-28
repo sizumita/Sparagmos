@@ -2337,12 +2337,35 @@ pub enum AsmRegKind {
     Float,
 }
 
-/// The return shape of a naked-function asm block: the width
-/// and kind the value in the register file's `rax` is read as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The return shape of a naked-function asm block: the parts
+/// the return value is read from in the register file. A plain
+/// scalar return is a single part with `field: None`, read out
+/// of `rax`. An aggregate return (a struct or tuple the ABI
+/// passes back in registers) has one part per field: each field
+/// is read out of the register the ABI's classification assigns
+/// its eightbyte (`rax` / `rdx` for integer-class fields,
+/// `xmm0` / `xmm1` for SSE-class fields), and the parts are
+/// reassembled into the aggregate value in field order.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AsmRet {
+    pub parts: Vec<AsmRetPart>,
+    /// For an aggregate return, whether the value is a tuple
+    /// (`true`) or an ADT value of variant 0 (`false`). Unused
+    /// for a scalar return.
+    pub tuple: bool,
+}
+
+/// One part of an [`AsmRet`]: the register-file register
+/// (`arch`, as in [`AsmReg::arch`]) the part is read from, and
+/// the width and kind it is read at. `field` is the aggregate
+/// field index the part belongs to, or `None` when the part is
+/// the whole (scalar) return value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsmRetPart {
+    pub arch: u8,
     pub width: u32,
     pub kind: AsmRegKind,
+    pub field: Option<usize>,
 }
 
 /// One incoming-argument seeding of a naked-function asm block:

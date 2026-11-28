@@ -199,6 +199,13 @@ impl<'a> Interpreter<'a> {
                 .count();
             let mut float_total = next_float;
             let mut stack_k = 0usize;
+            // Whether the forwarded register state (an asm
+            // call step's incoming file) established register
+            // `a`: such a register keeps the forwarded content,
+            // exactly as for the plain argument seeds.
+            let forwarded = |a: usize| {
+                forwarded_written.is_some_and(|w| w[a])
+            };
             for (i, va) in va_args.iter().enumerate() {
                 let is_float = matches!(va, Value::Float(_));
                 let bits = match va {
@@ -213,8 +220,10 @@ impl<'a> Interpreter<'a> {
                         if is_float {
                             float_total += 1;
                             if next_float < 8 {
-                                arch[16 + next_float] = bits;
-                                arch_written[16 + next_float] = true;
+                                if !forwarded(16 + next_float) {
+                                    arch[16 + next_float] = bits;
+                                    arch_written[16 + next_float] = true;
+                                }
                                 next_float += 1;
                             } else {
                                 asm_stack_write(
@@ -228,8 +237,10 @@ impl<'a> Interpreter<'a> {
                         } else if next_int < SYSV_INT.len() {
                             let a = SYSV_INT[next_int];
                             next_int += 1;
-                            arch[a] = bits;
-                            arch_written[a] = true;
+                            if !forwarded(a) {
+                                arch[a] = bits;
+                                arch_written[a] = true;
+                            }
                         } else {
                             asm_stack_write(
                                 &mut stack_mem,
@@ -248,8 +259,10 @@ impl<'a> Interpreter<'a> {
                         let pos = fixed.len() + i;
                         if pos < WIN_INT.len() {
                             let a = if is_float { 16 + pos } else { WIN_INT[pos] };
-                            arch[a] = bits;
-                            arch_written[a] = true;
+                            if !forwarded(a) {
+                                arch[a] = bits;
+                                arch_written[a] = true;
+                            }
                         } else {
                             asm_stack_write(
                                 &mut stack_mem,
@@ -261,7 +274,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
             }
-            if family == sparagmos_mir::AsmAbi::SysV64 {
+            if family == sparagmos_mir::AsmAbi::SysV64 && !forwarded(0) {
                 arch[0] = (arch[0] & !0xff) | (float_total.min(8) as u64);
                 arch_written[0] = true;
             }
@@ -538,16 +551,40 @@ impl<'a> Interpreter<'a> {
         if matches!(outcome, AsmOutcome::Fallthrough) {
             if let Some(shape) = ret {
             // A naked block: the return value is whatever the
-            // program left in `rax`, read at the function's
-            // return shape.
-            let shape_reg = AsmReg {
-                init: None,
-                dest: None,
-                width: shape.width,
-                kind: shape.kind,
-                arch: None,
+            // program left in the return registers, read at the
+            // function's return shape — a single part for a
+            // scalar, or one part per field for an aggregate
+            // the ABI passes back in registers, reassembled in
+            // field order.
+            let read_part = |part: &AsmRetPart| {
+                let shape_reg = AsmReg {
+                    init: None,
+                    dest: None,
+                    width: part.width,
+                    kind: part.kind,
+                    arch: None,
+                };
+                asm_output_value(arch[part.arch as usize], &shape_reg)
             };
-            let value = asm_output_value(arch[0], &shape_reg);
+            let value = if shape.parts.len() == 1 && shape.parts[0].field.is_none() {
+                read_part(&shape.parts[0])
+            } else {
+                let mut fields: Vec<(usize, Value)> = shape
+                    .parts
+                    .iter()
+                    .map(|part| (part.field.expect("aggregate part"), read_part(part)))
+                    .collect();
+                fields.sort_by_key(|(i, _)| *i);
+                let fields: Vec<Value> = fields.into_iter().map(|(_, v)| v).collect();
+                if shape.tuple {
+                    Value::Tuple(fields)
+                } else {
+                    Value::Enum {
+                        variant: 0,
+                        fields,
+                    }
+                }
+            };
             frames.last_mut().expect("frame").locals[0] = value;
             }
         }
