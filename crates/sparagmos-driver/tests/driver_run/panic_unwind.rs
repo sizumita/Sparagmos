@@ -3255,6 +3255,60 @@ fn run_mode_full_backtrace_frames_carry_caller_positions() {
     );
 }
 
+const BACKTRACE_FRAMES_SRC: &str = r#"
+#![feature(backtrace_frames)]
+
+use std::backtrace::Backtrace;
+
+#[inline(never)]
+fn with_baz_in_it<F: FnMut()>(mut cb: F) {
+    cb();
+}
+
+#[inline(never)]
+fn with_bar_in_it<F: FnMut()>(cb: F) {
+    with_baz_in_it(cb);
+}
+
+#[inline(never)]
+fn with_foo_in_it<F: FnMut()>(cb: F) {
+    with_bar_in_it(cb);
+}
+
+fn assert_contains(bt: &Backtrace, name: &str, line: u32) {
+    let expected = format!("line: {line} ");
+    for frame in bt.frames() {
+        let text = format!("{:#?}", frame);
+        if text.contains(name) && text.contains("case.rs") && text.contains(&expected) {
+            return;
+        }
+    }
+    panic!("missing frame {name} at line {line}");
+}
+
+fn main() {
+    let mut bt = None;
+    with_foo_in_it(|| bt = Some(Backtrace::force_capture()));
+    let bt = bt.unwrap();
+    assert_contains(&bt, "with_baz_in_it", 8);
+    assert_contains(&bt, "with_bar_in_it", 13);
+    assert_contains(&bt, "with_foo_in_it", 18);
+    println!("frames-ok");
+}
+"#;
+
+#[test]
+fn run_mode_backtrace_frames_carry_caller_positions() {
+    // `Backtrace::frames` has no converted body: the frames
+    // the capture recorded are served as a slice, and each
+    // frame's `Debug` renders its symbol with the caller
+    // position (the shape `tests/ui/backtrace/
+    // line-tables-only.rs` judges): baz suspended at its
+    // closure call (line 8 of the fixture), bar at its call
+    // to baz (13), foo at its call to bar (18).
+    run_ok("backtrace-frames", BACKTRACE_FRAMES_SRC, "frames-ok\n");
+}
+
 const SHORT_BACKTRACE_SRC: &str = r#"
 #[inline(never)]
 fn __rust_begin_short_backtrace<T, F: FnOnce() -> T>(f: F) -> T {

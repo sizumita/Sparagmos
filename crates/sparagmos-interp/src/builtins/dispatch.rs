@@ -3401,11 +3401,24 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::BacktraceCapture => {
                 arity(0)?;
-                Ok(backtrace_value(frames, false))
+                Ok(backtrace_value(self.program(), frames, false))
             }
             Builtin::BacktraceForceCapture => {
                 arity(0)?;
-                Ok(backtrace_value(frames, true))
+                Ok(backtrace_value(self.program(), frames, true))
+            }
+            Builtin::BacktraceFrames => {
+                arity(1)?;
+                let resolved = self.resolve_value(frames, &vals[0])?;
+                let elems = backtrace_frame_values(&resolved);
+                let len = elems.len() as u128;
+                Ok(Value::FatRef {
+                    base: Box::new(Value::Ref(RefTarget::Value(
+                        Box::new(Value::Tuple(elems)),
+                        Vec::new(),
+                    ))),
+                    len,
+                })
             }
             Builtin::BacktraceStatus => {
                 arity(1)?;

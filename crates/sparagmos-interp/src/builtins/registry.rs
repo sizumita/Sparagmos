@@ -807,6 +807,11 @@ pub enum Builtin {
     /// `std::backtrace::Backtrace::status(&self)`: the
     /// capture status recorded in the backtrace value.
     BacktraceStatus,
+    /// `std::backtrace::Backtrace::frames(&self)`: the
+    /// captured frames as a slice of frame values (see
+    /// `backtrace_frame_values`); empty when the backtrace
+    /// was not captured.
+    BacktraceFrames,
     /// `std::thread::Builder::spawn(builder, f)` /
     /// `spawn_unchecked(builder, f)`: `ThreadSpawn` with a builder
     /// (the builder's name and stack size are not observable in the
