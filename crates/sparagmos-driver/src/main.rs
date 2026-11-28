@@ -134,7 +134,12 @@
 //! escaped the compiler run. A crash is reported only for a genuine
 //! internal failure of the compiler; conversion limits the driver
 //! contains per body or per query keep their named reasons in the
-//! report and do not change the exit code.
+//! report and do not change the exit code. An escaped panic whose
+//! site is inside the compiler itself (`compiler/rustc_*` other
+//! than the Stable MIR bridge) is named in the report as the
+//! internal compiler error the reference compiler would print
+//! for it — the panic hook that captures the panic's message
+//! suppresses the compiler's own printing of that text.
 //!
 //! Conversion can also fail *inside* Stable MIR itself: some MIR
 //! constructs make `rustc_public` panic (`unimplemented!()`). Those

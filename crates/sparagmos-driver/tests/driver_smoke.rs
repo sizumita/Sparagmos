@@ -293,6 +293,46 @@ fn convert_mode_escaped_conversion_panic_is_a_compiler_crash() {
         stderr.contains("sparagmos-driver: Stable MIR conversion panicked:"),
         "the escaped panic keeps its report line:\n{stderr}"
     );
+    // The panic's site is inside the compiler itself
+    // (rustc_type_ir's binder instantiation), so the crash
+    // report also names it as the internal compiler error
+    // the reference compiler dies with on this input.
+    assert!(
+        stderr.contains("internal compiler error"),
+        "a compiler-internal panic is named as an ICE:\n{stderr}"
+    );
+}
+
+/// The rustc test suite's known-bug #144241 shape: a closure
+/// parameter typed `dyn ?Sized + !Send` is rejected by the
+/// front end, and asking the compiler to proceed panics
+/// inside `rustc_hir_analysis`'s dyn-trait lowering. The
+/// reference compiler reports that panic as an internal
+/// compiler error; the driver's crash report names it as
+/// one too, so a crash verdict that requires the ICE
+/// evidence in the output can credit the reproduced crash.
+const COMPILER_INTERNAL_PANIC_FIXTURE: &str = r#"
+fn main() {
+    |_: dyn ?Sized + !Send| {}
+}
+"#;
+
+#[test]
+fn convert_mode_compiler_internal_panic_reports_internal_compiler_error() {
+    let (code, stderr) = convert_fixture(
+        "compilerinternal",
+        COMPILER_INTERNAL_PANIC_FIXTURE,
+        &[],
+    );
+    assert_eq!(code, Some(101), "stderr={stderr}");
+    assert!(
+        stderr.contains("internal compiler error"),
+        "the compiler-internal panic is named as an ICE:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("rustc_hir_analysis"),
+        "the panic site is the compiler's own source:\n{stderr}"
+    );
 }
 
 const CONST_EVAL_FIXTURE: &str = r#"
