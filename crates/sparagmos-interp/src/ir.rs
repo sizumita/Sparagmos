@@ -1584,6 +1584,25 @@ pub enum DropPlan {
     /// Run `elem` against every element of the array / tuple / `Vec`
     /// value this plan applies to, in index order.
     Each { elem: Box<DropPlan> },
+    /// The glue of an `option::IntoIter` state (the state a
+    /// `std::iter::Once` wraps in its only field, planned the
+    /// same way): run `elem` against the one element the state
+    /// still holds, if any. Which shape the state takes is a
+    /// property of how it was formed, judged on the value at
+    /// run time: a state the `IntoIterator` builtin built is
+    /// the modelled owned state (`Enum { fields: [Tuple(elements),
+    /// Uint(cursor)] }`, see `owned_iter_state`), whose unyielded
+    /// elements are the tuple's; a state a converted core body
+    /// built (the `once` body, the `Option::into_iter` body) is
+    /// the real layout -- one-field wrappers (`IntoIter`, then
+    /// its `Item`) around the `Option` itself -- whose only
+    /// element is the `Some` payload, present exactly when the
+    /// option is `Some`. (Planning the real layout with the
+    /// owned state's `Each` plan ran the element glue against
+    /// the `Option` slot itself, variant unchecked: a taken
+    /// `Once` dropped its already-yielded element a second
+    /// time, against the `None` value.)
+    OptionIntoIter { elem: Box<DropPlan> },
     /// The glue of one sequence element (an array / slice / `Vec`
     /// element) whose type has a single value, `value`. The store
     /// of a zero-sized element is elided in MIR, so a live element
