@@ -57,6 +57,35 @@ fn run_mode_aux_compile_failure_exits_two() {
     );
 }
 
+const AUX_CDRLIB_SRC: &str = r#"
+#![crate_type = "cdylib"]
+#![crate_type = "rlib"]
+pub fn value() -> i32 { 42 }
+#[no_mangle]
+pub extern "C" fn foo() -> i32 { 7 }
+"#;
+
+const AUX_CDRLIB_MAIN_SRC: &str = r#"
+extern crate dylib_dep_helper;
+fn main() { println!("value={}", dylib_dep_helper::value()); }
+"#;
+
+#[test]
+fn run_mode_aux_crate_cdylib_and_rlib_executes() {
+    // tests/ui/backtrace/dylib-dep.rs shape: the helper declares
+    // both cdylib and rlib. rustc builds one artifact per type;
+    // the rlib is linkable, so the main compilation must bind it.
+    // Taking only the first declaration (cdylib) discarded the
+    // rlib and the main compilation failed with E0463.
+    let dir = temp_dir("aux-cdylib-rlib");
+    let aux = fixture(&dir, "dylib-dep-helper.rs", AUX_CDRLIB_SRC);
+    let src = fixture(&dir, "auxmain.rs", AUX_CDRLIB_MAIN_SRC);
+    let out = run_driver_with_aux(&src, &[("dylib_dep_helper", &aux)]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "cdylib+rlib aux must execute; stderr={stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "value=42\n");
+}
+
 #[test]
 fn run_mode_aux_crate_functions_execute() {
     // Functions of an auxiliary crate -- including its private
