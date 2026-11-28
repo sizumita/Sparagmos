@@ -8211,6 +8211,69 @@ fn slice_iter_step_real(
         return Some(Ok((fields.to_vec(), none_value())));
     }
     if size == 0 {
+        // The snapshot pair the guest's own construction builds
+        // over a storage-less zero-sized slice (a `Vec` of
+        // zero-sized elements reached through its real aggregate
+        // form, whose data pointer is dangling): the current
+        // pointer projects into the fat pointer's element
+        // snapshot -- its trailing index step is the current
+        // position -- while the end pointer, an offset one
+        // element past the last, has no slot in the snapshot to
+        // project into and materialised as a reference to the
+        // element value itself. The remaining count is the
+        // distance from the current index to the snapshot's
+        // length, which the fat pointer carries.
+        if let RefTarget::Value(snapshot, proj) = ptr_target {
+            let end_is_materialised_element = matches!(
+                end_target,
+                RefTarget::Value(v, _) if !matches!(&**v, Value::FatRef { .. })
+            );
+            let fat_index = match (&**snapshot, proj.last()) {
+                (Value::FatRef { len, .. }, Some(RefProj::Index(i))) => {
+                    Some((*len as usize, *i))
+                }
+                _ => None,
+            };
+            if end_is_materialised_element {
+                if let Some((len, i)) = fat_index {
+                    if i >= len {
+                        return Some(Ok((fields.to_vec(), none_value())));
+                    }
+                    if back {
+                        let mut item_proj = proj[..proj.len() - 1].to_vec();
+                        item_proj.push(RefProj::Index(len - 1));
+                        let item = Value::Ref(RefTarget::Value(
+                            snapshot.clone(),
+                            item_proj,
+                        ));
+                        let new_end = item.clone();
+                        return Some(Ok((
+                            vec![
+                                fields[0].clone(),
+                                rewrap(&fields[1], new_end),
+                                fields[2].clone(),
+                            ],
+                            some_value(item),
+                        )));
+                    }
+                    let mut advanced_proj = proj.clone();
+                    *advanced_proj.last_mut().expect("index step checked") =
+                        RefProj::Index(i + 1);
+                    let advanced = Value::Ref(RefTarget::Value(
+                        snapshot.clone(),
+                        advanced_proj,
+                    ));
+                    return Some(Ok((
+                        vec![
+                            rewrap(&fields[0], advanced),
+                            fields[1].clone(),
+                            fields[2].clone(),
+                        ],
+                        some_value(ptr_ref),
+                    )));
+                }
+            }
+        }
         // A zero-sized element type: core's own representation
         // encodes the remaining count in the pointer pair itself
         // (the end pointer is the start pointer plus the length,
@@ -8408,6 +8471,30 @@ pub(super) fn slice_container_element_tag(container_ty: &str) -> Option<&str> {
 /// address-only front pointer is a dangling empty slice
 /// instead, whose end field is its data address, not a length.
 fn iter_zst_bounds(fields: &[Value]) -> Option<(u64, u64)> {
+    // The snapshot pair over a storage-less zero-sized slice
+    // (see `slice_iter_step_real`): the front pointer projects
+    // into the fat pointer's element snapshot and the end
+    // pointer materialised as a reference to the element value
+    // itself, so the terminal index is the snapshot's length
+    // and the current index is the front pointer's own.
+    if let (Some(ptr), Some(end)) = (
+        iter_ptr_value(fields.first()?),
+        iter_ptr_value(fields.get(1)?),
+    ) {
+        if let (
+            Value::Ref(RefTarget::Value(snapshot, _)),
+            Value::Ref(RefTarget::Value(end_snapshot, _)),
+        ) = (&ptr, &end)
+        {
+            if let Value::FatRef { len, .. } = &**snapshot {
+                if !matches!(&**end_snapshot, Value::FatRef { .. }) {
+                    let cur =
+                        iter_ptr_index(fields.first()?, None)? as u64;
+                    return Some((cur, *len as u64));
+                }
+            }
+        }
+    }
     let end_field = fields.get(1)?;
     let Value::Ref(RefTarget::Address(end)) = iter_ptr_value(end_field)? else {
         return None;

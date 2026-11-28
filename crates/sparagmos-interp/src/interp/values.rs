@@ -698,6 +698,37 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // A pointer value stored into an integer place: the
+        // store is a read through a pointer cast to an integer
+        // type -- the `TypeId` hash read is the measured shape
+        // (`ptr::read_unaligned(self.data.as_ptr().cast::<u64>()
+        // .offset(1))` reads the second pointer word of the
+        // `[*const (); 2]` storage as a `u64`, and the deref
+        // read yields the stored pointer word itself) -- or the
+        // symmetric signed form. The integer the place holds is
+        // the pointer's address, the same price a
+        // pointer-to-integer cast exposes (see the `PtrToInt`
+        // rvalue), masked / wrapped at the declared width, and
+        // the exposure is recorded so a cast back recovers the
+        // target. A pointer with no derivable address keeps the
+        // type mismatch below.
+        if matches!(ty, Some(Ty::Uint(_)) | Some(Ty::Int(_)))
+            && matches!(value, Value::Ref(_) | Value::FatRef { .. })
+        {
+            if let Some(addr) = self
+                .arithmetic_price(&value, None, None)
+                .or_else(|| synthetic_address(&value))
+            {
+                self.note_exposed_target(addr as u64, &value);
+                return Ok(match ty {
+                    Some(Ty::Uint(ut)) => Value::Uint(addr & ut.max()),
+                    Some(Ty::Int(it)) => {
+                        Value::Int(wrap_signed(addr as i128, it.bits()))
+                    }
+                    _ => unreachable!("integer type checked above"),
+                });
+            }
+        }
         match (ty, &value) {
             (Some(Ty::Bool), Value::Bool(_))
             | (Some(Ty::Unit), Value::Unit)

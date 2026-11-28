@@ -538,13 +538,61 @@ impl<'a> Interpreter<'a> {
                             {
                                 cur
                             } else {
-                                self.project_step(
+                                match self.project_step(
                                     frames,
                                     cur,
                                     RefProj::Index(idx),
                                     body,
                                     place,
-                                )?
+                                ) {
+                                    Ok(stepped) => stepped,
+                                    Err(e) => {
+                                        // An element of a
+                                        // storage-less sequence: a
+                                        // fat pointer whose base is
+                                        // a dangling address (a
+                                        // `Vec` of zero-sized
+                                        // elements never allocates,
+                                        // so its data pointer is
+                                        // dangling by construction)
+                                        // has no element storage
+                                        // for the projector to
+                                        // index, and the step is a
+                                        // type mismatch there. The
+                                        // index was bounds-checked
+                                        // against the fat length
+                                        // above, and a zero-sized
+                                        // element type has exactly
+                                        // one value, so the
+                                        // element the step denotes
+                                        // is that value. Only a
+                                        // type mismatch is rescued,
+                                        // and only for an element
+                                        // type with a provably
+                                        // single value; every other
+                                        // outcome is the step's.
+                                        if matches!(
+                                            e,
+                                            InterpError::TypeMismatch { .. }
+                                        ) {
+                                            if let Some(single) = elem_ty
+                                                .as_ref()
+                                                .and_then(|t| {
+                                                    self.zst_single_value(t)
+                                                })
+                                            {
+                                                Resolved::Value(
+                                                    single,
+                                                    Vec::new(),
+                                                )
+                                            } else {
+                                                return Err(e);
+                                            }
+                                        } else {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -671,13 +719,61 @@ impl<'a> Interpreter<'a> {
                             {
                                 cur
                             } else {
-                                self.project_step(
+                                match self.project_step(
                                     frames,
                                     cur,
                                     RefProj::Index(idx),
                                     body,
                                     place,
-                                )?
+                                ) {
+                                    Ok(stepped) => stepped,
+                                    Err(e) => {
+                                        // An element of a
+                                        // storage-less sequence: a
+                                        // fat pointer whose base is
+                                        // a dangling address (a
+                                        // `Vec` of zero-sized
+                                        // elements never allocates,
+                                        // so its data pointer is
+                                        // dangling by construction)
+                                        // has no element storage
+                                        // for the projector to
+                                        // index, and the step is a
+                                        // type mismatch there. The
+                                        // index was bounds-checked
+                                        // against the fat length
+                                        // above, and a zero-sized
+                                        // element type has exactly
+                                        // one value, so the
+                                        // element the step denotes
+                                        // is that value. Only a
+                                        // type mismatch is rescued,
+                                        // and only for an element
+                                        // type with a provably
+                                        // single value; every other
+                                        // outcome is the step's.
+                                        if matches!(
+                                            e,
+                                            InterpError::TypeMismatch { .. }
+                                        ) {
+                                            if let Some(single) = elem_ty
+                                                .as_ref()
+                                                .and_then(|t| {
+                                                    self.zst_single_value(t)
+                                                })
+                                            {
+                                                Resolved::Value(
+                                                    single,
+                                                    Vec::new(),
+                                                )
+                                            } else {
+                                                return Err(e);
+                                            }
+                                        } else {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
