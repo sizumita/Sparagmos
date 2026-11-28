@@ -1385,6 +1385,11 @@ impl<'a> Interpreter<'a> {
         {
             return self.drain_next_state(frames, state, true);
         }
+        if self_ty.starts_with("std::collections::vec_deque::Drain<")
+            || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
+        {
+            return self.vec_deque_drain_next_state(frames, self_ty, state, true);
+        }
         if self_ty.starts_with("std::string::Drain")
             || self_ty.starts_with("alloc::string::Drain")
         {
@@ -2088,6 +2093,225 @@ impl<'a> Interpreter<'a> {
         Ok((new_state, some_value(item)))
     }
 
+    /// One step of a `vec_deque::Drain`: the state is the
+    /// drain's real field layout -- `[deque, drain_len, idx,
+    /// tail_len, remaining, marker]`, where `deque` is the
+    /// `NonNull` back to the source deque, `idx` is the
+    /// logical index of the next element the front step
+    /// yields (the back step yields `idx + remaining - 1`),
+    /// and the source deque's own length field holds the
+    /// drain start, exactly as `Drain::new` left it. A step
+    /// is std's own `next` / `next_back`: read the element at
+    /// the wrapped physical slot `(head + logical) % cap` of
+    /// the deque's ring buffer (the `buffer_read` the drain
+    /// performs), mark the slot uninitialized -- the element
+    /// has moved out -- and advance `idx` (front) or shrink
+    /// `remaining` (both). The tail move that closes the hole
+    /// is the drain value's destructor's work, not the step's.
+    fn vec_deque_drain_next_state(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        self_ty: &str,
+        state: Value,
+        from_back: bool,
+    ) -> InterpResult<(Value, Value)> {
+        let fields = iterator_fields(&state, self_ty)?;
+        if fields.len() != 6 {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain state",
+                "[deque, drain_len, idx, tail_len, remaining, marker]",
+                format!("{} field(s)", fields.len()),
+            ));
+        }
+        let (idx, remaining) = match (&fields[2], &fields[4]) {
+            (Value::Uint(idx), Value::Uint(remaining)) => {
+                (*idx as usize, *remaining as usize)
+            }
+            (other_idx, other_rem) => {
+                return Err(InterpError::type_mismatch(
+                    "vec_deque Drain state",
+                    "unsigned idx and remaining counts",
+                    format!(
+                        "{} / {}",
+                        other_idx.kind_name(),
+                        other_rem.kind_name()
+                    ),
+                ))
+            }
+        };
+        if remaining == 0 {
+            return Ok((state, none_value()));
+        }
+        let logical = if from_back {
+            idx + remaining - 1
+        } else {
+            idx
+        };
+        // The source deque, through the drain's `NonNull`.
+        let Some(deque_ptr) = iter_ptr_value(&fields[0]) else {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain state",
+                "a NonNull pointer to the source deque",
+                fields[0].kind_name(),
+            ));
+        };
+        let deque_target = self.deref_value(frames, &deque_ptr)?;
+        let deque = self.read_resolved(frames, &deque_target)?;
+        // The deque's real aggregate: `[head, len, buf]`,
+        // with `buf`'s inner RawVec `[ptr, cap, alloc]` (the
+        // dissection `vec_deque_elements` performs).
+        let Value::Enum {
+            fields: deque_fields,
+            ..
+        } = &deque
+        else {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source",
+                "the source deque's aggregate",
+                deque.kind_name(),
+            ));
+        };
+        if deque_fields.len() != 3 {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source",
+                "[head, len, buf]",
+                format!("{} field(s)", deque_fields.len()),
+            ));
+        }
+        let head = match &deque_fields[0] {
+            Value::Enum { fields, .. } if fields.len() == 1 => match fields[0] {
+                Value::Uint(head) => head as usize,
+                ref other => {
+                    return Err(InterpError::type_mismatch(
+                        "vec_deque Drain source head",
+                        "an unsigned wrapped index",
+                        other.kind_name(),
+                    ))
+                }
+            },
+            other => {
+                return Err(InterpError::type_mismatch(
+                    "vec_deque Drain source head",
+                    "a wrapped index value",
+                    other.kind_name(),
+                ))
+            }
+        };
+        let Value::Enum {
+            fields: buf_fields, ..
+        } = &deque_fields[2]
+        else {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source buf",
+                "the ring buffer aggregate",
+                deque_fields[2].kind_name(),
+            ));
+        };
+        if buf_fields.len() != 2 {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source buf",
+                "[raw vec, allocator]",
+                format!("{} field(s)", buf_fields.len()),
+            ));
+        }
+        let Value::Enum {
+            fields: inner_fields,
+            ..
+        } = &buf_fields[0]
+        else {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source buf",
+                "the RawVec aggregate",
+                buf_fields[0].kind_name(),
+            ));
+        };
+        if inner_fields.len() != 3 {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source buf",
+                "[ptr, cap, alloc]",
+                format!("{} field(s)", inner_fields.len()),
+            ));
+        }
+        let cap = match &inner_fields[1] {
+            Value::Enum { fields, .. } if fields.len() == 1 => match fields[0] {
+                Value::Uint(cap) => cap as usize,
+                ref other => {
+                    return Err(InterpError::type_mismatch(
+                        "vec_deque Drain source capacity",
+                        "an unsigned capacity",
+                        other.kind_name(),
+                    ))
+                }
+            },
+            other => {
+                return Err(InterpError::type_mismatch(
+                    "vec_deque Drain source capacity",
+                    "a capacity value",
+                    other.kind_name(),
+                ))
+            }
+        };
+        if cap == 0 {
+            return Err(unsupported(format!(
+                "Iterator::next for {self_ty}: the source deque has no \
+                 ring buffer to read the drained element from"
+            )));
+        }
+        let Some(buf_ptr) = iter_ptr_value(&inner_fields[0]) else {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain source buf",
+                "an element pointer into the ring buffer",
+                inner_fields[0].kind_name(),
+            ));
+        };
+        let physical = (head + logical) % cap;
+        // The buffer pointer's projection may already carry
+        // the base element step (an `Index(0)` the RawVec
+        // pointer was formed with): step it to the physical
+        // slot, as `iter_ptr_with_index` does for the slice
+        // iterators, instead of stacking a second index step
+        // inside the first element. A projection with no
+        // element step yet takes the appended step.
+        let elem_ref = match iter_ptr_with_index(&buf_ptr, physical) {
+            Some(stepped) => stepped,
+            None => match &buf_ptr {
+                Value::Ref(RefTarget::Alloc { id, projection }) => {
+                    let mut projection = projection.clone();
+                    projection.push(RefProj::Index(physical));
+                    Value::Ref(RefTarget::Alloc {
+                        id: *id,
+                        projection,
+                    })
+                }
+                other => {
+                    return Err(InterpError::type_mismatch(
+                        "vec_deque Drain source buf",
+                        "an allocation pointer into the ring buffer",
+                        other.kind_name(),
+                    ))
+                }
+            },
+        };
+        let target = self.deref_value(frames, &elem_ref)?;
+        let item = self.read_resolved(frames, &target)?;
+        if matches!(item, Value::Uninit) {
+            return Err(InterpError::type_mismatch(
+                "vec_deque Drain element",
+                "an initialized element in the drained range",
+                item.kind_name(),
+            ));
+        }
+        self.write_resolved(frames, &target, Value::Uninit)?;
+        let mut fields = fields;
+        if from_back {
+            fields[4] = Value::Uint((remaining - 1) as u128);
+        } else {
+            fields[2] = Value::Uint((idx + 1) as u128);
+            fields[4] = Value::Uint((remaining - 1) as u128);
+        }
+        Ok((rebuild_state(&state, fields), some_value(item)))
+    }
+
     /// One step of a `std::string::Drain`: the state is the
     /// real layout the constructor's converted body built --
     /// `[string, start, end, iter]` -- and a step is exactly
@@ -2492,6 +2716,11 @@ impl<'a> Interpreter<'a> {
             || self_ty.starts_with("alloc::vec::Drain<")
         {
             return self.drain_next_state(frames, state, false);
+        }
+        if self_ty.starts_with("std::collections::vec_deque::Drain<")
+            || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
+        {
+            return self.vec_deque_drain_next_state(frames, self_ty, state, false);
         }
         if self_ty.starts_with("std::string::Drain")
             || self_ty.starts_with("alloc::string::Drain")
@@ -6489,6 +6718,31 @@ impl<'a> Interpreter<'a> {
             }
             return Ok(hint(len.div_ceil(3), Some(len)));
         }
+        if self_ty.starts_with("std::collections::vec_deque::Drain<")
+            || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
+        {
+            // std's `vec_deque::Drain::size_hint`: the exact
+            // remaining count the state carries.
+            let fields = iterator_fields(&state, self_ty)?;
+            if fields.len() != 6 {
+                return Err(InterpError::type_mismatch(
+                    "vec_deque Drain state",
+                    "[deque, drain_len, idx, tail_len, remaining, marker]",
+                    format!("{} field(s)", fields.len()),
+                ));
+            }
+            let remaining = match &fields[4] {
+                Value::Uint(v) => *v,
+                other => {
+                    return Err(InterpError::type_mismatch(
+                        "vec_deque Drain remaining",
+                        "an unsigned count",
+                        other.kind_name(),
+                    ))
+                }
+            };
+            return Ok(hint(remaining, Some(remaining)));
+        }
         if self_ty.starts_with("std::array::IntoIter<") {
             // The real layout (see `array_iter_real_parts`):
             // the remaining count is the alive range's length.
@@ -7331,6 +7585,8 @@ pub fn iterator_next_modelled(self_ty: &str) -> bool {
         || self_ty_is(self_ty, "core::str::Bytes")
         || self_ty_is(self_ty, "std::str::EncodeUtf16")
         || self_ty_is(self_ty, "core::str::EncodeUtf16")
+        || self_ty.starts_with("std::collections::vec_deque::Drain<")
+        || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
         || is_char_escape_ty(self_ty)
         || is_str_escape_ty(self_ty)
 }
@@ -7584,6 +7840,8 @@ fn into_iter_identity(ty: &str) -> bool {
         || ty.starts_with("alloc::vec::IntoIter<")
         || ty.starts_with("std::vec::Drain<")
         || ty.starts_with("alloc::vec::Drain<")
+        || ty.starts_with("std::collections::vec_deque::Drain<")
+        || ty.starts_with("alloc::collections::vec_deque::Drain<")
         || ty.starts_with("std::option::IntoIter<")
         || ty.starts_with("std::option::Iter<")
         || ty.starts_with("std::option::IterMut<")
@@ -7871,6 +8129,8 @@ pub fn iterator_next_back_modelled(self_ty: &str) -> bool {
         || self_ty_is(self_ty, "core::str::Bytes")
         || self_ty.starts_with("std::string::Drain")
         || self_ty.starts_with("alloc::string::Drain")
+        || self_ty.starts_with("std::collections::vec_deque::Drain<")
+        || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
     {
         return true;
     }

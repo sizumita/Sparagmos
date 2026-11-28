@@ -104,3 +104,122 @@ fn run_mode_vecdeque_into_iter_fold() {
         "fold 6\nwrapped 44\ntry_fold Some(6)\ncollect [1, 2, 3]\nstrings abc\n"
     );
 }
+
+const VEC_DEQUE_DRAIN_NEXT_SRC: &str = r#"
+use std::collections::VecDeque;
+fn main() {
+    let mut d: VecDeque<i32> = VecDeque::new();
+    d.push_back(1); d.push_back(2); d.push_back(3); d.push_back(4);
+    let mut sum = 0;
+    for x in d.drain(1..3) { sum += x; println!("drained {x}"); }
+    println!("sum={sum} len={} front={:?}", d.len(), d.front());
+    let v: Vec<i32> = d.drain(..).collect();
+    println!("v={v:?} len={}", d.len());
+    let mut d: VecDeque<i32> = (0..6).collect();
+    let mut it = d.drain(..);
+    println!("next={:?}", it.next());
+    println!("next_back={:?}", it.next_back());
+    println!("next={:?}", it.next());
+    drop(it);
+    println!("len={}", d.len());
+    let mut s: VecDeque<String> = VecDeque::new();
+    s.push_back("a".to_string()); s.push_back("b".to_string());
+    s.push_back("c".to_string()); s.push_back("d".to_string());
+    let mut joined = String::new();
+    for x in s.drain(1..3) { joined.push_str(&x); }
+    println!("joined={joined} rest={s:?}");
+    let n = s.drain(..).count();
+    println!("n={n} len={}", s.len());
+    let mut e: VecDeque<i32> = VecDeque::new();
+    println!("empty={:?}", e.drain(..).next());
+    e.push_back(9);
+    let r = e.drain(0..0).next();
+    println!("emptyrange={r:?} len={} front={:?}", e.len(), e.front());
+}
+"#;
+
+#[test]
+fn run_mode_vecdeque_drain_next() {
+    // `Iterator::next` / `next_back` for `vec_deque::Drain`:
+    // the drain state is the real layout `[deque, drain_len,
+    // idx, tail_len, remaining, marker]` over a `NonNull` back
+    // to the source deque, and a step reads the element at the
+    // wrapped physical slot of the deque's ring buffer. Before
+    // the step was modelled, any guest code iterating a
+    // VecDeque drain stopped with "Iterator::next for
+    // std::collections::vec_deque::Drain<...> is not
+    // runtime-supported". The expected values are native output.
+    let dir = temp_dir("vecdeque-drain-next");
+    let src = fixture(&dir, "vecdeque_drain_next.rs", VEC_DEQUE_DRAIN_NEXT_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "VecDeque drain iteration must terminate normally; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "drained 2\ndrained 3\nsum=5 len=2 front=Some(1)\nv=[1, 4] len=0\nnext=Some(0)\nnext_back=Some(5)\nnext=Some(1)\nlen=0\njoined=bc rest=[\"a\", \"d\"]\nn=2 len=0\nempty=None\nemptyrange=None len=1 front=Some(9)\n"
+    );
+}
+
+const VEC_DEQUE_DRAIN_WRAPPED_SRC: &str = r#"
+use std::collections::VecDeque;
+fn main() {
+    let mut d: VecDeque<i32> = VecDeque::with_capacity(8);
+    for i in 0..6 { d.push_back(i); }
+    for _ in 0..4 { d.pop_front(); }
+    for i in 6..11 { d.push_back(i); }
+    println!("before={d:?}");
+    let got: Vec<i32> = d.drain(2..5).collect();
+    println!("got={got:?} after={d:?} len={}", d.len());
+    let mut it = d.drain(..);
+    println!("hint={:?} len={}", it.size_hint(), it.len());
+    println!("back={:?}", it.next_back());
+    println!("hint={:?}", it.size_hint());
+    println!("front={:?} front={:?} back={:?} none={:?}", it.next(), it.next(), it.next_back(), it.next());
+    drop(it);
+    println!("final len={}", d.len());
+    let mut d: VecDeque<i32> = (1..=6).collect();
+    let doubled: Vec<i32> = d.drain(1..5).map(|x| x * 2).collect();
+    println!("doubled={doubled:?} rest={d:?}");
+    let mut d2: VecDeque<i32> = (1..=5).collect();
+    let rev: Vec<i32> = d2.drain(..).rev().collect();
+    println!("rev={rev:?}");
+    let mut d3: VecDeque<i32> = (1..=10).collect();
+    let s: i32 = d3.drain(..).filter(|x| x % 2 == 0).sum();
+    println!("s={s}");
+    let mut d4: VecDeque<i32> = (1..=4).collect();
+    let mut total = 0;
+    d4.drain(2..).for_each(|x| total += x);
+    println!("total={total} rest={d4:?}");
+}
+"#;
+
+#[test]
+fn run_mode_vecdeque_drain_wrapped_and_adapters() {
+    // The same drain step over a ring buffer whose head has
+    // wrapped (the physical slot is `(head + logical) % cap`,
+    // not the logical index), and through the adapter
+    // consumers (`Map`, `Rev`, `Filter`/`sum`, `for_each`)
+    // that drive the modelled step. The expected values are
+    // native output.
+    let dir = temp_dir("vecdeque-drain-wrapped");
+    let src = fixture(
+        &dir,
+        "vecdeque_drain_wrapped.rs",
+        VEC_DEQUE_DRAIN_WRAPPED_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "VecDeque drain over a wrapped buffer must terminate normally; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "before=[4, 5, 6, 7, 8, 9, 10]\ngot=[6, 7, 8] after=[4, 5, 9, 10] len=4\nhint=(4, Some(4)) len=4\nback=Some(10)\nhint=(3, Some(3))\nfront=Some(4) front=Some(5) back=Some(9) none=None\nfinal len=0\ndoubled=[4, 6, 8, 10] rest=[1, 6]\nrev=[5, 4, 3, 2, 1]\ns=30\ntotal=7 rest=[1, 2]\n"
+    );
+}

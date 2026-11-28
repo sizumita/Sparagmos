@@ -12589,6 +12589,8 @@ impl<'a> Interpreter<'a> {
             || self_ty.starts_with("alloc::vec::IntoIter<")
             || self_ty.starts_with("std::vec::Drain<")
             || self_ty.starts_with("alloc::vec::Drain<")
+            || self_ty.starts_with("std::collections::vec_deque::Drain<")
+            || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
             || self_ty.starts_with("std::option::IntoIter<")
             || self_ty.starts_with("std::option::Iter<")
             || self_ty.starts_with("std::option::IterMut<")
