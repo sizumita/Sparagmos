@@ -852,6 +852,27 @@ impl<'a> Interpreter<'a> {
             {
                 Ok(Value::Ref(RefTarget::Null))
             }
+            // A bare integer stored into a pointer place: the
+            // denomination of the value was lost on its way
+            // here -- an extern function declared with two
+            // signatures whose returns share one symbol (the
+            // modelled FFI helper returns the integer its C
+            // definition returns, whichever signature the call
+            // site declared), a handle value read back through
+            // a byte view, an integer produced before the
+            // pointer shape was known. The integer IS the
+            // address the pointer denotes in this model,
+            // exactly as an `IntToPtr` cast materialises it:
+            // the store denominates it as the pointer the
+            // place holds, restoring an exposed target where
+            // one is recorded and an address-only pointer
+            // otherwise.
+            (Some(Ty::Ref(_)), Value::Int(v)) => {
+                Ok(self.materialized_ptr(*v as u64))
+            }
+            (Some(Ty::Ref(_)), Value::Uint(v)) => {
+                Ok(self.materialized_ptr(*v as u64))
+            }
             (Some(Ty::Str), Value::Str(_)) => Ok(value),
             (Some(Ty::Array(_, n)), Value::Tuple(items)) if items.len() as u64 == *n => Ok(value),
             (Some(Ty::Array(elem, n)), Value::Bytes(b))

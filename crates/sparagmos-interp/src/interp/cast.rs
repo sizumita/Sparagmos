@@ -28,80 +28,205 @@ impl<'a> Interpreter<'a> {
                 glue,
                 type_id,
                 vtable_methods,
-            } => match v {
-                // A supertrait upcast: the data pointer, the
-                // concrete type and its drop glue carry over;
-                // only the bounds the pointer answers to
-                // change.
-                Value::DynRef {
-                    base,
-                    concrete: existing,
-                    drop_glue,
-                    type_id: existing_id,
-                    vtable_methods: existing_methods,
-                    ..
-                } => Ok(Value::DynRef {
-                    base,
-                    concrete: existing,
-                    traits: traits.clone(),
-                    drop_glue,
-                    type_id: existing_id,
-                    vtable_methods: existing_methods,
-                }),
-                Value::Ref(_) | Value::FatRef { .. } | Value::Enum { .. } => {
-                    match concrete {
-                        Some(concrete) => Ok(Value::DynRef {
-                            base: Box::new(v),
-                            concrete: concrete.clone(),
-                            traits: traits.clone(),
-                            drop_glue: glue.clone().map(Box::new),
-                            type_id: *type_id,
-                            vtable_methods: vtable_methods.clone(),
-                        }),
-                        // A `dyn`-to-`dyn` coercion whose operand
-                        // is a reference to a place holding a
-                        // trait-object pointer (a `&mut
-                        // Box<dyn Trait>` argument where a `&mut
-                        // dyn Trait` is expected): no concrete
-                        // type is static here - it rides on the
-                        // stored pointer. Read the stored pointer
-                        // and reborrow it: the data pointer and
-                        // the concrete type carry over, the
-                        // bounds become the cast's, and the
-                        // reborrow owns nothing, so no drop glue
-                        // attaches.
-                        None => {
-                            let resolved = self.deref_value(frames, &v)?;
-                            let stored = self.read_resolved(frames, &resolved)?;
-                            match stored {
-                                Value::DynRef {
-                                    base,
-                                    concrete: stored_concrete,
-                                    type_id: stored_id,
-                                    vtable_methods: stored_methods,
-                                    ..
-                                } => Ok(Value::DynRef {
-                                    base,
-                                    concrete: stored_concrete,
-                                    traits: traits.clone(),
-                                    drop_glue: None,
-                                    type_id: stored_id,
-                                    vtable_methods: stored_methods,
-                                }),
-                                _ => Err(InterpError::UnsupportedRvalue {
-                                    kind: "Unsize to dyn (no concrete type recorded)"
-                                        .to_string(),
-                                }),
-                            }
+            } => self.unsize_to_dyn(
+                frames,
+                v,
+                concrete,
+                traits,
+                glue,
+                *type_id,
+                vtable_methods,
+            ),
+        }
+    }
+
+    /// Apply a `dyn` unsizing (the [`UnsizeMeta::Dyn`]
+    /// metadata) to a value.
+    ///
+    /// A trait-object pointer itself is erased / upcast in
+    /// place. An ADT aggregate is the coercion of a wrapper
+    /// (`CoerceUnsized` for a user type): the `dyn` position is
+    /// one field of the aggregate, so the coercion rebuilds
+    /// the aggregate with that one field unsized -- the `dyn`
+    /// counterpart of the multi-field arm of
+    /// [`Self::unsize_to_slice`]. Wrapping the whole aggregate
+    /// as a trait object's base instead leaves a `DynRef`
+    /// where the wrapper value belongs: a later field
+    /// projection then dereferences the aggregate and reports
+    /// it as an ADT value, and a store of the projected field
+    /// into its trait-object place reports the aggregate
+    /// against the reference type. The field-wise rebuild is
+    /// skipped for aggregates that ARE the pointer (a built
+    /// `Box`, an `Rc` / `Arc` handle, a wrapper chain bottoming
+    /// out at an allocation pointer): those keep the
+    /// whole-value trait-object form every consumer expects.
+    /// It applies only when exactly one field's unsizing
+    /// changes that field -- with two candidate fields the
+    /// value alone cannot say which one the coercion targets,
+    /// and the aggregate keeps the previous behaviour. The
+    /// search considers only fields that may carry a
+    /// trait-object pointer ([`may_carry_dyn_pointer`]): a
+    /// plain payload aggregate is never the `dyn` position,
+    /// and wrapping it as one would corrupt the aggregate
+    /// that holds it (a fabricated box's inline pointee, say).
+    /// A field that already holds a trait-object pointer for
+    /// this very coercion in its subtree ([`already_unsized_for`])
+    /// is not a candidate either: it already denotes the trait
+    /// object, so it cannot be the position this coercion has
+    /// to change. Counting it would mistake the recursion's
+    /// re-wrap of the buried pointer's aggregate for a change
+    /// and rebuild the aggregate around a second `DynRef`
+    /// layered over the live one, instead of letting the
+    /// whole-value arm form the one pointer the place expects.
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn unsize_to_dyn(
+        &self,
+        frames: &[Frame],
+        v: Value,
+        concrete: &Option<String>,
+        traits: &[String],
+        glue: &Option<DropGlue>,
+        type_id: Option<(u64, u64)>,
+        vtable_methods: &[String],
+    ) -> InterpResult<Value> {
+        if let Value::Enum { variant, fields } = &v {
+            let whole_pointer =
+                rc_handle_id(&v).is_some() || wrapper_alloc_pointer(&v).is_some();
+            if !whole_pointer {
+                let mut changed: Option<(usize, Value)> = None;
+                let mut ambiguous = false;
+                for (i, field) in fields.iter().enumerate() {
+                    // Only a field that may carry a
+                    // trait-object pointer can be the
+                    // coercion's `dyn` position. Descending
+                    // into a plain payload aggregate (the
+                    // pointee a fabricated box holds inline,
+                    // say) lets the whole-value arm below wrap
+                    // the payload itself into a trait object,
+                    // and the rebuild then replaces the payload
+                    // with it -- the box no longer denotes its
+                    // pointee.
+                    if !may_carry_dyn_pointer(field) {
+                        continue;
+                    }
+                    // A field that already denotes this
+                    // coercion's trait object (a downcast's
+                    // rebuilt box still carries the original
+                    // fat pointer at the bottom of its
+                    // `Unique`, say) is not the position to
+                    // change: the recursion would only re-wrap
+                    // the aggregate around the buried pointer,
+                    // and counting that as the one change
+                    // rebuilds the aggregate around the extra
+                    // layer instead of forming the trait-object
+                    // pointer at the top.
+                    if already_unsized_for(field, concrete, traits, type_id) {
+                        continue;
+                    }
+                    let Ok(resized) = self.unsize_to_dyn(
+                        frames,
+                        field.clone(),
+                        concrete,
+                        traits,
+                        glue,
+                        type_id,
+                        vtable_methods,
+                    ) else {
+                        continue;
+                    };
+                    if resized != *field {
+                        if changed.is_some() {
+                            ambiguous = true;
+                        }
+                        changed = Some((i, resized));
+                    }
+                }
+                if let Some((idx, replacement)) = changed {
+                    if !ambiguous {
+                        let mut fields = fields.clone();
+                        fields[idx] = replacement;
+                        return Ok(Value::Enum {
+                            variant: *variant,
+                            fields,
+                        });
+                    }
+                }
+            }
+        }
+        match v {
+            // A supertrait upcast: the data pointer, the
+            // concrete type and its drop glue carry over;
+            // only the bounds the pointer answers to
+            // change.
+            Value::DynRef {
+                base,
+                concrete: existing,
+                drop_glue,
+                type_id: existing_id,
+                vtable_methods: existing_methods,
+                ..
+            } => Ok(Value::DynRef {
+                base,
+                concrete: existing,
+                traits: traits.to_vec(),
+                drop_glue,
+                type_id: existing_id,
+                vtable_methods: existing_methods,
+            }),
+            Value::Ref(_) | Value::FatRef { .. } | Value::Enum { .. } => {
+                match concrete {
+                    Some(concrete) => Ok(Value::DynRef {
+                        base: Box::new(v),
+                        concrete: concrete.clone(),
+                        traits: traits.to_vec(),
+                        drop_glue: glue.clone().map(Box::new),
+                        type_id,
+                        vtable_methods: vtable_methods.to_vec(),
+                    }),
+                    // A `dyn`-to-`dyn` coercion whose operand
+                    // is a reference to a place holding a
+                    // trait-object pointer (a `&mut
+                    // Box<dyn Trait>` argument where a `&mut
+                    // dyn Trait` is expected): no concrete
+                    // type is static here - it rides on the
+                    // stored pointer. Read the stored pointer
+                    // and reborrow it: the data pointer and
+                    // the concrete type carry over, the
+                    // bounds become the cast's, and the
+                    // reborrow owns nothing, so no drop glue
+                    // attaches.
+                    None => {
+                        let resolved = self.deref_value(frames, &v)?;
+                        let stored = self.read_resolved(frames, &resolved)?;
+                        match stored {
+                            Value::DynRef {
+                                base,
+                                concrete: stored_concrete,
+                                type_id: stored_id,
+                                vtable_methods: stored_methods,
+                                ..
+                            } => Ok(Value::DynRef {
+                                base,
+                                concrete: stored_concrete,
+                                traits: traits.to_vec(),
+                                drop_glue: None,
+                                type_id: stored_id,
+                                vtable_methods: stored_methods,
+                            }),
+                            _ => Err(InterpError::UnsupportedRvalue {
+                                kind: "Unsize to dyn (no concrete type recorded)"
+                                    .to_string(),
+                            }),
                         }
                     }
                 }
-                other => Err(InterpError::type_mismatch(
-                    "unsizing cast to dyn",
-                    "reference, fat pointer or box value",
-                    other.kind_name(),
-                )),
-            },
+            }
+            other => Err(InterpError::type_mismatch(
+                "unsizing cast to dyn",
+                "reference, fat pointer or box value",
+                other.kind_name(),
+            )),
         }
     }
 
@@ -662,4 +787,63 @@ pub(crate) fn wrapper_chain_bottom(value: &Value) -> (usize, &Value) {
         bottom = first;
     }
     (depth, bottom)
+}
+
+/// Whether a value may carry a trait-object pointer: a
+/// trait-object pointer itself, a reference or fat reference,
+/// an aggregate that IS a pointer (a built `Box`, an `Rc` /
+/// `Arc` handle, a wrapper chain bottoming out at an
+/// allocation pointer), or an aggregate with a field that
+/// may. A plain payload aggregate -- two integers in a
+/// struct, say -- cannot be the `dyn` position of a
+/// coercion, however the aggregate around it is used.
+/// Whether `value` already holds, somewhere in its aggregate
+/// subtree, a trait-object pointer for exactly this coercion:
+/// the same concrete type, the same bounds, and (where both
+/// sides record one) the same type identity. Such a field
+/// already denotes the trait object, so it is never the
+/// position an unsizing coercion has to change.
+fn already_unsized_for(
+    value: &Value,
+    concrete: &Option<String>,
+    traits: &[String],
+    type_id: Option<(u64, u64)>,
+) -> bool {
+    match value {
+        Value::DynRef {
+            concrete: existing,
+            traits: existing_traits,
+            type_id: existing_id,
+            ..
+        } => {
+            concrete.as_deref() == Some(existing.as_str())
+                && existing_traits.len() == traits.len()
+                && existing_traits.iter().all(|t| traits.contains(t))
+                && (type_id.is_none()
+                    || existing_id.is_none()
+                    || type_id == *existing_id)
+        }
+        Value::Enum { fields, .. } => fields
+            .iter()
+            .any(|f| already_unsized_for(f, concrete, traits, type_id)),
+        Value::Tuple(items) => items
+            .iter()
+            .any(|f| already_unsized_for(f, concrete, traits, type_id)),
+        Value::FatRef { base, .. } => {
+            already_unsized_for(base, concrete, traits, type_id)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn may_carry_dyn_pointer(value: &Value) -> bool {
+    match value {
+        Value::DynRef { .. } | Value::Ref(_) | Value::FatRef { .. } => true,
+        Value::Enum { fields, .. } => {
+            rc_handle_id(value).is_some()
+                || wrapper_alloc_pointer(value).is_some()
+                || fields.iter().any(may_carry_dyn_pointer)
+        }
+        _ => false,
+    }
 }
