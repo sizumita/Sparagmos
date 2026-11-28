@@ -6289,6 +6289,73 @@ const UNIT_DEBUG_WIDTH_SRC: &str = r#"fn main() {
 "#;
 
 #[test]
+fn run_mode_debug_refcell_shared_borrow_shows_value() {
+    // std's `Debug for RefCell` goes through `try_borrow`, which
+    // succeeds while only shared borrows are outstanding: the
+    // stored value is shown (with any spec applied to it), and
+    // `<borrowed>` appears only while a mutable borrow is
+    // outstanding (the borrow flag is then negative; shared
+    // borrows leave it a positive count). The `Ref` / `RefMut`
+    // guards' own Debug forwards to the value either way. The
+    // expected text is native output.
+    run_ok(
+        "dbgrefcell",
+        r#"use std::cell::RefCell;
+#[derive(Debug)]
+struct Wrap {
+    cell: RefCell<i32>,
+    n: u8,
+}
+fn main() {
+    let rc = RefCell::new(5);
+    println!("{:?}", rc);
+    let b = rc.borrow();
+    println!("{:?}", rc);
+    let b2 = rc.borrow();
+    println!("{:?}", rc);
+    println!("{:>30?}", rc);
+    println!("{:#?}", rc);
+    drop(b2);
+    drop(b);
+    let m = rc.borrow_mut();
+    println!("{:?}", rc);
+    println!("{:>30?}", rc);
+    println!("{:#?}", rc);
+    drop(m);
+    println!("{:?}", rc);
+    let b = rc.borrow();
+    println!("{:?}", b);
+    drop(b);
+    let mut m = rc.borrow_mut();
+    *m = 7;
+    println!("{:?}", m);
+    drop(m);
+    println!("{:?}", rc);
+    let w = Wrap { cell: RefCell::new(11), n: 3 };
+    let b = w.cell.borrow();
+    println!("{:?}", w);
+    drop(b);
+    let v = vec![RefCell::new(1), RefCell::new(2)];
+    let b = v[1].borrow();
+    println!("{:?}", v);
+    drop(b);
+    let nested = RefCell::new(RefCell::new(42));
+    let b = nested.borrow();
+    println!("{:?}", nested);
+    let m = b.borrow_mut();
+    println!("{:?}", nested);
+    drop(m);
+    drop(b);
+    let s = RefCell::new(String::from("text"));
+    let b = s.borrow();
+    println!("{:?}", s);
+    drop(b);
+}
+"#,
+        "RefCell { value: 5 }\nRefCell { value: 5 }\nRefCell { value: 5 }\nRefCell { value:                              5 }\nRefCell {\n    value: 5,\n}\nRefCell { value: <borrowed> }\nRefCell { value: <borrowed> }\nRefCell {\n    value: <borrowed>,\n}\nRefCell { value: 5 }\n5\n7\nRefCell { value: 7 }\nWrap { cell: RefCell { value: 11 }, n: 3 }\n[RefCell { value: 1 }, RefCell { value: 2 }]\nRefCell { value: RefCell { value: 42 } }\nRefCell { value: RefCell { value: <borrowed> } }\nRefCell { value: \"text\" }\n",
+    );
+}
+#[test]
 fn run_mode_debug_unit_pads_and_truncates() {
     // The unit value's Debug goes through core's pad
     // machinery: a width pads `()` and a precision truncates
