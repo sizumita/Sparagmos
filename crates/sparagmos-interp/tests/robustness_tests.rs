@@ -232,10 +232,11 @@ fn fnptr_typed_local_converts() {
 // ----- Repeat aggregates: resource bound instead of an abort ---------------
 
 #[test]
-fn huge_repeat_is_an_explicit_error_not_an_abort() {
-    // `[0u8; 1_000_001]`: materialising this aggregate is a resource
-    // decision, not a semantics question. The conversion layer must
-    // refuse it with a reason instead of attempting the allocation.
+fn huge_repeat_executes_sparsely_not_an_abort() {
+    // `[0u8; 1_000_001]`: past the materialisation bound the repeat
+    // is not refused and not materialised either — it executes as a
+    // sparse repeated array whose length and elements answer
+    // without an element-per-slot allocation.
     let array_ty = mir::Ty::Array(Box::new(u8_ty()), mir::ArrayLen::Known(1_000_001));
     let body = mir::Body::new(
         decls(&[array_ty]),
@@ -248,16 +249,44 @@ fn huge_repeat_is_an_explicit_error_not_an_abort() {
             mir::TerminatorKind::Return,
         )],
     );
-    let err = run_err("huge_repeat", body);
-    match err {
-        MirRunError::Interp(InterpError::UnsupportedRvalue { kind }) => {
-            assert!(
-                kind.contains("Repeat of 1000001 elements"),
-                "error must name the refused repeat count: {kind}"
-            );
-        }
-        other => panic!("expected UnsupportedRvalue for the huge repeat, got {other:?}"),
-    }
+    let mut program = MirProgram::new();
+    program.add("huge_repeat", body);
+    let value = interpret_mir(&program, "huge_repeat", Vec::new())
+        .expect("a huge repeat must execute sparsely");
+    assert_eq!(value.len(), Some(1_000_001), "the repeated array reports its full length: {value}");
+    assert_eq!(value.repeated_at(0), Some(Value::Uint(0)));
+    assert_eq!(value.repeated_at(1_000_000), Some(Value::Uint(0)));
+    assert_eq!(value.repeated_at(1_000_001), None, "past the length there is no element");
+}
+
+#[test]
+fn huge_stacks_repeat_write_and_read_back_one_slot() {
+    // The `tests/ui/codegen/huge-stacks.rs` shape at the MIR level:
+    // `[0u8; u32::MAX]`, one slot written, that slot read back as
+    // the result. The array must never be materialised.
+    const CAP: u64 = u32::MAX as u64;
+    let array_ty = mir::Ty::Array(Box::new(u8_ty()), mir::ArrayLen::Known(CAP));
+    let elem = |offset: u64| mir::Place {
+        local: mir::Local(1),
+        projection: vec![mir::PlaceElem::ConstantIndex { offset, min_length: CAP, from_end: false }],
+    };
+    let body = mir::Body::new(
+        decls(&[u8_ty(), array_ty]),
+        0,
+        vec![block(
+            vec![
+                assign(place(1), mir::Rvalue::Repeat(const_u8(0), CAP)),
+                assign(elem(2), mir::Rvalue::Use(const_u8(123))),
+                assign(place(0), mir::Rvalue::Use(mir::Operand::Copy(elem(2)))),
+            ],
+            mir::TerminatorKind::Return,
+        )],
+    );
+    let mut program = MirProgram::new();
+    program.add("huge_stacks", body);
+    let value = interpret_mir(&program, "huge_stacks", Vec::new())
+        .expect("the huge-stacks repeat shape must execute");
+    assert_eq!(value, Value::Uint(123), "the written slot reads back: {value}");
 }
 
 #[test]

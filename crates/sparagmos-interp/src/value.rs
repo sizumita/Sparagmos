@@ -546,6 +546,58 @@ pub enum Value {
     /// the module docs). Anywhere else the value is meaningless;
     /// operations on it are explicit errors.
     PanicPayload(PanicPayload),
+    /// An array value built by `Rvalue::Repeat` whose element count
+    /// is too large to materialise element by element (see
+    /// `mir_convert::MAX_REPEAT_ELEMENTS`): every element is `elem`
+    /// except the slots listed in `overrides`, which hold the value
+    /// written through an index projection after the repeat was
+    /// built. `len` is the element count. Reads answer from
+    /// `overrides` first and fall back to `elem`; a write that
+    /// stores a value bit-identical to `elem` removes the override
+    /// instead of adding one, so the override list stays bounded by
+    /// the number of distinct writes, never by `len`. This is the
+    /// array analogue of [`Value::SparseVec`]: only the length, the
+    /// repeated element, and the overridden slots are observable
+    /// without materialising the whole, and operations that would
+    /// need every element decline or materialise only when `len`
+    /// is small enough to do so honestly.
+    Repeated {
+        elem: Box<Value>,
+        len: u128,
+        overrides: Vec<(u128, Value)>,
+    },
+}
+
+impl Value {
+    /// The element at `idx` of a [`Value::Repeated`] array: the
+    /// override stored for that slot, or the repeated element.
+    /// `None` when this value is not a repeated array or `idx` is
+    /// out of bounds.
+    pub fn repeated_at(&self, idx: u128) -> Option<Value> {
+        match self {
+            Value::Repeated { elem, len, overrides } => {
+                if idx >= *len { return None; }
+                Some(overrides.iter().find(|(i, _)| *i == idx).map_or_else(|| (**elem).clone(), |(_, v)| v.clone()))
+            }
+            _ => None,
+        }
+    }
+    /// Store `value` at `idx` of a [`Value::Repeated`] array,
+    /// keeping the override list canonical (a store of the repeated
+    /// element itself drops any override for the slot).
+    pub fn repeated_store(&mut self, idx: u128, value: Value) -> bool {
+        match self {
+            Value::Repeated { elem, len, overrides } => {
+                if idx >= *len { return false; }
+                overrides.retain(|(i, _)| *i != idx);
+                if !value.bit_identical(elem) {
+                    overrides.push((idx, value));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Value {
@@ -568,6 +620,7 @@ impl Value {
             Value::DynRef { .. } => "dyn reference",
             Value::Enum { .. } => "ADT value",
             Value::SparseVec { .. } => "vector value",
+            Value::Repeated { .. } => "repeated array value",
             Value::FmtArg { .. } => "fmt argument",
             Value::FmtCount(_) => "fmt count",
             Value::FmtArguments(_) => "fmt arguments",
@@ -611,6 +664,23 @@ impl Value {
                 Value::SparseVec { elems: ea, len: la, cap: ca },
                 Value::SparseVec { elems: eb, len: lb, cap: cb },
             ) => la == lb && ca == cb && elems_identical(ea, eb),
+            (
+                Value::Repeated { elem: ea, len: la, overrides: oa },
+                Value::Repeated { elem: eb, len: lb, overrides: ob },
+            ) => {
+                la == lb && ea.bit_identical(eb) && oa.len() == ob.len()
+                    && oa.iter().all(|(i, v)| ob.iter().find(|(j, _)| j == i).is_some_and(|(_, w)| v.bit_identical(w)))
+            }
+            // A repeated array and a materialised tuple of the same
+            // length are identical when every element is: compare
+            // elementwise without materialising the repeated side
+            // past the tuple's (already materialised) length.
+            (Value::Repeated { .. }, Value::Tuple(items))
+            | (Value::Tuple(items), Value::Repeated { .. }) => {
+                let repeated = if matches!(self, Value::Repeated { .. }) { self } else { other };
+                repeated.len() == Some(items.len() as u128)
+                    && items.iter().enumerate().all(|(i, v)| repeated.repeated_at(i as u128).is_some_and(|w| v.bit_identical(&w)))
+            }
             (
                 Value::FatRef { base: ba, len: la },
                 Value::FatRef { base: bb, len: lb },
@@ -750,6 +820,7 @@ impl Value {
             Value::Str(s) => Some(s.len() as u128),
             Value::Enum { fields, .. } => Some(fields.len() as u128),
             Value::SparseVec { len, .. } => Some(*len),
+            Value::Repeated { len, .. } => Some(*len),
             Value::FatRef { len, .. } => Some(*len),
             _ => None,
         }
@@ -872,6 +943,9 @@ impl fmt::Display for Value {
             }
             Value::SparseVec { elems, len, cap } => {
                 write!(f, "vec[{len} ({} stored, cap {cap})]", elems.len())
+            }
+            Value::Repeated { elem, len, overrides } => {
+                write!(f, "[{elem}; {len} ({} overrides)]", overrides.len())
             }
             Value::FmtArg { ty, trait_, .. } => {
                 write!(f, "<fmt {trait_:?} argument of {ty}>")

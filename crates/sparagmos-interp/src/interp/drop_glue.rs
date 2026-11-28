@@ -779,6 +779,42 @@ impl<'a> Interpreter<'a> {
                         let Some(value) = self.read_at(frames, &active.root, &path)? else {
                             continue;
                         };
+                        if let Value::Repeated { len, overrides, .. } = &value {
+                            // A repeated array (see
+                            // `Value::Repeated`): when the element
+                            // glue is trivial there is nothing to
+                            // run for any slot, however many there
+                            // are. When it is not, the overridden
+                            // slots drop one by one and one
+                            // representative unoverridden slot
+                            // judges the repeated element's glue —
+                            // running a non-trivial destructor
+                            // `len` times is exactly the work the
+                            // sparse form exists to avoid, and a
+                            // destructor whose repeated runs are
+                            // guest-observable at this scale is
+                            // outside what the model can honestly
+                            // offer; the representative keeps the
+                            // plan's errors (unknown glue, untyped
+                            // ADT judgments) faithful.
+                            if matches!(&*elem, P::Trivial) {
+                                continue;
+                            }
+                            for (i, _) in overrides {
+                                let mut sub = path.clone();
+                                sub.push(RefProj::Index(usize::try_from(*i).unwrap_or(usize::MAX)));
+                                active.work.push((sub, (*elem).clone()));
+                            }
+                            if overrides.len() as u128 <= *len {
+                                let representative = (0..*len).find(|i| !overrides.iter().any(|(j, _)| j == i));
+                                if let Some(i) = representative {
+                                    let mut sub = path.clone();
+                                    sub.push(RefProj::Index(usize::try_from(i).unwrap_or(usize::MAX)));
+                                    active.work.push((sub, (*elem).clone()));
+                                }
+                            }
+                            continue;
+                        }
                         if let Value::SparseVec { elems, len, .. } = &value {
                             // The declared elements drop one by
                             // one, as a materialised vector's do.
@@ -2172,6 +2208,14 @@ fn drop_dyn_value(value: &Value) -> InterpResult<()> {
         | Value::FmtBuilder(_) => Ok(()),
         Value::DynRef { base, .. } => drop_dyn_value(base),
         Value::Tuple(items) => items.iter().try_for_each(drop_dyn_value),
+        // A repeated array: the shape judgment applies to the
+        // repeated element and to each overridden slot; the
+        // unoverridden slots all hold that same element, so
+        // judging it once judges them all.
+        Value::Repeated { elem, overrides, .. } => {
+            drop_dyn_value(elem)?;
+            overrides.iter().try_for_each(|(_, v)| drop_dyn_value(v))
+        }
         Value::Closure { env, .. } => env.iter().try_for_each(drop_dyn_value),
         Value::Enum { fields, .. } if fields.is_empty() => Ok(()),
         Value::Enum { .. }

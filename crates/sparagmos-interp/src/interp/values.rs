@@ -404,6 +404,9 @@ pub(crate) fn value_tree_has_scalar(value: &Value) -> bool {
         Value::Tuple(items) => items.iter().any(value_tree_has_scalar),
         Value::Enum { fields, .. } => fields.iter().any(value_tree_has_scalar),
         Value::SparseVec { elems, .. } => elems.iter().any(value_tree_has_scalar),
+        Value::Repeated { elem, overrides, .. } => {
+            value_tree_has_scalar(elem) || overrides.iter().any(|(_, v)| value_tree_has_scalar(v))
+        }
         Value::FmtArg { target, .. } => value_tree_has_scalar(target),
         // An erased constant block is the verbatim storage of a
         // real allocation: its bytes are scalar content, and so

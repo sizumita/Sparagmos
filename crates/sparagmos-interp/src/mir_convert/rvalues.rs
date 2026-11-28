@@ -794,14 +794,34 @@ impl<'a> Converter<'a> {
             },
             R::Repeat(op, count) => {
                 // A repeat count is guest-controlled input: a huge
-                // count (e.g. `[0u8; 1 << 40]`) would make the
-                // aggregate allocation abort the host process instead
-                // of failing the run. Like the interpreter's step and
-                // call-depth limits, the element count is a resource
-                // bound; past it the rvalue stays an explicit
-                // unsupported error.
+                // count (e.g. `[0u8; 1 << 40]`) would make a
+                // materialised aggregate allocation abort the host
+                // process. The element count is therefore a
+                // materialisation bound, not a refusal bound: past
+                // it the repeat takes the sparse form below.
                 if *count > MAX_REPEAT_ELEMENTS {
-                    ir::Rvalue::Unsupported(format!("Repeat of {count} elements"))
+                    // Past the materialisation bound the repeat is
+                    // not refused: it converts to a dedicated
+                    // rvalue whose evaluation builds a sparse
+                    // repeated array (one element value plus a
+                    // length), so a program that only touches a
+                    // few slots of a huge stack array — the
+                    // `huge-stacks` shape, `[0u8; u32::MAX]` with
+                    // one slot written and read back — runs without
+                    // allocating an element per slot. The operand
+                    // is read as a copy, for the same reason as in
+                    // the materialised arm below.
+                    let elem_ty = match dest_ty {
+                        Some(mir::Ty::Tuple(ts)) => ts.first().cloned(),
+                        Some(mir::Ty::Array(elem, _)) => Some((**elem).clone()),
+                        _ => None,
+                    };
+                    let v = self.convert_operand(body, op, elem_ty.as_ref())?;
+                    let v = match v {
+                        ir::Operand::Move(place) => ir::Operand::Copy(place),
+                        other => other,
+                    };
+                    ir::Rvalue::Repeat(v, *count)
                 } else {
                     let elem_ty = match dest_ty {
                         Some(mir::Ty::Tuple(ts)) => ts.first().cloned(),

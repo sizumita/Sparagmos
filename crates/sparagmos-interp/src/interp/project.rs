@@ -2518,6 +2518,16 @@ pub(crate) fn project_value_ev(
                         fields: vec![ptr],
                     }
                 }
+                // A repeated array (see `Value::Repeated`): a
+                // field step addresses an element, as the drop
+                // glue's per-element walk addresses a materialised
+                // array's elements.
+                Value::Repeated { .. } => value
+                    .repeated_at(*idx as u128)
+                    .ok_or_else(|| InterpError::UninitializedRead {
+                        func: func.to_string(),
+                        place: place.to_string(),
+                    })?,
                 // A sparse vector value (see `Value::SparseVec`):
                 // a field step addresses an element, as the drop
                 // glue's per-element walk addresses a materialised
@@ -2645,6 +2655,13 @@ pub(crate) fn project_value_ev(
                         .cloned()
                         .unwrap_or(Value::Uninit)
                 }
+                // A repeated array (see `Value::Repeated`): the
+                // override stored for the slot, or the repeated
+                // element; past the length the index is out of
+                // bounds, as for the materialised aggregate.
+                Value::Repeated { .. } => value
+                    .repeated_at(*idx as u128)
+                    .ok_or_else(|| index_oob(usize::try_from(value.len().unwrap_or(0)).unwrap_or(usize::MAX), *idx))?,
                 Value::Tuple(ref items) => items
                     .get(*idx)
                     .cloned()
@@ -2733,6 +2750,24 @@ pub(crate) fn project_value_ev(
             RefProj::Subslice { offset, len } => {
                 let (start, end) = (*offset, *offset + *len);
                 match value {
+                    // A repeated array (see `Value::Repeated`):
+                    // the window stays repeated — its element is
+                    // the base element and its overrides are the
+                    // base overrides inside the window, shifted —
+                    // so a slice of a huge array is not
+                    // materialised either.
+                    Value::Repeated { ref elem, len: total, ref overrides } => {
+                        let total = usize::try_from(total).unwrap_or(usize::MAX);
+                        check_subslice(total, start, *len)?;
+                        Value::Repeated {
+                            elem: elem.clone(),
+                            len: *len as u128,
+                            overrides: overrides.iter()
+                                .filter(|(i, _)| *i >= start as u128 && *i < end as u128)
+                                .map(|(i, v)| (i - start as u128, v.clone()))
+                                .collect(),
+                        }
+                    }
                     Value::Tuple(ref items) => {
                         check_subslice(items.len(), start, *len)?;
                         Value::Tuple(items[start..end].to_vec())
@@ -4576,6 +4611,24 @@ pub(crate) fn navigate_mut_grow<'x>(
         }
     }
     let (step, rest) = projection.split_first().expect("non-empty");
+    // A repeated array (see `Value::Repeated`): an index or field
+    // step addresses one slot. Materialise just that slot as an
+    // override (seeded with the repeated element) and navigate
+    // into it; every other slot stays unmaterialised.
+    if let RefProj::Index(idx) | RefProj::Field(idx) = step {
+        if let Value::Repeated { elem, len, overrides } = slot {
+            let idx = *idx as u128;
+            if idx >= *len {
+                return Err(index_oob(usize::try_from(*len).unwrap_or(usize::MAX), idx as usize));
+            }
+            if !overrides.iter().any(|(i, _)| *i == idx) {
+                let seed = (**elem).clone();
+                overrides.push((idx, seed));
+            }
+            let pos = overrides.iter().position(|(i, _)| *i == idx).expect("override seeded");
+            return navigate_mut_grow(&mut overrides[pos].1, rest, func, place, grow, program, None);
+        }
+    }
     match step {
         RefProj::VecLen => {
             // The length slot is not storage inside the vector

@@ -911,6 +911,14 @@ pub enum Rvalue {
     /// Build a tuple value from operands. Array aggregates ride as
     /// tuples too (the length lives in the declared type).
     AggregateTuple(Vec<Operand>),
+    /// Build an array by repeating one operand's value `count`
+    /// times (rustc MIR `Rvalue::Repeat`). Conversion emits this
+    /// only when the count is past the materialisation bound
+    /// (`mir_convert::MAX_REPEAT_ELEMENTS`); evaluation produces a
+    /// [`crate::value::Value::Repeated`] without materialising the
+    /// elements. Smaller repeats keep riding as
+    /// [`Rvalue::AggregateTuple`], as they always have.
+    Repeat(Operand, u64),
     /// Build an ADT value: a variant index plus field values.
     AggregateAdt {
         variant: u32,
