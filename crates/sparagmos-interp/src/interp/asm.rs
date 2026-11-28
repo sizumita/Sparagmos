@@ -92,6 +92,11 @@ impl<'a> Interpreter<'a> {
         // every register when there is no forwarded state (a call
         // from Rust code, where the locals are the only source).
         for seed in arg_seeds {
+            if seed.arch == u8::MAX {
+                // The variadic expansion seed: handled with the
+                // stack area below.
+                continue;
+            }
             if forwarded_written.is_some_and(|w| w[seed.arch as usize]) {
                 continue;
             }
@@ -133,6 +138,130 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // The modelled stack area: a byte map addressed from a
+        // synthetic stack base the program's `rsp` starts at
+        // when its steps use stack memory (a spill, a push/pop,
+        // a stack-address `lea`), or when a variadic expansion
+        // may place overflow arguments there. Addresses the
+        // body computes from `rsp` stay inside the map for the
+        // body's own reads and writes; bytes never written read
+        // as zero.
+        let mut stack_mem: std::collections::HashMap<u64, u8> =
+            std::collections::HashMap::new();
+        let needs_stack = steps.iter().any(|st| {
+            matches!(
+                st,
+                AsmStep::Load { .. }
+                    | AsmStep::Store { .. }
+                    | AsmStep::StoreVec { .. }
+                    | AsmStep::BinMem { .. }
+                    | AsmStep::LeaFull { .. }
+                    | AsmStep::Push { .. }
+                    | AsmStep::Pop { .. }
+            )
+        }) || arg_seeds.iter().any(|sd| sd.arch == u8::MAX);
+        if needs_stack {
+            arch[ARCH_RSP] = ASM_STACK_BASE;
+            arch_written[ARCH_RSP] = true;
+        }
+        // A C-variadic naked body's tail: expand the packed va
+        // list in the trailing local into the ABI's argument
+        // registers (continuing the fixed arguments' assignment)
+        // and, past the registers, the incoming stack slots at
+        // `[rsp + 8 + ...]` (SysV64) / the stack area above the
+        // shadow space (Win64). SysV64 also establishes `al`,
+        // the count of vector registers used, which the bodies
+        // test before saving the vector register area.
+        for seed in arg_seeds.iter().filter(|sd| sd.arch == u8::MAX) {
+            let Some(family) = seed.va_family else { continue };
+            let value = frames
+                .last()
+                .expect("frame")
+                .locals
+                .get(seed.local as usize)
+                .cloned()
+                .unwrap_or(Value::Uninit);
+            let Value::VaList(id) = value else { continue };
+            let Some(va_args) = self.va_list_args(id) else { continue };
+            const SYSV_INT: [usize; 6] = [7, 6, 2, 1, 8, 9];
+            const WIN_INT: [usize; 4] = [1, 2, 8, 9];
+            let fixed: Vec<&AsmArgSeed> = arg_seeds
+                .iter()
+                .filter(|sd| sd.arch != u8::MAX)
+                .collect();
+            let mut next_int = fixed
+                .iter()
+                .filter(|sd| !matches!(sd.scalar, sparagmos_mir::AsmScalar::Float { .. }))
+                .count();
+            let mut next_float = fixed
+                .iter()
+                .filter(|sd| matches!(sd.scalar, sparagmos_mir::AsmScalar::Float { .. }))
+                .count();
+            let mut float_total = next_float;
+            let mut stack_k = 0usize;
+            for (i, va) in va_args.iter().enumerate() {
+                let is_float = matches!(va, Value::Float(_));
+                let bits = match va {
+                    Value::Int(v) => *v as u64,
+                    Value::Uint(v) => *v as u64,
+                    Value::Bool(b) => u64::from(*b),
+                    Value::Float(f) => f.to_bits(),
+                    _ => 0,
+                };
+                match family {
+                    sparagmos_mir::AsmAbi::SysV64 => {
+                        if is_float {
+                            float_total += 1;
+                            if next_float < 8 {
+                                arch[16 + next_float] = bits;
+                                arch_written[16 + next_float] = true;
+                                next_float += 1;
+                            } else {
+                                asm_stack_write(
+                                    &mut stack_mem,
+                                    ASM_STACK_BASE + 8 + 8 * stack_k as u64,
+                                    bits,
+                                    8,
+                                );
+                                stack_k += 1;
+                            }
+                        } else if next_int < SYSV_INT.len() {
+                            let a = SYSV_INT[next_int];
+                            next_int += 1;
+                            arch[a] = bits;
+                            arch_written[a] = true;
+                        } else {
+                            asm_stack_write(
+                                &mut stack_mem,
+                                ASM_STACK_BASE + 8 + 8 * stack_k as u64,
+                                bits,
+                                8,
+                            );
+                            stack_k += 1;
+                        }
+                    }
+                    sparagmos_mir::AsmAbi::Win64 => {
+                        let pos = fixed.len() + i;
+                        if pos < WIN_INT.len() {
+                            let a = if is_float { 16 + pos } else { WIN_INT[pos] };
+                            arch[a] = bits;
+                            arch_written[a] = true;
+                        } else {
+                            asm_stack_write(
+                                &mut stack_mem,
+                                ASM_STACK_BASE + 40 + 8 * (pos - 4) as u64,
+                                bits,
+                                8,
+                            );
+                        }
+                    }
+                }
+            }
+            if family == sparagmos_mir::AsmAbi::SysV64 {
+                arch[0] = (arch[0] & !0xff) | (float_total.min(8) as u64);
+                arch_written[0] = true;
+            }
+        }
         // The seeded register file, snapshotted before the
         // steps run: a naked block's outgoing state (below) is
         // measured against it, so only registers the program
@@ -153,10 +282,47 @@ impl<'a> Interpreter<'a> {
         let mut sym_addrs: Vec<Option<String>> = vec![None; regs.len()];
         let mut flags = AsmFlags::default();
         let mut outcome = AsmOutcome::Fallthrough;
-        for step in steps {
+        // Local labels by name, for the label-jump steps.
+        let label_map: std::collections::HashMap<&str, usize> = steps
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, st)| match st {
+                AsmStep::Label { name } => Some((name.as_str(), idx)),
+                _ => None,
+            })
+            .collect();
+        let mut pc = 0usize;
+        let mut guard = 0usize;
+        while pc < steps.len() {
+            guard += 1;
+            if guard > 1_000_000 {
+                return Err(InterpError::UnsupportedTerminator {
+                    kind: "InlineAsm (step limit in a labelled asm program)".to_string(),
+                });
+            }
+            let step = &steps[pc];
+            pc += 1;
             match step {
+                AsmStep::Label { .. } => {}
+                AsmStep::JumpLabel { cond, label } => {
+                    if cond.is_none() || flags.test(cond.unwrap()) {
+                        pc = label_map[label.as_str()];
+                    }
+                }
+                AsmStep::Ret => break,
                 AsmStep::Jump { target } => {
                     outcome = AsmOutcome::JumpTo(BasicBlock(target.index()));
+                    break;
+                }
+                AsmStep::TailCall { sig } => {
+                    sym_addrs.iter_mut().for_each(|a| *a = None);
+                    self.exec_asm_call(frames, &mut arch, &mut arch_written, sig)?;
+                    for (a, slot) in bound.iter().enumerate() {
+                        if let Some(i) = slot {
+                            slots[*i] = arch[a];
+                            written[*i] = true;
+                        }
+                    }
                     break;
                 }
                 AsmStep::Call { sig } => {
@@ -283,9 +449,9 @@ impl<'a> Interpreter<'a> {
                     &bound,
                         regs,
                         &mut flags,
+                        &mut stack_mem,
                         step,
-                    )?;
-                }
+                    )?;                }
             }
         }
         for (i, reg) in regs.iter().enumerate() {
@@ -849,6 +1015,7 @@ fn exec_asm_step(
     bound: &[Option<usize>; 48],
     regs: &[AsmReg],
     flags: &mut AsmFlags,
+    stack_mem: &mut std::collections::HashMap<u64, u8>,
     step: &AsmStep,
 ) -> InterpResult<()> {
     use sparagmos_mir::AsmDst;
@@ -858,7 +1025,10 @@ fn exec_asm_step(
         | AsmStep::Jump { .. }
         | AsmStep::Call { .. }
         | AsmStep::CallReg { .. }
-        | AsmStep::LeaSym { .. } => {}
+        | AsmStep::LeaSym { .. }
+        | AsmStep::Label { .. }
+        | AsmStep::JumpLabel { .. }
+        | AsmStep::TailCall { .. } => {}
         AsmStep::Test { left, src } => {
             let width = asm_src_width(slots, regs, arch, left);
             let mask = asm_width_mask(width);
@@ -952,6 +1122,64 @@ fn exec_asm_step(
             asm_arch_write(arch, *dst, result & mask);
             arch_written[dst.index as usize] = true;
             asm_sync_arch_to_slot(arch, slots, written, bound, *dst);
+        }
+        AsmStep::Load { dst, mem } => {
+            let addr = asm_mem_addr(slots, regs, arch, arch_written, mem)?;
+            let value = asm_stack_read(stack_mem, addr, mem.size.min(8));
+            asm_dst_write(slots, written, arch, arch_written, bound, regs, dst, value);
+        }
+        AsmStep::Store { mem, src } => {
+            let addr = asm_mem_addr(slots, regs, arch, arch_written, mem)?;
+            let value = asm_src_value(slots, regs, arch, arch_written, src)?;
+            asm_stack_write(stack_mem, addr, value, mem.size.min(8));
+        }
+        AsmStep::StoreVec { mem, src } => {
+            let addr = asm_mem_addr(slots, regs, arch, arch_written, mem)?;
+            let value = asm_src_value(slots, regs, arch, arch_written, src)?;
+            asm_stack_write(stack_mem, addr, value, 8);
+            asm_stack_write(stack_mem, addr + 8, 0, 8);
+        }
+        AsmStep::BinMem { op, dst, mem } => {
+            let addr = asm_mem_addr(slots, regs, arch, arch_written, mem)?;
+            let b = asm_stack_read(stack_mem, addr, mem.size.min(8));
+            let width = asm_dst_width(regs, dst);
+            let mask = asm_width_mask(width);
+            let a = asm_dst_read(slots, regs, arch, arch_written, dst)? & mask;
+            let b = b & mask;
+            let result = asm_bin_result(*op, a, b, width);
+            flags.update_bin(*op, a, b, result & mask, width);
+            asm_dst_write(
+                slots,
+                written,
+                arch,
+                arch_written,
+                bound,
+                regs,
+                dst,
+                result & mask,
+            );
+        }
+        AsmStep::LeaFull { dst, base, index, disp } => {
+            let mut addr = asm_src_value(slots, regs, arch, arch_written, base)?;
+            if let Some(idx) = index {
+                addr = addr.wrapping_add(asm_src_value(slots, regs, arch, arch_written, idx)?);
+            }
+            addr = addr.wrapping_add(*disp as u64);
+            asm_dst_write(slots, written, arch, arch_written, bound, regs, dst, addr);
+        }
+        AsmStep::Push { src } => {
+            let value = asm_src_value(slots, regs, arch, arch_written, src)?;
+            let rsp = arch[ARCH_RSP].wrapping_sub(8);
+            arch[ARCH_RSP] = rsp;
+            arch_written[ARCH_RSP] = true;
+            asm_stack_write(stack_mem, rsp, value, 8);
+        }
+        AsmStep::Pop { dst } => {
+            let rsp = arch[ARCH_RSP];
+            let value = asm_stack_read(stack_mem, rsp, 8);
+            arch[ARCH_RSP] = rsp.wrapping_add(8);
+            arch_written[ARCH_RSP] = true;
+            asm_dst_write(slots, written, arch, arch_written, bound, regs, dst, value);
         }
         AsmStep::Lea { dst, base, disp } => {
             // The effective address wraps at the address size —
@@ -1158,5 +1386,104 @@ fn asm_un_result(op: sparagmos_mir::AsmUnOp, a: u64) -> u64 {
         AsmUnOp::Not => !a,
         AsmUnOp::Inc => a.wrapping_add(1),
         AsmUnOp::Dec => a.wrapping_sub(1),
+    }
+}
+
+/// The synthetic address a modelled stack area starts at:
+/// `rsp` is established with this value for an asm program
+/// that uses stack memory. It sits below the interpreter's
+/// stack-place pricing region (`STACK_TOP` is 2^56) and above
+/// every hash-priced slot, so stack addresses the body
+/// materializes with `lea` never collide with another priced
+/// target in practice.
+pub(crate) const ASM_STACK_BASE: u64 = 1 << 55;
+
+/// Write the low `size` bytes of `bits` into the modelled
+/// stack memory at `addr`.
+fn asm_stack_write(
+    mem: &mut std::collections::HashMap<u64, u8>,
+    addr: u64,
+    bits: u64,
+    size: u32,
+) {
+    for i in 0..size {
+        mem.insert(addr + u64::from(i), (bits >> (8 * i)) as u8);
+    }
+}
+
+/// Read `size` bytes (at most 8) from the modelled stack
+/// memory at `addr`, little-endian; unwritten bytes are zero.
+fn asm_stack_read(mem: &std::collections::HashMap<u64, u8>, addr: u64, size: u32) -> u64 {
+    let mut v = 0u64;
+    for i in 0..size.min(8) {
+        v |= u64::from(*mem.get(&(addr + u64::from(i))).unwrap_or(&0)) << (8 * i);
+    }
+    v
+}
+
+/// The effective address of a memory operand: base plus index
+/// plus displacement, wrapping.
+fn asm_mem_addr(
+    slots: &[u64],
+    regs: &[AsmReg],
+    arch: &[u64; 48],
+    arch_written: &[bool; 48],
+    mem: &sparagmos_mir::AsmMem,
+) -> InterpResult<u64> {
+    let mut addr = asm_src_value(slots, regs, arch, arch_written, &mem.base)?;
+    if let Some(idx) = &mem.index {
+        addr = addr.wrapping_add(asm_src_value(slots, regs, arch, arch_written, idx)?);
+    }
+    Ok(addr.wrapping_add(mem.disp as u64))
+}
+
+/// Read a step destination's current value.
+fn asm_dst_read(
+    slots: &[u64],
+    regs: &[AsmReg],
+    arch: &[u64; 48],
+    arch_written: &[bool; 48],
+    dst: &sparagmos_mir::AsmDst,
+) -> InterpResult<u64> {
+    match dst {
+        sparagmos_mir::AsmDst::Operand(idx, m) => Ok(asm_read(slots, regs, *idx, *m)),
+        sparagmos_mir::AsmDst::Arch(reg) => {
+            check_incoming_rsp_read(arch_written, *reg)?;
+            Ok(asm_arch_read(arch, *reg))
+        }
+    }
+}
+
+/// The width a step destination operates at.
+fn asm_dst_width(regs: &[AsmReg], dst: &sparagmos_mir::AsmDst) -> u32 {
+    match dst {
+        sparagmos_mir::AsmDst::Operand(idx, m) => asm_instr_width(regs, *idx, *m),
+        sparagmos_mir::AsmDst::Arch(reg) => reg.width,
+    }
+}
+
+/// Write a step destination, keeping bound slots and the
+/// register file in step.
+#[allow(clippy::too_many_arguments)]
+fn asm_dst_write(
+    slots: &mut [u64],
+    written: &mut [bool],
+    arch: &mut [u64; 48],
+    arch_written: &mut [bool; 48],
+    bound: &[Option<usize>; 48],
+    regs: &[AsmReg],
+    dst: &sparagmos_mir::AsmDst,
+    value: u64,
+) {
+    match dst {
+        sparagmos_mir::AsmDst::Operand(idx, m) => {
+            asm_write(slots, written, regs, *idx, *m, value);
+            asm_sync_slot_to_arch(slots, arch, arch_written, regs, *idx);
+        }
+        sparagmos_mir::AsmDst::Arch(reg) => {
+            asm_arch_write(arch, *reg, value);
+            arch_written[reg.index as usize] = true;
+            asm_sync_arch_to_slot(arch, slots, written, bound, *reg);
+        }
     }
 }

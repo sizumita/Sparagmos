@@ -2323,6 +2323,10 @@ pub struct AsmArgSeed {
     pub local: u32,
     pub arch: u8,
     pub scalar: sparagmos_mir::AsmScalar,
+    /// Set only on the C-variadic expansion seed (`arch` is
+    /// `u8::MAX` there): the ABI family the packed va list in
+    /// `local` expands under.
+    pub va_family: Option<sparagmos_mir::AsmAbi>,
 }
 
 /// A basic block: statements followed by exactly one terminator.

@@ -638,6 +638,14 @@ impl<'a> Interpreter<'a> {
         Value::VaList(id)
     }
 
+    /// The arguments of the va list with the given id, in
+    /// order (the back end of a naked variadic body's register
+    /// seeding, which expands the packed list into the ABI's
+    /// registers and stack slots).
+    pub(crate) fn va_list_args(&self, id: u64) -> Option<Vec<Value>> {
+        self.va_lists.borrow().get(&id).map(|st| st.args.clone())
+    }
+
     /// Read the next argument of the va list with the given id
     /// (`va_arg`): the argument at the cursor, which advances by
     /// one. Reading past the last argument is undefined behaviour

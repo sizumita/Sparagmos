@@ -74,7 +74,7 @@ fn asm_arg_scalar(ty: &mir::Ty) -> Option<mir::AsmScalar> {
 /// more arguments than the ABI passes in registers (the rest
 /// would arrive on the stack, which the register file does
 /// not model).
-pub(super) fn asm_arg_seed_plan(body: &mir::Body, abi: Option<&mir::Abi>) -> Option<Vec<ir::AsmArgSeed>> {
+pub(super) fn asm_arg_seed_plan(body: &mir::Body, abi: Option<&mir::Abi>, va_tail: bool) -> Option<Vec<ir::AsmArgSeed>> {
     // Register-file indices in argument order (see
     // `exec_asm_call`'s tables): SysV64 integer arguments in
     // rdi, rsi, rdx, rcx, r8, r9 and floats in xmm0..; Win64
@@ -91,6 +91,24 @@ pub(super) fn asm_arg_seed_plan(body: &mir::Body, abi: Option<&mir::Abi>) -> Opt
         .take(body.arg_count)
         .enumerate()
     {
+        // A trailing parameter the register scalars cannot
+        // classify may be the C-variadic tail: the call boundary
+        // packs it into a va-list value in this local, and the
+        // executor expands that list into the ABI registers and
+        // stack slots the naked body reads (the seed's `arch`
+        // is the expansion marker `u8::MAX`). A non-list value
+        // in the local makes the expansion a no-op, so a plain
+        // aggregate parameter is not silently mis-seeded: the
+        // body reads registers nobody established, as before.
+        if va_tail && pos + 1 == body.arg_count && asm_arg_scalar(&decl.ty).is_none() {
+            seeds.push(ir::AsmArgSeed {
+                local: (pos + 1) as u32,
+                arch: u8::MAX,
+                scalar: mir::AsmScalar::Int { width: 64, signed: false },
+                va_family: Some(family),
+            });
+            continue;
+        }
         let scalar = asm_arg_scalar(&decl.ty)?;
         let arch = match (family, scalar) {
             (mir::AsmAbi::SysV64, mir::AsmScalar::Float { .. }) => {
@@ -126,6 +144,7 @@ pub(super) fn asm_arg_seed_plan(body: &mir::Body, abi: Option<&mir::Abi>) -> Opt
             local: (pos + 1) as u32,
             arch,
             scalar,
+            va_family: None,
         });
     }
     Some(seeds)
