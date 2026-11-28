@@ -2164,6 +2164,42 @@ fn union_bytes_field_value(
     Some(Ok(value))
 }
 
+/// Whether an index step at `idx` over a fat pointer of
+/// length `fat_len` whose base is a byte string denotes the
+/// string's terminator byte: a fat pointer formed over a
+/// byte string with a length one past the string's own (the
+/// C-string form a raw-parts formation builds over a
+/// `Location` file name, whose allocation carries the
+/// trailing NUL the string value itself does not hold)
+/// covers the terminator position, and the byte there is
+/// the NUL the formation's contract guarantees. Any other
+/// position past the string's own bytes is the ordinary
+/// out-of-bounds verdict of the base's own projector.
+fn fat_base_terminator(base: &Value, idx: usize, fat_len: u128) -> bool {
+    if (idx as u128) >= fat_len {
+        return false;
+    }
+    // The byte string the fat pointer ranges over: the base
+    // value itself, or the string a value-target base pointer
+    // stands at the first element of (the shape a raw-parts
+    // formation over a string pointer produces).
+    let text_len = match base {
+        Value::Str(text) => Some(text.len()),
+        Value::Bytes(bytes) => Some(bytes.len()),
+        Value::Ref(RefTarget::Value(inner, projection))
+            if matches!(projection.as_slice(), [RefProj::Index(0)]) =>
+        {
+            match inner.as_ref() {
+                Value::Str(text) => Some(text.len()),
+                Value::Bytes(bytes) => Some(bytes.len()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    text_len == Some(idx)
+}
+
 pub(crate) fn project_value(
     value: Value,
     projection: &[RefProj],
@@ -2616,10 +2652,29 @@ pub(crate) fn project_value_ev(
                     ref base,
                     len,
                 } => {
-                    if *idx as u128 >= len {
+                    if *idx as u128 > len {
                         return Err(index_oob(len as usize, *idx));
                     }
-                    project_value((**base).clone(), &[RefProj::Index(*idx)], func, place)?
+                    if fat_base_terminator(base, *idx, len) {
+                        Value::Uint(0)
+                    } else if len == 0 {
+                        // An empty fat pointer's only element
+                        // position is its base itself: the
+                        // position the data pointer denotes,
+                        // which has no element storage of its
+                        // own. The step answers with the base
+                        // value, as a first-element step over a
+                        // bare pointer value answers with the
+                        // pointer itself.
+                        (**base).clone()
+                    } else {
+                        project_value(
+                            (**base).clone(),
+                            &[RefProj::Index(*idx)],
+                            func,
+                            place,
+                        )?
+                    }
                 }
                 // A sparse vector value (see `Value::SparseVec`):
                 // the stored elements read as themselves (the
@@ -4115,13 +4170,26 @@ pub(crate) fn project_value_ref_ev<'a>(
             }
             RefProj::Index(idx) => match cur {
                 Value::FatRef { base, len } => {
-                    if *idx as u128 >= *len {
+                    if *idx as u128 > *len {
                         return Err(index_oob(*len as usize, *idx));
                     }
-                    match project_value_ref(base, std::slice::from_ref(step), func, place)? {
-                        Cow::Borrowed(v) => cur = v,
-                        Cow::Owned(v) => {
-                            return Ok(Cow::Owned(project_value(v, rest, func, place)?));
+                    if fat_base_terminator(base, *idx, *len) {
+                        let v = Value::Uint(0);
+                        return Ok(Cow::Owned(project_value(v, rest, func, place)?));
+                    }
+                    if *len == 0 {
+                        // An empty fat pointer's only element
+                        // position is its base itself (see
+                        // `project_value`): the step does not
+                        // move, and the walk continues over the
+                        // base.
+                        cur = base;
+                    } else {
+                        match project_value_ref(base, std::slice::from_ref(step), func, place)? {
+                            Cow::Borrowed(v) => cur = v,
+                            Cow::Owned(v) => {
+                                return Ok(Cow::Owned(project_value(v, rest, func, place)?));
+                            }
                         }
                     }
                 }

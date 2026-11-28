@@ -2093,6 +2093,22 @@ impl<'a> Interpreter<'a> {
                 displaced_price(self.heap_price(*id), offset)
             }
             RefTarget::Value(base, projection) => {
+                // An empty fat pointer's element-0 position is
+                // its base pointer itself (see the FatRef arm of
+                // `project_value`): the position prices as the
+                // base pointer prices, not as a synthetic slot
+                // of the fat value, so a data pointer extracted
+                // from an empty slice constant compares equal
+                // to the dangling pointer it was formed from.
+                if let Value::FatRef {
+                    base: inner,
+                    len: 0,
+                } = base.as_ref()
+                {
+                    if matches!(projection.as_slice(), [RefProj::Index(0)]) {
+                        return self.arithmetic_price(inner, leaf_ty, frames);
+                    }
+                }
                 // A scalar-free value tree is zero-sized
                 // storage: every position in it — the root
                 // included — is the dangling address of the
