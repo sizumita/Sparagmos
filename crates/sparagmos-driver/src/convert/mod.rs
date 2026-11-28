@@ -38,6 +38,7 @@ use rustc_public::{CrateDef, CrateDefType};
 
 use sparagmos_mir as sm;
 
+mod global_asm;
 mod guard;
 mod tail_call;
 mod unsafe_binder;
@@ -66,6 +67,7 @@ mod helpers;
 // items live in `impl Converter` blocks -- and some of the globs are
 // not referenced through this facade at all; both are intentional,
 // so the unused-imports lint is allowed at the top of this file.
+pub(crate) use self::global_asm::*;
 pub use self::guard::*;
 pub use self::tail_call::*;
 pub use self::unsafe_binder::*;

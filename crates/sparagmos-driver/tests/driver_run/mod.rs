@@ -28,6 +28,7 @@ mod ffi;
 mod fmt_body_place;
 mod fs_paths;
 mod generics;
+mod global_asm;
 mod huge_stacks;
 mod io;
 mod libtest;

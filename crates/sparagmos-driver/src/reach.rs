@@ -396,6 +396,12 @@ enum RecordKind {
     /// for a local constructor — was synthesized directly in
     /// sparagmos-mir form by [`synthetic_ctor_body`].
     SyntheticCtor { inst: Instance, body: sm::Body },
+    /// No Stable MIR body exists for this target either, but
+    /// the target is an extern declaration a `global_asm!` item
+    /// of its own crate defines, and its body was synthesized
+    /// directly in sparagmos-mir form by
+    /// `Converter::global_asm_body`.
+    SyntheticAsm { inst: Instance, body: sm::Body },
     /// No body is included for this target; `reason` says why.
     NoBody { reason: String },
 }
@@ -916,7 +922,21 @@ pub fn collect_reachable(
                                 walked_bodies.push(body.clone());
                                 RecordKind::WithBody { inst, body }
                             }
-                            None => no_body("no MIR body available"),
+                            // An extern declaration defined by
+                            // a `global_asm!` item of its own
+                            // crate has no body of its own
+                            // either; the assembly is its body
+                            // (see `Converter::global_asm_body`).
+                            // It is recorded under the
+                            // declaration's instance, the key
+                            // its call sites resolve through.
+                            None => match conv.global_asm_body(&def) {
+                                Some(body) => {
+                                    bodies_taken += 1;
+                                    RecordKind::SyntheticAsm { inst, body }
+                                }
+                                None => no_body("no MIR body available"),
+                            },
                         },
                     },
                 },
@@ -963,7 +983,8 @@ pub fn collect_reachable(
         Vec::with_capacity(records.len());
     for rec in &records {
         match &rec.kind {
-            RecordKind::SyntheticCtor { body, .. } => {
+            RecordKind::SyntheticCtor { body, .. }
+            | RecordKind::SyntheticAsm { body, .. } => {
                 match unrepresentable_local(body) {
                     Some(what) => {
                         let mut reasons: std::collections::BTreeMap<String, usize> =
@@ -1030,7 +1051,7 @@ pub fn collect_reachable(
             0
         } else if matches!(
             rec.kind,
-            RecordKind::WithBody { .. } | RecordKind::SyntheticCtor { .. }
+            RecordKind::WithBody { .. } | RecordKind::SyntheticCtor { .. } | RecordKind::SyntheticAsm { .. }
         ) {
             1
         } else {
@@ -1045,7 +1066,7 @@ pub fn collect_reachable(
                     0
                 } else if matches!(
                     records[cur].kind,
-                    RecordKind::WithBody { .. } | RecordKind::SyntheticCtor { .. }
+                    RecordKind::WithBody { .. } | RecordKind::SyntheticCtor { .. } | RecordKind::SyntheticAsm { .. }
                 ) {
                     1
                 } else {
@@ -1081,7 +1102,8 @@ pub fn collect_reachable(
             RecordKind::WithBody { body, .. } => {
                 (body.blocks.len(), body.locals().len(), body.arg_locals().len())
             }
-            RecordKind::SyntheticCtor { body, .. } => (
+            RecordKind::SyntheticCtor { body, .. }
+            | RecordKind::SyntheticAsm { body, .. } => (
                 body.basic_blocks.len(),
                 body.local_decls.len(),
                 body.arg_count,
@@ -1096,7 +1118,8 @@ pub fn collect_reachable(
                 out.stable_bodies.push(body.clone());
                 FnOutcome::Converted
             }
-            (RecordKind::SyntheticCtor { inst, .. }, Some(_), _) => {
+            (RecordKind::SyntheticCtor { inst, .. }, Some(_), _)
+            | (RecordKind::SyntheticAsm { inst, .. }, Some(_), _) => {
                 out.bodies.push((name.clone(), converted[i].clone().unwrap()));
                 out.body_def_ids.push(conv.instance_def_id(rec.def, inst));
                 out.body_def_names.push(rec.def_name.clone());
@@ -1107,7 +1130,8 @@ pub fn collect_reachable(
                     reasons: reasons.clone(),
                 }
             }
-            (RecordKind::SyntheticCtor { .. }, None, Some(reasons)) => {
+            (RecordKind::SyntheticCtor { .. }, None, Some(reasons))
+            | (RecordKind::SyntheticAsm { .. }, None, Some(reasons)) => {
                 FnOutcome::Skipped {
                     reasons: reasons.clone(),
                 }

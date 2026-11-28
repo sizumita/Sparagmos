@@ -461,7 +461,7 @@ impl Converter {
     /// and register-passed throughout (no stack arguments).
     /// Anything else returns `None` and the call stays outside
     /// the evaluable class.
-    fn asm_call_sig(&mut self, name: &str) -> Option<sm::AsmCallSig> {
+    pub(crate) fn asm_call_sig(&mut self, name: &str) -> Option<sm::AsmCallSig> {
         let mut candidates = rustc_public::local_crate()
             .fn_defs()
             .into_iter()
@@ -520,6 +520,9 @@ impl Converter {
         }
         let ret = match guarded_ty_kind(output)? {
             TyKind::RigidTy(RigidTy::Tuple(ts)) if ts.is_empty() => None,
+            // A diverging callee has no return register to
+            // scatter: the call never comes back.
+            TyKind::RigidTy(RigidTy::Never) => None,
             _ => Some(asm_scalar(output)?),
         };
         Some(sm::AsmCallSig {
@@ -583,6 +586,9 @@ impl Converter {
         }
         let ret = match guarded_ty_kind(output)? {
             TyKind::RigidTy(RigidTy::Tuple(ts)) if ts.is_empty() => None,
+            // A diverging callee has no return register to
+            // scatter: the call never comes back.
+            TyKind::RigidTy(RigidTy::Never) => None,
             _ => Some(asm_scalar(output)?),
         };
         Some(sm::AsmCallSig {
