@@ -1635,7 +1635,12 @@ impl<'a> Interpreter<'a> {
             Builtin::ThreadSpawn => {
                 arity(1)?;
                 let callable = vals.into_iter().next().expect("arity checked");
-                self.spawn_callable(callable)
+                self.spawn_callable(frames, callable)
+            }
+            Builtin::SpawnHookAdd => {
+                arity(1)?;
+                let hook = vals.into_iter().next().expect("arity checked");
+                self.exec_add_spawn_hook(frames, hook)
             }
             Builtin::ThreadBuilderSpawn => {
                 // `(builder, f)`: the builder's name field is
@@ -1650,7 +1655,7 @@ impl<'a> Interpreter<'a> {
                 let callable = vals.next().expect("arity checked");
                 let thread_name = builder_thread_name(&builder);
                 let stack_limit = builder_thread_stack_size(&builder);
-                let handle = self.spawn_callable(callable)?;
+                let handle = self.spawn_callable(frames, callable)?;
                 if let Some(id) = join_handle_id(&handle) {
                     self.set_thread_name(id, thread_name);
                     self.set_thread_stack_limit(id, stack_limit);
@@ -1662,7 +1667,7 @@ impl<'a> Interpreter<'a> {
                 // observed; the callable is the second argument.
                 arity(2)?;
                 let callable = vals.into_iter().nth(1).expect("arity checked");
-                self.spawn_callable(callable)
+                self.spawn_callable(frames, callable)
             }
             Builtin::ThreadJoin | Builtin::ScopedThreadJoin => {
                 arity(1)?;

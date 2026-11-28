@@ -16,10 +16,53 @@ impl<'a> Interpreter<'a> {
     /// a function pointer (a `Box<dyn FnOnce>` has no body the
     /// model can run and stays an explicit error). Returns the
     /// join handle value.
-    pub(super) fn spawn_callable(&mut self, callable: Value) -> InterpResult<Value> {
+    pub(super) fn spawn_callable(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        callable: Value,
+    ) -> InterpResult<Value> {
         match callable {
             Value::Closure { .. } | Value::FnPtr(_) => {
                 let id = self.spawn_thread(callable);
+                // Run the spawner's spawn hooks, as std's
+                // `run_spawn_hooks` does on the parent thread
+                // before the new thread starts: a snapshot of the
+                // registered hooks (so a hook that registers
+                // another hook does not affect this spawn, and the
+                // child inherits the snapshot, not any later
+                // additions), in reverse registration order, each
+                // called with the new thread's `Thread` value. The
+                // returned child-side closures are attached to the
+                // new thread's slot and run in the child before
+                // its callable (see `Interpreter::run_thread`).
+                let hooks = self.spawn_hooks_snapshot();
+                if !hooks.is_empty() {
+                    let thread_arg =
+                        Value::Ref(RefTarget::value(id_handle(id)));
+                    let mut results = Vec::new();
+                    let mut failure = None;
+                    for hook in hooks.iter().rev() {
+                        match self.call_callable_to_completion(
+                            frames,
+                            hook,
+                            vec![thread_arg.clone()],
+                        ) {
+                            Ok(result) => results.push(result),
+                            Err(e) => {
+                                failure = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = failure {
+                        // A panicking (or otherwise failing) hook
+                        // aborts the spawn itself in std: the new
+                        // thread is never created.
+                        self.discard_thread(id);
+                        return Err(e);
+                    }
+                    self.set_thread_hook_results(id, results, hooks);
+                }
                 Ok(join_handle_value(id))
             }
             other => Err(unsupported(format!(
@@ -27,6 +70,39 @@ impl<'a> Interpreter<'a> {
                 other.kind_name()
             ))),
         }
+    }
+
+    /// `std::thread::add_spawn_hook(hook)`: register the hook
+    /// for the current thread. std performs its fallible
+    /// allocation (the `UniqueArc` holding the new list head)
+    /// before taking the current hook list, so a failed
+    /// allocation leaves the registered hooks untouched and
+    /// runs the allocation-error dispatch (issue 159923's
+    /// reentrancy scenario); the model performs the same guest
+    /// allocation first, for the same size and alignment the
+    /// `Arc` inner block carries, and only then registers.
+    pub(super) fn exec_add_spawn_hook(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        hook: Value,
+    ) -> InterpResult<Value> {
+        // strong + weak counters (16) + the boxed hook fat
+        // pointer (16) + the next-list link (8).
+        const HOOK_BLOCK_SIZE: u128 = 40;
+        const HOOK_BLOCK_ALIGN: u128 = 8;
+        if let Some(ptr) =
+            self.call_guest_alloc(frames, HOOK_BLOCK_SIZE, HOOK_BLOCK_ALIGN)?
+        {
+            if matches!(ptr, Value::Ref(RefTarget::Null)) {
+                return self.run_alloc_error(
+                    frames,
+                    HOOK_BLOCK_SIZE,
+                    HOOK_BLOCK_ALIGN,
+                );
+            }
+        }
+        self.register_spawn_hook(hook);
+        Ok(Value::Unit)
     }
 
     /// The channel id of the handle an mpsc method's `&self`
@@ -1190,6 +1266,7 @@ pub(crate) fn sync_lookup(canonical: &str) -> Option<Builtin> {
         // model does not serve; the builtins model the observable
         // semantics instead.
         "std::thread::spawn" | "std::thread::spawn_unchecked" => Builtin::ThreadSpawn,
+        "std::thread::add_spawn_hook" => Builtin::SpawnHookAdd,
         "std::sync::Barrier::new" => Builtin::BarrierNew,
         "std::sync::Barrier::wait" => Builtin::BarrierWait,
         // The futex-backed sys locks (std's `sys::sync`

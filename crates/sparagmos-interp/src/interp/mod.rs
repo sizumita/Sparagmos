@@ -672,6 +672,13 @@ pub struct Interpreter<'a> {
     /// default hook. Interior-mutable, like `panic_hook`:
     /// most execution paths hold only `&self`.
     alloc_error_hook: std::cell::RefCell<Option<Value>>,
+    /// The guest's thread spawn hooks, installed by
+    /// `std::thread::add_spawn_hook`, by thread id: the hook
+    /// values in registration order. A spawned thread inherits
+    /// a snapshot of its spawner's list at spawn time (see
+    /// `Interpreter::spawn_callable` in `builtins::sync`).
+    /// Interior-mutable, like `alloc_error_hook`.
+    spawn_hooks: std::cell::RefCell<std::collections::HashMap<u64, Vec<Value>>>,
     /// The report context of the panic whose hook is
     /// currently running (see [`HookReportCtx`]); stashed by
     /// `call_panic_hook` for the length of the invocation.
@@ -1799,6 +1806,7 @@ impl<'a> Interpreter<'a> {
             panic_hook: std::cell::RefCell::new(None),
             output_captures: std::cell::RefCell::new(HashMap::new()),
             alloc_error_hook: std::cell::RefCell::new(None),
+            spawn_hooks: std::cell::RefCell::new(HashMap::new()),
             hook_report_ctx: std::cell::RefCell::new(None),
             backtrace_style: std::cell::RefCell::new(None),
             last_panic_stamp: std::cell::RefCell::new(None),
