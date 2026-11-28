@@ -1139,6 +1139,16 @@ pub enum Builtin {
     /// resolution into the modelled address iterator (see
     /// [`net_trait_method`]).
     ToSocketAddrs,
+    /// `std::random::Rng::fill_bytes` for the `SystemRng`
+    /// instance: std's Linux entropy draw, served through
+    /// the program's interposed `getrandom` body when it
+    /// exports one and the host call otherwise (see
+    /// [`rng_trait_method`] and `builtins::random`).
+    RngFillBytes,
+    /// `libc::syscall(SYS_getrandom, buf, len, flags)`:
+    /// the raw host `getrandom` draw (see
+    /// `builtins::random`).
+    LibcSyscall,
     /// `alloc::io::error::custom_owner_from_box(kind, error)`:
     /// build the `Custom` payload of an `io::Error::new` (its
     /// kind, the boxed trait object, and the two drop functions

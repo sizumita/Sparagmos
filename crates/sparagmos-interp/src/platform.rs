@@ -484,3 +484,86 @@ pub(crate) fn file_from_pipe_writer(
     let _ = writer;
     None
 }
+
+/// The host C library's `getrandom`: the entropy draw the
+/// guest's system randomness source bottoms out in (see
+/// `builtins::random`). The guest runs in this process, so
+/// the host call draws from the same kernel pool the guest
+/// would. Hosts without the call (non-Linux) report `None`;
+/// the caller then takes std's unavailable-source path. On
+/// failure the host `errno` is left for the caller to read
+/// through `std::io::Error::last_os_error`, as the native
+/// call leaves it.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_getrandom(buf: &mut [u8], flags: u32) -> Option<isize> {
+    extern "C" {
+        #[link_name = "getrandom"]
+        fn getrandom(
+            buffer: *mut std::ffi::c_void,
+            length: usize,
+            flags: std::ffi::c_uint,
+        ) -> isize;
+    }
+    Some(unsafe { getrandom(buf.as_mut_ptr().cast(), buf.len(), flags) })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn host_getrandom(buf: &mut [u8], flags: u32) -> Option<isize> {
+    let _ = (buf, flags);
+    None
+}
+
+/// The host syscall number of `getrandom` for the target
+/// the interpreter itself is built for (the guest's target
+/// is the same one), or `None` on an architecture whose
+/// number this table does not know.
+pub(crate) fn host_sys_getrandom() -> Option<i128> {
+    if cfg!(target_arch = "x86_64") {
+        Some(318)
+    } else if cfg!(target_arch = "x86") {
+        Some(355)
+    } else if cfg!(target_arch = "aarch64") || cfg!(target_arch = "riscv64") {
+        Some(278)
+    } else {
+        None
+    }
+}
+
+/// Whether the host kernel's random pool is initialized:
+/// `poll("/dev/random", POLLIN)` returning the readable
+/// answer, the wait std's `/dev/urandom` fallback performs
+/// before reading (see `builtins::random`). Hosts without
+/// the device answer `true` — there is no pool wait to
+/// model, and the fallback's read names any real failure.
+#[cfg(target_os = "linux")]
+pub(crate) fn host_random_pool_ready() -> bool {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct PollFd {
+        fd: std::ffi::c_int,
+        events: i16,
+        revents: i16,
+    }
+    extern "C" {
+        fn poll(
+            fds: *mut PollFd,
+            nfds: std::ffi::c_ulong,
+            timeout: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    let Ok(dev) = std::fs::File::open("/dev/random") else {
+        return false;
+    };
+    // POLLIN: the pool is initialized and readable.
+    let mut fd = PollFd {
+        fd: dev.as_raw_fd(),
+        events: 1,
+        revents: 0,
+    };
+    unsafe { poll(&mut fd, 1, -1) == 1 && fd.revents & 1 == 1 }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn host_random_pool_ready() -> bool {
+    true
+}

@@ -205,6 +205,21 @@ impl<'a> Interpreter<'a> {
             .or_else(|| intrinsic_lookup(name))
             .or_else(|| fmt_trait_method(name))
             .or_else(|| net_trait_method(name))
+            // The `Rng::fill_bytes` model serves only the
+            // `SystemRng` instance: gate on the `Self` tag
+            // the call carries, as conversion did, so a
+            // body-less call for any other `Rng` keeps its
+            // missing-body error.
+            .or_else(|| {
+                if generic_args
+                    .first()
+                    .is_some_and(|tag| is_system_rng_self(tag))
+                {
+                    rng_trait_method(name)
+                } else {
+                    None
+                }
+            })
             .ok_or_else(|| unsupported(format!("call to {name} is not runtime-supported")))?;
         // The closure-taking consumers evaluate their callable
         // operand themselves: the generic evaluation below moves
@@ -3533,6 +3548,20 @@ impl<'a> Interpreter<'a> {
                 arity(1)?;
                 let self_ty = generic_args.first().map(String::as_str).unwrap_or("");
                 self.exec_to_socket_addrs(frames, self_ty, &vals[0])
+            }
+            Builtin::RngFillBytes => {
+                arity(2)?;
+                self.exec_rng_fill_bytes(frames, name, generic_args, &vals)
+            }
+            Builtin::LibcSyscall => {
+                if vals.is_empty() {
+                    return Err(InterpError::type_mismatch(
+                        format!("builtin {name}"),
+                        "at least one argument",
+                        "no arguments",
+                    ));
+                }
+                self.exec_libc_syscall(frames, name, &vals)
             }
             Builtin::IoDecodeErrorKind => {
                 arity(1)?;
