@@ -3912,9 +3912,40 @@ impl<'a> Interpreter<'a> {
                     // is carried on the projection, as the
                     // projected arm below carries it.
                     match &*v {
-                        Value::Tuple(_) | Value::Bytes(_) => Ok(RefTarget::value(
-                            self.offset_value_target(*v, count, elem_size)?,
-                        )),
+                        Value::Tuple(_) | Value::Bytes(_) => {
+                            // A one-past-the-end offset has no
+                            // element value to denote eagerly, but
+                            // forming the pointer is ordinary:
+                            // empty-container iteration computes
+                            // exactly that position over a constant
+                            // backing store (hashbrown's empty
+                            // control-byte string is the shape the
+                            // suite exercises) and never reads
+                            // through it. Keep the position as an
+                            // index projection on the constant
+                            // itself, the form the projected arm
+                            // below already produces for offsets
+                            // absorbed into an index.
+                            let len = match &*v {
+                                Value::Tuple(elems) => elems.len(),
+                                Value::Bytes(bytes) => bytes.len(),
+                                _ => unreachable!(),
+                            };
+                            if count >= 0
+                                && usize::try_from(count).ok() == Some(len)
+                                && (matches!(&*v, Value::Tuple(_))
+                                    || elem_size == Some(1))
+                            {
+                                Ok(RefTarget::Value(
+                                    v,
+                                    vec![RefProj::Index(len)],
+                                ))
+                            } else {
+                                Ok(RefTarget::value(self.offset_value_target(
+                                    *v, count, elem_size,
+                                )?))
+                            }
+                        }
                         _ => {
                             let projection = self.offset_projection(
                                 frames,
