@@ -877,6 +877,83 @@ impl<'a> Interpreter<'a> {
                             active.work.push((sub, (*elem).clone()));
                         }
                     }
+                    P::OptionIntoIter { elem } => {
+                        // Judge the state's own shape (see
+                        // `DropPlan::OptionIntoIter`): the
+                        // modelled owned state holds its elements
+                        // in the tuple at field 0; the real
+                        // layout holds the `Option` at the bottom
+                        // of a one-field wrapper chain, and its
+                        // element is the `Some` payload.
+                        let Some(value) =
+                            self.read_at(frames, &active.root, &path)?
+                        else {
+                            continue;
+                        };
+                        if let Value::Enum { fields, .. } = &value {
+                            if fields.len() == 2 {
+                                if let Value::Tuple(items) = &fields[0] {
+                                    for i in (0..items.len()).rev() {
+                                        let mut sub = path.clone();
+                                        sub.push(RefProj::Field(0));
+                                        sub.push(RefProj::Index(i));
+                                        active.work.push((sub, (*elem).clone()));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let mut sub = path.clone();
+                        let mut cur = &value;
+                        loop {
+                            match cur {
+                                Value::Enum {
+                                    variant: 0,
+                                    fields,
+                                } if fields.len() == 1
+                                    && matches!(
+                                        fields[0],
+                                        Value::Enum { .. } | Value::Tuple(_)
+                                    ) =>
+                                {
+                                    sub.push(RefProj::Field(0));
+                                    cur = &fields[0];
+                                }
+                                Value::Tuple(items)
+                                    if items.len() == 1
+                                        && matches!(
+                                            items[0],
+                                            Value::Enum { .. }
+                                                | Value::Tuple(_)
+                                        ) =>
+                                {
+                                    sub.push(RefProj::Index(0));
+                                    cur = &items[0];
+                                }
+                                Value::Enum {
+                                    variant: 1,
+                                    fields,
+                                } if fields.len() == 1 => {
+                                    sub.push(RefProj::Field(0));
+                                    active.work.push((sub, (*elem).clone()));
+                                    break;
+                                }
+                                Value::Enum {
+                                    variant: 0,
+                                    fields,
+                                } if fields.is_empty() => {
+                                    break;
+                                }
+                                other => {
+                                    return Err(InterpError::type_mismatch(
+                                        "drop glue",
+                                        "an option IntoIter state",
+                                        other.kind_name(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     P::Elided { value, plan } => {
                         match self.read_at(frames, &active.root, &path)? {
                             Some(_) => {

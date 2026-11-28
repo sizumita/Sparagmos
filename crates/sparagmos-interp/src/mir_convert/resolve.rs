@@ -1170,6 +1170,7 @@ pub(super) fn glue_calls_dtor(glue: &ir::DropGlue, key: &str) -> bool {
             P::Seq(plans) => plans.iter().any(|p| walk(p, glue, key, seen)),
             P::At { plan, .. } => walk(plan, glue, key, seen),
             P::Each { elem } => walk(elem, glue, key, seen),
+            P::OptionIntoIter { elem } => walk(elem, glue, key, seen),
             P::Elided { plan, .. } => walk(plan, glue, key, seen),
             P::Fields { fields, .. } => {
                 fields.iter().any(|p| walk(p, glue, key, seen))
@@ -1254,6 +1255,9 @@ fn drop_glue_edges<'a>(glue: &'a ir::DropGlue, targets: &mut Vec<&'a str>) -> bo
                 true
             }
             ir::DropPlan::Each { elem } => walk(elem, adts, targets, seen),
+            ir::DropPlan::OptionIntoIter { elem } => {
+                walk(elem, adts, targets, seen)
+            }
             ir::DropPlan::Elided { plan, .. } => walk(plan, adts, targets, seen),
             ir::DropPlan::Fields { fields, .. } => {
                 fields.iter().all(|p| walk(p, adts, targets, seen))

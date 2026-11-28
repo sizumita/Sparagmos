@@ -28,6 +28,20 @@ fn owned_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
     }
 }
 
+/// The drop plan of an `option::IntoIter` state: the element
+/// glue, dispatched on the state's shape at run time (see
+/// [`ir::DropPlan::OptionIntoIter`]) -- the modelled owned
+/// state the builtin builds and the real wrapper layout a
+/// converted core body builds hold the element in different
+/// places, and only the value shows which one a given state
+/// takes.
+fn option_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
+    match elem {
+        ir::DropPlan::Trivial => ir::DropPlan::Trivial,
+        e => ir::DropPlan::OptionIntoIter { elem: Box::new(e) },
+    }
+}
+
 /// Run `plan` against field 0 of the value it applies to (the
 /// pointee of a `Box`, the payload of `Option::Some`).
 fn at_field0(plan: ir::DropPlan) -> ir::DropPlan {
@@ -912,7 +926,7 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
             }
             "std::option::IntoIter" | "core::option::IntoIter" => {
                 let elem = self.plan(args.first()?)?;
-                return Some(owned_iter_plan(elem));
+                return Some(option_into_iter_plan(elem));
             }
             "std::collections::btree_set::IntoIter"
             | "alloc::collections::btree_set::IntoIter" => {
@@ -1037,9 +1051,13 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
             }
             "std::iter::Once" | "core::iter::Once" => {
                 // The state's only field is the wrapped
-                // `option::IntoIter` state.
+                // `option::IntoIter` state, planned as such:
+                // the state a converted `once` body builds is
+                // the real `IntoIter { Item { Option } }`
+                // layout, not the modelled owned state (see
+                // `option_into_iter_plan`).
                 let elem = self.plan(args.first()?)?;
-                return Some(at_field0(owned_iter_plan(elem)));
+                return Some(at_field0(option_into_iter_plan(elem)));
             }
             "std::iter::SkipWhile" | "core::iter::SkipWhile" => {
                 // Fields are the inner iterator, the `done` flag
