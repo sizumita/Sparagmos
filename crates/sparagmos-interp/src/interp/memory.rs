@@ -4441,10 +4441,18 @@ impl<'a> Interpreter<'a> {
                 // A byte-displaced aggregate target: the byte
                 // view of the base value's storage owns the
                 // read (the indexed access below cannot address
-                // a byte inside an element or a field).
-                if let Some(view) = self.byte_view_read(frames, target, index as i128, true)
-                {
-                    return view;
+                // a byte inside an element or a field). The
+                // view's position denominates in bytes, so it
+                // judges only a byte-wide access: a wider
+                // element's index is an element position, not
+                // a byte position, and the element's own judges
+                // below own that read.
+                if elem.is_some_and(|ty| self.ty_size(ty) == Some(1)) {
+                    if let Some(view) =
+                        self.byte_view_read(frames, target, index as i128, true)
+                    {
+                        return view;
+                    }
                 }
                 // A target denoting a single element (see
                 // `seq_target_denotes_single`): element 0 is
