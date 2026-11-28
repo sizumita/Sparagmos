@@ -1360,7 +1360,32 @@ fn driver_main_inner() {
     let caller_sets_crate_type = rustc_args
         .iter()
         .any(|a| a == "--crate-type" || a.starts_with("--crate-type="));
-    if exec_mode && mode != Mode::CoverageRun && !caller_sets_crate_type {
+    // A caller forwarding `-Zrandomize-layout` (the
+    // `tests/ui/layout/randomize.rs` randomize-layout revision)
+    // also keeps the binary crate shape: under the lib pin the
+    // front end evaluates `offset_of!` anonymous constants
+    // against un-randomized layouts, so a constant assertion
+    // the native binary compile accepts -- field offsets of
+    // two instantiations the randomization separates -- fails
+    // with E0080 before execution ever starts. (Verified
+    // against the reference toolchain: the same invocation
+    // with `--crate-type=lib` fails that assertion and with
+    // the binary shape passes it.) The flag reaches the driver
+    // as one `-Zrandomize-layout` token or as a split
+    // `-Z` / `randomize-layout` pair.
+    let caller_randomizes_layout = rustc_args.iter().enumerate().any(|(i, a)| {
+        a == "-Zrandomize-layout"
+            || a.starts_with("-Zrandomize-layout=")
+            || (a == "-Z"
+                && rustc_args
+                    .get(i + 1)
+                    .is_some_and(|next| next.starts_with("randomize-layout")))
+    });
+    if exec_mode
+        && mode != Mode::CoverageRun
+        && !caller_sets_crate_type
+        && !caller_randomizes_layout
+    {
         args.push("--crate-type=lib".to_string());
     }
     // The coverage-run mode is the one exec mode without the
