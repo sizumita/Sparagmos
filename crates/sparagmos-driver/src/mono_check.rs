@@ -961,9 +961,8 @@ fn check_atomic(name: &str, inputs: &[Ty]) -> Option<String> {
         ))
     };
     match name {
-        "atomic_load" | "atomic_store" | "atomic_xchg" | "atomic_cxchg"
-        | "atomic_cxchgweak" | "atomic_max" | "atomic_min" | "atomic_umax"
-        | "atomic_umin" => {
+        "atomic_load" | "atomic_store" | "atomic_xchg" | "atomic_cxchg" | "atomic_cxchgweak"
+        | "atomic_max" | "atomic_min" | "atomic_umax" | "atomic_umin" => {
             if is_int_or_uint(pointee)
                 || guarded_ty_kind(&pointee)
                     .is_some_and(|k| matches!(k, TyKind::RigidTy(RigidTy::RawPtr(..))))
@@ -985,7 +984,11 @@ fn check_atomic(name: &str, inputs: &[Ty]) -> Option<String> {
                             TyKind::RigidTy(RigidTy::Uint(rustc_public::ty::UintTy::Usize))
                         )
                     }));
-            if ok { None } else { invalid() }
+            if ok {
+                None
+            } else {
+                invalid()
+            }
         }
         _ => None,
     }
@@ -994,9 +997,8 @@ fn check_atomic(name: &str, inputs: &[Ty]) -> Option<String> {
 /// Whether a type is an integer type (signed or unsigned, any
 /// width, pointer-sized included).
 fn is_int_or_uint(ty: Ty) -> bool {
-    guarded_ty_kind(&ty).is_some_and(|k| {
-        matches!(k, TyKind::RigidTy(RigidTy::Int(_) | RigidTy::Uint(_)))
-    })
+    guarded_ty_kind(&ty)
+        .is_some_and(|k| matches!(k, TyKind::RigidTy(RigidTy::Int(_) | RigidTy::Uint(_))))
 }
 
 /// The shape of a SIMD vector type as `(lane count, element
@@ -1220,8 +1222,7 @@ fn check_simd_family(
             let idx_ty = input(2)?;
             let Some((n, idx_elem)) = simd_shape(idx_ty) else {
                 return err(
-                    "simd_shuffle index must be a SIMD vector of `u32` elements"
-                        .to_string(),
+                    "simd_shuffle index must be a SIMD vector of `u32` elements".to_string()
                 );
             };
             if !guarded_ty_kind(&idx_elem).is_some_and(|k| {
@@ -1231,8 +1232,7 @@ fn check_simd_family(
                 )
             }) {
                 return err(
-                    "simd_shuffle index must be a SIMD vector of `u32` elements"
-                        .to_string(),
+                    "simd_shuffle index must be a SIMD vector of `u32` elements".to_string()
                 );
             }
             if !is_simd(ret_ty) {
@@ -1307,9 +1307,7 @@ fn check_simd_family(
                     ));
                 }
                 if ret_ty != in_ty {
-                    return err(format!(
-                        "expected return type `{in_ty}`, found `{ret_ty}`"
-                    ));
+                    return err(format!("expected return type `{in_ty}`, found `{ret_ty}`"));
                 }
             }
             // The pointer vector's elements must be pointers to
@@ -1379,16 +1377,15 @@ fn check_simd_family(
             }
             None
         }
-        "simd_reduce_add_ordered" | "simd_reduce_mul_ordered"
-        | "simd_reduce_add_unordered" | "simd_reduce_mul_unordered" => {
+        "simd_reduce_add_ordered"
+        | "simd_reduce_mul_ordered"
+        | "simd_reduce_add_unordered"
+        | "simd_reduce_mul_unordered" => {
             let in_ty = input(0)?;
             let (_, elem) = simd_shape(in_ty)?;
             // The ordered pair takes the initial value as its
             // second argument, and it must have the element type.
-            if matches!(
-                name,
-                "simd_reduce_add_ordered" | "simd_reduce_mul_ordered"
-            ) {
+            if matches!(name, "simd_reduce_add_ordered" | "simd_reduce_mul_ordered") {
                 if let Some(initial) = input(1) {
                     if initial != elem {
                         return err(format!(
@@ -1417,8 +1414,8 @@ fn check_simd_family(
                 ))
             }
         }
-        "simd_reduce_min" | "simd_reduce_max" | "simd_reduce_and"
-        | "simd_reduce_or" | "simd_reduce_xor" => {
+        "simd_reduce_min" | "simd_reduce_max" | "simd_reduce_and" | "simd_reduce_or"
+        | "simd_reduce_xor" => {
             let in_ty = input(0)?;
             let (_, elem) = simd_shape(in_ty)?;
             if ret_ty != elem {
@@ -1690,6 +1687,7 @@ pub fn check_required_consts() -> Option<String> {
             panic_runtime_finding(tcx),
             lto_prefer_dynamic_finding(tcx),
             target_cpu_finding(tcx),
+            native_static_lib_finding(tcx),
             dump_symbol_finding(tcx),
             packed_stack_finding(tcx, &roots_only),
         ] {
@@ -1745,6 +1743,7 @@ pub fn check_required_consts() -> Option<String> {
         .or_else(|| panic_runtime_finding(tcx))
         .or_else(|| lto_prefer_dynamic_finding(tcx))
         .or_else(|| target_cpu_finding(tcx))
+        .or_else(|| native_static_lib_finding(tcx))
         .or_else(|| dump_symbol_finding(tcx))
         .or_else(|| packed_stack_finding(tcx, &walk.visited))
 }
@@ -1752,8 +1751,7 @@ pub fn check_required_consts() -> Option<String> {
 /// The `check_mono_item` finding of the most recent
 /// `check_required_consts` walk, held for the verdict chain's
 /// last step (`take_mono_item_finding`).
-static MONO_ITEM_FINDING: std::sync::Mutex<Option<String>> =
-    std::sync::Mutex::new(None);
+static MONO_ITEM_FINDING: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// The deferred `check_mono_item` verdict: the rejection the
 /// required-constant walk's per-instance forces produced, if
@@ -1769,8 +1767,7 @@ pub fn take_mono_item_finding() -> Option<String> {
 /// compilation, set once from the driver's
 /// `--compiletest-check-mode` flag before the compiler runs
 /// (see `set_check_mode`).
-static CHECK_MODE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static CHECK_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Record whether this process judges a compiletest check
 /// compilation (`--emit=metadata`): the runner sets the flag
@@ -1795,8 +1792,7 @@ pub fn check_mode() -> bool {
 /// The codegen-level verdicts a check-mode compilation
 /// computed but did not apply, in the order they were
 /// recorded; drained by `take_check_mode_notes`.
-static CHECK_MODE_NOTES: std::sync::Mutex<Vec<String>> =
-    std::sync::Mutex::new(Vec::new());
+static CHECK_MODE_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Record a codegen-level verdict a check-mode compilation
 /// computed but did not apply (see `set_check_mode`).
@@ -1871,9 +1867,7 @@ fn aux_native_metadata_only(crate_name: &str) -> Option<bool> {
 /// functions whose codegen attributes name a symbol or drop
 /// mangling. A generic root is rejected here, so the
 /// duplicate-symbol check below never has to name it.
-fn generic_export_finding<'tcx>(
-    tcx: rustc_middle::ty::TyCtxt<'tcx>,
-) -> Option<String> {
+fn generic_export_finding<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>) -> Option<String> {
     for local_def_id in tcx.iter_local_def_id() {
         let def_id = local_def_id.to_def_id();
         if !matches!(
@@ -1892,20 +1886,19 @@ fn generic_export_finding<'tcx>(
         // therefore accepted, as in
         // tests/ui/feature-gates/issue-43106-gating-of-builtin-attrs.rs,
         // where `#[no_mangle]` sits on the methods of a trait.
-        if matches!(
-            tcx.def_kind(def_id),
-            rustc_hir::def::DefKind::AssocFn
-        ) && matches!(
-            tcx.associated_item(def_id).container,
-            rustc_middle::ty::AssocContainer::Trait
-        ) {
+        if matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn)
+            && matches!(
+                tcx.associated_item(def_id).container,
+                rustc_middle::ty::AssocContainer::Trait
+            )
+        {
             continue;
         }
         let attrs = tcx.codegen_fn_attrs(def_id);
         let exported = attrs.symbol_name.is_some()
-            || attrs.flags.contains(
-                rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NO_MANGLE,
-            );
+            || attrs
+                .flags
+                .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NO_MANGLE);
         if exported && tcx.generics_of(def_id).requires_monomorphization(tcx) {
             return Some(format!(
                 "functions generic over types or consts must be mangled \
@@ -1945,13 +1938,11 @@ fn duplicate_symbol_finding<'tcx>(
     // the exported items as well as at the entry point, so an
     // exported function is a mono item even in a library crate
     // that nothing calls.
-    let mut items: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>> =
-        visited.clone();
+    let mut items: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>> = visited.clone();
     for local_def_id in tcx.iter_local_def_id() {
         let def_id = local_def_id.to_def_id();
         let is_export_root = match tcx.def_kind(def_id) {
-            rustc_hir::def::DefKind::Static { .. }
-            | rustc_hir::def::DefKind::GlobalAsm => true,
+            rustc_hir::def::DefKind::Static { .. } | rustc_hir::def::DefKind::GlobalAsm => true,
             rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn => {
                 let attrs = tcx.codegen_fn_attrs(def_id);
                 attrs.symbol_name.is_some()
@@ -1972,9 +1963,7 @@ fn duplicate_symbol_finding<'tcx>(
             let generic_fn = matches!(
                 tcx.def_kind(def_id),
                 rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
-            ) && tcx
-                .generics_of(def_id)
-                .requires_monomorphization(tcx);
+            ) && tcx.generics_of(def_id).requires_monomorphization(tcx);
             if !generic_fn {
                 items.insert(rustc_middle::ty::Instance::mono(tcx, def_id));
             }
@@ -2044,12 +2033,11 @@ fn duplicate_symbol_finding<'tcx>(
             // Same containment as the duplicate count above:
             // a declaration the compiler cannot name takes no
             // part in the check and leaves no trace.
-            let (symbol, _emitted) =
-                crate::convert::with_instance_resolution_contained(|| {
-                    tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, def_id))
-                        .name
-                        .to_string()
-                });
+            let (symbol, _emitted) = crate::convert::with_instance_resolution_contained(|| {
+                tcx.symbol_name(rustc_middle::ty::Instance::mono(tcx, def_id))
+                    .name
+                    .to_string()
+            });
             match symbol {
                 Ok(symbol) => symbol == entry_name,
                 Err(_payload) => {
@@ -2182,14 +2170,10 @@ fn common_linkage_finding<'tcx>(tcx: rustc_middle::ty::TyCtxt<'tcx>) -> Option<S
 /// link, so no LTO link of this crate happens, and a dylib
 /// or proc-macro output is rejected separately, for using
 /// LTO at all without `-Zdylib-lto`.
-fn lto_prefer_dynamic_finding(
-    tcx: rustc_middle::ty::TyCtxt<'_>,
-) -> Option<String> {
+fn lto_prefer_dynamic_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
     use rustc_structures::CrateType;
 
-    if !tcx.sess.opts.cg.prefer_dynamic
-        || tcx.sess.lto() == rustc_session::config::Lto::No
-    {
+    if !tcx.sess.opts.cg.prefer_dynamic || tcx.sess.lto() == rustc_session::config::Lto::No {
         return None;
     }
     let types = tcx.crate_types();
@@ -2197,9 +2181,7 @@ fn lto_prefer_dynamic_finding(
         && types.iter().all(|ty| {
             matches!(
                 ty,
-                CrateType::Executable
-                    | CrateType::StaticLib
-                    | CrateType::Cdylib
+                CrateType::Executable | CrateType::StaticLib | CrateType::Cdylib
             )
         });
     if lto_outputs_only {
@@ -2254,6 +2236,97 @@ fn target_cpu_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
                 "target cpu `{target_cpu}` is known but unsupported \
                  (rustc rejects a `-C target-cpu` the target spec \
                  lists as unsupported, at code generation)"
+            ));
+        }
+    }
+    None
+}
+
+/// The native static library verdict, mirroring the
+/// resolution `rustc_codegen_ssa` performs when it creates
+/// an rlib output (the `used_libraries` loop of
+/// `create_rlib` in `back::link`): every native library
+/// the local crate declares with `#[link(kind =
+/// "static")]` and bundling left on (no `-bundle`
+/// modifier) must be found by
+/// `find_native_static_library` -- under the file name
+/// the session's `staticlib_components` give it (the
+/// target spec's static-library prefix and suffix, the
+/// name itself for a `verbatim` declaration, plus the
+/// unix `lib<name>.a` form when that is not already the
+/// target's form) in the native library search paths the
+/// session was given on its command line (the `-L
+/// native` / `-L all` directories). A library that is
+/// not found is a fatal error ("could not find native
+/// static library `name`, perhaps an -L flag is
+/// missing?"). A staticlib output resolves the same
+/// libraries the same way (its symbol export and the
+/// archive it hands the linker both read them), so the
+/// replay covers rlib and staticlib sessions; for the
+/// linked outputs (bin, dylib, cdylib) the resolution
+/// belongs to the linker invocation, which conversion
+/// does not model, and a metadata-only session never
+/// resolves anything. The evidence is the session's own
+/// native-library table and search paths -- the same
+/// evidence the archive creation reads, including its
+/// disregard of a library's `cfg` -- so the replay fires
+/// for precisely the compilations rustc rejects this
+/// way. (Verified against the pinned rustc 1.100.0: an
+/// rlib or staticlib naming an absent static library
+/// exits 1 under `--emit=link` and 0 under
+/// `--emit=metadata`; the same crate with the library
+/// present in an `-L native` directory, with `kind`
+/// unspecified or `dylib`, or built as a bin, exits 0;
+/// a full file name used as the library name is not
+/// found even when a file of exactly that name is
+/// present, because the search name carries the
+/// target's prefix and suffix.)
+fn native_static_lib_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
+    use rustc_session::search_paths::PathKind;
+    use rustc_span::def_id::LOCAL_CRATE;
+    use rustc_structures::CrateType;
+
+    let types = tcx.crate_types();
+    if !types
+        .iter()
+        .any(|ty| matches!(ty, CrateType::Rlib | CrateType::StaticLib))
+    {
+        return None;
+    }
+    let search_dirs: Vec<&std::path::Path> = tcx
+        .sess
+        .target_filesearch()
+        .cli_search_paths(PathKind::Native)
+        .map(|sp| &*sp.dir)
+        .collect();
+    for lib in tcx.native_libraries(LOCAL_CRATE) {
+        let rustc_structures::NativeLibKind::Static { bundle, .. } = lib.kind else {
+            continue;
+        };
+        if bundle == Some(false) {
+            continue;
+        }
+        let name = lib.name.as_str();
+        let verbatim = lib.verbatim == Some(true);
+        let default = tcx.sess.staticlib_components(verbatim);
+        let formats: &[(&str, &str)] = if verbatim || default == ("lib", ".a") {
+            &[default]
+        } else {
+            &[default, ("lib", ".a")]
+        };
+        let found = formats.iter().any(|(prefix, suffix)| {
+            let file_name = format!("{prefix}{name}{suffix}");
+            search_dirs.iter().any(|dir| dir.join(&file_name).exists())
+        });
+        if !found {
+            return Some(format!(
+                "could not find native static library `{name}`, \
+                 perhaps an -L flag is missing? (rustc resolves \
+                 the local crate's bundled `#[link(kind = \
+                 \"static\")]` libraries when it creates an \
+                 rlib or staticlib output, searching the \
+                 session's native library paths for the \
+                 target's static-library file name)"
             ));
         }
     }
@@ -2367,18 +2440,21 @@ fn packed_stack_finding<'tcx>(
     {
         return None;
     }
-    let session_backchain =
-        tcx.sess.internal_target_features.contains(&rustc_span::sym::backchain);
-    let session_soft_float =
-        tcx.sess.internal_target_features.contains(&rustc_span::sym::soft_float);
+    let session_backchain = tcx
+        .sess
+        .internal_target_features
+        .contains(&rustc_span::sym::backchain);
+    let session_soft_float = tcx
+        .sess
+        .internal_target_features
+        .contains(&rustc_span::sym::soft_float);
     // The item set, as in `duplicate_symbol_finding`: the
     // walk's instances plus the local functions carrying
     // an export attribute -- the collector roots its
     // collection at the exported items, so an exported
     // function is a mono item even in a library crate
     // that nothing calls (the record's shape).
-    let mut items: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>> =
-        visited.clone();
+    let mut items: sparagmos_mir::FastSet<rustc_middle::ty::Instance<'tcx>> = visited.clone();
     for local_def_id in tcx.iter_local_def_id() {
         let def_id = local_def_id.to_def_id();
         if !matches!(
@@ -2389,14 +2465,10 @@ fn packed_stack_finding<'tcx>(
         }
         let attrs = tcx.codegen_fn_attrs(def_id);
         let exported = attrs.symbol_name.is_some()
-            || attrs.flags.contains(
-                rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NO_MANGLE,
-            );
-        if exported
-            && !tcx
-                .generics_of(def_id)
-                .requires_monomorphization(tcx)
-        {
+            || attrs
+                .flags
+                .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NO_MANGLE);
+        if exported && !tcx.generics_of(def_id).requires_monomorphization(tcx) {
             items.insert(rustc_middle::ty::Instance::mono(tcx, def_id));
         }
     }
@@ -2566,8 +2638,7 @@ fn dynamic_linkage_list(
     let mut conflict: Option<CrateNum> = None;
     let mut add_library = |cnum: CrateNum, link: LinkagePreference| {
         if let Some(&existing) = formats.get(&cnum) {
-            if (existing != link || link == LinkagePreference::RequireStatic)
-                && conflict.is_none()
+            if (existing != link || link == LinkagePreference::RequireStatic) && conflict.is_none()
             {
                 conflict = Some(cnum);
             }
@@ -2748,8 +2819,7 @@ fn instance_types_normalize<'tcx>(
 ) -> bool {
     let typing_env = fully_monomorphized();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut work: Vec<rustc_middle::ty::Ty<'tcx>> =
-            vec![instance.ty(tcx, typing_env)];
+        let mut work: Vec<rustc_middle::ty::Ty<'tcx>> = vec![instance.ty(tcx, typing_env)];
         work.extend(instance.args.iter().filter_map(|arg| arg.as_type()));
         let mut seen = sparagmos_mir::FastSet::default();
         while let Some(ty) = work.pop() {
@@ -2770,10 +2840,8 @@ fn instance_types_normalize<'tcx>(
                 if let Some(sub_ty) = sub.as_type() {
                     if let rustc_middle::ty::TyKind::Adt(def, args) = sub_ty.kind() {
                         for field in def.all_fields() {
-                            match tcx.try_normalize_erasing_regions(
-                                typing_env,
-                                field.ty(tcx, args),
-                            ) {
+                            match tcx.try_normalize_erasing_regions(typing_env, field.ty(tcx, args))
+                            {
                                 Ok(field_ty) => work.push(field_ty),
                                 Err(_) => return false,
                             }
@@ -2872,8 +2940,7 @@ struct RequiredConstWalk<'tcx> {
     /// `beyond_recursion_limit`). Roots are seeded under the
     /// empty map; `run` replaces this with the popped
     /// instance's child map before processing it.
-    child_depths:
-        std::rc::Rc<sparagmos_mir::FastMap<rustc_span::def_id::DefId, usize>>,
+    child_depths: std::rc::Rc<sparagmos_mir::FastMap<rustc_span::def_id::DefId, usize>>,
 }
 
 impl<'tcx> RequiredConstWalk<'tcx> {
@@ -2957,13 +3024,8 @@ impl<'tcx> RequiredConstWalk<'tcx> {
             // collector would never make that force, so the
             // compiler dying inside it is not a crash on a
             // collected instance.
-            if self.crash.is_none()
-                && self.pending_crash.is_none()
-                && !self.force_abandoned
-            {
-                if let Some(record) =
-                    crate::convert::compiler_bug_witness_since(witnesses_before)
-                {
+            if self.crash.is_none() && self.pending_crash.is_none() && !self.force_abandoned {
+                if let Some(record) = crate::convert::compiler_bug_witness_since(witnesses_before) {
                     self.pending_crash = Some(record);
                 }
             }
@@ -2991,17 +3053,14 @@ impl<'tcx> RequiredConstWalk<'tcx> {
     ) -> bool {
         let def_id = instance.def_id();
         let depth = depths.get(&def_id).copied().unwrap_or(0);
-        let adjusted =
-            if matches!(
-                instance.def,
-                rustc_middle::ty::InstanceKind::Shim(
-                    rustc_middle::ty::ShimKind::DropGlue(..)
-                )
-            ) {
-                depth / 4
-            } else {
-                depth
-            };
+        let adjusted = if matches!(
+            instance.def,
+            rustc_middle::ty::InstanceKind::Shim(rustc_middle::ty::ShimKind::DropGlue(..))
+        ) {
+            depth / 4
+        } else {
+            depth
+        };
         !self.tcx.recursion_limit().value_within_limit(adjusted)
     }
 
@@ -3024,8 +3083,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
             self.demanded_from_local.insert(instance);
         }
         if self.visited.insert(instance) {
-            self.queue
-                .push_back((instance, self.child_depths.clone()));
+            self.queue.push_back((instance, self.child_depths.clone()));
         }
     }
 
@@ -3079,20 +3137,16 @@ impl<'tcx> RequiredConstWalk<'tcx> {
         // session. A panic in the computation abandons it and
         // leaves the walk with the entry point and the flag
         // roots alone, never a finding.
-        let reachable_non_generics = std::panic::catch_unwind(
-            std::panic::AssertUnwindSafe(|| {
-                rustc_codegen_ssa::back::symbol_export::reachable_non_generics_helper(tcx)
-            }),
-        )
+        let reachable_non_generics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rustc_codegen_ssa::back::symbol_export::reachable_non_generics_helper(tcx)
+        }))
         .unwrap_or_default();
         let export_threshold =
-            rustc_codegen_ssa::back::symbol_export::crates_export_threshold(
-                tcx.crate_types(),
-            );
+            rustc_codegen_ssa::back::symbol_export::crates_export_threshold(tcx.crate_types());
         let is_collector_root = |def_id: rustc_span::def_id::DefId| {
-            reachable_non_generics.get(&def_id).is_some_and(|info| {
-                info.level.is_below_threshold(export_threshold)
-            })
+            reachable_non_generics
+                .get(&def_id)
+                .is_some_and(|info| info.level.is_below_threshold(export_threshold))
         };
         if let Some((entry_def_id, _)) = tcx.entry_fn(()) {
             self.enqueue(rustc_middle::ty::Instance::mono(tcx, entry_def_id));
@@ -3209,8 +3263,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
             ),
             promoted: None,
         };
-        let evaluated =
-            tcx.const_eval_global_id(fully_monomorphized(), gid, tcx.def_span(def_id));
+        let evaluated = tcx.const_eval_global_id(fully_monomorphized(), gid, tcx.def_span(def_id));
         match evaluated {
             Ok(value) => self.chase_value(value),
             Err(rustc_middle::mir::interpret::ErrorHandled::Reported(..)) => {
@@ -3256,10 +3309,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
     /// finding is the walk's own; the session's availability
     /// answer is never consulted for the verdict itself,
     /// because the auxiliary's metadata always answers true.
-    fn missing_mir_finding(
-        &self,
-        instance: rustc_middle::ty::Instance<'tcx>,
-    ) -> Option<String> {
+    fn missing_mir_finding(&self, instance: rustc_middle::ty::Instance<'tcx>) -> Option<String> {
         let tcx = self.tcx;
         let def_id = instance.def.def_id_if_not_guaranteed_local_codegen()?;
         // The encoder's MIR group: functions, methods and
@@ -3282,8 +3332,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
         }
         // The collector links these instead of monomorphizing
         // them locally, so their MIR is never demanded.
-        if tcx.is_reachable_non_generic(def_id)
-            || instance.upstream_monomorphization(tcx).is_some()
+        if tcx.is_reachable_non_generic(def_id) || instance.upstream_monomorphization(tcx).is_some()
         {
             return None;
         }
@@ -3292,8 +3341,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
         // crate's metadata answers truthfully, and a truthful
         // absence already fails through the collector hook in
         // the gate below.
-        let metadata_only =
-            aux_native_metadata_only(tcx.crate_name(def_id.krate).as_str())?;
+        let metadata_only = aux_native_metadata_only(tcx.crate_name(def_id.krate).as_str())?;
         let native_encoded = if metadata_only {
             // A metadata-only native build encodes no
             // optimized MIR at all (the encoder's rule needs
@@ -3318,8 +3366,7 @@ impl<'tcx> RequiredConstWalk<'tcx> {
             // into the reachable set — and its MIR encoded —
             // when a public `pub use` (glob or named) puts it
             // on the home crate's API surface.
-            !has_nonpublic_module_ancestor(tcx, def_id)
-                || exposed_through_reexports(tcx, def_id)
+            !has_nonpublic_module_ancestor(tcx, def_id) || exposed_through_reexports(tcx, def_id)
         };
         if native_encoded {
             return None;
@@ -3976,24 +4023,16 @@ struct RecordedLayoutFailure {
     hit: Option<rustc_middle::ty::Ty<'static>>,
 }
 
-impl<'tcx> rustc_middle::ty::TypeVisitor<rustc_middle::ty::TyCtxt<'tcx>>
-    for RecordedLayoutFailure
-{
+impl<'tcx> rustc_middle::ty::TypeVisitor<rustc_middle::ty::TyCtxt<'tcx>> for RecordedLayoutFailure {
     type Result = std::ops::ControlFlow<()>;
 
-    fn visit_ty(
-        &mut self,
-        ty: rustc_middle::ty::Ty<'tcx>,
-    ) -> Self::Result {
+    fn visit_ty(&mut self, ty: rustc_middle::ty::Ty<'tcx>) -> Self::Result {
         if crate::convert::layout_failure_recorded(ty) {
             // The registry's types live in the running
             // compilation's context, which outlives the
             // walk (the same erasure as the registry's own).
             self.hit = Some(unsafe {
-                std::mem::transmute::<
-                    rustc_middle::ty::Ty<'tcx>,
-                    rustc_middle::ty::Ty<'static>,
-                >(ty)
+                std::mem::transmute::<rustc_middle::ty::Ty<'tcx>, rustc_middle::ty::Ty<'static>>(ty)
             });
             return std::ops::ControlFlow::Break(());
         }
@@ -4035,9 +4074,7 @@ fn demanded_layout_failure<'tcx>(
         return None;
     }
     let sig = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let sig = instance
-            .ty(tcx, fully_monomorphized())
-            .fn_sig(tcx);
+        let sig = instance.ty(tcx, fully_monomorphized()).fn_sig(tcx);
         let sig = tcx.instantiate_bound_regions_with_erased(sig);
         tcx.try_normalize_erasing_regions(
             fully_monomorphized(),
@@ -4085,8 +4122,7 @@ fn is_trait_impl_item(
     }
     matches!(
         tcx.associated_item(def_id).container,
-        rustc_middle::ty::AssocContainer::Trait
-            | rustc_middle::ty::AssocContainer::TraitImpl(_)
+        rustc_middle::ty::AssocContainer::Trait | rustc_middle::ty::AssocContainer::TraitImpl(_)
     )
 }
 
@@ -4104,10 +4140,7 @@ fn has_nonpublic_module_ancestor(
     let mut cur = def_id;
     while let Some(parent) = tcx.opt_parent(cur) {
         if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Mod)
-            && !matches!(
-                tcx.visibility(parent),
-                rustc_middle::ty::Visibility::Public
-            )
+            && !matches!(tcx.visibility(parent), rustc_middle::ty::Visibility::Public)
         {
             return true;
         }
@@ -4157,8 +4190,7 @@ fn exposed_through_reexports(
                 if !matches!(child.vis, rustc_middle::ty::Visibility::Public) {
                     return;
                 }
-                let rustc_hir::def::Res::Def(kind, child_id) = child.res
-                else {
+                let rustc_hir::def::Res::Def(kind, child_id) = child.res else {
                     return;
                 };
                 if child_id.krate != def_id.krate {
@@ -4184,10 +4216,7 @@ fn exposed_through_reexports(
     }
     // An inherent method is exposed through its self type.
     if matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::AssocFn)
-        && matches!(
-            tcx.visibility(def_id),
-            rustc_middle::ty::Visibility::Public
-        )
+        && matches!(tcx.visibility(def_id), rustc_middle::ty::Visibility::Public)
     {
         if let Some(impl_id) = tcx.inherent_impl_of_assoc(def_id) {
             let self_ty = tcx.type_of(impl_id).skip_binder();
@@ -4212,12 +4241,15 @@ fn ambig_module_children(
     module: rustc_span::def_id::DefId,
 ) -> Vec<rustc_middle::middle::resolve::AmbigModChild> {
     let cstore = tcx.cstore_untracked();
-    let Some(cstore) =
-        cstore.as_any().downcast_ref::<rustc_metadata::creader::CStore>()
+    let Some(cstore) = cstore
+        .as_any()
+        .downcast_ref::<rustc_metadata::creader::CStore>()
     else {
         return Vec::new();
     };
-    cstore.ambig_module_children_untracked(tcx, module).collect()
+    cstore
+        .ambig_module_children_untracked(tcx, module)
+        .collect()
 }
 
 struct MentionScan<'a, 'tcx> {
