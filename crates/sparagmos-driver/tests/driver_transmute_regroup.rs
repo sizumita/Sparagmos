@@ -10,7 +10,9 @@
 //! and constant operands alike), the formatting
 //! of a DST struct str tail field, the
 //! (pointer, length) tuple <-> fat reference crossing, and
-//! the thin pointer <-> union crossing, and the raw-pointer
+//! the thin pointer <-> union crossing, the reverse
+//! denotation of a `&str` re-denominated as a `&[u8]` in
+//! `Debug` formatting, and the raw-pointer
 //! cast regrouping of a slice's elements (a `[[u8; 3]; 2]`
 //! storage ranged over as `[[u8; 2]]`), for the element
 //! reads, the comparisons, and the `Debug` formatting of
@@ -1174,5 +1176,95 @@ fn main() {
          u16: 1030\n\
          after u16: [[7, 0, 7], [0, 5, 1]]\n\
          control: [[50, 2], [50, 4]]\n"
+    );
+}
+
+/// A `&str` re-denominated as a `&[u8]` by a transmute
+/// denotes the byte sequence, and `Debug` renders that
+/// sequence at every position (the value reaches the fmt
+/// machinery in its birth `Str` form under a `[u8]` tag;
+/// the tag, not the value form, is the judge).
+#[test]
+fn transmute_str_to_byte_slice_debug_positions() {
+    let stdout = run_ok(
+        "str-as-bytes-debug",
+        "str_as_bytes_debug.rs",
+        r#"
+fn main() {
+    let t: &str = "hello";
+    let b: &[u8] = unsafe { std::mem::transmute(t) };
+    println!("{:?}", b);
+    let s = String::from("hello");
+    let b2: &[u8] = unsafe { std::mem::transmute(s.as_str()) };
+    println!("{:?}", b2);
+    println!("{:?}", vec![b]);
+    #[derive(Debug)]
+    struct W<'a> { b: &'a [u8] }
+    println!("{:?}", W { b });
+    println!("{:?}", (b, 7));
+    println!("{:#?}", b);
+    let t2: &str = "h\u{e9}llo";
+    let b3: &[u8] = unsafe { std::mem::transmute(t2) };
+    println!("{:?}", b3);
+    let e: &[u8] = unsafe { std::mem::transmute("") };
+    println!("{:?}", e);
+    let bs: Box<str> = String::from("hello").into_boxed_str();
+    let bb: Box<[u8]> = unsafe { std::mem::transmute(bs) };
+    println!("{:?}", bb);
+    println!("{:>30?}", b);
+}
+"#,
+    );
+    assert_eq!(
+        stdout,
+        "[104, 101, 108, 108, 111]\n\
+         [104, 101, 108, 108, 111]\n\
+         [[104, 101, 108, 108, 111]]\n\
+         W { b: [104, 101, 108, 108, 111] }\n\
+         ([104, 101, 108, 108, 111], 7)\n\
+         [\n\
+         \u{20}   104,\n\
+         \u{20}   101,\n\
+         \u{20}   108,\n\
+         \u{20}   108,\n\
+         \u{20}   111,\n\
+         ]\n\
+         [104, 195, 169, 108, 108, 111]\n\
+         []\n\
+         [104, 101, 108, 108, 111]\n\
+         [                           104,                            101,                            108,                            108,                            111]\n"
+    );
+}
+
+/// The boundary controls for the reverse denotation: a
+/// genuine byte slice already renders as the byte list,
+/// the round trip back to `&str` renders as the quoted
+/// string (and its `Display` as the text), and a genuine
+/// `&str` under its own tag keeps the string rendering.
+#[test]
+fn transmute_byte_slice_debug_controls() {
+    let stdout = run_ok(
+        "str-as-bytes-controls",
+        "str_as_bytes_controls.rs",
+        r#"
+fn main() {
+    let g: &[u8] = b"hello";
+    println!("{:?}", g);
+    let s: &str = unsafe { std::mem::transmute::<&[u8], &str>(b"hello") };
+    println!("{:?}", s);
+    println!("{}", s);
+    let t: &str = "hello";
+    println!("{:?}", t);
+    println!("{:?}", t.as_bytes());
+}
+"#,
+    );
+    assert_eq!(
+        stdout,
+        "[104, 101, 108, 108, 111]\n\
+         \"hello\"\n\
+         hello\n\
+         \"hello\"\n\
+         [104, 101, 108, 108, 111]\n"
     );
 }
