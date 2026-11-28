@@ -242,6 +242,20 @@ pub struct InterpConfig {
     /// non-unwinding line) never appears. Defaults to `false`
     /// (the unwind strategy).
     pub panic_abort: bool,
+    /// Whether the guest was compiled with a stack protector
+    /// (`-Z stack-protector=basic|strong|all`), as the driver
+    /// resolved it from the compilation's flags. The protector
+    /// itself is a codegen device (a canary slot beside the
+    /// saved return address, checked on return), so it leaves
+    /// no trace in MIR: the interpreter reproduces its verdict
+    /// at a return whose frame's past-end stack bytes carry a
+    /// rewritten return address (see
+    /// `Interpreter::smashed_return_target`): with a protector
+    /// the canary check fires first and the run aborts with
+    /// glibc's stack-smashing report on the guest's stderr;
+    /// without one the rewritten address takes the return.
+    /// Defaults to `false`.
+    pub stack_protector: bool,
     /// Whether the entry shim frame (the
     /// `<fn() as FnOnce<()>>::call_once` frame `lang_start`
     /// calls the entry function pointer through) appears
@@ -298,6 +312,7 @@ impl Default for InterpConfig {
             program_path: String::new(),
             overflow_checks: true,
             panic_abort: false,
+            stack_protector: false,
             entry_shim_visible: true,
             sigpipe: SigpipeInit::Default,
             tool_interception: None,

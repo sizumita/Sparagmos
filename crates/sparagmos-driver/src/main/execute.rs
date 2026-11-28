@@ -60,6 +60,7 @@ pub(crate) fn execute(
     guest_args: &[Vec<u8>],
     overflow_checks: bool,
     panic_abort: bool,
+    stack_protector: bool,
     sigpipe: sparagmos_interp::SigpipeInit,
     entry_shim_visible: bool,
     tool_programs: &[String],
@@ -147,6 +148,7 @@ pub(crate) fn execute(
         program_path: program_name.to_string(),
         overflow_checks,
         panic_abort,
+        stack_protector,
         sigpipe,
         entry_shim_visible,
         // Real child processes coexist with tool
@@ -428,6 +430,7 @@ pub(crate) fn execute_debug(
     guest_args: &[Vec<u8>],
     overflow_checks: bool,
     panic_abort: bool,
+    stack_protector: bool,
     sigpipe: sparagmos_interp::SigpipeInit,
     entry_shim_visible: bool,
     script_path: Option<&str>,
@@ -472,6 +475,7 @@ pub(crate) fn execute_debug(
         program_path: input.to_string(),
         overflow_checks,
         panic_abort,
+        stack_protector,
         sigpipe,
         entry_shim_visible,
         ..sparagmos_interp::InterpConfig::default()
