@@ -707,6 +707,11 @@ pub enum AsmSymPart {
     /// `:tprel_lo12_nc:{sym}`: the low 12 bits of the static's
     /// thread-pointer offset, completing a `:tprel_hi12:` add.
     TprelLo12Nc,
+    /// `{sym}@tpoff` (x86_64): the static's whole offset from
+    /// the thread pointer in one relocation, completing the
+    /// value a `mov ..., fs:[0]` established — the x86
+    /// counterpart of the `:tprel_*:` pair.
+    Tpoff,
 }
 
 /// One instruction of a classified asm program.
@@ -829,11 +834,13 @@ pub enum AsmStep {
     },
     /// An AArch64 `add` whose last operand is a relocation part
     /// of a `sym` static (`#:lo12:{sym}`, `:tprel_hi12:{sym}`,
-    /// `:tprel_lo12_nc:{sym}`): the destination receives the
-    /// static's address when the source holds the value the
-    /// part completes — the static's own address (the `adrp`
-    /// pair, where the add is the identity) or the thread
-    /// pointer (the `mrs` / `:tprel_*:` sequence for a
+    /// `:tprel_lo12_nc:{sym}`), or an x86_64 `lea` whose bracket
+    /// adds a `{sym}@tpoff` term to a base register: the
+    /// destination receives the static's address when the source
+    /// holds the value the part completes — the static's own
+    /// address (the `adrp` pair, where the add is the identity)
+    /// or the thread pointer (the `mrs` / `:tprel_*:` sequence,
+    /// or the `mov ..., fs:[0]` / `@tpoff` sequence, for a
     /// thread-local static, where the completed address is the
     /// executing thread's storage for the static). Anything
     /// else in the source is outside the class at execution
@@ -845,12 +852,13 @@ pub enum AsmStep {
         static_name: String,
         part: AsmSymPart,
     },
-    /// An AArch64 `mrs {dst}, TPIDR_EL0` instruction: the
-    /// destination receives the thread pointer — the base the
-    /// `:tprel_*:` adds complete into a thread-local static's
-    /// address. The value itself is only ever the source of an
-    /// [`AsmStep::AddSymPart`] step; the executor tracks it as
-    /// provenance, not as bits.
+    /// A thread-pointer read — an AArch64 `mrs {dst},
+    /// TPIDR_EL0` or an x86_64 `mov {dst}, qword ptr fs:[0]`:
+    /// the destination receives the thread pointer — the base
+    /// the `:tprel_*:` adds (or the `@tpoff` lea) complete into
+    /// a thread-local static's address. The value itself is
+    /// only ever the source of an [`AsmStep::AddSymPart`] step;
+    /// the executor tracks it as provenance, not as bits.
     MrsTlsBase { dst: AsmDst },
     /// An AArch64 `fcvt` instruction: convert the float in the
     /// source register between the two widths the template's
@@ -1095,10 +1103,17 @@ fn asm_stream(template: &str) -> Vec<AsmPiece> {
     let mut out: Vec<AsmPiece> = Vec::new();
     let mut block_comment = false;
     let mut line_comment = false;
+    // Whether the current line already holds a non-whitespace
+    // character or a placeholder: a `#` opens a comment only at
+    // the start of a line (the x86 template style), never in
+    // operand position, where a `#` is the AArch64 relocation
+    // prefix (`#:lo12:`) instead.
+    let mut line_has_content = false;
     for piece in asm_pieces(template) {
         match piece {
             AsmPiece::Placeholder(..) => {
                 if !block_comment && !line_comment {
+                    line_has_content = true;
                     out.push(piece);
                 }
             }
@@ -1119,6 +1134,7 @@ fn asm_stream(template: &str) -> Vec<AsmPiece> {
                     if line_comment {
                         if chars[i] == '\n' {
                             line_comment = false;
+                            line_has_content = false;
                             cur.push('\n');
                         }
                         i += 1;
@@ -1133,6 +1149,16 @@ fn asm_stream(template: &str) -> Vec<AsmPiece> {
                         line_comment = true;
                         i += 2;
                         continue;
+                    }
+                    if chars[i] == '#' && !line_has_content {
+                        line_comment = true;
+                        i += 1;
+                        continue;
+                    }
+                    if chars[i] == '\n' {
+                        line_has_content = false;
+                    } else if !chars[i].is_whitespace() {
+                        line_has_content = true;
                     }
                     cur.push(chars[i]);
                     i += 1;
@@ -1295,6 +1321,16 @@ fn asm_placeholder_full(token: &str) -> Option<(usize, Option<char>)> {
         }
         None => Some((inner.parse::<usize>().ok()?, None)),
     }
+}
+
+/// Whether `token` is the x86_64 thread-pointer load source
+/// `fs:[0]`, with or without its `qword ptr` size prefix: the
+/// read that establishes the base an `@tpoff` lea completes
+/// (the counterpart of the AArch64 `mrs ..., TPIDR_EL0`).
+fn asm_is_fs_thread_ptr_load(token: &str) -> bool {
+    let lower = token.trim().to_ascii_lowercase();
+    let t = lower.strip_prefix("qword ptr ").unwrap_or(&lower);
+    t == "fs:[0]"
 }
 
 /// The relocation part and the static a fused `add` operand
@@ -1569,6 +1605,13 @@ fn asm_step(
             }
         }
         "mov" | "movd" | "movq" | "movabs" => {
+            if args.len() == 2 && asm_is_fs_thread_ptr_load(args[1]) {
+                // The x86_64 thread-pointer read: it establishes
+                // the base an `@tpoff` lea completes, exactly as
+                // the AArch64 `mrs ..., TPIDR_EL0` does.
+                let dst = asm_dst(args[0], operands)?;
+                return Some(AsmStep::MrsTlsBase { dst });
+            }
             if args.len() == 2 {
                 if let Some(mem) = asm_mem(args[0], operands, 8) {
                     let src = asm_src(args[1], operands)?;
@@ -1737,6 +1780,54 @@ fn asm_step(
                         index: mem.index,
                         disp: mem.disp,
                     });
+                }
+            }
+            // The `[{base} + {sym}@tpoff]` form (x86_64): the
+            // destination receives the address of the executing
+            // thread's storage for the thread-local static the
+            // sym operand denotes, completed from the thread
+            // pointer the base register holds — the counterpart
+            // of the AArch64 `:tprel_*:` adds. The two bracket
+            // terms may appear in either order.
+            {
+                let inner = args[1]
+                    .trim()
+                    .strip_prefix('[')
+                    .and_then(|t| t.strip_suffix(']'));
+                if let Some(inner) = inner {
+                    let terms: Vec<&str> = inner.split('+').map(str::trim).collect();
+                    if terms.len() == 2 {
+                        let tpoff_idx = |term: &str| -> Option<usize> {
+                            let lower = term.to_ascii_lowercase();
+                            let ph = lower.strip_suffix("@tpoff")?;
+                            // The placeholder encoding is ASCII,
+                            // so the prefix byte length carries
+                            // over to the original term.
+                            asm_placeholder_idx(&term[..ph.len()])
+                        };
+                        let resolved = match (tpoff_idx(terms[0]), tpoff_idx(terms[1])) {
+                            (Some(idx), None) => Some((idx, terms[1])),
+                            (None, Some(idx)) => Some((idx, terms[0])),
+                            _ => None,
+                        };
+                        if let Some((idx, base_term)) = resolved {
+                            let op = operands.get(idx)?;
+                            if op.kind == AsmOperandKind::Sym {
+                                let key = op.static_key.clone()?;
+                                let dst = asm_dst(args[0], operands)?;
+                                let src = asm_src(base_term, operands)?;
+                                if matches!(src, AsmSrc::Imm(_)) {
+                                    return None;
+                                }
+                                return Some(AsmStep::AddSymPart {
+                                    dst,
+                                    src,
+                                    static_name: key,
+                                    part: AsmSymPart::Tpoff,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             // The `[rip + {sym}]` form: the destination receives
@@ -2049,7 +2140,10 @@ fn asm_step(
 ///   assignment), `adrp` / `add` with a `#:lo12:` part (a
 ///   static's address), `mrs ..., TPIDR_EL0` with `:tprel_*:`
 ///   adds (a thread-local static's address) and `fcvt` are in
-///   the class with their x86 counterparts; an AArch64 general
+///   the class with their x86 counterparts, as are the x86_64
+///   forms `mov ..., qword ptr fs:[0]` with a
+///   `[{base} + {sym}@tpoff]` `lea` (the same thread-local
+///   static's address); an AArch64 general
 ///   register numbered 16 or above may not share its
 ///   register-file index with a vector register of the same
 ///   block (the file's shared layout would alias them);
@@ -2666,6 +2760,53 @@ mod tests {
             true,
         )
         .is_none());
+        // The x86_64 thread-local pair: `mov ..., qword ptr
+        // fs:[0]` establishes the thread pointer and the
+        // `@tpoff` lea completes it — the same two steps as the
+        // `mrs` / `:tprel_*:` sequence above.
+        let prog = inline_asm_program(
+            "mov {0}, qword ptr fs:[0]\nlea {0}, [{0} + {1}@tpoff]",
+            "",
+            &[asm_op(Out, 64), asm_sym_op("S2", "test::S2")],
+            &[],
+            true,
+        )
+        .expect("x86 tls program is in the class");
+        assert_eq!(
+            prog.steps,
+            vec![
+                AsmStep::MrsTlsBase {
+                    dst: AsmDst::Operand(0, None),
+                },
+                AsmStep::AddSymPart {
+                    dst: AsmDst::Operand(0, None),
+                    src: AsmSrc::Reg(0, None),
+                    static_name: "test::S2".to_string(),
+                    part: AsmSymPart::Tpoff,
+                },
+            ]
+        );
+        // A `mov` from any other segment address stays out.
+        assert!(inline_asm_program(
+            "mov {0}, qword ptr gs:[0]",
+            "",
+            &[asm_op(Out, 64)],
+            &[],
+            true,
+        )
+        .is_none());
+        // The shape the x86_64 `sym` test's TLS block arrives in:
+        // `#` comment lines around the same pair of instructions
+        // are comments, not instructions.
+        let prog = inline_asm_program(
+            "\n # Load TLS base address\n mov {0}, qword ptr fs:[0]\n # the @tpoff offset\n lea {0}, [{0} + {1}@tpoff]\n",
+            "",
+            &[asm_op(Out, 64), asm_sym_op("S2", "test::S2")],
+            &[],
+            true,
+        )
+        .expect("x86 tls program with comment lines is in the class");
+        assert_eq!(prog.steps.len(), 2);
     }
 
     #[test]

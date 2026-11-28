@@ -702,7 +702,9 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<()> {
         let tprel = matches!(
             part,
-            sparagmos_mir::AsmSymPart::TprelHi12 | sparagmos_mir::AsmSymPart::TprelLo12Nc
+            sparagmos_mir::AsmSymPart::TprelHi12
+                | sparagmos_mir::AsmSymPart::TprelLo12Nc
+                | sparagmos_mir::AsmSymPart::Tpoff
         );
         let (key, bits) = if tprel {
             let Some(base_key) = self.resolve_asm_thread_local_key(static_name) else {

@@ -591,6 +591,95 @@ fn run_mode_asm_sym_call_resolves_local_functions() {
     run_ok("asm-sym-local", ASM_SYM_LOCAL_SRC, "42 43\n");
 }
 
+const ASM_SYM_TRACK_CALLER_SRC: &str = r#"
+use std::arch::asm;
+
+extern "C" fn f1() -> i32 {
+    111
+}
+
+// The compiler will generate a shim to hide the caller location
+// parameter; the function itself is a plain Rust-ABI function.
+#[track_caller]
+fn f2() -> i32 {
+    222
+}
+
+fn main() {
+    let r1: i32;
+    let r2: i32;
+    unsafe {
+        asm!("call {}", sym f1,
+            out("rax") r1,
+            out("rcx") _, out("rdx") _, out("rdi") _, out("rsi") _,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        );
+        asm!("call {}", sym f2,
+            out("rax") r2,
+            out("rcx") _, out("rdx") _, out("rdi") _, out("rsi") _,
+            out("r8") _, out("r9") _, out("r10") _, out("r11") _,
+        );
+    }
+    println!("{r1} {r2}");
+}
+"#;
+
+#[test]
+fn run_mode_asm_sym_call_to_track_caller_fn() {
+    // A `sym` call to a plain Rust-ABI function (here a
+    // `#[track_caller]` one, whose declared signature is fully
+    // scalar): the Rust ABI is SysV64-shaped for such
+    // signatures, so the call resolves and executes exactly as
+    // the `extern "C"` call beside it does. (The shape of
+    // tests/ui/asm/x86_64/sym.rs.)
+    run_ok("asm-sym-track-caller", ASM_SYM_TRACK_CALLER_SRC, "111 222\n");
+}
+
+const ASM_SYM_TLS_SRC: &str = r#"
+#![feature(thread_local)]
+
+use std::arch::asm;
+
+static S1: u32 = 111;
+#[thread_local]
+static S2: u32 = 222;
+
+fn main() {
+    let p1: *const u32;
+    let p2: *const u32;
+    unsafe {
+        asm!("lea {}, [rip + {}]", out(reg) p1, sym S1);
+        asm!(
+            "
+                # Load TLS base address
+                mov {out}, qword ptr fs:[0]
+                # Calculate the address of sym in the TLS block
+                lea {out}, [{out} + {sym}@tpoff]
+            ",
+            out = out(reg) p2,
+            sym = sym S2
+        );
+    }
+    let same1 = p1 == &S1 as *const u32;
+    let same2 = p2 == &S2 as *const u32;
+    unsafe {
+        println!("{} {} {} {}", *p1, *p2, same1, same2);
+    }
+}
+"#;
+
+#[test]
+fn run_mode_asm_sym_tls_address_forms() {
+    // The x86_64 thread-local address pair: `mov ..., qword
+    // ptr fs:[0]` establishes the thread pointer and the
+    // `[{base} + {sym}@tpoff]` lea completes it into the
+    // executing thread's storage for the static — the
+    // counterpart of the AArch64 `mrs` / `:tprel_*:` sequence.
+    // The `#` comment lines are part of the shape. (The shape
+    // of tests/ui/asm/x86_64/sym.rs.)
+    run_ok("asm-sym-tls", ASM_SYM_TLS_SRC, "111 222 true true\n");
+}
+
 const ASM_SYM_AUX_LIB_SRC: &str = r#"
 pub extern "C" fn foo(x: u64) -> u64 {
     x + 1000

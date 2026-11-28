@@ -457,8 +457,10 @@ impl Converter {
     /// [`asm_ref_matches_def`] — the complete path, never just
     /// its last segment), non-generic, with a fully scalar
     /// signature under the SysV64 or Win64 ABI families (the
-    /// `C` and `System` ABIs are SysV64-shaped on this target),
-    /// and register-passed throughout (no stack arguments).
+    /// `C` and `System` ABIs are SysV64-shaped on this target,
+    /// and the `Rust` ABI is too for fully scalar signatures —
+    /// see [`asm_abi_family`]), and register-passed throughout
+    /// (no stack arguments).
     /// Anything else returns `None` and the call stays outside
     /// the evaluable class.
     fn asm_call_sig(&mut self, name: &str) -> Option<sm::AsmCallSig> {

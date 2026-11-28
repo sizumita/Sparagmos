@@ -1071,7 +1071,12 @@ pub fn def_fn_abi(def: &FnDef) -> Option<sm::Abi> {
 /// The ABI family of an asm call signature, from the signature's
 /// rustc ABI. Only the two register conventions the interpreter
 /// assembles are recognized; `C` and `System` are SysV64-shaped
-/// on x86_64.
+/// on x86_64. The `Rust` ABI is admitted as SysV64-shaped too:
+/// the callers reach this mapping only for signatures
+/// [`asm_scalar`] admits in full, i.e. single scalars end to end,
+/// and for those the Rust ABI's register assignment coincides
+/// with SysV64's (its divergences from C concern aggregates and
+/// multi-register pairs, which the scalar gate excludes).
 pub(crate) fn asm_abi_family(abi: &rustc_public::ty::Abi) -> Option<sm::AsmAbi> {
     let dbg = format!("{abi:?}");
     if dbg.starts_with("Win64") {
@@ -1080,6 +1085,7 @@ pub(crate) fn asm_abi_family(abi: &rustc_public::ty::Abi) -> Option<sm::AsmAbi> 
         || dbg.starts_with("System")
         || dbg == "C"
         || dbg.starts_with("C {")
+        || dbg == "Rust"
     {
         Some(sm::AsmAbi::SysV64)
     } else {
