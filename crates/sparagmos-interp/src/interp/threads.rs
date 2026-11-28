@@ -99,6 +99,28 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The guest stack-overflow crash for thread `id`: the
+    /// call-depth budget is this model's stack size, so a guest
+    /// that exhausts it has overflowed its stack the way a
+    /// native run does -- std's runtime prints the overflow
+    /// report to stderr and the process dies on SIGABRT. The
+    /// report goes to the guest's stderr here and the outcome
+    /// is the run's abort, which the driver maps to the crash
+    /// exit a parent run reads back as the signal death (see
+    /// `InterpError::Abort`).
+    pub(crate) fn stack_overflow_abort(&mut self, id: u64) -> InterpError {
+        let name = self
+            .thread_name(id)
+            .unwrap_or_else(|| "<unnamed>".to_string());
+        self.push_error_output(&format!(
+            "thread '{name}' has overflowed its stack\n\
+             fatal runtime error: stack overflow\n"
+        ));
+        InterpError::Abort {
+            message: "stack overflow".to_string(),
+        }
+    }
+
     /// The name of the thread `id`: the main thread (id 1) is
     /// `main`; a spawned thread carries the name registered for
     /// it at spawn time, or none.
@@ -348,6 +370,13 @@ impl<'a> Interpreter<'a> {
                     value: Box::new(Value::Str(message)),
                     type_id: None,
                 }))
+            }
+            Err(InterpError::CallDepthExceeded { .. }) => {
+                // The thread exhausted the call-depth budget:
+                // its stack overflowed, which is a process
+                // crash, not the thread's join outcome (see
+                // `stack_overflow_abort`).
+                return Err(self.stack_overflow_abort(id));
             }
             Err(e) => return Err(e),
         };

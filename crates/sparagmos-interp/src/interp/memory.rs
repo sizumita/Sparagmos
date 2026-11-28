@@ -1747,11 +1747,11 @@ impl<'a> Interpreter<'a> {
                 projection: projection.clone(),
             }),
             Value::Ref(RefTarget::Null) => {
-                Err(InterpError::type_mismatch(
-                    "dereference",
-                    "reference",
-                    "null pointer",
-                ))
+                // Dereferencing the null pointer is a guest
+                // memory fault, not a shape error: native
+                // execution dies on SIGSEGV here (see
+                // `InterpError::Segfault`).
+                Err(InterpError::Segfault { address: 0 })
             }
             Value::Ref(RefTarget::Address(addr)) => {
                 // A registered synthetic address denotes its
@@ -1765,6 +1765,12 @@ impl<'a> Interpreter<'a> {
                         id,
                         projection: Vec::new(),
                     }),
+                    None if *addr == 0 => {
+                        // Address 0 is the null address (see
+                        // `RefTarget::Address`): dereferencing it
+                        // is the null dereference above.
+                        Err(InterpError::Segfault { address: 0 })
+                    }
                     None => {
                         Err(InterpError::type_mismatch(
                             "dereference",

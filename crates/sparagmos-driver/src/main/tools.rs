@@ -2497,9 +2497,14 @@ pub(crate) fn self_run(
     // an abort produces (an unwound guest panic exits 101);
     // natively the child died on SIGABRT, and the outcome's
     // negative-code convention carries exactly that (see
-    // `exit_status_value` in the interpreter).
+    // `exit_status_value` in the interpreter). A guest
+    // segfault (a null dereference) likewise ends the child
+    // driver with its crash code, 139, which only a segfault
+    // produces; natively the child died on SIGSEGV.
     let exit_code = if code == 134 {
         -6 // SIGABRT
+    } else if code == 139 {
+        -11 // SIGSEGV
     } else {
         code
     };

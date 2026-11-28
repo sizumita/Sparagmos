@@ -82,6 +82,15 @@ pub enum InterpError {
     StepLimitExceeded { limit: usize },
     /// The configured call-depth budget was exhausted.
     CallDepthExceeded { limit: usize },
+    /// The guest dereferenced the null pointer (address 0):
+    /// a memory access no allocation backs, at an address the
+    /// platform never maps. Native execution dies on SIGSEGV
+    /// here -- the access is a guest crash, not an oracle
+    /// failure -- so it travels as its own variant: no
+    /// `catch_unwind` observes it, and the driver maps it to
+    /// the guest-crash exit (139, the SIGSEGV death code), the
+    /// same convention [`InterpError::Abort`] uses for SIGABRT.
+    Segfault { address: u64 },
     /// A call named a function that is not in the program.
     UnknownFunction { name: String },
     /// A call named a function whose body could not be converted;
@@ -219,6 +228,9 @@ impl fmt::Display for InterpError {
             }
             InterpError::CallDepthExceeded { limit } => {
                 write!(f, "call depth limit exceeded ({limit} frames)")
+            }
+            InterpError::Segfault { address } => {
+                write!(f, "guest segfault: dereference of address {address}")
             }
             InterpError::UnknownFunction { name } => write!(f, "unknown function `{name}`"),
             InterpError::UnconvertedFunction { name, reason } => {
