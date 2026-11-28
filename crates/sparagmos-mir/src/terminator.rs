@@ -224,6 +224,15 @@ pub enum AsmAbi {
     /// rdx, r8, r9, floats in xmm0..=xmm3; the return value in
     /// rax (integer) or xmm0 (float).
     Win64,
+    /// AAPCS64 (the AArch64 procedure call standard): integer
+    /// arguments in x0..=x7, float arguments in v0..=v7, the
+    /// return value in x0 (integer) or v0 (float). A signature
+    /// carries this family only for a call an AArch64 asm block
+    /// makes (`bl`): the classifier rewrites the family of the
+    /// signature the driver resolved, because the block's own
+    /// register expectations are AAPCS64's whatever target the
+    /// signature was resolved under.
+    Aapcs64,
 }
 
 /// One scalar of an [`AsmCallSig`]: a value that travels in one
@@ -285,6 +294,69 @@ pub fn arch_reg_index(name: &str) -> Option<u8> {
     arch_reg_named(name).map(|reg| reg.index)
 }
 
+/// An AArch64 register named by an operand or a template
+/// (`x0`..=`x30`, `w0`..=`w30`, `v0`..=`v31` and the vector
+/// element forms `b0`, `h0`, `s0`, `d0`, `q0`, ...): the general
+/// registers take their own number as the register-file index
+/// and the vector registers share the vector half of the file
+/// (index 16 + number, the layout the x86 xmm registers use —
+/// an AArch64 block never names an xmm register, and the
+/// classifier rejects a block whose AArch64 general registers
+/// x16..=x30 would alias its vector registers). `None` for
+/// anything else (`sp`, `xzr`, system registers, ...).
+fn aarch64_reg_named(name: &str) -> Option<ArchReg> {
+    let prefix = name.chars().next()?;
+    let digits = &name[prefix.len_utf8()..];
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u8 = digits.parse().ok()?;
+    let (index, width) = match prefix {
+        'x' if n <= 30 => (n, 64),
+        'w' if n <= 30 => (n, 32),
+        'v' if n <= 31 => (16 + n, 64),
+        'b' if n <= 31 => (16 + n, 8),
+        'h' if n <= 31 => (16 + n, 16),
+        's' if n <= 31 => (16 + n, 32),
+        'd' if n <= 31 => (16 + n, 64),
+        'q' if n <= 31 => (16 + n, 64),
+        _ => return None,
+    };
+    Some(ArchReg {
+        index,
+        width,
+        high: false,
+    })
+}
+
+/// Whether `name` is an AArch64 general register (`x0`..=`x30`
+/// or `w0`..=`w30`): the classifier's alias gate tells these
+/// apart from the vector forms, whose register-file indices
+/// overlap the general registers numbered 16 and above.
+fn aarch64_gp_name(name: &str) -> bool {
+    let Some(prefix) = name.chars().next() else {
+        return false;
+    };
+    let digits = &name[prefix.len_utf8()..];
+    matches!(prefix, 'x' | 'w')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && digits.parse::<u8>().is_ok_and(|n| n <= 30)
+}
+
+/// Whether `name` is an AArch64 vector register form (`v0`..=
+/// `v31`, `b0`, `h0`, `s0`, `d0`, `q0`, ...).
+fn aarch64_vec_name(name: &str) -> bool {
+    let Some(prefix) = name.chars().next() else {
+        return false;
+    };
+    let digits = &name[prefix.len_utf8()..];
+    matches!(prefix, 'v' | 'b' | 'h' | 's' | 'd' | 'q')
+        && !digits.is_empty()
+        && digits.chars().all(|c| c.is_ascii_digit())
+        && digits.parse::<u8>().is_ok_and(|n| n <= 31)
+}
+
 /// An architectural register as named literally in a template
 /// (`rax`, `eax`, `ax`, `al`, `ah`, `r8d`, `xmm0`, ...): the
 /// name fixes both the register and the access width. An xmm
@@ -292,6 +364,9 @@ pub fn arch_reg_index(name: &str) -> Option<u8> {
 /// 64 bits and the instruction parser narrows it for the
 /// `movd` form.
 pub fn arch_reg_named(name: &str) -> Option<ArchReg> {
+    if let Some(reg) = aarch64_reg_named(name) {
+        return Some(reg);
+    }
     const GP64: [&str; 8] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"];
     const GP32: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
     const GP16: [&str; 8] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"];
@@ -615,6 +690,25 @@ pub struct AsmMem {
     pub size: u32,
 }
 
+/// The relocation part of a static an AArch64 asm instruction
+/// completes the address of: the part an `add` instruction adds
+/// to the value a preceding instruction established for the
+/// static (its page for `#:lo12:`, its thread-pointer-relative
+/// offset for `:tprel_hi12:` / `:tprel_lo12_nc:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmSymPart {
+    /// `#:lo12:{sym}`: the low 12 bits of the static's address,
+    /// completing an `adrp` page address.
+    Lo12,
+    /// `:tprel_hi12:{sym}`: the high bits of the static's
+    /// offset from the thread pointer, applied to the value an
+    /// `mrs ..., TPIDR_EL0` established.
+    TprelHi12,
+    /// `:tprel_lo12_nc:{sym}`: the low 12 bits of the static's
+    /// thread-pointer offset, completing a `:tprel_hi12:` add.
+    TprelLo12Nc,
+}
+
 /// One instruction of a classified asm program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AsmStep {
@@ -721,6 +815,55 @@ pub enum AsmStep {
         /// program's static key (which adds a disambiguating
         /// suffix when several definitions share the name).
         static_name: String,
+    },
+    /// An AArch64 `adrp` instruction: the destination receives
+    /// the address of the static a `sym` operand denotes. The
+    /// register model prices a static's address as one value,
+    /// not as a page plus an offset, so the step delivers the
+    /// full address and the `#:lo12:` add that completes the
+    /// pair is the identity on it (see [`AsmStep::AddSymPart`]).
+    AdrpSym {
+        dst: AsmDst,
+        /// The static's display name, as in [`AsmStep::LeaSym`].
+        static_name: String,
+    },
+    /// An AArch64 `add` whose last operand is a relocation part
+    /// of a `sym` static (`#:lo12:{sym}`, `:tprel_hi12:{sym}`,
+    /// `:tprel_lo12_nc:{sym}`): the destination receives the
+    /// static's address when the source holds the value the
+    /// part completes — the static's own address (the `adrp`
+    /// pair, where the add is the identity) or the thread
+    /// pointer (the `mrs` / `:tprel_*:` sequence for a
+    /// thread-local static, where the completed address is the
+    /// executing thread's storage for the static). Anything
+    /// else in the source is outside the class at execution
+    /// time (a named error, never a fabricated address).
+    AddSymPart {
+        dst: AsmDst,
+        src: AsmSrc,
+        /// The static's display name, as in [`AsmStep::LeaSym`].
+        static_name: String,
+        part: AsmSymPart,
+    },
+    /// An AArch64 `mrs {dst}, TPIDR_EL0` instruction: the
+    /// destination receives the thread pointer — the base the
+    /// `:tprel_*:` adds complete into a thread-local static's
+    /// address. The value itself is only ever the source of an
+    /// [`AsmStep::AddSymPart`] step; the executor tracks it as
+    /// provenance, not as bits.
+    MrsTlsBase { dst: AsmDst },
+    /// An AArch64 `fcvt` instruction: convert the float in the
+    /// source register between the two widths the template's
+    /// operand modifiers (or the operands' own types) fix —
+    /// `h` = 16, `s` = 32, `d` = 64 — and write the result's
+    /// bits to the destination operand. The conversion is the
+    /// IEEE 754 one (round-to-nearest-even), computed through
+    /// `f64`, which is exact for every width pair here.
+    Fcvt {
+        dst: usize,
+        dst_width: u32,
+        src: AsmSrc,
+        src_width: u32,
     },
     Ret,
     /// A local label definition (`.L7:`): a no-op step a
@@ -1131,6 +1274,55 @@ fn asm_placeholder_idx(token: &str) -> Option<usize> {
     inner.parse::<usize>().ok()
 }
 
+/// The operand index and modifier a lone placeholder token
+/// names, when the token is exactly one placeholder sentinel.
+/// Unlike [`asm_placeholder_idx`] any single-character modifier
+/// is reported (the AArch64 float modifiers `h` / `s` / `d`
+/// among them); the caller decides which modifiers it admits.
+fn asm_placeholder_full(token: &str) -> Option<(usize, Option<char>)> {
+    let inner = token
+        .trim()
+        .strip_prefix('\u{1}')
+        .and_then(|t| t.strip_suffix('\u{2}'))?;
+    match inner.split_once(':') {
+        Some((n, m)) => {
+            let mut cs = m.chars();
+            let c = cs.next()?;
+            if cs.next().is_some() {
+                return None;
+            }
+            Some((n.parse::<usize>().ok()?, Some(c)))
+        }
+        None => Some((inner.parse::<usize>().ok()?, None)),
+    }
+}
+
+/// The relocation part and the static a fused `add` operand
+/// token names (`#:lo12:{sym}`, `:tprel_hi12:{sym}`,
+/// `:tprel_lo12_nc:{sym}`): the token is a relocation prefix
+/// fused with exactly one placeholder for a `sym` operand.
+/// Returns the part, the destination-ready static name (the
+/// operand's recorded static key) — and nothing for any other
+/// token shape.
+fn asm_sym_part(token: &str, operands: &[InlineAsmOperand]) -> Option<(AsmSymPart, String)> {
+    let token = token.trim();
+    let (part, rest) = if let Some(r) = token.strip_prefix("#:lo12:") {
+        (AsmSymPart::Lo12, r)
+    } else if let Some(r) = token.strip_prefix(":tprel_hi12:") {
+        (AsmSymPart::TprelHi12, r)
+    } else if let Some(r) = token.strip_prefix(":tprel_lo12_nc:") {
+        (AsmSymPart::TprelLo12Nc, r)
+    } else {
+        return None;
+    };
+    let idx = asm_placeholder_idx(rest)?;
+    let op = operands.get(idx)?;
+    if op.kind != AsmOperandKind::Sym {
+        return None;
+    }
+    Some((part, op.static_key.clone()?))
+}
+
 /// Narrow the xmm registers of a `mov` / `movd` / `movq` step's
 /// source to the instruction's transfer width (`movd` moves 32
 /// bits, the others 64 in the scalar register-file model).
@@ -1441,6 +1633,21 @@ fn asm_step(
             Some(AsmStep::Pop { dst })
         }
         "add" | "sub" | "and" | "or" | "xor" | "shl" | "shr" | "sar" => {
+            if mnemonic == "add" && args.len() == 3 {
+                // An AArch64 `add` completing a static's address
+                // with a relocation part of a `sym` operand.
+                if let Some((part, key)) = asm_sym_part(args[2], operands) {
+                    let dst = asm_dst(args[0], operands)?;
+                    let src = asm_src(args[1], operands)?;
+                    return Some(AsmStep::AddSymPart {
+                        dst,
+                        src,
+                        static_name: key,
+                        part,
+                    });
+                }
+                return None;
+            }
             if args.len() == 2 {
                 if let Some(mem) = asm_mem(args[1], operands, 8) {
                     let op = match mnemonic.as_str() {
@@ -1644,6 +1851,88 @@ fn asm_step(
                 label: args[0].trim().to_string(),
             })
         }
+        "bl" => {
+            // The AArch64 branch-with-link: a `call` to the
+            // function a `sym` operand denotes, through the
+            // AAPCS64 register assignment the block's own
+            // register expectations follow (its result arrives
+            // in w0/x0, its arguments in x0.. / v0..), whatever
+            // family the driver resolved the signature under.
+            if args.len() != 1 {
+                return None;
+            }
+            let idx = asm_placeholder_idx(args[0])?;
+            let op = operands.get(idx)?;
+            if op.kind != AsmOperandKind::Sym {
+                return None;
+            }
+            let mut sig = op.call_sig.clone()?;
+            sig.abi = AsmAbi::Aapcs64;
+            Some(AsmStep::Call { sig })
+        }
+        "adrp" => {
+            if args.len() != 2 {
+                return None;
+            }
+            let idx = asm_placeholder_idx(args[1])?;
+            let op = operands.get(idx)?;
+            if op.kind != AsmOperandKind::Sym {
+                return None;
+            }
+            let key = op.static_key.clone()?;
+            let dst = asm_dst(args[0], operands)?;
+            Some(AsmStep::AdrpSym {
+                dst,
+                static_name: key,
+            })
+        }
+        "mrs" => {
+            // Only the thread-pointer read is in the class: it
+            // establishes the base the `:tprel_*:` adds complete.
+            // Any other system register is outside it.
+            if args.len() != 2 || !args[1].trim().eq_ignore_ascii_case("TPIDR_EL0") {
+                return None;
+            }
+            let dst = asm_dst(args[0], operands)?;
+            Some(AsmStep::MrsTlsBase { dst })
+        }
+        "fcvt" => {
+            if args.len() != 2 {
+                return None;
+            }
+            let float_width = |m: Option<char>, idx: usize| -> Option<u32> {
+                match m {
+                    Some('h') => Some(16),
+                    Some('s') => Some(32),
+                    Some('d') => Some(64),
+                    None => match operands.get(idx)?.width {
+                        w @ (16 | 32 | 64) => Some(w),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let (didx, dmod) = asm_placeholder_full(args[0])?;
+            if !asm_writable(operands, &AsmSrc::Reg(didx, dmod)) {
+                return None;
+            }
+            let dst_width = float_width(dmod, didx)?;
+            let (sidx, smod) = asm_placeholder_full(args[1])?;
+            if matches!(
+                operands.get(sidx)?.kind,
+                AsmOperandKind::Label | AsmOperandKind::Sym
+            ) || operands[sidx].fn_call_sig.is_some()
+            {
+                return None;
+            }
+            let src_width = float_width(smod, sidx)?;
+            Some(AsmStep::Fcvt {
+                dst: didx,
+                dst_width,
+                src: AsmSrc::Reg(sidx, smod),
+                src_width,
+            })
+        }
         "call" => {
             if args.len() != 1 {
                 return None;
@@ -1750,10 +2039,20 @@ fn asm_step(
 /// * every operand of a non-empty program is a register-class
 ///   or explicit-register integer operand of width 8, 16, 32 or
 ///   64, a constant with known bits, a `sym` operand, or a label
-///   operand with restored blocks — no floats or aggregates —
-///   so each value operand is one slot of the interpreter's
-///   operand file or of its architectural register file; pure
-///   clobber operands (no place) are inert;
+///   operand with restored blocks — no aggregates — so each
+///   value operand is one slot of the interpreter's operand
+///   file or of its architectural register file; pure clobber
+///   operands (no place) are inert. The one float shape is the
+///   AArch64 `fcvt` form, whose operands are float registers of
+///   width 16, 32 or 64 the instruction converts between;
+/// * the AArch64 forms `bl` (a `call` through the AAPCS64
+///   assignment), `adrp` / `add` with a `#:lo12:` part (a
+///   static's address), `mrs ..., TPIDR_EL0` with `:tprel_*:`
+///   adds (a thread-local static's address) and `fcvt` are in
+///   the class with their x86 counterparts; an AArch64 general
+///   register numbered 16 or above may not share its
+///   register-file index with a vector register of the same
+///   block (the file's shared layout would alias them);
 /// * a `ret` may appear only as the last instruction of a
 ///   destination-less terminator (the naked-function shape);
 /// * a `noreturn` terminator is in the class only as an
@@ -1848,6 +2147,32 @@ pub fn inline_asm_program(
                     return None;
                 }
             }
+        }
+    }
+    // The AArch64 register file shares its indices between the
+    // general registers and the vector registers (x16..=x30
+    // land on the vector half): a block that binds both a
+    // general register numbered 16 or above and a vector
+    // register at the same index would alias two architectural
+    // registers the hardware keeps apart, so it stays outside
+    // the class.
+    {
+        let mut gp_idx: Vec<u8> = Vec::new();
+        let mut vec_idx: Vec<u8> = Vec::new();
+        for op in operands {
+            if let Some(name) = &op.reg_name {
+                if let Some(reg) = arch_reg_named(name) {
+                    if aarch64_gp_name(name) {
+                        gp_idx.push(reg.index);
+                    }
+                    if aarch64_vec_name(name) {
+                        vec_idx.push(reg.index);
+                    }
+                }
+            }
+        }
+        if gp_idx.iter().any(|i| vec_idx.contains(i)) {
+            return None;
         }
     }
     // `push` / `pop` are in the class only for destination-less
@@ -2200,6 +2525,147 @@ mod tests {
         op.reg_class = false;
         op.reg_name = Some(reg.to_string());
         op
+    }
+
+    fn asm_sym_op(name: &str, key: &str) -> InlineAsmOperand {
+        let mut op = asm_op(AsmOperandKind::Sym, 0);
+        op.reg_class = false;
+        op.static_name = Some(name.to_string());
+        op.static_key = Some(key.to_string());
+        op
+    }
+
+    #[test]
+    fn inline_asm_program_aarch64_dialect() {
+        use AsmOperandKind::*;
+        // `bl {sym}`: the call step carries the AAPCS64
+        // assignment whatever ABI the callee's own signature
+        // resolved to.
+        let sig = AsmCallSig {
+            name: "test::f1".to_string(),
+            abi: AsmAbi::SysV64,
+            params: vec![],
+            ret: Some(AsmScalar::Int {
+                width: 32,
+                signed: true,
+            }),
+        };
+        let mut sym = asm_op(Sym, 0);
+        sym.reg_class = false;
+        sym.static_name = Some("f1".to_string());
+        sym.call_sig = Some(sig);
+        let mut out_w0 = asm_op_named(Out, 32, "w0");
+        out_w0.out_place = Some(Place::from_local(crate::Local(2)));
+        let clobber = asm_op_named(Out, 64, "x20");
+        let prog = inline_asm_program("bl {0}", "", &[sym, out_w0, clobber], &[], true)
+            .expect("bl program is in the class");
+        assert_eq!(
+            prog.steps,
+            vec![AsmStep::Call {
+                sig: AsmCallSig {
+                    name: "test::f1".to_string(),
+                    abi: AsmAbi::Aapcs64,
+                    params: vec![],
+                    ret: Some(AsmScalar::Int {
+                        width: 32,
+                        signed: true,
+                    }),
+                },
+            }]
+        );
+        // `adrp` + `add #:lo12:`: the static's address pair.
+        let prog = inline_asm_program(
+            "adrp {0}, {1}\nadd {0}, {0}, #:lo12:{1}",
+            "",
+            &[asm_op(Out, 64), asm_sym_op("S1", "test::S1")],
+            &[],
+            true,
+        )
+        .expect("adrp program is in the class");
+        assert_eq!(
+            prog.steps,
+            vec![
+                AsmStep::AdrpSym {
+                    dst: AsmDst::Operand(0, None),
+                    static_name: "test::S1".to_string(),
+                },
+                AsmStep::AddSymPart {
+                    dst: AsmDst::Operand(0, None),
+                    src: AsmSrc::Reg(0, None),
+                    static_name: "test::S1".to_string(),
+                    part: AsmSymPart::Lo12,
+                },
+            ]
+        );
+        // `mrs TPIDR_EL0` + the `:tprel_*:` adds: a thread-local
+        // static's address.
+        let prog = inline_asm_program(
+            "mrs {0}, TPIDR_EL0\nadd {0}, {0}, :tprel_hi12:{1}\nadd {0}, {0}, :tprel_lo12_nc:{1}",
+            "",
+            &[asm_op(Out, 64), asm_sym_op("S2", "test::S2")],
+            &[],
+            true,
+        )
+        .expect("mrs program is in the class");
+        assert_eq!(
+            prog.steps,
+            vec![
+                AsmStep::MrsTlsBase {
+                    dst: AsmDst::Operand(0, None),
+                },
+                AsmStep::AddSymPart {
+                    dst: AsmDst::Operand(0, None),
+                    src: AsmSrc::Reg(0, None),
+                    static_name: "test::S2".to_string(),
+                    part: AsmSymPart::TprelHi12,
+                },
+                AsmStep::AddSymPart {
+                    dst: AsmDst::Operand(0, None),
+                    src: AsmSrc::Reg(0, None),
+                    static_name: "test::S2".to_string(),
+                    part: AsmSymPart::TprelLo12Nc,
+                },
+            ]
+        );
+        // `fcvt {ret:h}, {a:s}`: the modifiers fix both widths.
+        let mut out_h = asm_op(Out, 16);
+        out_h.out_place = Some(Place::from_local(crate::Local(2)));
+        let prog = inline_asm_program(
+            "fcvt {1:h}, {0:s}",
+            "",
+            &[asm_op(In, 32), out_h],
+            &[],
+            true,
+        )
+        .expect("fcvt program is in the class");
+        assert_eq!(
+            prog.steps,
+            vec![AsmStep::Fcvt {
+                dst: 1,
+                dst_width: 16,
+                src: AsmSrc::Reg(0, Some('s')),
+                src_width: 32,
+            }]
+        );
+        // A general register numbered 16 or above sharing its
+        // register-file index with a vector register stays out.
+        let mut gp = asm_op_named(Out, 64, "x20");
+        gp.out_place = Some(Place::from_local(crate::Local(2)));
+        let mut vec = asm_op_named(Out, 64, "v4");
+        vec.out_place = Some(Place::from_local(crate::Local(3)));
+        assert!(
+            inline_asm_program("mov {0}, {2}", "", &[gp, vec, asm_op(In, 64)], &[], true)
+                .is_none()
+        );
+        // An `mrs` of anything but the thread pointer stays out.
+        assert!(inline_asm_program(
+            "mrs {0}, CNTVCT_EL0",
+            "",
+            &[asm_op(Out, 64)],
+            &[],
+            true,
+        )
+        .is_none());
     }
 
     #[test]

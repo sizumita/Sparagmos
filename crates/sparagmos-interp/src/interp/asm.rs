@@ -240,6 +240,10 @@ impl<'a> Interpreter<'a> {
                             stack_k += 1;
                         }
                     }
+                    // Never a va-list family: the naked seeding
+                    // plan yields only the x86 families, so an
+                    // AAPCS64 seed cannot reach this expansion.
+                    sparagmos_mir::AsmAbi::Aapcs64 => {}
                     sparagmos_mir::AsmAbi::Win64 => {
                         let pos = fixed.len() + i;
                         if pos < WIN_INT.len() {
@@ -280,6 +284,13 @@ impl<'a> Interpreter<'a> {
         // pointer place holds a reference value in this model,
         // and the bits alone do not type-check there).
         let mut sym_addrs: Vec<Option<String>> = vec![None; regs.len()];
+        // Slots (and architectural registers) whose current
+        // content is the thread pointer an AArch64 `mrs` step
+        // established: the provenance an `add` with a `:tprel_*:`
+        // part consumes. The pointer's bits are not modelled —
+        // only this provenance is.
+        let mut tls_base: Vec<bool> = vec![false; regs.len()];
+        let mut tls_arch = [false; 48];
         let mut flags = AsmFlags::default();
         let mut outcome = AsmOutcome::Fallthrough;
         // Local labels by name, for the label-jump steps.
@@ -361,32 +372,72 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 AsmStep::LeaSym { dst, static_name } => {
-                    // The static's address under the same pricing
-                    // a reference to the static carries, so the
-                    // materialized pointer compares equal to one.
-                    // The step names the static by its display
-                    // name; the program's static key adds a
-                    // disambiguating suffix when several
-                    // definitions share it, so resolve the name
-                    // against the program's static tables first.
-                    let Some(static_key) = self.resolve_asm_static_key(static_name) else {
-                        return Err(InterpError::UnsupportedTerminator {
-                            kind: format!(
-                                "InlineAsm (lea of the address of static `{static_name}`, which the program does not record)"
-                            ),
-                        });
-                    };
-                    // Seed the static's storage first: a reference
-                    // the program never materialized through a
-                    // constant has no store entry yet, and the
-                    // write-back below hands out a reference to it.
-                    self.ensure_static_seeded(&static_key)?;
-                    let addr = self.static_price(&static_key) as u64;
+                    self.exec_asm_static_addr(
+                        dst,
+                        static_name,
+                        &mut slots,
+                        &mut written,
+                        &mut sym_addrs,
+                        &mut arch,
+                        &mut arch_written,
+                        regs,
+                        &bound,
+                    )?;
+                }
+                AsmStep::AdrpSym { dst, static_name } => {
+                    // The register model prices a static's
+                    // address as one value, so `adrp` delivers
+                    // the full address exactly as `lea` does;
+                    // the `#:lo12:` add that completes the pair
+                    // is the identity on it.
+                    self.exec_asm_static_addr(
+                        dst,
+                        static_name,
+                        &mut slots,
+                        &mut written,
+                        &mut sym_addrs,
+                        &mut arch,
+                        &mut arch_written,
+                        regs,
+                        &bound,
+                    )?;
+                }
+                AsmStep::AddSymPart {
+                    dst,
+                    src,
+                    static_name,
+                    part,
+                } => {
+                    self.exec_asm_add_sym_part(
+                        dst,
+                        src,
+                        static_name,
+                        *part,
+                        &mut slots,
+                        &mut written,
+                        &mut sym_addrs,
+                        &mut tls_base,
+                        &mut tls_arch,
+                        &mut arch,
+                        &mut arch_written,
+                        regs,
+                        &bound,
+                    )?;
+                }
+                AsmStep::MrsTlsBase { dst } => {
+                    // The thread pointer enters as provenance,
+                    // not as bits: a `:tprel_*:` add consumes it
+                    // (see `exec_asm_add_sym_part`). A destination
+                    // nothing completes reads back as zero bits
+                    // with no provenance — a shape real code does
+                    // not have (the pointer is only ever the base
+                    // of the completing adds).
                     match dst {
                         sparagmos_mir::AsmDst::Operand(idx, _) => {
-                            slots[*idx] = addr;
+                            slots[*idx] = 0;
                             written[*idx] = true;
-                            sym_addrs[*idx] = Some(static_key.clone());
+                            sym_addrs[*idx] = None;
+                            tls_base[*idx] = true;
                             asm_sync_slot_to_arch(
                                 &slots,
                                 &mut arch,
@@ -396,8 +447,9 @@ impl<'a> Interpreter<'a> {
                             );
                         }
                         sparagmos_mir::AsmDst::Arch(reg) => {
-                            asm_arch_write(&mut arch, *reg, addr);
+                            arch[reg.index as usize] = 0;
                             arch_written[reg.index as usize] = true;
+                            tls_arch[reg.index as usize] = true;
                             asm_sync_arch_to_slot(
                                 &arch,
                                 &mut slots,
@@ -416,7 +468,8 @@ impl<'a> Interpreter<'a> {
                     let dst_slot = match step {
                         AsmStep::Mov { dst, .. }
                         | AsmStep::Bin { dst, .. }
-                        | AsmStep::Un { dst, .. } => Some(*dst),
+                        | AsmStep::Un { dst, .. }
+                        | AsmStep::Fcvt { dst, .. } => Some(*dst),
                         AsmStep::SetCc {
                             dst: sparagmos_mir::AsmDst::Operand(idx, _),
                             ..
@@ -546,6 +599,184 @@ impl<'a> Interpreter<'a> {
         found.cloned()
     }
 
+    /// Deliver the address of the static an asm step names to
+    /// the step's destination (the `lea [rip + {sym}]` form and
+    /// the AArch64 `adrp` form): the static's address under the
+    /// same pricing a reference to the static carries, so the
+    /// materialized pointer compares equal to one. The step
+    /// names the static by its display name; the program's
+    /// static key adds a disambiguating suffix when several
+    /// definitions share the name, so the name is resolved
+    /// against the program's static tables first.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_asm_static_addr(
+        &mut self,
+        dst: &sparagmos_mir::AsmDst,
+        static_name: &str,
+        slots: &mut [u64],
+        written: &mut [bool],
+        sym_addrs: &mut [Option<String>],
+        arch: &mut [u64; 48],
+        arch_written: &mut [bool; 48],
+        regs: &[AsmReg],
+        bound: &[Option<usize>; 48],
+    ) -> InterpResult<()> {
+        let Some(static_key) = self.resolve_asm_static_key(static_name) else {
+            return Err(InterpError::UnsupportedTerminator {
+                kind: format!(
+                    "InlineAsm (lea of the address of static `{static_name}`, which the program does not record)"
+                ),
+            });
+        };
+        // Seed the static's storage first: a reference
+        // the program never materialized through a
+        // constant has no store entry yet, and the
+        // write-back below hands out a reference to it.
+        self.ensure_static_seeded(&static_key)?;
+        let addr = self.static_price(&static_key) as u64;
+        match dst {
+            sparagmos_mir::AsmDst::Operand(idx, _) => {
+                slots[*idx] = addr;
+                written[*idx] = true;
+                sym_addrs[*idx] = Some(static_key.clone());
+                asm_sync_slot_to_arch(slots, arch, arch_written, regs, *idx);
+            }
+            sparagmos_mir::AsmDst::Arch(reg) => {
+                asm_arch_write(arch, *reg, addr);
+                arch_written[reg.index as usize] = true;
+                asm_sync_arch_to_slot(arch, slots, written, bound, *reg);
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolve an asm step's thread-local static display name
+    /// to the program's static key for it, under the same
+    /// discipline as [`Self::resolve_asm_static_key`] but over
+    /// the thread-locals table.
+    fn resolve_asm_thread_local_key(&self, name: &str) -> Option<String> {
+        let program = self.program();
+        if program.thread_locals.contains_key(name) {
+            return Some(name.to_string());
+        }
+        let mut found: Option<&String> = None;
+        for key in program.thread_locals.keys() {
+            if key.split('#').next() == Some(name) {
+                if found.is_some_and(|f| f != key) {
+                    return None;
+                }
+                found = Some(key);
+            }
+        }
+        found.cloned()
+    }
+
+    /// Execute one AArch64 `add` step that completes a static's
+    /// address with a relocation part (`#:lo12:`, `:tprel_hi12:`,
+    /// `:tprel_lo12_nc:`): the destination receives the static's
+    /// address — the executing thread's storage address for a
+    /// thread-local static — when the source holds the value the
+    /// part completes (the static's own address from an `adrp`,
+    /// where the add is the identity in this pricing model, or
+    /// the thread pointer from an `mrs`, or the address a
+    /// previous `:tprel_hi12:` add in the same sequence already
+    /// delivered). Any other source content is a named error:
+    /// the model does not fabricate an address from bits it did
+    /// not establish.
+    #[allow(clippy::too_many_arguments)]
+    fn exec_asm_add_sym_part(
+        &mut self,
+        dst: &sparagmos_mir::AsmDst,
+        src: &sparagmos_mir::AsmSrc,
+        static_name: &str,
+        part: sparagmos_mir::AsmSymPart,
+        slots: &mut [u64],
+        written: &mut [bool],
+        sym_addrs: &mut [Option<String>],
+        tls_base: &mut [bool],
+        tls_arch: &mut [bool; 48],
+        arch: &mut [u64; 48],
+        arch_written: &mut [bool; 48],
+        regs: &[AsmReg],
+        bound: &[Option<usize>; 48],
+    ) -> InterpResult<()> {
+        let tprel = matches!(
+            part,
+            sparagmos_mir::AsmSymPart::TprelHi12 | sparagmos_mir::AsmSymPart::TprelLo12Nc
+        );
+        let (key, bits) = if tprel {
+            let Some(base_key) = self.resolve_asm_thread_local_key(static_name) else {
+                return Err(InterpError::UnsupportedTerminator {
+                    kind: format!(
+                        "InlineAsm (add of a thread-local part of static `{static_name}`, which the program does not record as a thread-local)"
+                    ),
+                });
+            };
+            let key = Self::tls_store_key(self.current_thread_id(), &base_key);
+            let Some(seed) = self.program.thread_locals.get(&base_key) else {
+                return Err(InterpError::UnsupportedTerminator {
+                    kind: format!(
+                        "InlineAsm (thread-local static `{static_name}` has no recorded initializer)"
+                    ),
+                });
+            };
+            self.ensure_static(&key, seed)?;
+            let bits = self.static_price(&key) as u64;
+            (key, bits)
+        } else {
+            let Some(key) = self.resolve_asm_static_key(static_name) else {
+                return Err(InterpError::UnsupportedTerminator {
+                    kind: format!(
+                        "InlineAsm (add of the low part of static `{static_name}`, which the program does not record)"
+                    ),
+                });
+            };
+            self.ensure_static_seeded(&key)?;
+            let bits = self.static_price(&key) as u64;
+            (key, bits)
+        };
+        let completes = match src {
+            sparagmos_mir::AsmSrc::Reg(idx, _) => {
+                sym_addrs.get(*idx).cloned().flatten().as_deref() == Some(key.as_str())
+                    || (tprel && tls_base.get(*idx).copied().unwrap_or(false))
+                    || slots[*idx] == bits
+            }
+            sparagmos_mir::AsmSrc::Arch(reg) => {
+                (tprel && tls_arch[reg.index as usize])
+                    || arch[reg.index as usize] == bits
+                    || bound[reg.index as usize]
+                        .is_some_and(|i| sym_addrs[i].as_deref() == Some(key.as_str()))
+            }
+            sparagmos_mir::AsmSrc::Imm(_) => false,
+        };
+        if !completes {
+            return Err(InterpError::UnsupportedTerminator {
+                kind: format!(
+                    "InlineAsm (add of the {part:?} part of static `{static_name}` whose source holds neither the thread pointer nor the static's address)"
+                ),
+            });
+        }
+        match dst {
+            sparagmos_mir::AsmDst::Operand(idx, _) => {
+                slots[*idx] = bits;
+                written[*idx] = true;
+                sym_addrs[*idx] = Some(key.clone());
+                tls_base[*idx] = false;
+                asm_sync_slot_to_arch(slots, arch, arch_written, regs, *idx);
+            }
+            sparagmos_mir::AsmDst::Arch(reg) => {
+                asm_arch_write(arch, *reg, bits);
+                arch_written[reg.index as usize] = true;
+                tls_arch[reg.index as usize] = false;
+                asm_sync_arch_to_slot(arch, slots, written, bound, *reg);
+                if let Some(i) = bound[reg.index as usize] {
+                    sym_addrs[i] = Some(key.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute one asm `call` step: assemble the arguments from
     /// the architectural register file per the signature's ABI,
     /// run the callee to completion, and scatter its return
@@ -590,6 +821,19 @@ impl<'a> Interpreter<'a> {
                     arch[16 + pos]
                 }
                 (sparagmos_mir::AsmAbi::Win64, _) => arch[WIN_INT[pos]],
+                // AAPCS64: integer arguments in x0..=x7 (the
+                // register file's indices 0..=7), float arguments
+                // in v0..=v7 (indices 16..=23).
+                (sparagmos_mir::AsmAbi::Aapcs64, sparagmos_mir::AsmScalar::Float { .. }) => {
+                    let bits = arch[16 + next_float];
+                    next_float += 1;
+                    bits
+                }
+                (sparagmos_mir::AsmAbi::Aapcs64, _) => {
+                    let bits = arch[next_int];
+                    next_int += 1;
+                    bits
+                }
             };
             args.push(asm_scalar_value(bits, param));
         }
@@ -693,6 +937,14 @@ impl<'a> Interpreter<'a> {
             let (gp_clobbers, xmm_clobbers): (&[usize], std::ops::Range<usize>) = match sig.abi {
                 sparagmos_mir::AsmAbi::SysV64 => (&[0, 1, 2, 6, 7, 8, 9, 10, 11], 16..48),
                 sparagmos_mir::AsmAbi::Win64 => (&[0, 1, 2, 8, 9, 10, 11], 16..22),
+                // AAPCS64: x0..=x18 are caller-saved (indices
+                // 0..=18 of the file), as are v0..=v7 (indices
+                // 16..=23 — the file shares those indices with
+                // x16..=x18, which the same call clobbers anyway).
+                sparagmos_mir::AsmAbi::Aapcs64 => (
+                    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+                    16..24,
+                ),
             };
             for &r in gp_clobbers {
                 if Some(r) != ret_reg {
@@ -888,6 +1140,13 @@ fn asm_sync_arch_to_slot(
 /// read there observes whatever the caller left; the model
 /// fixes them to zero.)
 fn asm_input_bits(value: &Value, reg: &AsmReg) -> InterpResult<u64> {
+    if let Value::Float(f) = value {
+        if reg.kind == AsmRegKind::Float {
+            // A float operand's slot carries its bits at the
+            // operand's width (see `asm_float_to_bits`).
+            return Ok(asm_float_to_bits(*f, reg.width));
+        }
+    }
     let bits = match value {
         Value::Int(v) => *v as u64,
         Value::Uint(v) => *v as u64,
@@ -920,6 +1179,30 @@ fn asm_output_value(bits: u64, reg: &AsmReg) -> Value {
         }
         AsmRegKind::Unsigned => Value::Uint(u128::from(masked)),
         AsmRegKind::Bool => Value::Bool(masked != 0),
+        AsmRegKind::Float => Value::Float(asm_float_from_bits(masked, reg.width)),
+    }
+}
+
+/// The `f64` value of a float's bits at `width` (16, 32 or
+/// 64): the value model stores every float as `f64`, with
+/// narrower values held at their own precision.
+fn asm_float_from_bits(bits: u64, width: u32) -> f64 {
+    match width {
+        16 => crate::mir_convert::f16_to_f64(bits as u16),
+        32 => f64::from(f32::from_bits(bits as u32)),
+        _ => f64::from_bits(bits),
+    }
+}
+
+/// The bits of an `f64` value at `width` (16, 32 or 64),
+/// rounding to the width's precision (round-to-nearest-even —
+/// the `fcvt` conversion, and the storage form of a narrower
+/// float place).
+fn asm_float_to_bits(value: f64, width: u32) -> u64 {
+    match width {
+        16 => u64::from(super::arith::f64_to_f16_bits(value)),
+        32 => u64::from(f32::to_bits(value as f32)),
+        _ => value.to_bits(),
     }
 }
 
@@ -1026,9 +1309,35 @@ fn exec_asm_step(
         | AsmStep::Call { .. }
         | AsmStep::CallReg { .. }
         | AsmStep::LeaSym { .. }
+        | AsmStep::AdrpSym { .. }
+        | AsmStep::AddSymPart { .. }
+        | AsmStep::MrsTlsBase { .. }
         | AsmStep::Label { .. }
         | AsmStep::JumpLabel { .. }
         | AsmStep::TailCall { .. } => {}
+        AsmStep::Fcvt {
+            dst,
+            dst_width,
+            src,
+            src_width,
+        } => {
+            // The source register's raw bits at the source
+            // width, converted through `f64` (exact for every
+            // width pair the step admits) and written back at
+            // the destination width.
+            let bits = match src {
+                sparagmos_mir::AsmSrc::Reg(idx, _) => slots[*idx],
+                sparagmos_mir::AsmSrc::Arch(reg) => {
+                    check_incoming_rsp_read(arch_written, *reg)?;
+                    arch[reg.index as usize]
+                }
+                sparagmos_mir::AsmSrc::Imm(bits) => *bits,
+            };
+            let value = asm_float_from_bits(bits, *src_width);
+            let out = asm_float_to_bits(value, *dst_width);
+            asm_write(slots, written, regs, *dst, None, out);
+            asm_sync_slot_to_arch(slots, arch, arch_written, regs, *dst);
+        }
         AsmStep::Test { left, src } => {
             let width = asm_src_width(slots, regs, arch, left);
             let mask = asm_width_mask(width);

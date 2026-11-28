@@ -4741,3 +4741,205 @@ fn fnptr_to_ptr_direct_deref_reads_the_code_image() {
     let v = interpret_mir(&prog, "code_byte", vec![]).expect("fnptr code deref must run");
     assert_eq!(v, Value::Bool(true));
 }
+
+// ----- InlineAsm: the AArch64 dialect (bl / adrp / mrs / fcvt) --------
+
+fn asm_sym_op(
+    name: &str,
+    key: &str,
+    call_sig: Option<mir::AsmCallSig>,
+) -> mir::InlineAsmOperand {
+    let mut op = asm_op(mir::AsmOperandKind::Sym, 0, None, None);
+    op.reg_class = false;
+    op.static_name = Some(name.to_string());
+    op.static_key = Some(key.to_string());
+    op.call_sig = call_sig;
+    op
+}
+
+#[test]
+fn inline_asm_aarch64_bl_calls_through_w0() {
+    // fn f1() -> i32 { 111 }, called from an asm block by
+    // `bl {0}`: the AAPCS64 return register is w0, the block's
+    // named out operand.
+    let callee = mir::Body::new(
+        decls(&[i32_ty()]),
+        0,
+        vec![block(
+            vec![assign(place(0), mir::Rvalue::Use(const_i32(111)))],
+            ret(),
+        )],
+    );
+    let sig = mir::AsmCallSig {
+        name: "test::f1".to_string(),
+        abi: mir::AsmAbi::SysV64,
+        params: vec![],
+        ret: Some(mir::AsmScalar::Int {
+            width: 32,
+            signed: true,
+        }),
+    };
+    let body = mir::Body::new(
+        decls(&[i32_ty(), i32_ty()]),
+        0,
+        vec![
+            block(
+                vec![],
+                asm_prog_term(
+                    "bl {0}",
+                    vec![
+                        asm_sym_op("f1", "test::f1", Some(sig)),
+                        asm_op_named(
+                            mir::AsmOperandKind::Out,
+                            32,
+                            None,
+                            Some(place(1)),
+                            "w0",
+                        ),
+                    ],
+                    Some(1),
+                ),
+            ),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(1)))], ret()),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.add("test::f1", callee);
+    prog.add("main", body);
+    assert_eq!(
+        interpret_mir(&prog, "main", vec![]).expect("bl body runs"),
+        Value::Int(111)
+    );
+}
+
+#[test]
+fn inline_asm_aarch64_adrp_add_reads_the_static() {
+    // static S1: u32 = 111. The block materializes &S1 with the
+    // `adrp` / `add #:lo12:` pair into _1: *const u32; the body
+    // returns *_1.
+    let ptr_ty = mir::Ty::RawPtr(Box::new(u32_ty()), mir::Mutability::Not);
+    let body = mir::Body::new(
+        decls(&[u32_ty(), ptr_ty]),
+        0,
+        vec![
+            block(
+                vec![],
+                asm_prog_term(
+                    "adrp {0}, {1}\nadd {0}, {0}, #:lo12:{1}",
+                    vec![
+                        asm_op(mir::AsmOperandKind::Out, 64, None, Some(place(1))),
+                        asm_sym_op("S1", "test::S1", None),
+                    ],
+                    Some(1),
+                ),
+            ),
+            block(
+                vec![assign(place(0), mir::Rvalue::Use(copy_deref(1)))],
+                ret(),
+            ),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.extra_static_seeds.insert(
+        "test::S1".to_string(),
+        mir::StaticSeedDef {
+            ty: u32_ty(),
+            init: mir::ConstValue::Scalar(mir::Scalar::Int {
+                data: 111,
+                size: 4,
+            }),
+        },
+    );
+    prog.add("main", body);
+    assert_eq!(
+        interpret_mir(&prog, "main", vec![]).expect("adrp body runs"),
+        Value::Uint(111)
+    );
+}
+
+#[test]
+fn inline_asm_aarch64_mrs_tprel_addresses_the_thread_local() {
+    // thread_local S2: i32 = 222. The block materializes &S2
+    // with `mrs TPIDR_EL0` and the `:tprel_*:` adds into
+    // _1: *mut i32; the body stores 99 through it and reads the
+    // value back through a `ThreadLocalRef` of the same static:
+    // both routes name the executing thread's one storage.
+    let def = mir::DefId::new(0, 3);
+    let ptr_ty = mir::Ty::RawPtr(Box::new(i32_ty()), mir::Mutability::Mut);
+    let ref_ty = mir::Ty::Ref(mir::Region::Erased, Box::new(i32_ty()), mir::Mutability::Not);
+    let body = mir::Body::new(
+        decls(&[i32_ty(), ptr_ty, ref_ty]),
+        0,
+        vec![
+            block(
+                vec![],
+                asm_prog_term(
+                    "mrs {0}, TPIDR_EL0\nadd {0}, {0}, :tprel_hi12:{1}\nadd {0}, {0}, :tprel_lo12_nc:{1}",
+                    vec![
+                        asm_op(mir::AsmOperandKind::Out, 64, None, Some(place(1))),
+                        asm_sym_op("S2", "test::S2", None),
+                    ],
+                    Some(1),
+                ),
+            ),
+            block(
+                vec![
+                    assign(place(1).deref(), mir::Rvalue::Use(const_i32(99))),
+                    assign(place(2), mir::Rvalue::ThreadLocalRef(def)),
+                    assign(place(0), mir::Rvalue::Use(copy_deref(2))),
+                ],
+                ret(),
+            ),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.fn_names.insert(def, "test::S2".to_string());
+    prog.thread_locals.insert(
+        def,
+        mir::ThreadLocalDef {
+            ty: i32_ty(),
+            init: mir::ConstValue::Scalar(mir::Scalar::Int {
+                data: 222,
+                size: 4,
+            }),
+        },
+    );
+    prog.add("main", body);
+    assert_eq!(
+        interpret_mir(&prog, "main", vec![]).expect("mrs body runs"),
+        Value::Int(99)
+    );
+}
+
+#[test]
+fn inline_asm_aarch64_fcvt_converts_f32_to_f16() {
+    // _1: f32 = 1.5 (in), _2: f16 (out): fcvt {1:h}, {0:s}
+    // converts at the modifiers' widths; 1.5 is exact in f16.
+    let f16_ty = mir::Ty::Float(mir::FloatTy::F16);
+    let f32_ty = mir::Ty::Float(mir::FloatTy::F32);
+    let const_1_5 = mir::Operand::constant(mir::Constant::from_value(
+        mir::ConstValue::Scalar(mir::Scalar::Float {
+            bits: u128::from(1.5f32.to_bits()),
+            ty: mir::FloatTy::F32,
+        }),
+    ));
+    let body = mir::Body::new(
+        decls(&[f16_ty.clone(), f32_ty, f16_ty]),
+        0,
+        vec![
+            block(
+                vec![assign(place(1), mir::Rvalue::Use(const_1_5))],
+                asm_prog_term(
+                    "fcvt {1:h}, {0:s}",
+                    vec![
+                        asm_op(mir::AsmOperandKind::In, 32, Some(copy(1)), None),
+                        asm_op(mir::AsmOperandKind::Out, 16, None, Some(place(2))),
+                    ],
+                    Some(1),
+                ),
+            ),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(2)))], ret()),
+        ],
+    );
+    assert_eq!(run_asm_body("fcvt_f16", body), Value::Float(1.5));
+}

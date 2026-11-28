@@ -2330,6 +2330,11 @@ pub enum AsmRegKind {
     Signed,
     Unsigned,
     Bool,
+    /// A float operand (`f16` / `f32` / `f64` at the operand's
+    /// width): the slot carries the value's bits, and write-back
+    /// rebuilds the float at that width. Only the AArch64
+    /// `fcvt` step produces or consumes such a slot's bits.
+    Float,
 }
 
 /// The return shape of a naked-function asm block: the width

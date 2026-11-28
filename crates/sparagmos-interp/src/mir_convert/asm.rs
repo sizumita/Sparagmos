@@ -139,6 +139,10 @@ pub(super) fn asm_arg_seed_plan(body: &mir::Body, abi: Option<&mir::Abi>, va_tai
                 }
                 WIN_INT[pos]
             }
+            // A naked function's recorded ABI is the guest
+            // target's own (never AAPCS64, which only an AArch64
+            // asm block's `bl` step carries): no seeding plan.
+            (mir::AsmAbi::Aapcs64, _) => return None,
         };
         seeds.push(ir::AsmArgSeed {
             local: (pos + 1) as u32,

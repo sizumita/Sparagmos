@@ -508,6 +508,12 @@ impl Converter {
         let register_passed = match abi {
             sm::AsmAbi::SysV64 => ints <= 6 && floats <= 8,
             sm::AsmAbi::Win64 => params.len() <= 4,
+            // The family mapping above never yields AAPCS64 (a
+            // declared `extern "C"` resolves to SysV64; the
+            // AAPCS64 assignment is the classifier's, for the
+            // AArch64 `bl` step): its register shape is stated
+            // for completeness.
+            sm::AsmAbi::Aapcs64 => ints <= 8 && floats <= 8,
         };
         if !register_passed {
             return None;
@@ -565,6 +571,12 @@ impl Converter {
         let register_passed = match abi {
             sm::AsmAbi::SysV64 => ints <= 6 && floats <= 8,
             sm::AsmAbi::Win64 => params.len() <= 4,
+            // The family mapping above never yields AAPCS64 (a
+            // declared `extern "C"` resolves to SysV64; the
+            // AAPCS64 assignment is the classifier's, for the
+            // AArch64 `bl` step): its register shape is stated
+            // for completeness.
+            sm::AsmAbi::Aapcs64 => ints <= 8 && floats <= 8,
         };
         if !register_passed {
             return None;

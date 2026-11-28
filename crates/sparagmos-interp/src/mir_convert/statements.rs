@@ -2553,6 +2553,7 @@ impl<'a> Converter<'a> {
             let kind = match reg_ty {
                 Some(mir::Ty::Int(_)) => ir::AsmRegKind::Signed,
                 Some(mir::Ty::Bool) => ir::AsmRegKind::Bool,
+                Some(mir::Ty::Float(_)) => ir::AsmRegKind::Float,
                 _ => ir::AsmRegKind::Unsigned,
             };
             let arch = op
