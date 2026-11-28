@@ -1071,18 +1071,39 @@ impl<'a> Interpreter<'a> {
                 // storage). The `Pointer` trait is excepted:
                 // it asks for the argument's address, not its
                 // pointee, so it keeps the plain path.
-                let pointee = match if *trait_ == FmtTrait::Pointer {
+                let (pointee, receiver) = match if *trait_ == FmtTrait::Pointer {
                     None
                 } else {
                     self.byte_view_fmt_arg(frames, target, ty)
                 } {
-                    Some(view) => view?,
+                    Some(view) => (view?, None),
                     None => match self.regrouped_fmt_arg(frames, target, ty) {
-                        Some(view) => view?,
-                        None => self.resolve_value(frames, target)?,
+                        Some(view) => (view?, None),
+                        None => {
+                            // The plain read of the argument's
+                            // pointee: when the argument reference
+                            // denotes a real place, the guest body
+                            // receives that very reference, so a
+                            // `fmt` body writing through interior
+                            // mutability (`Cell`/`RefCell` under
+                            // `&self`) lands in the guest's
+                            // storage instead of failing on the
+                            // detached copy the read produces.
+                            let receiver = match &**target {
+                                Value::Ref(
+                                    RefTarget::Place { .. }
+                                    | RefTarget::Alloc { .. }
+                                    | RefTarget::Static { .. },
+                                ) => Some((**target).clone()),
+                                _ => None,
+                            };
+                            (self.resolve_value(frames, target)?, receiver)
+                        }
                     },
                 };
-                self.format_value(frames, &pointee, *trait_, ty, options, indent)
+                self.format_value_with_receiver(
+                    frames, &pointee, *trait_, ty, options, indent, receiver,
+                )
             }
             Value::FmtCount(_) => Err(template_error(
                 "count argument used as a formatting argument",
@@ -1160,6 +1181,7 @@ impl<'a> Interpreter<'a> {
         ty: &str,
         options: &FmtOptions,
         indent: usize,
+        receiver: Option<Value>,
     ) -> InterpResult<Option<String>> {
         if matches!(trait_, FmtTrait::DebugNoop | FmtTrait::Pointer) {
             return Ok(None);
@@ -1186,7 +1208,13 @@ impl<'a> Interpreter<'a> {
             stream,
         });
         let formatter = Value::Ref(RefTarget::value(Value::Formatter(id)));
-        let receiver = Value::Ref(RefTarget::value(value.clone()));
+        // The receiver is the argument's own reference when the
+        // caller supplied one denoting a real place: a body that
+        // writes through `&self` (a `Cell` set, a `RefCell`
+        // borrow) must land in the guest's storage, not in a
+        // detached copy of the value. Without one, the body runs
+        // against a reference to the value itself, as before.
+        let receiver = receiver.unwrap_or_else(|| Value::Ref(RefTarget::value(value.clone())));
         let result = self.call_sync(frames, &call, vec![receiver, formatter]);
         let capture = self.take_formatter(id);
         let result = result?;
@@ -1956,6 +1984,26 @@ impl<'a> Interpreter<'a> {
         options: &FmtOptions,
         indent: usize,
     ) -> InterpResult<String> {
+        self.format_value_with_receiver(frames, value, trait_, ty, options, indent, None)
+    }
+
+    /// [`Self::format_value`] with the reference a guest `fmt`
+    /// body for this value receives as its `&self`: `receiver`
+    /// when the value was read out of a real place the argument
+    /// still denotes, so the body's interior writes reach the
+    /// guest's storage. Recursive formatting of the value's
+    /// fields goes through `format_value` and never inherits it.
+    #[allow(clippy::too_many_arguments)]
+    fn format_value_with_receiver(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        value: &Value,
+        trait_: FmtTrait,
+        ty: &str,
+        options: &FmtOptions,
+        indent: usize,
+        receiver: Option<Value>,
+    ) -> InterpResult<String> {
         // `CStr` / `CString` `Debug` is a fixed function of the
         // string's bytes (core prints the quoted, ASCII-escaped
         // text), and the value model stores those bytes behind
@@ -2527,7 +2575,7 @@ impl<'a> Interpreter<'a> {
         // formatting: run it against a captured `Formatter`
         // instead of reconstructing the output structurally.
         if let Some(text) =
-            self.format_with_body(frames, value, trait_, ty, options, indent)?
+            self.format_with_body(frames, value, trait_, ty, options, indent, receiver)?
         {
             return Ok(text);
         }
