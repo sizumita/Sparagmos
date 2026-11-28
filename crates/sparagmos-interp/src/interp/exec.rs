@@ -164,7 +164,28 @@ impl<'a> Interpreter<'a> {
                     message: "thread local panicked on drop".to_string(),
                 })
             }
+            Err(InterpError::CallDepthExceeded { .. }) => {
+                // A destructor's own recursion exhausted the
+                // depth budget: the entry thread's stack
+                // overflow, as below.
+                Err(self.stack_overflow_abort(1))
+            }
             Err(e) => Err(e),
+        };
+        // A call-depth exhaustion anywhere in the entry
+        // thread's own outcome -- its drive, the termination
+        // report, an exit handler -- is the entry thread's
+        // stack overflow: the crash the native runtime
+        // reports, not an oracle failure (see
+        // `stack_overflow_abort`). Spawned threads convert
+        // their own at their drive's end (see `run_thread`),
+        // so an overflow reaching here unconverted belongs
+        // to thread 1.
+        let result = match result {
+            Err(InterpError::CallDepthExceeded { .. }) => {
+                Err(self.stack_overflow_abort(1))
+            }
+            other => other,
         };
         self.entry_frame_id.set(None);
         if std::env::var_os("SPARAGMOS_STEPS").is_some() {

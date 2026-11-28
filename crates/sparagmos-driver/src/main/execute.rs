@@ -335,6 +335,20 @@ pub(crate) fn execute(
             eprintln!("sparagmos-driver run: guest crashed: abort");
             134
         }
+        Err(sparagmos_interp::MirRunError::Interp(
+            sparagmos_interp::InterpError::Segfault { .. },
+        )) => {
+            // The guest faulted on a memory access (a null
+            // dereference): natively the process dies on
+            // SIGSEGV with nothing on stderr. The marker on
+            // the driver's own stderr names the outcome (a
+            // parent reconstructing this run reads the crash
+            // from it), and the exit code is the crash code
+            // (128 + SIGSEGV), parallel to the abort code
+            // above.
+            eprintln!("sparagmos-driver run: guest crashed: segfault");
+            139
+        }
         Err(e) => {
             eprintln!("sparagmos-driver run: unsupported: {e}");
             let ext = external_callees(c);

@@ -662,7 +662,10 @@ fn call_depth_limit_stops_unbounded_recursion() {
     );
     let err = interp.run("f", vec![]).unwrap_err();
     assert!(
-        matches!(err, InterpError::CallDepthExceeded { .. }),
+        matches!(
+            err,
+            InterpError::Abort { ref message } if message == "stack overflow"
+        ),
         "got: {err}"
     );
 }

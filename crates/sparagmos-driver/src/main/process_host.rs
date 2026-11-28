@@ -232,6 +232,22 @@ struct RunChild {
     self_run: bool,
 }
 
+/// The exit code a finished self-child reports, in the
+/// interpreter's convention: the nested driver ends a guest
+/// crash with the crash exit code (134 for an abort, 139 for
+/// a segfault -- see `execute`), which only a crash
+/// produces; natively the child died on the signal, and the
+/// negative-code convention carries exactly that (see
+/// `exit_status_value` in the interpreter and the same
+/// translation in `self_run`).
+fn self_child_exit_code(code: i32) -> i32 {
+    match code {
+        134 => -6,  // SIGABRT
+        139 => -11, // SIGSEGV
+        other => other,
+    }
+}
+
 /// The exit code a finished host child reports in the
 /// interpreter's convention: the exit code, or the negated
 /// signal number for a child ended by a signal.
@@ -356,7 +372,7 @@ impl DriverProcessHost {
             return Err(HostErr::Failed(reason));
         }
         Ok(sparagmos_interp::ProcessChildOutcome {
-            exit_code,
+            exit_code: self_child_exit_code(exit_code),
             stdout,
             stderr,
         })
@@ -601,6 +617,11 @@ impl DriverProcessHost {
     ) -> Result<i32, sparagmos_interp::ProcessHostError> {
         use sparagmos_interp::ProcessHostError as HostErr;
         let exit_code = host_exit_code(status);
+        let exit_code = if entry.self_run {
+            self_child_exit_code(exit_code)
+        } else {
+            exit_code
+        };
         if entry.self_run {
             let drained = entry
                 .diag
