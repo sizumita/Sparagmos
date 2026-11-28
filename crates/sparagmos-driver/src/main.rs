@@ -1323,6 +1323,15 @@ fn driver_main_inner() {
             .map(|b| (b.name.clone(), b.native_metadata_only))
             .collect(),
     );
+    // Publish whether the caller's own flags give the main
+    // compilation a link output, for the rlib-form verdict
+    // (see `mono_check::set_main_link_output`): the verdict
+    // replays the rlib load a linked output's creation
+    // performs, and a caller compiling with `--emit=metadata`
+    // (or `--emit=obj,metadata`) creates none.
+    sparagmos_driver::mono_check::set_main_link_output(
+        caller_link_output(&rustc_args),
+    );
     aux_built.extend(prebuilt);
     let collect_names: Vec<String> = aux_built
         .iter()

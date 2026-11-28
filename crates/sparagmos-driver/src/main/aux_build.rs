@@ -176,6 +176,39 @@ pub(crate) fn locator_extern_names(flags: &[String]) -> Vec<String> {
     names
 }
 
+/// Whether the caller's own flag list gives the main
+/// compilation a link output: an `--emit` list replaces the
+/// default emit set, and only a `link` kind among it (or no
+/// `--emit` at all) produces the linked output (an executable,
+/// a static archive, a shared library) whose creation loads
+/// every upstream crate in rlib form. `--emit=metadata` alone,
+/// or a list of codegen by-products such as
+/// `--emit=obj,metadata`, links nothing, so no upstream crate
+/// is required in rlib form either. Each kind in the list may
+/// carry its own `=path` suffix (`--emit=link=out`), which is
+/// not part of the kind name.
+pub(crate) fn caller_link_output(flags: &[String]) -> bool {
+    let mut seen_emit = false;
+    let mut link = false;
+    let mut iter = flags.iter();
+    while let Some(flag) = iter.next() {
+        let value = if flag == "--emit" {
+            iter.next().map(|v| v.as_str())
+        } else {
+            flag.strip_prefix("--emit=")
+        };
+        if let Some(value) = value {
+            seen_emit = true;
+            for kind in value.split(',') {
+                if kind.split('=').next() == Some("link") {
+                    link = true;
+                }
+            }
+        }
+    }
+    !seen_emit || link
+}
+
 /// The crate name an `--extern` spec binds, under rustc's own
 /// grammar (`split_extern_opt` in rustc_session): the part
 /// before the first `=`, with an options prefix (`priv:`,
@@ -1358,7 +1391,7 @@ fn extra_filename_suffix(args: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::extern_spec_crate_name;
+    use super::{caller_link_output, extern_spec_crate_name};
 
     #[test]
     fn extern_spec_names_follow_rustc_grammar() {
@@ -1381,5 +1414,23 @@ mod tests {
         );
         // No path at all.
         assert_eq!(extern_spec_crate_name("core"), "core");
+    }
+
+    #[test]
+    fn caller_link_output_follows_the_emit_list() {
+        let flags = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // No `--emit` at all: the default emit set links.
+        assert!(caller_link_output(&flags(&[])));
+        assert!(caller_link_output(&flags(&["--crate-type=bin"])));
+        // A metadata-only emit links nothing.
+        assert!(!caller_link_output(&flags(&["--emit=metadata"])));
+        assert!(!caller_link_output(&flags(&["--emit", "metadata"])));
+        // Codegen by-products without a link kind link nothing
+        // (the rmeta_bin-pass shape: `--emit=obj,metadata`).
+        assert!(!caller_link_output(&flags(&["--emit=obj,metadata"])));
+        // A link kind anywhere in the list links, with or
+        // without a per-kind output path.
+        assert!(caller_link_output(&flags(&["--emit=metadata,link"])));
+        assert!(caller_link_output(&flags(&["--emit=link=out.bin"])));
     }
 }
