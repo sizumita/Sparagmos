@@ -1954,6 +1954,13 @@ impl<'a> Interpreter<'a> {
         {
             return Ok(backtrace_display(value));
         }
+        // A captured frame value (see `frame_value`):
+        // std's `BacktraceFrame` `Debug` is a debug list of
+        // the frame's symbols, rendered from the recorded
+        // name and position.
+        if trait_ == FmtTrait::Debug && pointee_tag(ty) == "std::backtrace::BacktraceFrame" {
+            return Ok(backtrace_frame_debug(value, options, indent));
+        }
         // std's `Debug` for `process::ExitStatus` is a manual
         // impl: it names the raw wait status the value holds
         // (`ExitStatus(unix_wait_status(N))` on unix), not the
