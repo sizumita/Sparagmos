@@ -2981,6 +2981,69 @@ class ConvertSideTests(unittest.TestCase):
             run.sysroot_lib, run.host_facts = orig_lib, orig_facts
         self.assertEqual(env["LD_LIBRARY_PATH"], "/tc/lib:/prev")
 
+    def test_toolchain_lib_dirs_windows_puts_sysroot_bin_first(self):
+        # The windows-gnu host class's staged driver still died
+        # with exit 3221225781 (STATUS_DLL_NOT_FOUND) after the
+        # lib dirs were added: the gnu-hosted toolchain's mingw
+        # runtime DLLs (libgcc_s_seh-1 / libwinpthread-1 /
+        # libstdc++-6) live in the sysroot bin dir alone, and a
+        # gnu-built driver loads them at startup. On Windows the
+        # bin dir therefore leads the library path; the MSVC
+        # build, whose rustc_driver the lib dirs already cover,
+        # is unaffected by the extra entry.
+        orig_bin, orig_lib, orig_facts = \
+            run.sysroot_bin, run.sysroot_lib, run.host_facts
+        run.sysroot_bin = lambda: "C:\\tc\\bin"
+        run.sysroot_lib = lambda: "C:\\tc\\lib"
+        run.host_facts = lambda: None
+        try:
+            with unittest.mock.patch.object(sys, "platform", "win32"):
+                self.assertEqual(run._toolchain_lib_dirs(),
+                                 ["C:\\tc\\bin", "C:\\tc\\lib"])
+        finally:
+            run.sysroot_bin, run.sysroot_lib, run.host_facts = \
+                orig_bin, orig_lib, orig_facts
+
+    def test_toolchain_lib_dirs_posix_keeps_lib_only_form(self):
+        # Off Windows the bin dir is not consulted at all: the
+        # historical lib-only library path is unchanged.
+        orig_bin, orig_lib, orig_facts = \
+            run.sysroot_bin, run.sysroot_lib, run.host_facts
+        run.sysroot_bin = lambda: "/tc/bin"
+        run.sysroot_lib = lambda: "/tc/lib"
+        run.host_facts = lambda: None
+        try:
+            with unittest.mock.patch.object(sys, "platform", "linux"):
+                self.assertEqual(run._toolchain_lib_dirs(),
+                                 ["/tc/lib"])
+        finally:
+            run.sysroot_bin, run.sysroot_lib, run.host_facts = \
+                orig_bin, orig_lib, orig_facts
+
+    def test_convert_env_windows_path_carries_sysroot_bin(self):
+        # End to end through convert_side on a (simulated)
+        # Windows host: PATH gains the sysroot bin dir ahead of
+        # the lib dir, so the windows-gnu class's driver can
+        # start and a failure-expecting --emit link record (the
+        # raw-dylib dlltool pair) sees the driver's clean
+        # rejection instead of its loader death.
+        orig_bin, orig_lib, orig_facts = \
+            run.sysroot_bin, run.sysroot_lib, run.host_facts
+        run.sysroot_bin = lambda: "C:\\tc\\bin"
+        run.sysroot_lib = lambda: "C:\\tc\\lib"
+        run.host_facts = lambda: None
+        try:
+            with unittest.mock.patch.object(sys, "platform", "win32"), \
+                    unittest.mock.patch.dict(
+                        os.environ, {"PATH": "C:\\Windows"},
+                        clear=True):
+                env, out = self.run_env()
+        finally:
+            run.sysroot_bin, run.sysroot_lib, run.host_facts = \
+                orig_bin, orig_lib, orig_facts
+        self.assertEqual(env["PATH"],
+                         "C:\\tc\\bin;C:\\tc\\lib;C:\\Windows")
+
     def test_not_demanded_lines_are_parsed(self):
         out = self.run_stdout(
             "sparagmos-driver: t.rs (Stable MIR, 1.100.0)\n"

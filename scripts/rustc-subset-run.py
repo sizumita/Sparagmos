@@ -2189,6 +2189,58 @@ def sysroot_lib():
     return _SYSROOT_LIB
 
 
+_SYSROOT_BIN = None
+
+
+def sysroot_bin():
+    """The reference toolchain bin dir (the compiler binaries).
+
+    On a Windows host this dir also holds the DLLs a compiler
+    binary needs beside it: rustc_driver / libLLVM and, for the
+    gnu-hosted toolchain, the mingw runtime DLLs
+    (libgcc_s_seh-1 / libwinpthread-1 / libstdc++-6) a
+    gnu-built binary loads at startup. A staged driver binary
+    living elsewhere resolves those through PATH, never
+    through the exe-directory rule that covers the toolchain's
+    own binaries in place."""
+    global _SYSROOT_BIN
+    if _SYSROOT_BIN is None:
+        try:
+            out = subprocess.run(
+                rustc_cmd() + ["--print", "sysroot"],
+                capture_output=True, text=True, timeout=30)
+            _SYSROOT_BIN = str(Path(out.stdout.strip()) / "bin")
+        except Exception:
+            _SYSROOT_BIN = ""
+    return _SYSROOT_BIN
+
+
+def _toolchain_lib_dirs():
+    """The toolchain dirs a staged driver invocation needs on
+    its library path, in loader order: on Windows the sysroot
+    bin dir first (see sysroot_bin: the gnu-hosted toolchain's
+    runtime DLLs live there alone -- the lib dirs below hold
+    rustc_driver for the MSVC build, which is why the MSVC host
+    class's records started once the lib dirs were added but
+    the windows-gnu class's driver still died with exit
+    3221225781, STATUS_DLL_NOT_FOUND), then the sysroot lib
+    dir, then the host target's lib dir. Off Windows the bin
+    dir carries no shared libraries the loader would use, so
+    the historical lib-only form is kept."""
+    dirs = []
+    if _on_windows():
+        sbin = sysroot_bin()
+        if sbin:
+            dirs.append(sbin)
+    slib = sysroot_lib()
+    if slib:
+        dirs.append(slib)
+    facts = host_facts()
+    if facts is not None and facts.target_lib_dir() is not None:
+        dirs.append(str(facts.target_lib_dir()))
+    return dirs
+
+
 CRATE_TYPE_RE = re.compile(r"crate_type\s*=\s*\"([^\"]+)\"")
 CRATE_NAME_RE = re.compile(r"crate_name\s*=\s*\"([^\"]+)\"")
 
@@ -3344,13 +3396,7 @@ def sparagmos_side(path, edition, driver_bin, cwd=None, rustc_args=(),
     # the shared std and the attempt's dylib auxiliaries, and
     # they inherit this process's environment. A test's own
     # exec-env still wins (applied after).
-    lib_dirs = []
-    slib = sysroot_lib()
-    if slib:
-        lib_dirs.append(slib)
-    facts = host_facts()
-    if facts is not None and facts.target_lib_dir() is not None:
-        lib_dirs.append(str(facts.target_lib_dir()))
+    lib_dirs = _toolchain_lib_dirs()
     if cwd is not None:
         lib_dirs.append(str(Path(cwd) / "auxlibs"))
     if lib_dirs:
@@ -4025,13 +4071,7 @@ def sparagmos_debug_side(path, edition, driver_bin, dialect, script_text,
         # Windows loader resolves through PATH; without the
         # sysroot lib dir the driver cannot start on a Windows
         # host (exit 3221225781, STATUS_DLL_NOT_FOUND).
-        lib_dirs = []
-        slib = sysroot_lib()
-        if slib:
-            lib_dirs.append(slib)
-        facts = host_facts()
-        if facts is not None and facts.target_lib_dir() is not None:
-            lib_dirs.append(str(facts.target_lib_dir()))
+        lib_dirs = _toolchain_lib_dirs()
         if lib_dirs:
             name, value = _lib_path_entry(lib_dirs)
             env[name] = value
@@ -4561,13 +4601,7 @@ def coverage_side(driver_bin, mode, path, edition, cwd, rustc_args,
     for name in aux_env_scrub:
         argv += ["--aux-env-scrub", name]
     env = dict(BOOTSTRAP_ENV)
-    lib_dirs = []
-    slib = sysroot_lib()
-    if slib:
-        lib_dirs.append(slib)
-    facts = host_facts()
-    if facts is not None and facts.target_lib_dir() is not None:
-        lib_dirs.append(str(facts.target_lib_dir()))
+    lib_dirs = _toolchain_lib_dirs()
     if cwd is not None:
         lib_dirs.append(str(Path(cwd) / "auxlibs"))
     if lib_dirs:
@@ -6091,13 +6125,7 @@ def convert_side(path, edition, driver_bin, rustc_args=(), aux_specs=(),
     # STATUS_DLL_NOT_FOUND) -- the death every Windows
     # host-class compile-check record showed. The test's own
     # rustc-env (env_extra, applied after) still wins.
-    lib_dirs = []
-    slib = sysroot_lib()
-    if slib:
-        lib_dirs.append(slib)
-    facts = host_facts()
-    if facts is not None and facts.target_lib_dir() is not None:
-        lib_dirs.append(str(facts.target_lib_dir()))
+    lib_dirs = _toolchain_lib_dirs()
     if lib_dirs:
         name, value = _lib_path_entry(lib_dirs)
         env[name] = value
