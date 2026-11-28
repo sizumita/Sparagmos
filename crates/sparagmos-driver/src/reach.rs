@@ -137,17 +137,19 @@ pub const MAX_INSTANTIATION_EXPANDED_SIZE: usize = 1 << 15;
 /// The collection cap guards which instances get demanded, but
 /// conversion itself walks whatever types the collected bodies
 /// carry: a body whose locals spell a type tree past every
-/// collection bound still materializes it node by node into the
-/// owned `sparagmos_mir::Ty` tree. Nested closures are the
-/// sharp case: a closure type spells its captured type twice,
-/// so each nesting level doubles the tree the converter builds,
-/// and a chain of independent calls (thirty `dup` calls in one
-/// `main`, tests/ui/closures/issue-72408-nested-closures-
-/// exponential.rs) reaches the doubling without any single
-/// demand tripping the collection cap first. The converter
-/// therefore refuses a type whose expanded tree exceeds this
-/// bound, reporting it like any other unsupported construct in
-/// the body that carries it.
+/// collection bound would still materialize it node by node
+/// into the owned `sparagmos_mir::Ty` tree. Nested closures
+/// are the sharp case: a closure type spells its captured type
+/// twice, so each nesting level doubles the tree the converter
+/// builds, and a chain of independent calls (thirty `dup`
+/// calls in one `main`, tests/ui/closures/issue-72408-nested-
+/// closures-exponential.rs) reaches the doubling without any
+/// single demand tripping the collection cap first. The
+/// converter therefore erases a type whose expanded tree
+/// exceeds this bound to the `Ty::Error` placeholder instead
+/// of materializing it: the type is finite and the compiler
+/// accepted the body that carries it, so the body converts
+/// whole, with only this one spelling unmaterialized.
 ///
 /// The value is set by what legitimate conversion reaches, not
 /// by the collection cap: bodies converted for the iterator
@@ -201,6 +203,16 @@ pub fn generic_args_within_expanded_size(args: &GenericArgs, limit: usize) -> bo
                 self.budget -= size;
                 return true;
             }
+            // A type already known to exceed some budget (see
+            // EXPANDED_SIZE_LOWER_BOUNDS) exceeds every
+            // smaller-or-equal budget without a re-walk.
+            if let Some(bound) = EXPANDED_SIZE_LOWER_BOUNDS
+                .with(|cache| cache.borrow().get(ty).copied())
+            {
+                if bound >= self.budget {
+                    return false;
+                }
+            }
             let budget_before = self.budget;
             if !self.node() {
                 return false;
@@ -251,6 +263,18 @@ pub fn generic_args_within_expanded_size(args: &GenericArgs, limit: usize) -> bo
                 EXPANDED_SIZE_CACHE.with(|cache| {
                     cache.borrow_mut().insert(*ty, size);
                 });
+            } else {
+                // The walk ran out of budget inside this type:
+                // the nodes it consumed plus the child that
+                // would not fit prove the expanded size exceeds
+                // the budget this type was entered with, so
+                // that budget is a sound lower bound (see
+                // EXPANDED_SIZE_LOWER_BOUNDS).
+                EXPANDED_SIZE_LOWER_BOUNDS.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    let slot = cache.entry(*ty).or_insert(0);
+                    *slot = (*slot).max(budget_before);
+                });
             }
             within
         }
@@ -281,15 +305,33 @@ thread_local! {
     /// every occurrence and every demand pass: re-expanding
     /// them per check makes the guard cost the full expanded
     /// size per demanded instance, which dwarfs the
-    /// conversion it guards. Only exact sizes are stored: a
-    /// type whose measurement ran out of budget is not
-    /// memoized (its size is only known to exceed the budget
-    /// it was measured against). Cleared whenever a fresh
-    /// `Converter` starts a compilation (see
+    /// conversion it guards. Only exact sizes are stored
+    /// here: a type whose measurement ran out of budget has
+    /// no exact size to store - what is known about it (that
+    /// its size exceeds the budget it was measured against)
+    /// is memoized separately, as a lower bound (see
+    /// [`EXPANDED_SIZE_LOWER_BOUNDS`]). Cleared whenever a
+    /// fresh `Converter` starts a compilation (see
     /// [`clear_expanded_size_cache`]), so handles from an
     /// earlier compilation in the same process are never
     /// read back.
     static EXPANDED_SIZE_CACHE: std::cell::RefCell<sparagmos_mir::FastMap<Ty, usize>> =
+        std::cell::RefCell::new(sparagmos_mir::FastMap::default());
+
+    /// Lower bounds on expanded sizes, keyed by the type
+    /// handle like EXPANDED_SIZE_CACHE: an entry ty -> b
+    /// records that the expanded size of ty is known to
+    /// exceed b (a measurement of ty ran out of budget
+    /// after being entered with budget b). Exact sizes are
+    /// unknowable for such types without the full expansion,
+    /// but the bound alone decides every later check whose
+    /// budget does not exceed it — and those are the checks
+    /// that matter, because a body that spells an over-limit
+    /// type mentions it (and its over-limit subterms) dozens
+    /// of times, and re-walking to the limit for every mention
+    /// costs the full limit per mention. Cleared together
+    /// with EXPANDED_SIZE_CACHE.
+    static EXPANDED_SIZE_LOWER_BOUNDS: std::cell::RefCell<sparagmos_mir::FastMap<Ty, usize>> =
         std::cell::RefCell::new(sparagmos_mir::FastMap::default());
 }
 
@@ -299,6 +341,7 @@ thread_local! {
 /// the compilation that interned them.
 pub fn clear_expanded_size_cache() {
     EXPANDED_SIZE_CACHE.with(|cache| cache.borrow_mut().clear());
+    EXPANDED_SIZE_LOWER_BOUNDS.with(|cache| cache.borrow_mut().clear());
 }
 
 
@@ -1346,16 +1389,20 @@ pub fn unrepresentable_local(body: &sm::Body) -> Option<String> {
 /// a monomorphic instance body they are concrete; inside the
 /// generic definition's body they still mention parameters, and
 /// the caller decides what that means for each entry.
-fn walk_closure_args(args: &GenericArgs, out: &mut Vec<(ClosureDef, GenericArgs)>) {
+fn walk_closure_args(
+    args: &GenericArgs,
+    out: &mut Vec<(ClosureDef, GenericArgs)>,
+    seen: &mut sparagmos_mir::FastSet<Ty>,
+) {
     for arg in &args.0 {
         match arg {
-            GenericArgKind::Type(ty) => walk_closure_ty(ty, out),
+            GenericArgKind::Type(ty) => walk_closure_ty(ty, out, seen),
             GenericArgKind::Const(konst) => match konst.kind() {
                 rustc_public::ty::TyConstKind::Unevaluated(_, inner) => {
-                    walk_closure_args(&inner, out)
+                    walk_closure_args(&inner, out, seen)
                 }
                 rustc_public::ty::TyConstKind::Value(ty, _)
-                | rustc_public::ty::TyConstKind::ZSTValue(ty) => walk_closure_ty(&ty, out),
+                | rustc_public::ty::TyConstKind::ZSTValue(ty) => walk_closure_ty(&ty, out, seen),
                 _ => {}
             },
             GenericArgKind::Lifetime(_) => {}
@@ -1363,7 +1410,23 @@ fn walk_closure_args(args: &GenericArgs, out: &mut Vec<(ClosureDef, GenericArgs)
     }
 }
 
-fn walk_closure_ty(ty: &Ty, out: &mut Vec<(ClosureDef, GenericArgs)>) {
+fn walk_closure_ty(
+    ty: &Ty,
+    out: &mut Vec<(ClosureDef, GenericArgs)>,
+    seen: &mut sparagmos_mir::FastSet<Ty>,
+) {
+    // Types are walked by identity, not by occurrence: the
+    // result is the set of closure types a body mentions, and
+    // a type already walked has already contributed every
+    // closure in its tree. Walking by occurrence is not just
+    // wasteful on shared trees - a closure type spells its
+    // captured type twice in its arguments, so a chain of
+    // nested closures is a DAG whose occurrence tree doubles
+    // per level, and the walk (and the `out` vec it fills)
+    // grows exponentially in the nesting depth.
+    if !seen.insert(*ty) {
+        return;
+    }
     // A type whose conversion tree passes through a coroutine-
     // closure type cannot be asked its kind at all (the bridge
     // leaves that conversion unimplemented). The aggregate that
@@ -1380,49 +1443,51 @@ fn walk_closure_ty(ty: &Ty, out: &mut Vec<(ClosureDef, GenericArgs)>) {
             crate::convert::coroutine_closure_const_parts(ty)
         {
             out.push((ClosureDef(def), args.clone()));
-            walk_closure_args(&args, out);
+            walk_closure_args(&args, out, seen);
         }
         return;
     };
     match kind {
         TyKind::RigidTy(RigidTy::Closure(def, args)) => {
             out.push((def, args.clone()));
-            walk_closure_args(&args, out);
+            walk_closure_args(&args, out, seen);
         }
         TyKind::RigidTy(RigidTy::Ref(_, inner, _))
         | TyKind::RigidTy(RigidTy::RawPtr(inner, _))
-        | TyKind::RigidTy(RigidTy::Slice(inner)) => walk_closure_ty(&inner, out),
-        TyKind::RigidTy(RigidTy::Array(inner, _)) => walk_closure_ty(&inner, out),
-        TyKind::RigidTy(RigidTy::Pat(inner, _)) => walk_closure_ty(&inner, out),
+        | TyKind::RigidTy(RigidTy::Slice(inner)) => walk_closure_ty(&inner, out, seen),
+        TyKind::RigidTy(RigidTy::Array(inner, _)) => walk_closure_ty(&inner, out, seen),
+        TyKind::RigidTy(RigidTy::Pat(inner, _)) => walk_closure_ty(&inner, out, seen),
         TyKind::RigidTy(RigidTy::Tuple(elems)) => {
             for elem in &elems {
-                walk_closure_ty(elem, out);
+                walk_closure_ty(elem, out, seen);
             }
         }
         TyKind::RigidTy(RigidTy::FnPtr(sig)) => {
             for t in &sig.value.inputs_and_output {
-                walk_closure_ty(t, out);
+                walk_closure_ty(t, out, seen);
             }
         }
         TyKind::RigidTy(RigidTy::Adt(_, args))
         | TyKind::RigidTy(RigidTy::FnDef(_, args))
         | TyKind::RigidTy(RigidTy::Coroutine(_, args))
         | TyKind::RigidTy(RigidTy::CoroutineClosure(_, args))
-        | TyKind::RigidTy(RigidTy::CoroutineWitness(_, args)) => walk_closure_args(&args, out),
+        | TyKind::RigidTy(RigidTy::CoroutineWitness(_, args)) => {
+            walk_closure_args(&args, out, seen)
+        }
         TyKind::RigidTy(RigidTy::Dynamic(bounds, _)) => {
             for bound in &bounds {
                 match &bound.value {
                     rustc_public::ty::ExistentialPredicate::Trait(t) => {
-                        walk_closure_args(&t.generic_args, out)
+                        walk_closure_args(&t.generic_args, out, seen)
                     }
                     rustc_public::ty::ExistentialPredicate::Projection(p) => {
-                        walk_closure_args(&p.generic_args, out)
+                        walk_closure_args(&p.generic_args, out, seen)
                     }
                     rustc_public::ty::ExistentialPredicate::AutoTrait(_) => {}
                 }
             }
         }
-        TyKind::Alias(_, alias) => walk_closure_args(&alias.args, out),
+        TyKind::Alias(_, alias) => walk_closure_args(&alias.args, out, seen),
         _ => {}
     }
 }
@@ -2687,19 +2752,23 @@ fn first_type_arg(args: &GenericArgs) -> Option<&Ty> {
 /// The closure types among one set of generic arguments.
 pub fn closures_in_args(args: &GenericArgs) -> Vec<(ClosureDef, GenericArgs)> {
     let mut out = Vec::new();
-    walk_closure_args(args, &mut out);
+    let mut seen = sparagmos_mir::FastSet::default();
+    walk_closure_args(args, &mut out, &mut seen);
     out
 }
 
 pub fn closure_targets(body: &mir::Body) -> Vec<(ClosureDef, GenericArgs)> {
     let locals = body.locals();
     let mut out = Vec::new();
+    let mut seen = sparagmos_mir::FastSet::default();
     for decl in locals {
-        walk_closure_ty(&decl.ty, &mut out);
+        walk_closure_ty(&decl.ty, &mut out, &mut seen);
     }
-    let mut operand_ty = |op: &Operand, out: &mut Vec<(ClosureDef, GenericArgs)>| {
+    let mut operand_ty = |op: &Operand,
+                          out: &mut Vec<(ClosureDef, GenericArgs)>,
+                          seen: &mut sparagmos_mir::FastSet<Ty>| {
         if let Ok(ty) = op.ty(&locals) {
-            walk_closure_ty(&ty, out);
+            walk_closure_ty(&ty, out, seen);
         }
     };
     for bb in &body.blocks {
@@ -2710,9 +2779,9 @@ pub fn closure_targets(body: &mir::Body) -> Vec<(ClosureDef, GenericArgs)> {
             match rvalue {
                 Rvalue::Aggregate(AggregateKind::Closure(def, args), ops) => {
                     out.push((*def, args.clone()));
-                    walk_closure_args(args, &mut out);
+                    walk_closure_args(args, &mut out, &mut seen);
                     for op in ops {
-                        operand_ty(op, &mut out);
+                        operand_ty(op, &mut out, &mut seen);
                     }
                 }
                 Rvalue::Aggregate(AggregateKind::CoroutineClosure(def, args), ops) => {
@@ -2727,39 +2796,41 @@ pub fn closure_targets(body: &mir::Body) -> Vec<(ClosureDef, GenericArgs)> {
                     // is instantiated through the closure machinery
                     // like any other closure.
                     out.push((ClosureDef(def.def_id()), args.clone()));
-                    walk_closure_args(args, &mut out);
+                    walk_closure_args(args, &mut out, &mut seen);
                     for op in ops {
-                        operand_ty(op, &mut out);
+                        operand_ty(op, &mut out, &mut seen);
                     }
                 }
                 Rvalue::Aggregate(_, ops) => {
                     for op in ops {
-                        operand_ty(op, &mut out);
+                        operand_ty(op, &mut out, &mut seen);
                     }
                 }
                 Rvalue::Use(op, _)
                 | Rvalue::Repeat(op, _)
-                | Rvalue::UnaryOp(_, op) => operand_ty(op, &mut out),
+                | Rvalue::UnaryOp(_, op) => operand_ty(op, &mut out, &mut seen),
                 Rvalue::Cast(_, op, ty) => {
-                    operand_ty(op, &mut out);
-                    walk_closure_ty(ty, &mut out);
+                    operand_ty(op, &mut out, &mut seen);
+                    walk_closure_ty(ty, &mut out, &mut seen);
                 }
                 Rvalue::BinaryOp(_, a, b) | Rvalue::CheckedBinaryOp(_, a, b) => {
-                    operand_ty(a, &mut out);
-                    operand_ty(b, &mut out);
+                    operand_ty(a, &mut out, &mut seen);
+                    operand_ty(b, &mut out, &mut seen);
                 }
                 _ => {}
             }
         }
         match &bb.terminator.kind {
             TerminatorKind::Call { func, args, .. } => {
-                operand_ty(func, &mut out);
+                operand_ty(func, &mut out, &mut seen);
                 for op in args {
-                    operand_ty(op, &mut out);
+                    operand_ty(op, &mut out, &mut seen);
                 }
             }
-            TerminatorKind::Assert { cond, .. } => operand_ty(cond, &mut out),
-            TerminatorKind::SwitchInt { discr, .. } => operand_ty(discr, &mut out),
+            TerminatorKind::Assert { cond, .. } => operand_ty(cond, &mut out, &mut seen),
+            TerminatorKind::SwitchInt { discr, .. } => {
+                operand_ty(discr, &mut out, &mut seen)
+            }
             _ => {}
         }
     }
@@ -2782,16 +2853,17 @@ pub fn coroutine_targets(body: &mir::Body) -> Vec<(rustc_public::ty::CoroutineDe
     fn walk_args(
         args: &GenericArgs,
         out: &mut Vec<(rustc_public::ty::CoroutineDef, GenericArgs)>,
+        seen: &mut sparagmos_mir::FastSet<Ty>,
     ) {
         for arg in &args.0 {
             match arg {
-                GenericArgKind::Type(ty) => walk_ty(ty, out),
+                GenericArgKind::Type(ty) => walk_ty(ty, out, seen),
                 GenericArgKind::Const(konst) => match konst.kind() {
                     rustc_public::ty::TyConstKind::Unevaluated(_, inner) => {
-                        walk_args(&inner, out)
+                        walk_args(&inner, out, seen)
                     }
                     rustc_public::ty::TyConstKind::Value(ty, _)
-                    | rustc_public::ty::TyConstKind::ZSTValue(ty) => walk_ty(&ty, out),
+                    | rustc_public::ty::TyConstKind::ZSTValue(ty) => walk_ty(&ty, out, seen),
                     _ => {}
                 },
                 GenericArgKind::Lifetime(_) => {}
@@ -2799,7 +2871,18 @@ pub fn coroutine_targets(body: &mir::Body) -> Vec<(rustc_public::ty::CoroutineDe
         }
     }
 
-    fn walk_ty(ty: &Ty, out: &mut Vec<(rustc_public::ty::CoroutineDef, GenericArgs)>) {
+    fn walk_ty(
+        ty: &Ty,
+        out: &mut Vec<(rustc_public::ty::CoroutineDef, GenericArgs)>,
+        seen: &mut sparagmos_mir::FastSet<Ty>,
+    ) {
+        // Walked by identity, not by occurrence, like
+        // `walk_closure_ty`: the result is a set of mentions,
+        // and occurrence-walking a shared type tree whose
+        // expansion doubles per nesting level is exponential.
+        if !seen.insert(*ty) {
+            return;
+        }
         // A type passing through a coroutine-closure type
         // cannot be asked its kind (see `guarded_ty_kind`);
         // nothing can be extracted from it here either.
@@ -2809,55 +2892,59 @@ pub fn coroutine_targets(body: &mir::Body) -> Vec<(rustc_public::ty::CoroutineDe
         match kind {
             TyKind::RigidTy(RigidTy::Coroutine(def, args)) => {
                 out.push((def, args.clone()));
-                walk_args(&args, out);
+                walk_args(&args, out, seen);
             }
             TyKind::RigidTy(RigidTy::Ref(_, inner, _))
             | TyKind::RigidTy(RigidTy::RawPtr(inner, _))
-            | TyKind::RigidTy(RigidTy::Slice(inner)) => walk_ty(&inner, out),
-            TyKind::RigidTy(RigidTy::Array(inner, _)) => walk_ty(&inner, out),
-            TyKind::RigidTy(RigidTy::Pat(inner, _)) => walk_ty(&inner, out),
+            | TyKind::RigidTy(RigidTy::Slice(inner)) => walk_ty(&inner, out, seen),
+            TyKind::RigidTy(RigidTy::Array(inner, _)) => walk_ty(&inner, out, seen),
+            TyKind::RigidTy(RigidTy::Pat(inner, _)) => walk_ty(&inner, out, seen),
             TyKind::RigidTy(RigidTy::Tuple(elems)) => {
                 for elem in &elems {
-                    walk_ty(elem, out);
+                    walk_ty(elem, out, seen);
                 }
             }
             TyKind::RigidTy(RigidTy::FnPtr(sig)) => {
                 for t in &sig.value.inputs_and_output {
-                    walk_ty(t, out);
+                    walk_ty(t, out, seen);
                 }
             }
             TyKind::RigidTy(RigidTy::Adt(_, args))
             | TyKind::RigidTy(RigidTy::FnDef(_, args))
             | TyKind::RigidTy(RigidTy::Closure(_, args))
             | TyKind::RigidTy(RigidTy::CoroutineClosure(_, args))
-            | TyKind::RigidTy(RigidTy::CoroutineWitness(_, args)) => walk_args(&args, out),
+            | TyKind::RigidTy(RigidTy::CoroutineWitness(_, args)) => {
+                walk_args(&args, out, seen)
+            }
             TyKind::RigidTy(RigidTy::Dynamic(bounds, _)) => {
                 for bound in &bounds {
                     match &bound.value {
                         rustc_public::ty::ExistentialPredicate::Trait(t) => {
-                            walk_args(&t.generic_args, out)
+                            walk_args(&t.generic_args, out, seen)
                         }
                         rustc_public::ty::ExistentialPredicate::Projection(p) => {
-                            walk_args(&p.generic_args, out)
+                            walk_args(&p.generic_args, out, seen)
                         }
                         rustc_public::ty::ExistentialPredicate::AutoTrait(_) => {}
                     }
                 }
             }
-            TyKind::Alias(_, alias) => walk_args(&alias.args, out),
+            TyKind::Alias(_, alias) => walk_args(&alias.args, out, seen),
             _ => {}
         }
     }
 
     let locals = body.locals();
     let mut out = Vec::new();
+    let mut seen = sparagmos_mir::FastSet::default();
     for decl in locals {
-        walk_ty(&decl.ty, &mut out);
+        walk_ty(&decl.ty, &mut out, &mut seen);
     }
     let mut operand_ty = |op: &Operand,
-                          out: &mut Vec<(rustc_public::ty::CoroutineDef, GenericArgs)>| {
+                          out: &mut Vec<(rustc_public::ty::CoroutineDef, GenericArgs)>,
+                          seen: &mut sparagmos_mir::FastSet<Ty>| {
         if let Ok(ty) = op.ty(&locals) {
-            walk_ty(&ty, out);
+            walk_ty(&ty, out, seen);
         }
     };
     for bb in &body.blocks {
@@ -2868,39 +2955,41 @@ pub fn coroutine_targets(body: &mir::Body) -> Vec<(rustc_public::ty::CoroutineDe
             match rvalue {
                 Rvalue::Aggregate(AggregateKind::Coroutine(def, args), ops) => {
                     out.push((*def, args.clone()));
-                    walk_args(args, &mut out);
+                    walk_args(args, &mut out, &mut seen);
                     for op in ops {
-                        operand_ty(op, &mut out);
+                        operand_ty(op, &mut out, &mut seen);
                     }
                 }
                 Rvalue::Aggregate(_, ops) => {
                     for op in ops {
-                        operand_ty(op, &mut out);
+                        operand_ty(op, &mut out, &mut seen);
                     }
                 }
                 Rvalue::Use(op, _) | Rvalue::Repeat(op, _) | Rvalue::UnaryOp(_, op) => {
-                    operand_ty(op, &mut out)
+                    operand_ty(op, &mut out, &mut seen)
                 }
                 Rvalue::Cast(_, op, ty) => {
-                    operand_ty(op, &mut out);
-                    walk_ty(ty, &mut out);
+                    operand_ty(op, &mut out, &mut seen);
+                    walk_ty(ty, &mut out, &mut seen);
                 }
                 Rvalue::BinaryOp(_, a, b) | Rvalue::CheckedBinaryOp(_, a, b) => {
-                    operand_ty(a, &mut out);
-                    operand_ty(b, &mut out);
+                    operand_ty(a, &mut out, &mut seen);
+                    operand_ty(b, &mut out, &mut seen);
                 }
                 _ => {}
             }
         }
         match &bb.terminator.kind {
             TerminatorKind::Call { func, args, .. } => {
-                operand_ty(func, &mut out);
+                operand_ty(func, &mut out, &mut seen);
                 for op in args {
-                    operand_ty(op, &mut out);
+                    operand_ty(op, &mut out, &mut seen);
                 }
             }
-            TerminatorKind::Assert { cond, .. } => operand_ty(cond, &mut out),
-            TerminatorKind::SwitchInt { discr, .. } => operand_ty(discr, &mut out),
+            TerminatorKind::Assert { cond, .. } => operand_ty(cond, &mut out, &mut seen),
+            TerminatorKind::SwitchInt { discr, .. } => {
+                operand_ty(discr, &mut out, &mut seen)
+            }
             _ => {}
         }
     }

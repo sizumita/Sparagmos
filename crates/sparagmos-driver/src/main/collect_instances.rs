@@ -440,22 +440,43 @@ pub(crate) fn collect_local_instances(
             // only linearly deep, so the depth check below cannot
             // bind before the type expansion exhausts memory.
             // The size of the demanded arguments is the quantity
-            // that explodes, so it is the one capped here;
-            // tripping it is reported exactly like the depth
-            // limit, since it is the same rustc failure, reached
-            // through the expansion rustc's interning keeps
-            // implicit.
+            // that explodes, so it is the one capped here.
+            //
+            // What tripping it means depends on the demand's
+            // shape. When the demanded definition already
+            // appears on the current demand path, the demand is
+            // one turn of a size-increasing recursion: tripping
+            // is reported exactly like the depth limit, since it
+            // is the same rustc failure, reached through the
+            // expansion rustc's interning keeps implicit. When
+            // it does not, the demand is flat: a body the
+            // compiler itself monomorphized names a finite
+            // instance whose arguments happen to be enormous (a
+            // `main` demanding one generic function at thirty
+            // nested-closure types, each spelling the previous
+            // twice). That instance is not a recursion-limit
+            // violation - rustc instantiates it without
+            // complaint - so it is simply not collected, the
+            // same outcome an unresolvable demand gets: no
+            // failure is recorded for its owners and the
+            // compilation is not sealed. The bodies that spell
+            // its types still convert, with the over-limit types
+            // erased at conversion (see `Converter::ty`), so
+            // leaving the instance uncollected loses nothing the
+            // converter could have materialized.
             if !sparagmos_driver::reach::generic_args_within_expanded_size(
                 &args,
                 sparagmos_driver::reach::MAX_INSTANTIATION_EXPANDED_SIZE,
             ) {
-                if recursion_limit.is_none() {
-                    *recursion_limit = Some(format!(
-                        "reached the recursion limit while instantiating `{}` (instantiation size limit)",
-                        def.name()
-                    ));
+                if path.get(&resolved).copied().unwrap_or(0) > 0 {
+                    if recursion_limit.is_none() {
+                        *recursion_limit = Some(format!(
+                            "reached the recursion limit while instantiating `{}` (instantiation size limit)",
+                            def.name()
+                        ));
+                    }
+                    fail_all(&mut *demands, &owners, "recursion limit reached".to_string());
                 }
-                fail_all(&mut *demands, &owners, "recursion limit reached".to_string());
                 continue;
             }
             // The recursion-limit check mirrors rustc's mono
@@ -748,10 +769,17 @@ pub(crate) fn collect_closure_instances(
 
     let deferred_names: sparagmos_mir::FastMap<rustc_public::DefId, &str> =
         deferred.iter().map(|d| (d.def, d.name.as_str())).collect();
-    let mut queue: VecDeque<rustc_public::mir::Body> = seeds.iter().cloned().collect();
+    // The queue carries each body's demand path - the counts
+    // of the closure definitions whose collected bodies the
+    // scan reached this body through - for the same reason the
+    // function-instance collection carries one: an oversized
+    // demand's meaning depends on whether its definition
+    // already appears on the path (see the size cap below).
+    let mut queue: VecDeque<(rustc_public::mir::Body, DemandPath)> =
+        seeds.iter().map(|b| (b.clone(), DemandPath::default())).collect();
     let mut extra_seeds: Vec<rustc_public::mir::Body> = Vec::new();
 
-    while let Some(body) = queue.pop_front() {
+    while let Some((body, path)) = queue.pop_front() {
         // Instance resolution goes through the compiler's
         // internals and can panic on exotic targets; isolate each
         // scanned body exactly as the function-instance collection
@@ -794,30 +822,42 @@ pub(crate) fn collect_closure_instances(
                 }
                 let owners = [referenced];
                 // The expanded-size cap, as in the function
-                // demand pass: a closure demanded with
-                // size-increasing arguments is the same
-                // recursion-limit situation. A foreign closure
-                // is the exception: its arguments come from a
-                // body the compiler already monomorphized, so
-                // the instance is finite by construction (the
-                // foreign demand graph of a deeply nested but
-                // legitimate program measures far past the cap;
-                // see the reachability collection, which exempts
-                // foreign demand for the same reason). Tripping
-                // the cap there fails only that demand, recorded
-                // under the same reason; it must not fail the
-                // whole compilation as a recursion-limit error.
+                // demand pass. A foreign closure's arguments
+                // come from a body the compiler already
+                // monomorphized, so the instance is finite by
+                // construction (the foreign demand graph of a
+                // deeply nested but legitimate program measures
+                // far past the cap; see the reachability
+                // collection, which exempts foreign demand for
+                // the same reason): tripping the cap there fails
+                // only that demand, recorded under the same
+                // reason. A local closure is judged by its
+                // demand path, exactly as in the function pass:
+                // a demand whose definition already appears on
+                // the path is one turn of a size-increasing
+                // recursion, and tripping seals the compilation
+                // as a recursion-limit error; a flat demand (a
+                // converted body mentioning a closure type whose
+                // arguments are enormous because a captured type
+                // is spelled twice per nesting level) names a
+                // finite instance the compiler accepted, so it
+                // is simply not collected - no failure is
+                // recorded and the compilation is not sealed.
                 if !sparagmos_driver::reach::generic_args_within_expanded_size(
                     &args,
                     sparagmos_driver::reach::MAX_INSTANTIATION_EXPANDED_SIZE,
                 ) {
-                    if !foreign && recursion_limit.is_none() {
-                        *recursion_limit = Some(format!(
-                            "reached the recursion limit while instantiating `{}` (instantiation size limit)",
-                            base_name
-                        ));
+                    if foreign {
+                        fail_all(&mut *target_demands, &owners, "recursion limit reached".to_string());
+                    } else if path.get(&referenced).copied().unwrap_or(0) > 0 {
+                        if recursion_limit.is_none() {
+                            *recursion_limit = Some(format!(
+                                "reached the recursion limit while instantiating `{}` (instantiation size limit)",
+                                base_name
+                            ));
+                        }
+                        fail_all(&mut *target_demands, &owners, "recursion limit reached".to_string());
                     }
-                    fail_all(&mut *target_demands, &owners, "recursion limit reached".to_string());
                     continue;
                 }
                 let Some(kind) = closure_kind(&args) else {
@@ -925,7 +965,9 @@ pub(crate) fn collect_closure_instances(
                 match convert_body_isolated(&mut *conv, &ibody) {
                     Ok(converted) => {
                         *taken += 1;
-                        queue.push_back(ibody.clone());
+                        let mut child_path = path.clone();
+                        *child_path.entry(referenced).or_default() += 1;
+                        queue.push_back((ibody.clone(), child_path));
                         extra_seeds.push(ibody.clone());
                         let counts =
                             (ibody.blocks.len(), ibody.locals().len(), ibody.arg_locals().len());
