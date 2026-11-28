@@ -999,6 +999,26 @@ pub(crate) fn asm_scalar(ty: &rustc_public::ty::Ty) -> Option<sm::AsmScalar> {
 /// last segment would let an unrelated local function stand in
 /// for an external target the operand actually names.
 pub(crate) fn asm_ref_matches_def(def_name: &str, referenced: &str) -> bool {
+    if asm_ref_matches_path(def_name, referenced) {
+        return true;
+    }
+    // A `sym` operand naming a trait method spells the
+    // qualified path of the impl it resolves to
+    // (`<Thing as BitwiseNot>::bitwise_not`), while the
+    // definition's own name names the trait instead
+    // (`<crate>::BitwiseNot::bitwise_not`): the reference
+    // reduces to the `Trait::method` tail the definition
+    // carries.
+    let Some(reduced) = qualified_trait_ref_tail(referenced) else {
+        return false;
+    };
+    asm_ref_matches_path(def_name, &reduced)
+}
+
+/// The plain path match of [`asm_ref_matches_def`]: the
+/// definition's name is the referenced path, possibly with
+/// exactly its crate segment elided from the reference.
+fn asm_ref_matches_path(def_name: &str, referenced: &str) -> bool {
     if def_name == referenced {
         return true;
     }
@@ -1008,6 +1028,20 @@ pub(crate) fn asm_ref_matches_def(def_name: &str, referenced: &str) -> bool {
     // The elided prefix must be exactly the crate segment:
     // "<crate>::", with no further "::" inside it.
     prefix.len() > 2 && prefix.ends_with("::") && !prefix[..prefix.len() - 2].contains("::")
+}
+
+/// The `Trait::method` tail of a qualified trait-method
+/// reference (`<Type as Trait>::method`), or `None` for any
+/// other shape.
+fn qualified_trait_ref_tail(referenced: &str) -> Option<String> {
+    let inner = referenced.strip_prefix('<')?;
+    let (_, rest) = inner.split_once(" as ")?;
+    let (trait_path, method) = rest.rsplit_once(">::")?;
+    let trait_name = trait_path.rsplit("::").next()?;
+    if trait_name.is_empty() || method.is_empty() || method.contains("::") {
+        return None;
+    }
+    Some(format!("{trait_name}::{method}"))
 }
 
 /// The declared ABI of a function type (the type of a function

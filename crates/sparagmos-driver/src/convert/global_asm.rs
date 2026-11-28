@@ -22,6 +22,33 @@
 //! global item has no place in a function's register file), and
 //! the slice must be non-empty. Anything else keeps the
 //! declaration body-less, exactly as before.
+//! Bodies synthesized for functions defined by `global_asm!`.
+//!
+//! A function whose definition is a `global_asm!` block (declared
+//! in an `extern` block and defined by the assembly text under a
+//! label in the block) has no MIR body anywhere: the compiler
+//! emits the assembly verbatim and links calls to the label. The
+//! interpreter model can execute such a function exactly the way
+//! it executes a naked function — a single `InlineAsm` block whose
+//! register state the enclosing asm `call` step forwards — so the
+//! converter synthesizes that body from the `global_asm!` item:
+//! the segment of the item template that follows the label naming
+//! the function, up to its `ret` (or the next label), becomes the
+//! body template under the declared signature of the extern
+//! declaration.
+//!
+//! Only the plain class is synthesized: the segment must classify
+//! as an evaluable asm program on its own (see
+//! `sm::inline_asm_program`), carry no operand placeholders of its
+//! own (a segment naming constants or other symbols is outside
+//! the class), and end in a `ret` step. Anything else keeps no
+//! body, and a call to it stays the explicit unknown-function
+//! error it is today.
+//!
+//! The label naming a function takes two forms: the placeholder
+//! of the item's own `sym` operand for that function, and — for
+//! a block with no operand naming it — the literal label equal
+//! to the link symbol of an extern declaration in the crate.
 
 use super::*;
 
@@ -291,5 +318,281 @@ impl Converter {
             ));
         }
         None
+    }
+}
+
+
+/// The placeholder token the rendered template text carries for
+/// operand `idx` while segments are cut (see
+/// [`render_global_asm_text`]).
+fn placeholder_token(idx: usize) -> String {
+    format!("\u{1}{idx}\u{2}")
+}
+
+/// Render a `global_asm!` template (HIR pieces) as one text: the
+/// literal pieces verbatim, each placeholder as its token. The
+/// pieces of one macro argument join with the newline the
+/// compiler itself puts between the arguments of an asm template,
+/// which the piece boundaries already carry in the string pieces
+/// for `global_asm!` (each argument is its own piece run), so a
+/// plain concatenation is the text the assembler would read.
+fn render_global_asm_text(template: &[rustc_ast::InlineAsmTemplatePiece]) -> String {
+    let mut out = String::new();
+    for piece in template {
+        match piece {
+            rustc_ast::InlineAsmTemplatePiece::String(s) => out.push_str(s),
+            rustc_ast::InlineAsmTemplatePiece::Placeholder { operand_idx, .. } => {
+                out.push_str(&placeholder_token(*operand_idx))
+            }
+        }
+    }
+    out
+}
+
+/// Whether a trimmed line defines an asm label: a single
+/// identifier-shaped token (or a placeholder token) followed by
+/// a colon. Directives and instructions never take this shape
+/// (an instruction's first token is followed by operands, not a
+/// colon at the token's end).
+fn label_line_name(line: &str) -> Option<&str> {
+    let t = line.trim();
+    let (head, _) = t.split_once(':')?;
+    let head = head.trim();
+    if head.is_empty() || head.contains(char::is_whitespace) {
+        return None;
+    }
+    if head.starts_with('\u{1}') && head.ends_with('\u{2}') {
+        return Some(head);
+    }
+    if head
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))
+    {
+        Some(head)
+    } else {
+        None
+    }
+}
+
+/// The template segment a label heads: the lines after the label
+/// line (plus any instruction sharing that line), up to and
+/// including the first `ret` line, or up to the next label line
+/// when the segment has no `ret`. `None` when the label does not
+/// head a segment in the text.
+fn global_asm_segment(text: &str, label: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut start: Option<(usize, &str)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(name) = label_line_name(line) {
+            if name == label {
+                let rest = line.trim().split_once(':').map(|(_, r)| r).unwrap_or("");
+                start = Some((i, rest));
+                break;
+            }
+        }
+    }
+    let (head_idx, first_rest) = start?;
+    let mut segment: Vec<&str> = Vec::new();
+    if !first_rest.trim().is_empty() {
+        segment.push(first_rest.trim());
+    }
+    // Stacked labels (`foo:` / `_foo:` on consecutive lines)
+    // name one segment: the lines that are only a label, before
+    // the first instruction line, are aliases of the same head.
+    let mut body_start = head_idx + 1;
+    if segment.is_empty() {
+        while body_start < lines.len() {
+            let l = lines[body_start].trim();
+            if !l.is_empty() && label_line_name(l).is_some() && l.ends_with(':') {
+                body_start += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    for line in &lines[body_start..] {
+        if label_line_name(line).is_some() {
+            break;
+        }
+        segment.push(line);
+        let t = line.trim().to_ascii_lowercase();
+        if t == "ret" || t.starts_with("ret ") {
+            break;
+        }
+    }
+    let text = segment.join("\n");
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+impl Converter {
+    /// Synthesize bodies for the local `global_asm!`-defined
+    /// functions that conversion collected no body for (see the
+    /// module comment). Returns `(name, body, def_id, def_name)`
+    /// entries in the shape the collection appends to its body
+    /// list. A function whose segment is outside the plain class
+    /// is skipped silently: it keeps no body, exactly as today.
+    pub fn global_asm_bodies(
+        &mut self,
+        existing: &sparagmos_mir::FastSet<&str>,
+    ) -> Vec<(String, sm::Body, sm::DefId, String)> {
+        let Some(tcx) = compiler_tcx() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, sm::Body, sm::DefId, String)> = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        for local_def_id in tcx.iter_local_def_id() {
+            let def_id = local_def_id.to_def_id();
+            if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::GlobalAsm) {
+                continue;
+            }
+            let node = tcx.hir_node_by_def_id(local_def_id);
+            let rustc_hir::Node::Item(item) = node else {
+                continue;
+            };
+            let rustc_hir::ItemKind::GlobalAsm { asm, .. } = item.kind else {
+                continue;
+            };
+            let text = render_global_asm_text(asm.template);
+            texts.push(text.clone());
+            for (op_idx, (operand, _span)) in asm.operands.iter().enumerate() {
+                let rustc_hir::InlineAsmOperand::SymFn { expr } = operand else {
+                    continue;
+                };
+                let rustc_hir::ExprKind::Path(rustc_hir::QPath::Resolved(_, path)) = expr.kind
+                else {
+                    continue;
+                };
+                let fn_def_id = path.res.def_id();
+                let Some(entry) = self.global_asm_fn_body(tcx, fn_def_id, op_idx, &text, existing)
+                else {
+                    continue;
+                };
+                if out.iter().any(|(n, _, _, _)| n == &entry.0) {
+                    continue;
+                }
+                out.push(entry);
+            }
+        }
+        // A `global_asm!` block with no `sym` operand at all
+        // defines its functions by literal label alone: an
+        // extern declaration whose link symbol is one of the
+        // items' labels is defined by that label's segment.
+        for def in rustc_public::local_crate().fn_defs() {
+            let name = def.name();
+            if existing.contains(name.as_str()) || out.iter().any(|(n, _, _, _)| n == &name) {
+                continue;
+            }
+            let tcx_id = rustc_public::rustc_internal::internal(tcx, def.def_id());
+            if !tcx.is_foreign_item(tcx_id) {
+                continue;
+            }
+            let symbol = tcx
+                .symbol_name(rustc_middle::ty::Instance::mono(tcx, tcx_id))
+                .name
+                .to_string();
+            for text in &texts {
+                let Some(segment) = global_asm_segment(text, &symbol) else {
+                    continue;
+                };
+                if let Some(entry) = self.global_asm_segment_body(tcx_id, segment, existing) {
+                    out.push(entry);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    /// The synthesized body of one `global_asm!`-defined
+    /// function: `fn_def_id` is the extern declaration the item's
+    /// `sym` operand `op_idx` names, and `text` is the item's
+    /// rendered template.
+    fn global_asm_fn_body(
+        &mut self,
+        tcx: rustc_middle::ty::TyCtxt<'_>,
+        fn_def_id: rustc_span::def_id::DefId,
+        op_idx: usize,
+        text: &str,
+        existing: &sparagmos_mir::FastSet<&str>,
+    ) -> Option<(String, sm::Body, sm::DefId, String)> {
+        // The label naming the function in the template: the
+        // placeholder of its own `sym` operand, or the literal
+        // symbol the compiler assigns it.
+        let token = placeholder_token(op_idx);
+        let symbol = tcx
+            .symbol_name(rustc_middle::ty::Instance::mono(tcx, fn_def_id))
+            .name
+            .to_string();
+        let segment =
+            global_asm_segment(text, &token).or_else(|| global_asm_segment(text, &symbol))?;
+        self.global_asm_segment_body(fn_def_id, segment, existing)
+    }
+
+    /// The synthesized body for one extern declaration from
+    /// the `global_asm!` segment that defines it.
+    fn global_asm_segment_body(
+        &mut self,
+        fn_def_id: rustc_span::def_id::DefId,
+        segment: String,
+        existing: &sparagmos_mir::FastSet<&str>,
+    ) -> Option<(String, sm::Body, sm::DefId, String)> {
+        // A segment naming operands of its own (constants, other
+        // symbols) is outside the plain class: the synthesized
+        // body carries no operands to bind them to.
+        if segment.contains('\u{1}') {
+            return None;
+        }
+        // The segment must classify as an evaluable asm program
+        // that returns, the naked-body shape the interpreter
+        // executes through an asm `call` step.
+        let program = sm::inline_asm_program(&segment, "", &[], &[], false)?;
+        if !program.returns {
+            return None;
+        }
+        // The extern declaration as a Stable MIR function
+        // definition: its name is the program key the call
+        // sites resolve, and its declared signature gives the
+        // body its locals. (Foreign declarations are not local
+        // items, so the item scan never enumerated this one;
+        // the crate fn definitions do carry it.)
+        let stable_id = rustc_public::rustc_internal::stable(fn_def_id);
+        let def = rustc_public::local_crate()
+            .fn_defs()
+            .into_iter()
+            .find(|d| d.def_id() == stable_id)?;
+        let name = def.name();
+        if existing.contains(name.as_str()) {
+            return None;
+        }
+        let instance = resolve_instance_guarded(def, &GenericArgs(vec![]))?;
+        let ty = instance.ty();
+        let sig = guarded_ty_kind(&ty)?.fn_sig()?.skip_binder();
+        if sig.c_variadic {
+            return None;
+        }
+        let (output, inputs) = sig.inputs_and_output.split_last()?;
+        let mut local_decls = vec![sm::LocalDecl::new(self.ty(output))];
+        for input in inputs {
+            local_decls.push(sm::LocalDecl::new(self.ty(input)));
+        }
+        let def_id = self.instance_def_id(def.def_id(), &instance);
+        let terminator = sm::Terminator::new(sm::TerminatorKind::InlineAsm {
+            template: segment,
+            operands: Vec::new(),
+            options: String::new(),
+            destination: None,
+            targets: Vec::new(),
+            unwind: sm::UnwindAction::Continue,
+        });
+        let body = sm::Body::new(
+            local_decls,
+            inputs.len(),
+            vec![sm::BasicBlockData::new(terminator)],
+        );
+        Some((name.clone(), body, def_id, name))
     }
 }
