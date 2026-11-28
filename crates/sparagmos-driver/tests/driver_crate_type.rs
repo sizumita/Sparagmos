@@ -157,3 +157,43 @@ fn convert_mode_lint_errors_still_fail() {
         "stderr={stderr}"
     );
 }
+#[test]
+fn run_mode_randomize_layout_keeps_the_binary_shape() {
+    // The `tests/ui/layout/randomize.rs` randomize-layout
+    // revision shape: under `-Zrandomize-layout` the front end
+    // must evaluate this `offset_of!` constant against the
+    // randomized layouts, under which the two instantiations'
+    // field offsets differ. Under run mode's `--crate-type=lib`
+    // pin the constant is evaluated against un-randomized
+    // layouts and the compilation fails with E0080 (the same
+    // failure the reference toolchain gives the lib shape);
+    // with the pin lifted for this flag the program compiles
+    // and runs, as the native binary compile does.
+    let source = "\
+#![feature(offset_of_enum)]
+pub struct Foo<T>(u32, T, u8);
+#[repr(transparent)]
+pub struct TransparentWrapper(u16);
+const _: () = {
+    assert!(
+        std::mem::offset_of!(Foo::<u16>, 1)
+            != std::mem::offset_of!(Foo::<TransparentWrapper>, 1)
+    );
+};
+fn main() { println!(\"ran\"); }
+";
+    let (code, stdout, stderr) = run_driver(
+        Some("run"),
+        source,
+        &[
+            "--rustc-arg",
+            "--cfg=randomize_layout",
+            "--rustc-arg",
+            "-Zrandomize-layout",
+            "--rustc-arg",
+            "-Zlayout-seed=2",
+        ],
+    );
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("ran"), "stdout={stdout}");
+}
