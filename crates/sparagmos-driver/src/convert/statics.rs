@@ -409,7 +409,7 @@ impl Converter {
     /// is not recorded -- it names nothing the interpreter
     /// could run, the same policy as the crate graph's
     /// `panic_handler` record.
-    pub fn note_init_constructors(&mut self, body_names: &std::collections::HashSet<&str>) {
+    pub fn note_init_constructors(&mut self, body_names: &sparagmos_mir::FastSet<&str>) {
         let mut found: Vec<((u8, u64), String)> = Vec::new();
         let mut crates = vec![rustc_public::local_crate()];
         crates.extend(rustc_public::external_crates());

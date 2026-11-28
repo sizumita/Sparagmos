@@ -222,13 +222,13 @@ thread_local! {
     /// path). Written during collection, read by the compile
     /// verdict (`mono_check::check_required_consts`); one
     /// compilation runs per process, so nothing clears it.
-    static MATERIALIZATION_EMISSIONS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    static MATERIALIZATION_EMISSIONS: std::cell::RefCell<sparagmos_mir::FastSet<String>> =
+        std::cell::RefCell::new(sparagmos_mir::FastSet::default());
 
     /// Keys of the bodies whose materialization emitted a lint
     /// error. Same lifecycle as `MATERIALIZATION_EMISSIONS`.
-    static MATERIALIZATION_LINTS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    static MATERIALIZATION_LINTS: std::cell::RefCell<sparagmos_mir::FastSet<String>> =
+        std::cell::RefCell::new(sparagmos_mir::FastSet::default());
 }
 
 thread_local! {
@@ -240,8 +240,8 @@ thread_local! {
     /// (the collector replay in `mono_check`); one compilation
     /// runs per process, so nothing clears it.
     static MATERIALIZATION_BUGS: std::cell::RefCell<
-        std::collections::HashMap<String, String>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+        sparagmos_mir::FastMap<String, String>,
+    > = std::cell::RefCell::new(sparagmos_mir::FastMap::default());
 }
 
 thread_local! {
@@ -255,8 +255,8 @@ thread_local! {
     /// interned in the running compilation's context, which
     /// outlives every read of the registry.
     static LAYOUT_FAILURES: std::cell::RefCell<
-        std::collections::HashSet<rustc_middle::ty::Ty<'static>>,
-    > = std::cell::RefCell::new(std::collections::HashSet::new());
+        sparagmos_mir::FastSet<rustc_middle::ty::Ty<'static>>,
+    > = std::cell::RefCell::new(sparagmos_mir::FastSet::default());
 }
 
 fn note_layout_failure(ty: &rustc_public::ty::Ty) {
@@ -481,8 +481,8 @@ thread_local! {
     /// read by the compile verdict
     /// (`mono_check::check_required_consts`); one compilation
     /// runs per process, so nothing clears it.
-    static RESOLUTION_EMISSIONS: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    static RESOLUTION_EMISSIONS: std::cell::RefCell<sparagmos_mir::FastSet<String>> =
+        std::cell::RefCell::new(sparagmos_mir::FastSet::default());
 }
 
 fn note_resolution_emission(key: &str) {

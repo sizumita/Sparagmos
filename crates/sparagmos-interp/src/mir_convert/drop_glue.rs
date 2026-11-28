@@ -118,12 +118,12 @@ fn collapse_seq(steps: Vec<ir::DropPlan>) -> ir::DropPlan {
 pub(super) struct DropGlueBuilder<'c, 'a> {
     conv: &'c Converter<'a>,
     adts: Vec<ir::DropPlan>,
-    adt_index: HashMap<String, usize>,
+    adt_index: sparagmos_mir::FastMap<String, usize>,
     /// Table entries whose plan is still being built: they hold a
     /// `Trivial` placeholder that a recursive reference must keep
     /// pointing at (the finished plan replaces it), so the
     /// placeholder must never be read as a finished trivial plan.
-    in_progress: std::collections::HashSet<usize>,
+    in_progress: sparagmos_mir::FastSet<usize>,
 }
 
 impl<'c, 'a> DropGlueBuilder<'c, 'a> {
@@ -131,7 +131,7 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
         let mut builder = DropGlueBuilder {
             conv,
             adts: Vec::new(),
-            adt_index: HashMap::new(),
+            adt_index: sparagmos_mir::FastMap::default(),
             in_progress: Default::default(),
         };
         let root = builder.plan(ty)?;
@@ -1516,8 +1516,8 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                     P::Trivial => Vec::new(),
                     _ => continue,
                 };
-                let mut planned: std::collections::HashSet<usize> =
-                    std::collections::HashSet::new();
+                let mut planned: sparagmos_mir::FastSet<usize> =
+                    sparagmos_mir::FastSet::default();
                 for step in steps.iter() {
                     if let P::At { path, .. } = step {
                         if let [RefProj::Field(slot)] = path.as_slice() {
@@ -1526,8 +1526,8 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                     }
                 }
                 let mut missing: Vec<(usize, P, Vec<usize>)> = Vec::new();
-                let mut seen: std::collections::HashSet<u32> =
-                    std::collections::HashSet::new();
+                let mut seen: sparagmos_mir::FastSet<u32> =
+                    sparagmos_mir::FastSet::default();
                 for &slot in vslots.iter() {
                     if !seen.insert(slot) {
                         continue;
@@ -1909,8 +1909,8 @@ impl<'a> Converter<'a> {
     pub(super) fn iter_item_glues(
         &self,
         program: &super::program::MirProgram,
-    ) -> HashMap<String, ir::DropGlue> {
-        let mut out: HashMap<String, ir::DropGlue> = HashMap::new();
+    ) -> sparagmos_mir::FastMap<String, ir::DropGlue> {
+        let mut out: sparagmos_mir::FastMap<String, ir::DropGlue> = sparagmos_mir::FastMap::default();
         let mut stack: Vec<mir::Ty> = Vec::new();
         for func in &program.functions {
             stack.extend(func.body.local_decls.iter().map(|decl| decl.ty.clone()));

@@ -665,8 +665,8 @@ thread_local! {
     /// starts a compilation, so handles from an earlier
     /// compilation in the same process are never read back.
     pub(crate) static TY_MENTIONS_PARAM_CACHE: std::cell::RefCell<
-        std::collections::HashMap<rustc_public::ty::Ty, bool>,
-    > = std::cell::RefCell::new(std::collections::HashMap::new());
+        sparagmos_mir::FastMap<rustc_public::ty::Ty, bool>,
+    > = std::cell::RefCell::new(sparagmos_mir::FastMap::default());
 }
 
 /// The DWARF name of a closure/coroutine environment type: the

@@ -139,7 +139,7 @@ fn spec(name: &'static str, def: u32, arg_count: usize, tys: &[mir::Ty], blocks:
 }
 
 fn build(specs: &[FnSpec]) -> (JitProgram, sparagmos_interp::MirProgram) {
-    build_with_table(specs, mir::AdtDiscriminants::new())
+    build_with_table(specs, mir::AdtDiscriminants::default())
 }
 
 /// Like `build`, with a discriminant table shared by both engines.
@@ -1690,7 +1690,7 @@ fn enum_ty() -> mir::Ty {
 }
 
 fn discr_table() -> mir::AdtDiscriminants {
-    let mut table = mir::AdtDiscriminants::new();
+    let mut table = mir::AdtDiscriminants::default();
     table.insert(def(42), vec![3, 7, -2]);
     table
 }

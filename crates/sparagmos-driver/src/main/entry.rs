@@ -270,7 +270,7 @@ pub(crate) enum TerminationReport<'a> {
 /// wrong exit code.
 pub(crate) fn result_report<'a>(
     c: &Collected,
-    names: &std::collections::HashMap<sparagmos_mir::DefId, String>,
+    names: &sparagmos_mir::FastMap<sparagmos_mir::DefId, String>,
     ty: &'a sparagmos_mir::Ty,
     value: &'a sparagmos_interp::Value,
 ) -> Option<TerminationReport<'a>> {
@@ -311,7 +311,7 @@ pub(crate) fn result_report<'a>(
 /// `T::report()`.
 fn ok_payload_report<'a>(
     c: &Collected,
-    names: &std::collections::HashMap<sparagmos_mir::DefId, String>,
+    names: &sparagmos_mir::FastMap<sparagmos_mir::DefId, String>,
     ty: &'a sparagmos_mir::Ty,
     value: &'a sparagmos_interp::Value,
 ) -> Option<TerminationReport<'a>> {

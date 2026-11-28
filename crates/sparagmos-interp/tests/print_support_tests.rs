@@ -210,7 +210,7 @@ fn hello_from_str_prints_to_captured_stdout() {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     let run = interpret_mir_captured(&prog, "main", vec![]);
     assert_eq!(run.result, Ok(Value::Unit));
     assert_eq!(run.stdout, "hello from corpus\n");
@@ -281,7 +281,7 @@ fn println_with_display_int() {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     let run = interpret_mir_captured(&prog, "main", vec![]);
     assert_eq!(run.result, Ok(Value::Unit));
     assert_eq!(run.stdout, "42\n");
@@ -373,7 +373,7 @@ fn range_inclusive_next_loop_sums() {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     let value = interpret_mir(&prog, "main", vec![]).expect("run");
     assert_eq!(value, Value::Int(6));
 }
@@ -545,7 +545,7 @@ fn string_drop_executes_as_a_jump() {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     let value = interpret_mir(&prog, "main", vec![]).expect("run");
     assert_eq!(value, Value::Unit);
 }

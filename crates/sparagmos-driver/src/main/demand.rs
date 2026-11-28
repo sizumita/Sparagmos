@@ -56,7 +56,7 @@ pub(crate) fn convert_local_body(
 /// function definitions, but every impl method is, and resolving
 /// an impl method with the self type's generic arguments yields
 /// the monomorphic destructor instance directly.
-fn local_drop_impl_methods() -> std::collections::HashMap<String, rustc_public::ty::FnDef> {
+fn local_drop_impl_methods() -> sparagmos_mir::FastMap<String, rustc_public::ty::FnDef> {
     drop_impl_methods(rustc_public::local_crate().fn_defs())
 }
 
@@ -65,8 +65,8 @@ fn local_drop_impl_methods() -> std::collections::HashMap<String, rustc_public::
 /// (see `local_drop_impl_methods`).
 fn drop_impl_methods(
     fn_defs: Vec<rustc_public::ty::FnDef>,
-) -> std::collections::HashMap<String, rustc_public::ty::FnDef> {
-    let mut out = std::collections::HashMap::new();
+) -> sparagmos_mir::FastMap<String, rustc_public::ty::FnDef> {
+    let mut out = sparagmos_mir::FastMap::default();
     for f in fn_defs {
         let name = f.name();
         if !(name.ends_with(" as std::ops::Drop>::drop")
@@ -428,7 +428,7 @@ fn fn_sig_tree_has_alias(ty: &Ty, depth: usize) -> bool {
 fn drop_candidates(
     ty: &Ty,
     out: &mut Vec<(Ty, rustc_public::ty::AdtDef, GenericArgs)>,
-    seen: &mut std::collections::HashSet<Ty>,
+    seen: &mut sparagmos_mir::FastSet<Ty>,
 ) {
     // The walk reaches every type in the dropped places' trees,
     // including types whose kind rustc_public cannot answer for
@@ -546,8 +546,8 @@ fn resolve_drop_instance(
         let parent = impl_fn.def_id().parent()?;
         let impl_def = rustc_public::ty::ImplDef(parent);
         let pattern = impl_def.trait_impl().value.self_ty();
-        let mut bindings: std::collections::HashMap<u32, GenericArgKind> =
-            std::collections::HashMap::new();
+        let mut bindings: sparagmos_mir::FastMap<u32, GenericArgKind> =
+            sparagmos_mir::FastMap::default();
         unify_self_ty(&pattern, self_ty, &mut bindings)?;
         let generics = impl_def.generics_of();
         let mut impl_args = Vec::with_capacity(generics.params.len());
@@ -572,7 +572,7 @@ fn resolve_drop_instance(
 fn unify_self_ty(
     pattern: &Ty,
     concrete: &Ty,
-    bindings: &mut std::collections::HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
 ) -> Option<()> {
     use rustc_public::ty::{RigidTy, TyKind};
     // Either side's arguments can carry a type whose kind
@@ -631,7 +631,7 @@ fn unify_self_ty(
 fn unify_self_arg(
     pattern: &GenericArgKind,
     concrete: &GenericArgKind,
-    bindings: &mut std::collections::HashMap<u32, GenericArgKind>,
+    bindings: &mut sparagmos_mir::FastMap<u32, GenericArgKind>,
 ) -> Option<()> {
     use rustc_public::ty::TyConstKind;
     match (pattern, concrete) {
@@ -700,8 +700,8 @@ fn foreign_fn_defs(krate: &rustc_public::Crate) -> Vec<rustc_public::ty::FnDef> 
 /// `demand_drop_instances` for why the scan covers every
 /// external crate rather than the one a type's name names).
 fn foreign_drop_impl_methods(
-    cache: &mut Option<std::collections::HashMap<String, rustc_public::ty::FnDef>>,
-) -> &std::collections::HashMap<String, rustc_public::ty::FnDef> {
+    cache: &mut Option<sparagmos_mir::FastMap<String, rustc_public::ty::FnDef>>,
+) -> &sparagmos_mir::FastMap<String, rustc_public::ty::FnDef> {
     cache.get_or_insert_with(|| {
         let mut defs = Vec::new();
         for krate in rustc_public::external_crates() {
@@ -926,7 +926,7 @@ fn adapter_second_source_ty(
 fn drop_scan_body(
     body: &rustc_public::mir::Body,
     candidates: &mut Vec<(Ty, rustc_public::ty::AdtDef, GenericArgs)>,
-    seen: &mut std::collections::HashSet<Ty>,
+    seen: &mut sparagmos_mir::FastSet<Ty>,
 ) {
     for bb in &body.blocks {
         let rustc_public::mir::TerminatorKind::Drop { place, .. } = &bb.terminator.kind
@@ -1074,9 +1074,9 @@ pub(crate) fn demand_drop_instances(
     body_def_names: &mut Vec<String>,
     seed_bodies: &mut Vec<rustc_public::mir::Body>,
 ) -> (
-    std::collections::HashMap<rustc_public::DefId, (usize, (usize, usize, usize))>,
-    std::collections::HashMap<rustc_public::DefId, BTreeMap<String, usize>>,
-    std::collections::HashMap<String, String>,
+    sparagmos_mir::FastMap<rustc_public::DefId, (usize, (usize, usize, usize))>,
+    sparagmos_mir::FastMap<rustc_public::DefId, BTreeMap<String, usize>>,
+    sparagmos_mir::FastMap<String, String>,
 ) {
     let local_crate = rustc_public::local_crate();
     let local_crate_name = local_crate.name.as_str();
@@ -1094,22 +1094,22 @@ pub(crate) fn demand_drop_instances(
     // covers every external crate; the keys are full rendered
     // paths, unique per type, which keeps the merged map exact.
     let mut foreign_impl_methods: Option<
-        std::collections::HashMap<String, rustc_public::ty::FnDef>,
+        sparagmos_mir::FastMap<String, rustc_public::ty::FnDef>,
     > = None;
-    let mut credited: std::collections::HashMap<
+    let mut credited: sparagmos_mir::FastMap<
         rustc_public::DefId,
         (usize, (usize, usize, usize)),
-    > = std::collections::HashMap::new();
-    let mut failures: std::collections::HashMap<
+    > = sparagmos_mir::FastMap::default();
+    let mut failures: sparagmos_mir::FastMap<
         rustc_public::DefId,
         BTreeMap<String, usize>,
-    > = std::collections::HashMap::new();
-    let mut dtor_bodies: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
+    > = sparagmos_mir::FastMap::default();
+    let mut dtor_bodies: sparagmos_mir::FastMap<String, String> =
+        sparagmos_mir::FastMap::default();
     if impl_methods.is_empty() && seed_bodies.is_empty() {
         return (credited, failures, dtor_bodies);
     }
-    let mut seen_candidates: std::collections::HashSet<Ty> = Default::default();
+    let mut seen_candidates: sparagmos_mir::FastSet<Ty> = Default::default();
     let mut demanded = 0usize;
     let mut scan_from = 0usize;
     while scan_from < seed_bodies.len() {
@@ -1321,7 +1321,7 @@ const MAX_DEMANDED_NEXT_BODIES: usize = 256;
 /// The local crate's `Iterator::next` impl methods, keyed by
 /// the self type's path without its parameter list (see
 /// `next_impl_methods`).
-fn local_next_impl_methods() -> std::collections::HashMap<String, rustc_public::ty::FnDef> {
+fn local_next_impl_methods() -> sparagmos_mir::FastMap<String, rustc_public::ty::FnDef> {
     next_impl_methods(rustc_public::local_crate().fn_defs())
 }
 
@@ -1331,8 +1331,8 @@ fn local_next_impl_methods() -> std::collections::HashMap<String, rustc_public::
 /// `std::` or the `core::` spelling of the trait path.
 fn next_impl_methods(
     fn_defs: Vec<rustc_public::ty::FnDef>,
-) -> std::collections::HashMap<String, rustc_public::ty::FnDef> {
-    let mut out = std::collections::HashMap::new();
+) -> sparagmos_mir::FastMap<String, rustc_public::ty::FnDef> {
+    let mut out = sparagmos_mir::FastMap::default();
     for f in fn_defs {
         let name = f.name();
         if !(name.ends_with(" as std::iter::Iterator>::next")
@@ -1398,7 +1398,7 @@ fn next_call_self_ty(
 /// composition.
 fn guest_leaf_candidates(
     ty: &Ty,
-    seen: &mut std::collections::HashSet<Ty>,
+    seen: &mut sparagmos_mir::FastSet<Ty>,
     out: &mut Vec<(
         Ty,
         rustc_public::ty::AdtDef,
@@ -1519,8 +1519,8 @@ pub(crate) fn demand_iterator_next_instances(
     body_def_names: &mut Vec<String>,
     seed_bodies: &mut Vec<rustc_public::mir::Body>,
 ) -> (
-    std::collections::HashMap<rustc_public::DefId, (usize, (usize, usize, usize))>,
-    std::collections::HashMap<rustc_public::DefId, BTreeMap<String, usize>>,
+    sparagmos_mir::FastMap<rustc_public::DefId, (usize, (usize, usize, usize))>,
+    sparagmos_mir::FastMap<rustc_public::DefId, BTreeMap<String, usize>>,
 ) {
     let local_crate = rustc_public::local_crate();
     let local_crate_name = local_crate.name.as_str();
@@ -1532,24 +1532,24 @@ pub(crate) fn demand_iterator_next_instances(
     // types under their own paths, and the keys are full
     // rendered paths, unique per type.
     let mut foreign_impl_methods: Option<
-        std::collections::HashMap<String, rustc_public::ty::FnDef>,
+        sparagmos_mir::FastMap<String, rustc_public::ty::FnDef>,
     > = None;
     // The `Iterator::next` trait method definition, looked
     // up once on first use by the trait-resolution fallback
     // (see `resolve_next_instance_via_trait`).
     let mut trait_next_fn: Option<Option<rustc_public::ty::FnDef>> = None;
-    let mut credited: std::collections::HashMap<
+    let mut credited: sparagmos_mir::FastMap<
         rustc_public::DefId,
         (usize, (usize, usize, usize)),
-    > = std::collections::HashMap::new();
-    let mut failures: std::collections::HashMap<
+    > = sparagmos_mir::FastMap::default();
+    let mut failures: sparagmos_mir::FastMap<
         rustc_public::DefId,
         BTreeMap<String, usize>,
-    > = std::collections::HashMap::new();
+    > = sparagmos_mir::FastMap::default();
     if impl_methods.is_empty() && seed_bodies.is_empty() {
         return (credited, failures);
     }
-    let mut seen_candidates: std::collections::HashSet<Ty> = Default::default();
+    let mut seen_candidates: sparagmos_mir::FastSet<Ty> = Default::default();
     let mut demanded = 0usize;
     let mut scan_from = 0usize;
     while scan_from < seed_bodies.len() {
@@ -1560,7 +1560,7 @@ pub(crate) fn demand_iterator_next_instances(
             rustc_public::ty::AdtDef,
             rustc_public::ty::GenericArgs,
         )> = Vec::new();
-        let mut seen: std::collections::HashSet<Ty> = Default::default();
+        let mut seen: sparagmos_mir::FastSet<Ty> = Default::default();
         for body in &batch {
             for (def, args) in sparagmos_driver::reach::call_targets(body) {
                 // A modelled consumer call names the iterator
@@ -1808,7 +1808,7 @@ pub(crate) fn demand_clone_instances(
     body_def_names: &mut Vec<String>,
     seed_bodies: &mut Vec<rustc_public::mir::Body>,
 ) {
-    let mut seen: std::collections::HashSet<(rustc_public::DefId, GenericArgs)> =
+    let mut seen: sparagmos_mir::FastSet<(rustc_public::DefId, GenericArgs)> =
         Default::default();
     let mut demanded = 0usize;
     let mut scan_from = 0usize;
@@ -2041,7 +2041,7 @@ pub(crate) fn demand_wake_instances(
             }
         }
     }
-    let mut seen: std::collections::HashSet<(rustc_public::DefId, GenericArgs)> =
+    let mut seen: sparagmos_mir::FastSet<(rustc_public::DefId, GenericArgs)> =
         Default::default();
     let mut demanded = 0usize;
     for (pointee, local) in &pointees {
@@ -2132,11 +2132,11 @@ const MAX_DEMANDED_ZST_FN_BODIES: usize = 256;
 /// `core::` spelling of the trait path).
 fn fn_impl_methods(
     fn_defs: Vec<rustc_public::ty::FnDef>,
-) -> std::collections::HashMap<String, Vec<rustc_public::ty::FnDef>> {
-    let mut out: std::collections::HashMap<
+) -> sparagmos_mir::FastMap<String, Vec<rustc_public::ty::FnDef>> {
+    let mut out: sparagmos_mir::FastMap<
         String,
         Vec<rustc_public::ty::FnDef>,
-    > = std::collections::HashMap::new();
+    > = sparagmos_mir::FastMap::default();
     for f in fn_defs {
         let name = f.name();
         let Some(inner_end) = balanced_group_end(&name, 0) else {
@@ -2288,7 +2288,7 @@ pub(crate) fn demand_zst_fn_instances(
     // first-mention order (the same walk the drop demand uses).
     let mut candidates: Vec<(Ty, rustc_public::ty::AdtDef, GenericArgs)> =
         Vec::new();
-    let mut seen: std::collections::HashSet<Ty> = Default::default();
+    let mut seen: sparagmos_mir::FastSet<Ty> = Default::default();
     for body in seed_bodies.iter() {
         for decl in body.locals() {
             drop_candidates(&decl.ty, &mut candidates, &mut seen);
@@ -2321,7 +2321,7 @@ pub(crate) fn demand_zst_fn_instances(
     if impl_methods.is_empty() {
         return;
     }
-    let mut seen_instances: std::collections::HashSet<String> =
+    let mut seen_instances: sparagmos_mir::FastSet<String> =
         Default::default();
     for (cand_ty, def, args) in &zst_candidates {
         if *demanded >= MAX_DEMANDED_ZST_FN_BODIES {
@@ -2391,7 +2391,7 @@ pub(crate) fn demand_zst_fn_instances(
 pub(crate) fn certify_drop_no_impl(
     conv: &mut Converter,
     bodies: &[rustc_public::mir::Body],
-) -> std::collections::HashSet<String> {
+) -> sparagmos_mir::FastSet<String> {
     let mut candidates = Vec::new();
     let mut seen = Default::default();
     for body in bodies {
@@ -2446,8 +2446,8 @@ pub(crate) fn certify_drop_no_impl(
     // The impl-name set the certification consults (see the
     // candidate loop): the union of the local scan and the
     // merged foreign scan, built on first use.
-    let mut impl_names: Option<std::collections::HashSet<String>> = None;
-    let mut out = std::collections::HashSet::new();
+    let mut impl_names: Option<sparagmos_mir::FastSet<String>> = None;
+    let mut out = sparagmos_mir::FastSet::default();
     let mut queried = 0usize;
     for (ty, def, args) in candidates {
         if queried >= MAX_DROP_CERTIFICATIONS {
@@ -2470,7 +2470,7 @@ pub(crate) fn certify_drop_no_impl(
         // rendered paths, unique per type, so the union names
         // no impl the separate scans would not.
         let impl_names = impl_names.get_or_insert_with(|| {
-            let mut names: std::collections::HashSet<String> =
+            let mut names: sparagmos_mir::FastSet<String> =
                 local_drop_impl_methods().into_keys().collect();
             let mut foreign_cache = None;
             names.extend(
@@ -2512,7 +2512,7 @@ const MAX_DROP_CERTIFICATIONS: usize = 1024;
 pub(crate) fn certify_drop_trivial(
     conv: &mut Converter,
     bodies: &[rustc_public::mir::Body],
-) -> std::collections::HashSet<String> {
+) -> sparagmos_mir::FastSet<String> {
     // Resolving `drop_in_place` requires the `drop_glue` lang
     // item; a crate graph without one (a minicore) makes the
     // query emit a fatal diagnostic instead of panicking, which
@@ -2520,7 +2520,7 @@ pub(crate) fn certify_drop_trivial(
     // there: no type is proven trivial, and conversion of the
     // crate itself is unaffected.
     if !sparagmos_driver::convert::drop_glue_lang_item_defined() {
-        return std::collections::HashSet::new();
+        return sparagmos_mir::FastSet::default();
     }
     let mut candidates = Vec::new();
     let mut seen = Default::default();
@@ -2566,7 +2566,7 @@ pub(crate) fn certify_drop_trivial(
             }
         }
     }
-    let mut out = std::collections::HashSet::new();
+    let mut out = sparagmos_mir::FastSet::default();
     let mut queried = 0usize;
     for (ty, _def, args) in candidates {
         if queried >= MAX_DROP_CERTIFICATIONS {
@@ -2606,17 +2606,17 @@ pub(crate) fn certify_drop_trivial(
 pub(crate) fn certify_needs_drop(
     conv: &mut Converter,
     bodies: &[rustc_public::mir::Body],
-) -> std::collections::HashMap<String, bool> {
+) -> sparagmos_mir::FastMap<String, bool> {
     // Resolving `drop_in_place` requires the `drop_glue` lang
     // item; a crate graph without one (a minicore) makes the
     // query emit a fatal diagnostic instead of panicking,
     // which the `catch_unwind` below cannot contain. Certify
     // nothing there, as in `certify_drop_trivial`.
     if !sparagmos_driver::convert::drop_glue_lang_item_defined() {
-        return std::collections::HashMap::new();
+        return sparagmos_mir::FastMap::default();
     }
     let mut candidates: Vec<rustc_public::ty::Ty> = Vec::new();
-    let mut seen: std::collections::HashSet<String> = Default::default();
+    let mut seen: sparagmos_mir::FastSet<String> = Default::default();
     for body in bodies {
         for (def, args) in sparagmos_driver::reach::call_targets(body) {
             let name = def.name();
@@ -2637,7 +2637,7 @@ pub(crate) fn certify_needs_drop(
             }
         }
     }
-    let mut out = std::collections::HashMap::new();
+    let mut out = sparagmos_mir::FastMap::default();
     let mut queried = 0usize;
     for ty in candidates {
         if queried >= MAX_DROP_CERTIFICATIONS {
@@ -3044,13 +3044,13 @@ pub(crate) fn demand_dyn_instances(
     body_def_ids: &mut Vec<sparagmos_mir::DefId>,
     body_def_names: &mut Vec<String>,
     sources: &[rustc_public::mir::Body],
-    deferred_defs: &HashSet<rustc_public::DefId>,
-    credited: &mut HashMap<rustc_public::DefId, (usize, (usize, usize, usize))>,
+    deferred_defs: &sparagmos_mir::FastSet<rustc_public::DefId>,
+    credited: &mut sparagmos_mir::FastMap<rustc_public::DefId, (usize, (usize, usize, usize))>,
     demanded: &mut usize,
 ) -> Vec<rustc_public::mir::Body> {
     use std::collections::VecDeque;
     let mut queue: VecDeque<rustc_public::mir::Body> = sources.iter().cloned().collect();
-    let mut seen_refs: HashSet<String> = HashSet::new();
+    let mut seen_refs: sparagmos_mir::FastSet<String> = sparagmos_mir::FastSet::default();
     let mut new_bodies: Vec<rustc_public::mir::Body> = Vec::new();
     // The trait references of the vtables the constants
     // decoded so far form (see `Converter::vtable_demand`):

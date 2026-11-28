@@ -84,7 +84,7 @@ pub use self::helpers::*;
 
 /// Per-run converter state (DefId assignment) plus per-function error bag.
 pub struct Converter {
-    def_ids: HashMap<rustc_public::DefId, u32>,
+    def_ids: sparagmos_mir::FastMap<rustc_public::DefId, u32>,
     /// Sparagmos ids of resolved function *instances*, keyed by the
     /// referenced definition together with the instance it resolves
     /// to: two monomorphizations of one generic function are
@@ -94,7 +94,7 @@ pub struct Converter {
     /// call keeps the trait method's name even though the resolved
     /// instance is an impl method, because builtin lookup and
     /// diagnostics key on the referenced name.
-    instance_ids: HashMap<(rustc_public::DefId, Instance), u32>,
+    instance_ids: sparagmos_mir::FastMap<(rustc_public::DefId, Instance), u32>,
     pub def_names: Vec<String>,
     /// Sparagmos ids of the definitions the compiler classifies
     /// as compiler intrinsics (`InstanceKind::Intrinsic`), as
@@ -105,7 +105,7 @@ pub struct Converter {
     /// ordinary function that merely shares an intrinsic's name
     /// keeps its recorded conversion failure instead of being
     /// silently served by the builtin.
-    pub intrinsic_defs: std::collections::HashSet<sm::DefId>,
+    pub intrinsic_defs: sparagmos_mir::FastSet<sm::DefId>,
     /// Sparagmos ids of the definitions of coroutine closures
     /// (async closures) whose types or values conversion has
     /// met, as recorded by [`Converter::note_async_closure`].
@@ -115,7 +115,7 @@ pub struct Converter {
     /// the `Fn` trait family on one of these definitions is
     /// served by constructing the closure's coroutine, exactly
     /// as an `AsyncFn` call does.
-    pub async_closure_defs: std::collections::HashSet<sm::DefId>,
+    pub async_closure_defs: sparagmos_mir::FastSet<sm::DefId>,
     /// Vtable identities minted while decoding constants: for
     /// each `ConstValue::VTablePtr` identity number, the
     /// (concrete type, principal trait) pair it denotes, in the
@@ -127,7 +127,7 @@ pub struct Converter {
     /// from a metadata aggregate, or read back from a stored
     /// header word) resolves through this table.
     pub vtable_identities:
-        HashMap<u64, (sm::Ty, Vec<String>, Option<(u64, u64)>, Vec<String>)>,
+        sparagmos_mir::FastMap<u64, (sm::Ty, Vec<String>, Option<(u64, u64)>, Vec<String>)>,
     /// Memoised vtable resolutions: the compiler-resolved
     /// method instance names of one trait reference, keyed by
     /// the reference's debug rendering (the same key the dyn
@@ -135,7 +135,7 @@ pub struct Converter {
     /// the compiler per reference, and one (concrete, trait)
     /// pair is named by many casts and constants across the
     /// program's bodies.
-    pub vtable_methods_cache: HashMap<String, Vec<String>>,
+    pub vtable_methods_cache: sparagmos_mir::FastMap<String, Vec<String>>,
     /// Vtable trait references named by the constants decoded
     /// so far, in the order their identities were first
     /// recorded: a vtable formed inside a constant (a
@@ -201,7 +201,7 @@ pub struct Converter {
     /// type-erased constant allocation, the plan materialises
     /// the block into the cast target's type (see
     /// `decode_erased_alloc`).
-    pub mat_plans: HashMap<String, sparagmos_interp::ir::MatPlan>,
+    pub mat_plans: sparagmos_mir::FastMap<String, sparagmos_interp::ir::MatPlan>,
     /// Storage-slot maps of the monomorphic coroutine instances
     /// converted so far, keyed like `adt_layouts` (see
     /// `sm::CoroutineLayouts`). Handed to the interpreter with the
@@ -212,21 +212,21 @@ pub struct Converter {
     /// already attempted, keyed by the type handle itself (the
     /// rendered key is the expensive part, as in
     /// `layout_attempted_tys`).
-    coroutine_slots_attempted: std::collections::HashSet<rustc_public::ty::Ty>,
+    coroutine_slots_attempted: sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     /// Rendered instance keys whose layout query was already
     /// attempted (successfully or not), so a type whose query
     /// cannot be answered is not re-queried at every conversion.
-    layout_attempted: std::collections::HashSet<String>,
+    layout_attempted: sparagmos_mir::FastSet<String>,
     /// Compiler types whose closure/coroutine layout recording
     /// was already attempted, keyed by the type handle itself:
     /// the rendered key is the whole instance rendering, so
     /// computing it for an already-attempted type is the
     /// expensive part (a deeply nested instance renders its
     /// entire type tree), and the handle check must come first.
-    layout_attempted_tys: std::collections::HashSet<rustc_public::ty::Ty>,
+    layout_attempted_tys: sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     /// Name table for rendering ADT instance keys, kept in sync
     /// with `def_names` (which is indexed by the converted `DefId`).
-    layout_names: std::collections::HashMap<sm::DefId, String>,
+    layout_names: sparagmos_mir::FastMap<sm::DefId, String>,
     /// Declared shapes of every ADT converted so far, keyed by the
     /// converted `DefId` (see `sm::AdtShape`). Handed to the
     /// interpreter with the converted program, which uses them to
@@ -248,7 +248,7 @@ pub struct Converter {
     /// Compiler types whose environment-shape recording was
     /// already attempted, keyed by the type handle itself (as in
     /// `layout_attempted_tys`).
-    env_shape_attempted: std::collections::HashSet<rustc_public::ty::Ty>,
+    env_shape_attempted: sparagmos_mir::FastSet<rustc_public::ty::Ty>,
     /// Depth of nested `record_debug_shape` calls currently
     /// unfolding field types (see there).
     debug_shape_depth: usize,
@@ -288,15 +288,15 @@ pub struct Converter {
     /// with the converted program, for the debugger interface.
     pub source_files: Vec<String>,
     /// Interning map for `source_files`.
-    source_file_ids: HashMap<String, u32>,
+    source_file_ids: sparagmos_mir::FastMap<String, u32>,
     /// Rendered instance keys whose instance-shape recording was
     /// already attempted (successfully or not), so an instance
     /// whose fields cannot be normalized is not retried at every
     /// conversion.
-    instance_shape_attempted: std::collections::HashSet<String>,
+    instance_shape_attempted: sparagmos_mir::FastSet<String>,
     /// Declared types of the target crate's statics, recorded by
     /// the item scan before conversion (`note_static_ty`).
-    static_tys: HashMap<sm::DefId, rustc_public::ty::Ty>,
+    static_tys: sparagmos_mir::FastMap<sm::DefId, rustc_public::ty::Ty>,
     /// The same declared types converted to Sparagmos MIR types,
     /// handed to the interpreter with the program (see
     /// `sparagmos_mir::StaticTys`).
@@ -314,7 +314,7 @@ pub struct Converter {
     /// stamp, and the interpreter binds this definition stamp
     /// instead, which is the location the compiler's shim
     /// presents to the callee.
-    pub track_caller_defs: HashMap<sm::DefId, sm::ConstValue>,
+    pub track_caller_defs: sparagmos_mir::FastMap<sm::DefId, sm::ConstValue>,
     /// `#[track_caller]` instances registered so far that have
     /// no body to take a definition stamp from (extern
     /// declarations), awaiting fabrication from their
@@ -332,7 +332,7 @@ pub struct Converter {
     /// arrive in the registers of its declared ABI, which the
     /// interpreter's seed plan for the function's asm block is
     /// computed from.
-    pub fn_abis: HashMap<sm::DefId, sm::Abi>,
+    pub fn_abis: sparagmos_mir::FastMap<sm::DefId, sm::Abi>,
     /// The location stamps of the `Fn` / `FnMut` / `FnOnce`
     /// vtable shims — the trait method definitions in core,
     /// which compiler-generated `Fn` impls are attributed to —
@@ -366,7 +366,7 @@ pub struct Converter {
     /// an auxiliary crate) share no `DefId`, but a linker binds
     /// them by this name, and the interpreter's call conversion
     /// does the same.
-    pub link_symbols: HashMap<sm::DefId, String>,
+    pub link_symbols: sparagmos_mir::FastMap<sm::DefId, String>,
     /// Reentrancy guard for `note_track_caller_instance`: the
     /// stamp decode itself resolves (and registers) instances.
     noting_track_caller: bool,
@@ -390,7 +390,7 @@ pub struct Converter {
     /// (definition + rendered generic arguments, the key shape
     /// the demand passes use for unresolved mentions).
     const_closure_mentions_seen:
-        std::collections::HashSet<(rustc_public::DefId, String)>,
+        sparagmos_mir::FastSet<(rustc_public::DefId, String)>,
     /// Function items materialized as values out of constants,
     /// the plain-function counterpart of
     /// `const_closure_mentions`: a function pointer stored
@@ -404,7 +404,7 @@ pub struct Converter {
     /// Deduplication keys for `const_fn_mentions` (definition +
     /// rendered generic arguments).
     const_fn_mentions_seen:
-        std::collections::HashSet<(rustc_public::DefId, String)>,
+        sparagmos_mir::FastSet<(rustc_public::DefId, String)>,
     /// Expansion budget remaining for the constant currently
     /// being decoded (see `MAX_CONST_TOTAL_ELEMS`): reset at the
     /// root of every decoded constant (`const_from_alloc`, and
@@ -431,7 +431,7 @@ pub struct Converter {
     /// constant conversion), so the one storage is seeded by
     /// the real initializer whichever reference is converted
     /// first.
-    static_seed_decoding: std::collections::HashSet<sm::DefId>,
+    static_seed_decoding: sparagmos_mir::FastSet<sm::DefId>,
     /// Set when a `spend_const_budget` charge does not fit.
     /// Read by the erased-pointer fallback in `decode_ref`,
     /// which clears it before attempting an erased decode and
@@ -507,7 +507,7 @@ pub struct Converter {
     /// Byte-capped (see `MAX_CACHED_ALLOC_BYTES`): past the
     /// cap the cache is cleared rather than grown, so one
     /// constant cannot pin every allocation it merely touches.
-    alloc_cache: std::collections::HashMap<usize, std::rc::Rc<Allocation>>,
+    alloc_cache: sparagmos_mir::FastMap<usize, std::rc::Rc<Allocation>>,
     /// Initialiser allocations of statics, keyed by the static's
     /// Sparagmos def id: the static arm of `decode_ref` otherwise
     /// re-evaluates (and thereby re-materialises) the initialiser for
@@ -515,7 +515,7 @@ pub struct Converter {
     /// slices into one large static pays the backing size per
     /// element. Shares the byte cap and the root-clear discipline of
     /// `alloc_cache` (see `clear_alloc_caches`).
-    static_inits: std::collections::HashMap<sm::DefId, std::rc::Rc<Allocation>>,
+    static_inits: sparagmos_mir::FastMap<sm::DefId, std::rc::Rc<Allocation>>,
     /// Definitions resolving foreign statics, keyed by the
     /// foreign static's Sparagmos def id (see
     /// `foreign_static_definition` in `statics`): the search
@@ -523,7 +523,7 @@ pub struct Converter {
     /// definition or none — is computed once per foreign
     /// static a program names.
     foreign_static_defs:
-        std::collections::HashMap<sm::DefId, Option<mir::mono::StaticDef>>,
+        sparagmos_mir::FastMap<sm::DefId, Option<mir::mono::StaticDef>>,
     /// Total bytes held in `alloc_cache` and `static_inits`.
     alloc_cache_bytes: usize,
     /// Memoised decodes of allocated constants, keyed by the
@@ -542,7 +542,7 @@ pub struct Converter {
     /// the key copies the bytes, and a large allocation's own
     /// decode is dominated by its content, paid once per
     /// mention as before.
-    const_memo: std::collections::HashMap<
+    const_memo: sparagmos_mir::FastMap<
         (rustc_public::ty::Ty, Vec<Option<u8>>, Vec<(usize, ProvTargetKey)>),
         std::rc::Rc<sm::ConstValue>,
     >,
@@ -553,7 +553,7 @@ pub struct Converter {
     /// of one source expression carries that expression's
     /// span), so a large body otherwise pays the crossing
     /// once per statement.
-    source_line_cache: std::collections::HashMap<
+    source_line_cache: sparagmos_mir::FastMap<
         (rustc_public::ty::Span, rustc_public::ty::Span),
         sm::SourceLine,
     >,

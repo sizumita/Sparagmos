@@ -2516,7 +2516,7 @@ pub struct Body {
     /// sequence held in a field (a `Vec` in a struct field) is
     /// denominated in the field type's element size. Empty for
     /// hand-built bodies.
-    pub field_elem_sizes: Vec<std::collections::HashMap<Vec<usize>, u64>>,
+    pub field_elem_sizes: Vec<sparagmos_mir::FastMap<Vec<usize>, u64>>,
     /// The (size, align) of each field of each local's declared
     /// type, keyed by local, then by the field-index path from
     /// the local (the empty path denotes the local's own type),
@@ -2529,7 +2529,7 @@ pub struct Body {
     /// conversion computed while the generic arguments were
     /// still at hand. Empty for hand-built bodies.
     pub local_field_layouts:
-        Vec<std::collections::HashMap<Vec<usize>, (u64, u64)>>,
+        Vec<sparagmos_mir::FastMap<Vec<usize>, (u64, u64)>>,
     pub blocks: Vec<BasicBlockData>,
     /// Canonical values of the locals whose declared type is
     /// provably zero-sized, indexed by local (conversion-computed;
@@ -2556,7 +2556,7 @@ pub struct Body {
     /// index step. A read that succeeds from storage is never
     /// overridden: a union's storage slot can be shared with a
     /// field of a different type. Empty for hand-built bodies.
-    pub zst_fields: Vec<std::collections::HashMap<Vec<ZstPathStep>, Value>>,
+    pub zst_fields: Vec<sparagmos_mir::FastMap<Vec<ZstPathStep>, Value>>,
     /// The unwind action of each block terminator, indexed by
     /// block (conversion-preserved from MIR; see [`UnwindAction`]).
     /// Empty for hand-built bodies, and a block past the end of the
@@ -2721,7 +2721,7 @@ pub struct Program {
     /// [`crate::mir_convert::MirProgram::adt_layouts`] at conversion;
     /// consulted by the `size_of` / `align_of` / `size_of_val`
     /// builtins for ADT tags the static layout table cannot answer.
-    pub adt_layouts: std::collections::HashMap<String, (u64, u64)>,
+    pub adt_layouts: sparagmos_mir::FastMap<String, (u64, u64)>,
     /// Runtime layout descriptors of the program's
     /// dynamically sized ADT instances, keyed like
     /// `adt_layouts`, as recorded by the driver (see
@@ -2739,7 +2739,7 @@ pub struct Program {
     /// `DynMetadata` aggregate constant, or read back from a
     /// header word stored ahead of a thin pointer's pointee --
     /// resolves to a `DynRef` through this table.
-    pub vtable_identities: std::collections::HashMap<u64, VTableIdentity>,
+    pub vtable_identities: sparagmos_mir::FastMap<u64, VTableIdentity>,
     /// Drop glue of the types a panic payload can carry, keyed
     /// by the type tag a `panic_any` call records for its
     /// payload (the call's first generic-argument tag, the same
@@ -2782,7 +2782,7 @@ pub struct Program {
     /// `sparagmos_mir::AdtDebugShapes`). Consulted by the `Debug`
     /// formatter when it meets an ADT value.
     pub adt_debug_shapes:
-        std::collections::HashMap<String, sparagmos_mir::AdtDebugShape>,
+        sparagmos_mir::FastMap<String, sparagmos_mir::AdtDebugShape>,
     /// The compiler's `needs_drop` verdict for the types the
     /// program's `core::mem::needs_drop` calls ask about,
     /// keyed by the type's rendered tag, as recorded by the
@@ -2791,7 +2791,7 @@ pub struct Program {
     /// first: the verdict is the emptiness of the type's
     /// drop-in-place shim, so it agrees with the drop glue
     /// the program runs by construction.
-    pub needs_drop_verdicts: std::collections::HashMap<String, bool>,
+    pub needs_drop_verdicts: sparagmos_mir::FastMap<String, bool>,
     /// Debugger shapes of the program's monomorphic closure and
     /// coroutine instances, keyed by the rendered instance name
     /// (the type tag the debugger interface sees), as recorded by
@@ -2799,12 +2799,12 @@ pub struct Program {
     /// Consulted by the debugger interface when it prints a
     /// closure or coroutine value.
     pub env_debug_shapes:
-        std::collections::HashMap<String, sparagmos_mir::EnvDebugShape>,
+        sparagmos_mir::FastMap<String, sparagmos_mir::EnvDebugShape>,
     /// Thread-local statics of the program, keyed by the static
     /// key a `ThreadLocalRef` rvalue carries: the initializer
     /// constant each thread's storage for that static is seeded
     /// from on first access.
-    pub thread_locals: std::collections::HashMap<String, Constant>,
+    pub thread_locals: sparagmos_mir::FastMap<String, Constant>,
     /// Initializer seeds of the program's statics, keyed by the
     /// static key a `StaticRef` constant carries: the one
     /// converted initializer constant each static's storage is
@@ -2817,19 +2817,19 @@ pub struct Program {
     /// Issue #489). A static no converted reference names has
     /// no seed here; evaluating a reference to it is an
     /// explicit error.
-    pub static_seeds: std::collections::HashMap<String, Constant>,
+    pub static_seeds: sparagmos_mir::FastMap<String, Constant>,
     /// Declared types of the program's statics, keyed by the
     /// static key a `StaticRef` value carries, as recorded by
     /// the driver. Consulted when a pointer offset over a static
     /// must be denominated in the declared type's element size.
-    pub static_tys: std::collections::HashMap<String, Ty>,
+    pub static_tys: sparagmos_mir::FastMap<String, Ty>,
     /// Declared alignments of the program's statics, in bytes,
     /// keyed like [`Self::static_tys`]: the alignment a static's
     /// own attributes demand, which can exceed its declared
     /// type's alignment (see `mir::StaticAligns`). The address
     /// pricing of a static's storage uses the greater of the
     /// two alignments.
-    pub static_aligns: std::collections::HashMap<String, u64>,
+    pub static_aligns: sparagmos_mir::FastMap<String, u64>,
     /// Declared types of the program's statics rendered as type
     /// tags (the rendering [`crate::builtins::ty_tag`] produces,
     /// the same form the debug variable table records for
@@ -2839,7 +2839,7 @@ pub struct Program {
     /// generic arguments — so the debugger interface renders a
     /// printed static (and answers `whatis` for it) from this
     /// tag instead.
-    pub static_debug_tags: std::collections::HashMap<String, String>,
+    pub static_debug_tags: sparagmos_mir::FastMap<String, String>,
     /// Declared field types of the program's ADT definitions,
     /// keyed by the ADT's definition name (the tag a [`Ty::Adt`]
     /// carries): per variant, per field, the field's declared
@@ -2853,7 +2853,7 @@ pub struct Program {
     /// struct's `Vec` field) whose declared slots the value model
     /// answers from the element list itself.
     pub adt_field_tys:
-        std::collections::HashMap<String, Vec<Vec<Option<Ty>>>>,
+        sparagmos_mir::FastMap<String, Vec<Vec<Option<Ty>>>>,
     /// The guest allocation shims of a program that defines a
     /// `#[global_allocator]`: symbol (`__rust_alloc`,
     /// `__rust_dealloc`, `__rust_realloc`, `__rust_alloc_zeroed`)
@@ -2864,7 +2864,7 @@ pub struct Program {
     /// them at run time, so a guest allocator observes every
     /// allocation the program makes. Empty when the program has
     /// no custom allocator.
-    pub alloc_shims: std::collections::HashMap<String, String>,
+    pub alloc_shims: sparagmos_mir::FastMap<String, String>,
     /// Program key of the body the compiler designated the
     /// crate graph's `panic_handler` lang item, when the
     /// driver recorded one (see `MirProgram::panic_handler`).
@@ -2889,7 +2889,7 @@ pub struct Program {
     /// to the fields of the coroutine an `AsyncFn` call creates
     /// (see [`AsyncCapture`]). Recorded by conversion from the
     /// creation aggregates.
-    pub async_closure_captures: HashMap<String, Vec<AsyncCapture>>,
+    pub async_closure_captures: sparagmos_mir::FastMap<String, Vec<AsyncCapture>>,
     /// Materialisation plans for the pointee types of the
     /// program's pointer casts, interned by conversion in
     /// sorted-key order (see [`Rvalue::Materialize`]): a cast
@@ -2910,21 +2910,21 @@ pub struct Program {
     /// An iterator type with no entry has item glue that is
     /// trivial or could not be accounted for; its discarded
     /// items are then discarded as before.
-    pub iter_item_glues: std::collections::HashMap<String, DropGlue>,
+    pub iter_item_glues: sparagmos_mir::FastMap<String, DropGlue>,
     /// The program's coverage mapping table, as recorded by the
     /// driver (see `sparagmos_mir::CoverageMapping`): one record
     /// per instrumented function instance, linked to the body
     /// whose execution feeds its counters by name. Empty unless
     /// the crate was compiled with `-C instrument-coverage`.
     pub coverage: sparagmos_mir::CoverageMapping,
-    pub functions: HashMap<String, Body>,
+    pub functions: sparagmos_mir::FastMap<String, Body>,
     /// Functions that exist in the source program but whose bodies
     /// could not be converted, keyed by name, with the reason
     /// conversion failed. They deliberately hold no body: a function
     /// that is never called does not affect the run, and calling one
     /// fails with the recorded reason (see
     /// []).
-    pub unconverted: HashMap<String, String>,
+    pub unconverted: sparagmos_mir::FastMap<String, String>,
     /// Definition-location stamps of the program's
     /// `#[track_caller]` bodies, keyed by body key: the
     /// `&'static Location` constant of the body's own
@@ -2934,7 +2934,7 @@ pub struct Program {
     /// `#[track_caller]` method), which is the location the
     /// compiler's shim presents to the callee (see
     /// `Interpreter::start_call`).
-    pub track_caller_defs: HashMap<String, Constant>,
+    pub track_caller_defs: sparagmos_mir::FastMap<String, Constant>,
     /// Bodies serving a name that has no body of its own: the
     /// program key of a body-less extern declaration maps to
     /// the key of the in-program definition exporting the
@@ -2949,7 +2949,7 @@ pub struct Program {
     /// `track_caller_defs`): the location a track-caller
     /// callee entered through the value observes is the
     /// declaration's, not the definition's.
-    pub fn_link_aliases: HashMap<String, String>,
+    pub fn_link_aliases: sparagmos_mir::FastMap<String, String>,
     /// The program's link exports: a link symbol (a
     /// `#[no_mangle]` / `#[export_name]` definition's
     /// export name) maps to the program key of the one
@@ -2959,7 +2959,7 @@ pub struct Program {
     /// `dlsym` model answers from it (see
     /// `builtins::libc_sys`). A symbol exported by no
     /// converted body, or by several, is absent.
-    pub link_exports: HashMap<String, String>,
+    pub link_exports: sparagmos_mir::FastMap<String, String>,
     /// The link symbols of the program's body-less
     /// declarations, keyed by the name a call names the
     /// declaration under: a declaration bound to a C
@@ -2970,7 +2970,7 @@ pub struct Program {
     /// `builtins::dispatch`). Declarations with a
     /// converted body are absent: their calls run the
     /// body, never a model.
-    pub link_symbol_names: HashMap<String, String>,
+    pub link_symbol_names: sparagmos_mir::FastMap<String, String>,
     /// Converted impl-method bodies keyed by the rendered
     /// tag of their `Self` type: `(Self tag, trait path,
     /// method) -> program key`, holding only the triples
@@ -2989,7 +2989,7 @@ pub struct Program {
     /// difference sits inside the arguments; this table is the
     /// bridge conversion builds while both spellings are at
     /// hand. Empty for hand-built programs.
-    pub impl_tag_bodies: HashMap<(String, String, String), String>,
+    pub impl_tag_bodies: sparagmos_mir::FastMap<(String, String, String), String>,
     /// The location stamps of the `Fn` / `FnMut` / `FnOnce`
     /// vtable shims (index 0 is `call`, 1 is `call_mut`, 2 is
     /// `call_once`): the trait method definitions in core,

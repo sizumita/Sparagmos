@@ -12,6 +12,7 @@
 pub mod body;
 pub mod coverage;
 pub mod coverage_mapping;
+pub mod fast_hash;
 pub mod operand;
 pub mod place;
 pub mod rvalue;
@@ -19,6 +20,7 @@ pub mod statement;
 pub mod terminator;
 pub mod ty;
 
+pub use fast_hash::{BuildFxHasher, FastMap, FastSet, FxHasher};
 pub use coverage_mapping::{
     CovExpression, CovFunction, CovMapping, CovMappingKind, CovTerm, CoverageMapping,
 };

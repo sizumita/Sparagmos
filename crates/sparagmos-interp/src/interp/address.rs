@@ -312,7 +312,7 @@ fn dangling_displaced(align: u64, projection: &[RefProj]) -> u128 {
 /// field types it can size. `None` when any sibling's
 /// layout was not recorded.
 fn recorded_field_offset(
-    layouts: &std::collections::HashMap<Vec<usize>, (u64, u64)>,
+    layouts: &sparagmos_mir::FastMap<Vec<usize>, (u64, u64)>,
     path: &[usize],
     idx: usize,
 ) -> Option<u64> {
@@ -846,7 +846,7 @@ fn synthetic_addresses_do_not_collide_at_scale() {
     // distinct synthetic addresses: a guest that keys a map by
     // pointer address or asserts address distinctness observes
     // any collision as two live objects sharing an address.
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = sparagmos_mir::FastSet::default();
     for id in 0..3000u64 {
         let v = Value::Ref(RefTarget::Alloc {
             id,
@@ -1350,10 +1350,10 @@ impl<'a> Interpreter<'a> {
         // block (a local the optimiser reused for two
         // temporaries), and the filled gap is exactly what
         // would block their slot sharing.
-        let mut live_points: std::collections::HashMap<
+        let mut live_points: sparagmos_mir::FastMap<
             (usize, usize),
             Vec<usize>,
-        > = std::collections::HashMap::new();
+        > = sparagmos_mir::FastMap::default();
         let mut liveness_computed = false;
         if (0..n).any(|l| !managed[l] && sizes[l].is_some()) {
             liveness_computed = true;
@@ -1477,9 +1477,9 @@ impl<'a> Interpreter<'a> {
             use std::collections::HashSet;
             // carry[h]: the locals whose storage a reference
             // held in `h` may denote.
-            let mut carry: Vec<HashSet<usize>> =
-                vec![HashSet::new(); n];
-            let mut escapes: HashSet<usize> = HashSet::new();
+            let mut carry: Vec<sparagmos_mir::FastSet<usize>> =
+                vec![sparagmos_mir::FastSet::default(); n];
+            let mut escapes: sparagmos_mir::FastSet<usize> = sparagmos_mir::FastSet::default();
             let mut takes: Vec<(usize, usize, usize)> = Vec::new();
             fn plain_src(op: &Operand) -> Option<usize> {
                 match op {
@@ -2512,7 +2512,7 @@ impl<'a> Interpreter<'a> {
         leaf_ty: Option<&Ty>,
         root_elem_size: Option<u64>,
         root_field_layouts: Option<
-            &std::collections::HashMap<Vec<usize>, (u64, u64)>,
+            &sparagmos_mir::FastMap<Vec<usize>, (u64, u64)>,
         >,
     ) -> Option<i128> {
         match root_ty {
@@ -2535,7 +2535,7 @@ impl<'a> Interpreter<'a> {
         projection: &[RefProj],
         root_elem_size: Option<u64>,
         root_field_layouts: Option<
-            &std::collections::HashMap<Vec<usize>, (u64, u64)>,
+            &sparagmos_mir::FastMap<Vec<usize>, (u64, u64)>,
         >,
     ) -> Option<i128> {
         let mut offset: i128 = 0;
@@ -6229,7 +6229,7 @@ mod ptr_equality_tests {
             ],
             vec![],
         );
-        let mut layouts = std::collections::HashMap::new();
+        let mut layouts = sparagmos_mir::FastMap::default();
         layouts.insert(Vec::new(), (24, 4));
         layouts.insert(vec![0], (8, 4));
         layouts.insert(vec![1], (8, 4));

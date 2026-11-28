@@ -778,6 +778,18 @@ impl<'a> Interpreter<'a> {
 
     pub(crate) fn layout_of(&self, tag: &str) -> Option<(u128, u128)> {
         let tag = tag.trim();
+        if let Some(cached) = self.layout_cache.borrow().get(tag) {
+            return *cached;
+        }
+        let resolved = self.layout_of_uncached(tag);
+        self.layout_cache
+            .borrow_mut()
+            .insert(tag.to_string(), resolved);
+        resolved
+    }
+
+    fn layout_of_uncached(&self, tag: &str) -> Option<(u128, u128)> {
+        let tag = tag.trim();
         // A pointer-shaped tag -- a box, a reference, a raw
         // pointer, an `Rc`/`Arc` -- over an unsized pointee is
         // a fat pointer: two words, whatever the fixed table

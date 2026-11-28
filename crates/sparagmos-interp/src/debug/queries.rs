@@ -853,8 +853,8 @@ pub(super) fn render_info_functions(
     quiet: bool,
 ) -> Vec<String> {
     let program = interp.program();
-    let mut table: std::collections::HashMap<&str, &str> =
-        std::collections::HashMap::new();
+    let mut table: sparagmos_mir::FastMap<&str, &str> =
+        sparagmos_mir::FastMap::default();
     for (display, signature, _) in &program.fn_display_names {
         table.insert(display.as_str(), signature.as_str());
     }

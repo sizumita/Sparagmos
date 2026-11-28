@@ -330,7 +330,7 @@ fn slice_i32_ty() -> mir::Ty {
 fn program(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = std_names();
+    prog.fn_names = std_names().into_iter().collect();
     prog
 }
 
@@ -753,7 +753,7 @@ fn ord_cmp_and_partial_ord_on_strings() {
     names.insert(mir::DefId::new(0, 240), "std::cmp::Ordering".to_string());
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names;
+    prog.fn_names = names.into_iter().collect();
     let value = interpret_mir(&prog, "main", vec![]).expect("run");
     assert_eq!(
         value,
@@ -2118,7 +2118,7 @@ fn names_bi() -> HashMap<mir::DefId, String> {
 fn program_bi(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_bi();
+    prog.fn_names = names_bi().into_iter().collect();
     prog
 }
 
@@ -3276,7 +3276,7 @@ fn names_cu() -> HashMap<mir::DefId, String> {
 fn program_cu(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_cu();
+    prog.fn_names = names_cu().into_iter().collect();
     prog
 }
 
@@ -3762,7 +3762,7 @@ fn names_dq() -> HashMap<mir::DefId, String> {
 fn program_dq(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_dq();
+    prog.fn_names = names_dq().into_iter().collect();
     prog
 }
 
@@ -3963,7 +3963,7 @@ fn names_ds() -> HashMap<mir::DefId, String> {
 fn program_ds(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds();
+    prog.fn_names = names_ds().into_iter().collect();
     prog
 }
 
@@ -4099,7 +4099,7 @@ fn nonzero_bit_intrinsics_agree_with_the_plain_operations() {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds();
+    prog.fn_names = names_ds().into_iter().collect();
     assert_eq!(interpret_mir(&prog, "main", vec![]).expect("run"), Value::Uint(27));
     // cttz_nonzero::<u32>(0x8000) == 15
     let body = mir::Body::new(
@@ -4112,7 +4112,7 @@ fn nonzero_bit_intrinsics_agree_with_the_plain_operations() {
     );
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds();
+    prog.fn_names = names_ds().into_iter().collect();
     assert_eq!(interpret_mir(&prog, "main", vec![]).expect("run"), Value::Uint(15));
 }
 
@@ -4135,7 +4135,7 @@ fn names_ds2() -> HashMap<mir::DefId, String> {
 fn program_ds2(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds2();
+    prog.fn_names = names_ds2().into_iter().collect();
     prog
 }
 
@@ -4319,7 +4319,7 @@ fn names_ds3() -> HashMap<mir::DefId, String> {
 fn program_ds3(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds3();
+    prog.fn_names = names_ds3().into_iter().collect();
     prog
 }
 
@@ -4548,7 +4548,7 @@ fn names_ds4() -> HashMap<mir::DefId, String> {
 fn program_ds4(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds4();
+    prog.fn_names = names_ds4().into_iter().collect();
     prog
 }
 
@@ -4757,7 +4757,7 @@ fn names_ds5() -> HashMap<mir::DefId, String> {
 fn program_ds5(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_ds5();
+    prog.fn_names = names_ds5().into_iter().collect();
     prog
 }
 
@@ -4971,7 +4971,7 @@ fn names_em() -> HashMap<mir::DefId, String> {
 fn program_em(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_em();
+    prog.fn_names = names_em().into_iter().collect();
     prog
 }
 
@@ -5217,7 +5217,7 @@ fn names_cow() -> HashMap<mir::DefId, String> {
 fn program_cow(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_cow();
+    prog.fn_names = names_cow().into_iter().collect();
     prog
 }
 
@@ -5572,7 +5572,7 @@ fn names_m3() -> HashMap<mir::DefId, String> {
 fn program_m3(body: mir::Body) -> MirProgram {
     let mut prog = MirProgram::new();
     prog.add("main", body);
-    prog.fn_names = names_m3();
+    prog.fn_names = names_m3().into_iter().collect();
     prog
 }
 

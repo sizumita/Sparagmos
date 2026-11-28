@@ -8,68 +8,68 @@ impl Converter {
         TRAITS_WITH_IMPLS.with(|cache| *cache.borrow_mut() = None);
         crate::reach::clear_expanded_size_cache();
         Self {
-            def_ids: HashMap::new(),
-            instance_ids: HashMap::new(),
+            def_ids: sparagmos_mir::FastMap::default(),
+            instance_ids: sparagmos_mir::FastMap::default(),
             def_names: Vec::new(),
-            intrinsic_defs: std::collections::HashSet::new(),
-            async_closure_defs: std::collections::HashSet::new(),
-            vtable_identities: HashMap::new(),
-            vtable_methods_cache: HashMap::new(),
+            intrinsic_defs: sparagmos_mir::FastSet::default(),
+            async_closure_defs: sparagmos_mir::FastSet::default(),
+            vtable_identities: sparagmos_mir::FastMap::default(),
+            vtable_methods_cache: sparagmos_mir::FastMap::default(),
             vtable_demand: Vec::new(),
-            adt_discriminants: sm::AdtDiscriminants::new(),
-            adt_layouts: sm::AdtLayouts::new(),
-            adt_dst_layouts: sm::AdtDstLayouts::new(),
-            adt_field_layouts: sm::AdtFieldLayouts::new(),
-            tuple_layouts: sm::TupleLayouts::new(),
-            adt_tag_layouts: sm::AdtTagLayouts::new(),
-            mat_plans: HashMap::new(),
-            coroutine_layouts: sm::CoroutineLayouts::new(),
-            coroutine_slots_attempted: std::collections::HashSet::new(),
-            layout_attempted: std::collections::HashSet::new(),
-            layout_attempted_tys: std::collections::HashSet::new(),
-            layout_names: std::collections::HashMap::new(),
-            adt_shapes: sm::AdtShapes::new(),
-            adt_debug_shapes: sm::AdtDebugShapes::new(),
-            env_debug_shapes: sm::EnvDebugShapes::new(),
-            env_shape_attempted: std::collections::HashSet::new(),
+            adt_discriminants: sm::AdtDiscriminants::default(),
+            adt_layouts: sm::AdtLayouts::default(),
+            adt_dst_layouts: sm::AdtDstLayouts::default(),
+            adt_field_layouts: sm::AdtFieldLayouts::default(),
+            tuple_layouts: sm::TupleLayouts::default(),
+            adt_tag_layouts: sm::AdtTagLayouts::default(),
+            mat_plans: sparagmos_mir::FastMap::default(),
+            coroutine_layouts: sm::CoroutineLayouts::default(),
+            coroutine_slots_attempted: sparagmos_mir::FastSet::default(),
+            layout_attempted: sparagmos_mir::FastSet::default(),
+            layout_attempted_tys: sparagmos_mir::FastSet::default(),
+            layout_names: sparagmos_mir::FastMap::default(),
+            adt_shapes: sm::AdtShapes::default(),
+            adt_debug_shapes: sm::AdtDebugShapes::default(),
+            env_debug_shapes: sm::EnvDebugShapes::default(),
+            env_shape_attempted: sparagmos_mir::FastSet::default(),
             debug_shape_depth: 0,
-            thread_locals: sm::ThreadLocals::new(),
-            extra_static_seeds: sm::ExtraStaticSeeds::new(),
+            thread_locals: sm::ThreadLocals::default(),
+            extra_static_seeds: sm::ExtraStaticSeeds::default(),
             init_constructors: Vec::new(),
-            adt_instance_shapes: sm::AdtInstanceShapes::new(),
-            adt_niches: sm::AdtNiches::new(),
+            adt_instance_shapes: sm::AdtInstanceShapes::default(),
+            adt_niches: sm::AdtNiches::default(),
             source_files: Vec::new(),
-            source_file_ids: HashMap::new(),
-            instance_shape_attempted: std::collections::HashSet::new(),
-            static_tys: HashMap::new(),
-            static_tys_mir: sm::StaticTys::new(),
-            static_aligns: sm::StaticAligns::new(),
-            track_caller_defs: HashMap::new(),
+            source_file_ids: sparagmos_mir::FastMap::default(),
+            instance_shape_attempted: sparagmos_mir::FastSet::default(),
+            static_tys: sparagmos_mir::FastMap::default(),
+            static_tys_mir: sm::StaticTys::default(),
+            static_aligns: sm::StaticAligns::default(),
+            track_caller_defs: sparagmos_mir::FastMap::default(),
             track_caller_decl_pending: Vec::new(),
-            fn_abis: HashMap::new(),
+            fn_abis: sparagmos_mir::FastMap::default(),
             fn_shim_locations: [None, None, None],
             coroutine_shim_location: None,
             track_caller_coroutines: Vec::new(),
-            link_symbols: HashMap::new(),
+            link_symbols: sparagmos_mir::FastMap::default(),
             noting_track_caller: false,
             errors: Vec::new(),
             const_closure_mentions: Vec::new(),
-            const_closure_mentions_seen: std::collections::HashSet::new(),
+            const_closure_mentions_seen: sparagmos_mir::FastSet::default(),
             const_fn_mentions: Vec::new(),
-            const_fn_mentions_seen: std::collections::HashSet::new(),
+            const_fn_mentions_seen: sparagmos_mir::FastSet::default(),
             const_budget: MAX_CONST_TOTAL_ELEMS,
             const_budget_failed: false,
             const_scan_failed: false,
             const_scan_budget: MAX_CONST_SCAN_BYTES,
             const_work_failed: false,
             const_work_budget: MAX_CONST_WORK_BYTES,
-            static_seed_decoding: std::collections::HashSet::new(),
-            alloc_cache: std::collections::HashMap::new(),
-            static_inits: std::collections::HashMap::new(),
-            foreign_static_defs: std::collections::HashMap::new(),
+            static_seed_decoding: sparagmos_mir::FastSet::default(),
+            alloc_cache: sparagmos_mir::FastMap::default(),
+            static_inits: sparagmos_mir::FastMap::default(),
+            foreign_static_defs: sparagmos_mir::FastMap::default(),
             alloc_cache_bytes: 0,
-            const_memo: std::collections::HashMap::new(),
-            source_line_cache: std::collections::HashMap::new(),
+            const_memo: sparagmos_mir::FastMap::default(),
+            source_line_cache: sparagmos_mir::FastMap::default(),
         }
     }
 
@@ -199,7 +199,7 @@ impl Converter {
     /// instances to the bodies they were converted under.
     pub fn instance_ids(
         &self,
-    ) -> &std::collections::HashMap<(rustc_public::DefId, Instance), u32> {
+    ) -> &sparagmos_mir::FastMap<(rustc_public::DefId, Instance), u32> {
         &self.instance_ids
     }
 
@@ -697,8 +697,8 @@ impl Converter {
         // live declaration from a shadowed one whose scope has
         // ended (see var_debug_info).
         let body_file = self.source_line(body.span, body.span).file;
-        let mut scope_lines: HashMap<u32, (u32, u32)> = HashMap::new();
-        let mut note_scope = |scope_lines: &mut HashMap<u32, (u32, u32)>,
+        let mut scope_lines: sparagmos_mir::FastMap<u32, (u32, u32)> = sparagmos_mir::FastMap::default();
+        let mut note_scope = |scope_lines: &mut sparagmos_mir::FastMap<u32, (u32, u32)>,
                               scope: u32,
                               pos: sm::SourceLine| {
             if pos.is_known() && pos.file == body_file {
@@ -843,7 +843,7 @@ impl Converter {
     fn var_debug_info(
         &mut self,
         info: &mir::VarDebugInfo,
-        scope_lines: &HashMap<u32, (u32, u32)>,
+        scope_lines: &sparagmos_mir::FastMap<u32, (u32, u32)>,
     ) -> sm::VarDebugInfo {
         let value = match &info.value {
             mir::VarDebugInfoContents::Place(p) => {
@@ -1115,8 +1115,8 @@ impl Converter {
         let mut names: Vec<String> = Vec::new();
         let mut queue =
             std::collections::VecDeque::from([tr.clone()]);
-        let mut seen: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
+        let mut seen: sparagmos_mir::FastSet<String> =
+            sparagmos_mir::FastSet::default();
         while let Some(tr) = queue.pop_front() {
             if !seen.insert(format!("{tr:?}")) {
                 continue;

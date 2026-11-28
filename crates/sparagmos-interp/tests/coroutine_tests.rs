@@ -304,7 +304,7 @@ fn run_program(main: mir::Body, extra: &[(&str, mir::Body)]) -> Result<Value, Mi
             None => prog.add(*name, body.clone()),
         };
     }
-    prog.fn_names = probe_names();
+    prog.fn_names = probe_names().into_iter().collect();
     interpret_mir(&prog, "probe::main", vec![])
 }
 

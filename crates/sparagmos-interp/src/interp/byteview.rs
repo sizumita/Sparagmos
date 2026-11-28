@@ -189,6 +189,18 @@ impl<'a> Interpreter<'a> {
     /// tag) has no byte layout here.
     fn byte_layout_of_tag(&self, tag: &str) -> Option<ByteLayout> {
         let tag = tag.trim();
+        if let Some(cached) = self.byte_layout_cache.borrow().get(tag) {
+            return cached.clone();
+        }
+        let resolved = self.byte_layout_of_tag_uncached(tag);
+        self.byte_layout_cache
+            .borrow_mut()
+            .insert(tag.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn byte_layout_of_tag_uncached(&self, tag: &str) -> Option<ByteLayout> {
+        let tag = tag.trim();
         let scalar = match tag {
             "bool" => Some(ByteScalar::Bool),
             "char" => Some(ByteScalar::Char),
@@ -5624,7 +5636,7 @@ enum ForeignByte {
 /// The layout the byte view of a value's storage descends by
 /// (see `Interpreter::storage_byte`).
 #[derive(Clone, Debug)]
-enum ByteLayout {
+pub(crate) enum ByteLayout {
     Scalar(ByteScalar),
     /// Elements of one layout repeated: (element layout,
     /// element size in bytes, element count).

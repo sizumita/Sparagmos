@@ -229,7 +229,7 @@ pub(crate) const RECURSION_LIMIT_DEPTH: u16 = 128;
 /// Only repetitions matter to the recursion-limit check, but the
 /// full map is kept so any definition repeating deeper down the
 /// path is counted correctly.
-pub(crate) type DemandPath = std::collections::HashMap<rustc_public::DefId, u16>;
+pub(crate) type DemandPath = sparagmos_mir::FastMap<rustc_public::DefId, u16>;
 
 /// Outcome accumulated for one deferred definition across every
 /// demand pass of a program.

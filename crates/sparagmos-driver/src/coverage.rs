@@ -73,9 +73,9 @@ impl<'tcx> rustc_middle::mir::visit::Visitor<'tcx> for FnDefMentions<'tcx> {
 /// executing any of them feeds the same record's counters).
 pub fn capture<'tcx>(
     tcx: TyCtxt<'tcx>,
-    converted: &HashMap<String, Vec<String>>,
-    instances: &HashMap<u32, rustc_public::mir::mono::Instance>,
-    all_body_names: &HashSet<String>,
+    converted: &sparagmos_mir::FastMap<String, Vec<String>>,
+    instances: &sparagmos_mir::FastMap<u32, rustc_public::mir::mono::Instance>,
+    all_body_names: &sparagmos_mir::FastSet<String>,
 ) -> sm::CoverageMapping {
     // `-Zcoverage-options=discard-all-spans-in-codegen`: this
     // crate's codegen discards every coverage span, so it
@@ -111,11 +111,11 @@ pub fn capture<'tcx>(
         .collect();
 
     // The usage sets of mapgen's unused-function sweep.
-    let mut used_via_inlining: HashSet<rustc_span::def_id::DefId> = HashSet::new();
-    let mut missing_own_coverage: HashSet<rustc_span::def_id::DefId> =
-        HashSet::new();
+    let mut used_via_inlining: sparagmos_mir::FastSet<rustc_span::def_id::DefId> = sparagmos_mir::FastSet::default();
+    let mut missing_own_coverage: sparagmos_mir::FastSet<rustc_span::def_id::DefId> =
+        sparagmos_mir::FastSet::default();
     if !discard_all {
-        let mut defs_seen: HashSet<rustc_span::def_id::DefId> = HashSet::new();
+        let mut defs_seen: sparagmos_mir::FastSet<rustc_span::def_id::DefId> = sparagmos_mir::FastSet::default();
         for instance in &mono_instances {
             if !defs_seen.insert(instance.def_id()) {
                 continue;
@@ -174,10 +174,10 @@ pub fn capture<'tcx>(
     // not count (the pair is keyed by the using body's crate),
     // and a body's mention of its own definition does not
     // count (a converted instantiation is not home usage).
-    let mut home_used: HashSet<(
+    let mut home_used: sparagmos_mir::FastSet<(
         rustc_span::def_id::CrateNum,
         rustc_span::def_id::DefId,
-    )> = HashSet::new();
+    )> = sparagmos_mir::FastSet::default();
     let mut marked: Vec<ty::Instance<'tcx>> = Vec::new();
     // Split-record evidence: an instance marked by a body of
     // its own home crate (its home codegen emits a record for
@@ -186,11 +186,11 @@ pub fn capture<'tcx>(
     // emits a second record for the same instance). Native
     // coverage mappings carry both records; see the split push
     // in the used-record loop below.
-    let mut home_marked: HashSet<ty::Instance<'tcx>> = HashSet::new();
-    let mut away_marked: HashSet<ty::Instance<'tcx>> = HashSet::new();
+    let mut home_marked: sparagmos_mir::FastSet<ty::Instance<'tcx>> = sparagmos_mir::FastSet::default();
+    let mut away_marked: sparagmos_mir::FastSet<ty::Instance<'tcx>> = sparagmos_mir::FastSet::default();
     {
-        let mut marked_set: HashSet<ty::Instance<'tcx>> = HashSet::new();
-        let mut bodies_seen: HashSet<ty::Instance<'tcx>> = HashSet::new();
+        let mut marked_set: sparagmos_mir::FastSet<ty::Instance<'tcx>> = sparagmos_mir::FastSet::default();
+        let mut bodies_seen: sparagmos_mir::FastSet<ty::Instance<'tcx>> = sparagmos_mir::FastSet::default();
         // Only bodies that native codegen processes are
         // walked: this crate's mono items, and converted
         // foreign bodies (an auxiliary crate's own codegen
@@ -336,8 +336,8 @@ pub fn capture<'tcx>(
         !instance.def_id().is_local() && !mono_instances.contains(instance)
     };
     let mut used: Vec<(sm::CovFunction, String)> = Vec::new();
-    let mut binary_crates: HashSet<rustc_span::def_id::CrateNum> =
-        HashSet::new();
+    let mut binary_crates: sparagmos_mir::FastSet<rustc_span::def_id::CrateNum> =
+        sparagmos_mir::FastSet::default();
     for instance in &marked {
         if let Some((mut record, file_string)) =
             prepare(tcx, *instance, true, converted)
@@ -413,7 +413,7 @@ pub fn capture<'tcx>(
     // records). Instances whose home crate was compiled
     // without coverage instrumentation have no coverage info
     // and yield no record.
-    let mut recorded: HashSet<String> =
+    let mut recorded: sparagmos_mir::FastSet<String> =
         used.iter().chain(&unused).map(|(r, _)| r.symbol.clone()).collect();
     for instance in &converted_instances {
         if instance.def_id().is_local() {
@@ -454,7 +454,7 @@ pub fn capture<'tcx>(
             index: rustc_span::def_id::CRATE_DEF_INDEX,
         };
         let mut stack = vec![root];
-        let mut visited: HashSet<rustc_span::def_id::DefId> = HashSet::new();
+        let mut visited: sparagmos_mir::FastSet<rustc_span::def_id::DefId> = sparagmos_mir::FastSet::default();
         let mut candidates: Vec<rustc_span::def_id::DefId> = Vec::new();
         while let Some(def) = stack.pop() {
             if !visited.insert(def) {
@@ -554,7 +554,7 @@ pub fn capture<'tcx>(
         .path(RemapPathScopeComponents::COVERAGE)
         .to_string_lossy()
         .into_owned()];
-    let mut file_ids: HashMap<String, u32> = HashMap::new();
+    let mut file_ids: sparagmos_mir::FastMap<String, u32> = sparagmos_mir::FastMap::default();
     let mut records: Vec<sm::CovFunction> = Vec::new();
     for (mut record, file_string) in
         used_own.into_iter().chain(unused).chain(used_binary)
@@ -621,7 +621,7 @@ fn prepare<'tcx>(
     tcx: TyCtxt<'tcx>,
     instance: ty::Instance<'tcx>,
     is_used: bool,
-    converted: &HashMap<String, Vec<String>>,
+    converted: &sparagmos_mir::FastMap<String, Vec<String>>,
 ) -> Option<(sm::CovFunction, String)> {
     // Only real items get records: shim instances (the drop
     // glue of a coroutine is the observed case) can carry a
@@ -1819,7 +1819,7 @@ pub fn render_report(
 /// attribution.
 pub fn fill_coverage_owners<'tcx>(
     tcx: TyCtxt<'tcx>,
-    instances: &HashMap<u32, rustc_public::mir::mono::Instance>,
+    instances: &sparagmos_mir::FastMap<u32, rustc_public::mir::mono::Instance>,
     bodies: &mut [(String, sm::Body)],
     body_def_ids: &[sm::DefId],
 ) {

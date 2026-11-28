@@ -3,7 +3,7 @@
 use super::*;
 
 fn fail_all(
-    demands: &mut HashMap<rustc_public::DefId, Demand>,
+    demands: &mut sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
     owners: &[rustc_public::DefId],
     reason: String,
 ) {
@@ -98,7 +98,7 @@ pub(crate) fn bodyless_intrinsic_served(
 /// channel, exactly as the demand passes' own depth mirror
 /// records its trips.
 fn fail_fetch(
-    demands: &mut HashMap<rustc_public::DefId, Demand>,
+    demands: &mut sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
     owners: &[rustc_public::DefId],
     recursion_limit: &mut Option<String>,
     inst_name: &str,
@@ -141,22 +141,22 @@ pub(crate) fn note_body_fetch_recursion_limit(slot: &mut Option<String>, inst: &
 /// accumulated.
 #[derive(Default)]
 pub(crate) struct InstanceDemandState {
-    seen: HashSet<(rustc_public::DefId, Instance)>,
-    unresolved_seen: HashSet<(rustc_public::DefId, String)>,
-    plain_taken: HashSet<rustc_public::DefId>,
+    seen: sparagmos_mir::FastSet<(rustc_public::DefId, Instance)>,
+    unresolved_seen: sparagmos_mir::FastSet<(rustc_public::DefId, String)>,
+    plain_taken: sparagmos_mir::FastSet<rustc_public::DefId>,
     taken: usize,
-    pub(crate) demands: HashMap<rustc_public::DefId, Demand>,
+    pub(crate) demands: sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
     /// Outcomes accumulated for closures defined in other crates
     /// (see [`collect_closure_instances`] and
     /// [`collect_const_closure_instances`]): a foreign closure has
     /// no item-loop report entry to fill in, so the caller records
     /// these with [`apply_foreign_closure_demands`].
-    pub(crate) foreign_closure_demands: HashMap<rustc_public::DefId, Demand>,
+    pub(crate) foreign_closure_demands: sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
     /// Outcomes accumulated for plain functions defined in other
     /// crates by [`collect_const_fn_instances`]: the counterpart
     /// of `foreign_closure_demands` for function items, recorded
     /// with the same [`apply_foreign_closure_demands`].
-    pub(crate) foreign_fn_demands: HashMap<rustc_public::DefId, Demand>,
+    pub(crate) foreign_fn_demands: sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
     /// The first recursion-limit failure the demand passes hit
     /// (see [`RECURSION_LIMIT_DEPTH`]), reported as a compilation
     /// failure alongside the monomorphization checks.
@@ -188,9 +188,9 @@ fn convert_pending_instance(
     bodies: &mut Vec<(String, Body)>,
     body_def_ids: &mut Vec<sparagmos_mir::DefId>,
     body_def_names: &mut Vec<String>,
-    plain_taken: &mut HashSet<rustc_public::DefId>,
+    plain_taken: &mut sparagmos_mir::FastSet<rustc_public::DefId>,
     taken: &mut usize,
-    demands: &mut HashMap<rustc_public::DefId, Demand>,
+    demands: &mut sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
     pending: PendingInstance,
 ) {
     let PendingInstance {
@@ -301,11 +301,11 @@ pub(crate) fn collect_local_instances(
         return Vec::new();
     }
 
-    let deferred_defs: HashSet<rustc_public::DefId> = deferred.iter().map(|d| d.def).collect();
-    let deferred_ctors: HashSet<rustc_public::DefId> =
+    let deferred_defs: sparagmos_mir::FastSet<rustc_public::DefId> = deferred.iter().map(|d| d.def).collect();
+    let deferred_ctors: sparagmos_mir::FastSet<rustc_public::DefId> =
         deferred.iter().filter(|d| d.ctor).map(|d| d.def).collect();
     let mut queue: VecDeque<(rustc_public::mir::Body, DemandPath)> =
-        seeds.iter().map(|b| (b.clone(), DemandPath::new())).collect();
+        seeds.iter().map(|b| (b.clone(), DemandPath::default())).collect();
     let mut extra_seeds: Vec<rustc_public::mir::Body> = Vec::new();
     // Conversions are deferred until the demand scan below
     // drains: the scan (target resolution, the size and depth
@@ -719,9 +719,9 @@ pub(crate) fn collect_closure_instances(
     body_def_ids: &mut Vec<sparagmos_mir::DefId>,
     body_def_names: &mut Vec<String>,
     deferred: &[DeferredFn],
-    local_defs: &HashSet<rustc_public::DefId>,
+    local_defs: &sparagmos_mir::FastSet<rustc_public::DefId>,
     seeds: &[rustc_public::mir::Body],
-    collected: &HashSet<sparagmos_mir::DefId>,
+    collected: &sparagmos_mir::FastSet<sparagmos_mir::DefId>,
     state: &mut InstanceDemandState,
 ) -> Vec<rustc_public::mir::Body> {
     use std::collections::VecDeque;
@@ -746,7 +746,7 @@ pub(crate) fn collect_closure_instances(
         return Vec::new();
     }
 
-    let deferred_names: HashMap<rustc_public::DefId, &str> =
+    let deferred_names: sparagmos_mir::FastMap<rustc_public::DefId, &str> =
         deferred.iter().map(|d| (d.def, d.name.as_str())).collect();
     let mut queue: VecDeque<rustc_public::mir::Body> = seeds.iter().cloned().collect();
     let mut extra_seeds: Vec<rustc_public::mir::Body> = Vec::new();
@@ -784,7 +784,7 @@ pub(crate) fn collect_closure_instances(
                         (referenced.name(), true)
                     }
                 };
-                let target_demands: &mut HashMap<rustc_public::DefId, Demand> = if foreign {
+                let target_demands: &mut sparagmos_mir::FastMap<rustc_public::DefId, Demand> = if foreign {
                     &mut *foreign_closure_demands
                 } else {
                     &mut *demands
@@ -1006,8 +1006,8 @@ pub(crate) fn collect_const_closure_instances(
     body_def_ids: &mut Vec<sparagmos_mir::DefId>,
     body_def_names: &mut Vec<String>,
     deferred: &[DeferredFn],
-    local_defs: &HashSet<rustc_public::DefId>,
-    collected: &HashSet<sparagmos_mir::DefId>,
+    local_defs: &sparagmos_mir::FastSet<rustc_public::DefId>,
+    collected: &sparagmos_mir::FastSet<sparagmos_mir::DefId>,
     state: &mut InstanceDemandState,
 ) -> Vec<rustc_public::mir::Body> {
     let InstanceDemandState {
@@ -1030,7 +1030,7 @@ pub(crate) fn collect_const_closure_instances(
         return Vec::new();
     }
 
-    let deferred_names: HashMap<rustc_public::DefId, &str> =
+    let deferred_names: sparagmos_mir::FastMap<rustc_public::DefId, &str> =
         deferred.iter().map(|d| (d.def, d.name.as_str())).collect();
     let mut converted_bodies: Vec<rustc_public::mir::Body> = Vec::new();
 
@@ -1064,7 +1064,7 @@ pub(crate) fn collect_const_closure_instances(
             // each mention exactly as the other demand passes
             // isolate each scanned body.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let target_demands: &mut HashMap<rustc_public::DefId, Demand> = if foreign {
+                let target_demands: &mut sparagmos_mir::FastMap<rustc_public::DefId, Demand> = if foreign {
                     &mut *foreign_closure_demands
                 } else {
                     &mut *demands
@@ -1276,8 +1276,8 @@ pub(crate) fn collect_const_fn_instances(
     body_def_ids: &mut Vec<sparagmos_mir::DefId>,
     body_def_names: &mut Vec<String>,
     deferred: &[DeferredFn],
-    local_defs: &HashSet<rustc_public::DefId>,
-    collected: &HashSet<sparagmos_mir::DefId>,
+    local_defs: &sparagmos_mir::FastSet<rustc_public::DefId>,
+    collected: &sparagmos_mir::FastSet<sparagmos_mir::DefId>,
     state: &mut InstanceDemandState,
 ) -> Vec<rustc_public::mir::Body> {
     let InstanceDemandState {
@@ -1300,7 +1300,7 @@ pub(crate) fn collect_const_fn_instances(
         return Vec::new();
     }
 
-    let deferred_names: HashMap<rustc_public::DefId, &str> =
+    let deferred_names: sparagmos_mir::FastMap<rustc_public::DefId, &str> =
         deferred.iter().map(|d| (d.def, d.name.as_str())).collect();
     let mut converted_bodies: Vec<rustc_public::mir::Body> = Vec::new();
 
@@ -1333,7 +1333,7 @@ pub(crate) fn collect_const_fn_instances(
             // mention exactly as the other demand passes isolate
             // each scanned body.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let target_demands: &mut HashMap<rustc_public::DefId, Demand> = if foreign {
+                let target_demands: &mut sparagmos_mir::FastMap<rustc_public::DefId, Demand> = if foreign {
                     &mut *foreign_fn_demands
                 } else {
                     &mut *demands
@@ -1555,7 +1555,7 @@ pub(crate) fn collect_coroutine_instances(
         return Vec::new();
     }
 
-    let deferred_names: HashMap<rustc_public::DefId, &str> =
+    let deferred_names: sparagmos_mir::FastMap<rustc_public::DefId, &str> =
         deferred.iter().map(|d| (d.def, d.name.as_str())).collect();
     let mut queue: VecDeque<rustc_public::mir::Body> = seeds.iter().cloned().collect();
     let mut extra_seeds: Vec<rustc_public::mir::Body> = Vec::new();
@@ -1743,7 +1743,7 @@ pub(crate) fn collect_coroutine_instances(
 pub(crate) fn apply_instance_demands(
     report: &mut ConversionReport,
     deferred: &[DeferredFn],
-    demands: &HashMap<rustc_public::DefId, Demand>,
+    demands: &sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
 ) {
     for dfn in deferred {
         let Some(demand) = demands.get(&dfn.def) else {
@@ -1788,7 +1788,7 @@ pub(crate) fn apply_instance_demands(
 /// of the report, like the reachability collection's entries.
 pub(crate) fn apply_foreign_closure_demands(
     report: &mut ConversionReport,
-    demands: &HashMap<rustc_public::DefId, Demand>,
+    demands: &sparagmos_mir::FastMap<rustc_public::DefId, Demand>,
 ) {
     let mut defs: Vec<&rustc_public::DefId> = demands.keys().collect();
     defs.sort_by_key(|d| d.name());
@@ -1877,12 +1877,12 @@ pub(crate) fn register_trait_key_aliases(
 ) {
     use std::collections::{HashMap, HashSet};
 
-    let mut present: HashMap<sparagmos_mir::DefId, usize> = body_def_ids
+    let mut present: sparagmos_mir::FastMap<sparagmos_mir::DefId, usize> = body_def_ids
         .iter()
         .enumerate()
         .map(|(i, id)| (*id, i))
         .collect();
-    let mut used_names: HashSet<String> = bodies.iter().map(|(n, _)| n.clone()).collect();
+    let mut used_names: sparagmos_mir::FastSet<String> = bodies.iter().map(|(n, _)| n.clone()).collect();
 
     for source in sources {
         // Instance resolution goes through the compiler's
@@ -1891,7 +1891,7 @@ pub(crate) fn register_trait_key_aliases(
         // aliasing can never make a crate convert worse.
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut additions: Vec<(String, Body, sparagmos_mir::DefId, String)> = Vec::new();
-            let mut pending: HashSet<sparagmos_mir::DefId> = HashSet::new();
+            let mut pending: sparagmos_mir::FastSet<sparagmos_mir::DefId> = sparagmos_mir::FastSet::default();
             for (def, args) in sparagmos_driver::reach::call_targets(source) {
                 let referenced = def.def_id();
                 let Some(inst) = sparagmos_driver::convert::resolve_instance_guarded(def, &args) else {

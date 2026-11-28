@@ -514,7 +514,22 @@ pub struct Interpreter<'a> {
     /// resolves through. Both are empty when the program carries
     /// no coverage table.
     coverage_counts: std::cell::RefCell<Vec<Vec<u64>>>,
-    coverage_by_body: std::collections::HashMap<String, usize>,
+    coverage_by_body: sparagmos_mir::FastMap<String, usize>,
+    /// Memoised byte-layout resolutions (see
+    /// `byte_layout_of_tag` in the byte view): the resolution
+    /// is a pure function of the rendered tag and the
+    /// program's recorded layout tables, which do not change
+    /// over a run, but the byte view consults it for every
+    /// raw-storage access — a hash table's control bytes, say,
+    /// priced per byte — and each uncached resolution re-parses
+    /// the tag and re-probes the tables.
+    pub(crate) byte_layout_cache:
+        std::cell::RefCell<sparagmos_mir::FastMap<String, Option<crate::interp::byteview::ByteLayout>>>,
+    /// Memoised `layout_of` resolutions, on the same terms as
+    /// `byte_layout_cache`.
+    pub(crate) layout_cache:
+        std::cell::RefCell<sparagmos_mir::FastMap<String, Option<(u128, u128)>>>,
+
     /// Split coverage record pairs: for an instance the native
     /// mapping carries two records for (one per crate that
     /// monomorphised it), maps either member's index to
@@ -522,7 +537,7 @@ pub struct Interpreter<'a> {
     /// the instance's home crate, and the home-crate copy
     /// counting executions in a home-crate context.
     coverage_split_pairs:
-        std::collections::HashMap<usize, (usize, usize)>,
+        sparagmos_mir::FastMap<usize, (usize, usize)>,
     next_frame_id: u64,
     /// Buffers of abstract strings created by
     /// `String::with_capacity` under a guest allocator, keyed by
@@ -534,7 +549,7 @@ pub struct Interpreter<'a> {
     /// loses the association (its buffer then leaks in the
     /// model, as abstract-string buffers did before).
     string_buffers: std::cell::RefCell<
-        std::collections::HashMap<(u64, usize), (Value, u128)>,
+        sparagmos_mir::FastMap<(u64, usize), (Value, u128)>,
     >,
     /// The buffer a `String::with_capacity` call just allocated
     /// through the guest allocator, waiting for the call's
@@ -545,7 +560,7 @@ pub struct Interpreter<'a> {
     /// by allocation id: a dropped box's storage is freed through
     /// the guest deallocator with the pointee's layout, which the
     /// box value itself does not carry.
-    box_layouts: std::cell::RefCell<std::collections::HashMap<u64, (u128, u128)>>,
+    box_layouts: std::cell::RefCell<sparagmos_mir::FastMap<u64, (u128, u128)>>,
     /// Stack frames of the arithmetic address model (see
     /// [`Self::arithmetic_price`]): the frame's function name
     /// (the body its places resolve against) and the synthetic
@@ -556,24 +571,24 @@ pub struct Interpreter<'a> {
     /// pointer into a frame priced after the frame popped —
     /// keeps its addresses, like the storage it models.
     frame_info:
-        std::cell::RefCell<std::collections::HashMap<u64, (String, u128)>>,
+        std::cell::RefCell<sparagmos_mir::FastMap<u64, (String, u128)>>,
     /// Per-body stack slot layouts for the arithmetic address
     /// model, by function name (see [`SlotLayout`]): `None`
     /// for a body whose layout cannot be computed — its
     /// places keep synthetic-hash pricing.
     body_slots: std::cell::RefCell<
-        std::collections::HashMap<String, Option<std::rc::Rc<SlotLayout>>>,
+        sparagmos_mir::FastMap<String, Option<std::rc::Rc<SlotLayout>>>,
     >,
     /// Synthetic addresses of static storages, assigned from
     /// the statics region in first-pricing order.
-    static_prices: std::cell::RefCell<std::collections::HashMap<String, u128>>,
+    static_prices: std::cell::RefCell<sparagmos_mir::FastMap<String, u128>>,
     static_cursor: std::cell::Cell<u128>,
     /// Synthetic addresses of allocation-store allocations,
     /// assigned from the heap region in allocation-id order:
     /// `heap_prices` memoises by id, and `heap_cursor` — the
     /// next unpriced id and its address — advances as layouts
     /// become known.
-    heap_prices: std::cell::RefCell<std::collections::HashMap<u64, u128>>,
+    heap_prices: std::cell::RefCell<sparagmos_mir::FastMap<u64, u128>>,
     heap_cursor: std::cell::Cell<(u64, u128)>,
     /// Synthetic addresses of the data buffers of `Vec`
     /// values held in frame locals, assigned from the buffer
@@ -582,14 +597,14 @@ pub struct Interpreter<'a> {
     /// by (frame, local) of the holding local, and
     /// `buffer_cursor` is the region's next free address.
     buffer_prices:
-        std::cell::RefCell<std::collections::HashMap<(u64, usize), u128>>,
+        std::cell::RefCell<sparagmos_mir::FastMap<(u64, usize), u128>>,
     buffer_cursor: std::cell::Cell<u128>,
     /// Allocation layouts recorded by the raw allocator
     /// builtins (`__rust_alloc` and the libc family): (size,
     /// align) by allocation id. Typed creations are covered
     /// by `alloc_tys` / `box_layouts` instead.
     alloc_layouts:
-        std::cell::RefCell<std::collections::HashMap<u64, (u64, u64)>>,
+        std::cell::RefCell<sparagmos_mir::FastMap<u64, (u64, u64)>>,
     /// Fat pointer values flattened through a fat pointer
     /// shape, by their 128-bit pattern: the pattern's words do
     /// not denote the value on their own (the data word is a
@@ -599,14 +614,14 @@ pub struct Interpreter<'a> {
     /// flattened to it. Only a pattern no value registered is
     /// fabricated from its words, and only where the words
     /// carry the value (a length metadata).
-    fat_values: std::cell::RefCell<std::collections::HashMap<u128, Value>>,
+    fat_values: std::cell::RefCell<sparagmos_mir::FastMap<u128, Value>>,
     /// The concrete type each vtable word in circulation
     /// names, registered when a `dyn` value is flattened to
     /// its bit pattern (the word is all a transmuted
     /// metadata half carries afterwards): the reverse of
     /// `vtable_word`, which the `vtable_size` /
     /// `vtable_align` intrinsics consult.
-    vtable_words: std::cell::RefCell<std::collections::HashMap<u128, String>>,
+    vtable_words: std::cell::RefCell<sparagmos_mir::FastMap<u128, String>>,
     /// Whether the lazy stdout buffer allocation has been
     /// modelled (see `note_stdout_use`): std's stdout handle
     /// allocates its line buffer through the global allocator on
@@ -707,7 +722,7 @@ pub struct Interpreter<'a> {
     /// another is in flight on the same thread forces a full
     /// backtrace in its report, and the count is what
     /// `std::panicking()` reads (see `Interpreter::panicking`).
-    panics_in_flight: std::cell::RefCell<HashMap<u64, usize>>,
+    panics_in_flight: std::cell::RefCell<sparagmos_mir::FastMap<u64, usize>>,
     /// Whether the process's first Off-style panic report has
     /// printed the `RUST_BACKTRACE=1` note (std's FIRST_PANIC):
     /// spent only by a report that prints the note.
@@ -765,21 +780,21 @@ pub struct Interpreter<'a> {
     /// seeded lazily from the initializer constant its first
     /// reference carries. Interior-mutable because most execution
     /// paths hold only `&self`.
-    statics: std::cell::RefCell<HashMap<String, Value>>,
+    statics: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
     /// Statics whose seeding is already in flight further up the
     /// stack (an initializer that mentions its own static through
     /// a reference): a nested seeding request for one of these
     /// must not start over — the outer seeding fills the storage,
     /// and the nested reference simply names it.
-    statics_seeding: std::cell::RefCell<HashSet<String>>,
+    statics_seeding: std::cell::RefCell<sparagmos_mir::FastSet<String>>,
     /// Spawned threads of the cooperative thread model (see
     /// [`ThreadSlot`]), keyed by thread id. The entry thread is
     /// id 1, matching `std`'s numbering of the main thread.
-    threads: std::cell::RefCell<HashMap<u64, ThreadSlot>>,
+    threads: std::cell::RefCell<sparagmos_mir::FastMap<u64, ThreadSlot>>,
     /// Memoised per-body stack charges (see
     /// [`Interpreter::frame_stack_bytes`]), keyed by body name --
     /// the key the program's body table itself resolves by.
-    frame_stack_sizes: std::cell::RefCell<HashMap<String, u64>>,
+    frame_stack_sizes: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
     /// The ids of the threads that can still be activated:
     /// a spawned thread whose callable has not been taken yet,
     /// or a started thread currently parked (see
@@ -801,7 +816,7 @@ pub struct Interpreter<'a> {
     /// executing thread's id when they consume the token (see
     /// the `ThreadPark` builtin). One token per thread, as in
     /// std: repeated unparks before a park coalesce.
-    park_notified: std::cell::RefCell<HashSet<u64>>,
+    park_notified: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
     /// The id the next spawned thread gets.
     next_thread: std::cell::RefCell<u64>,
     /// Thread-local destructors registered through std's
@@ -810,11 +825,11 @@ pub struct Interpreter<'a> {
     /// order: the storage reference and the destructor callable
     /// the registration carried. They run when the thread's code
     /// finishes (see [`Interpreter::run_thread`]).
-    tls_dtors: std::cell::RefCell<HashMap<u64, Vec<(Value, Value)>>>,
+    tls_dtors: std::cell::RefCell<sparagmos_mir::FastMap<u64, Vec<(Value, Value)>>>,
     /// Signal dispositions installed through the `sigaction`
     /// model (see the `LibcSigaction` builtin), keyed by
     /// signal number.
-    signal_actions: std::cell::RefCell<HashMap<i64, SignalAction>>,
+    signal_actions: std::cell::RefCell<sparagmos_mir::FastMap<i64, SignalAction>>,
     /// Exit handlers registered through the `atexit` model
     /// (see the `LibcAtexit` builtin), in registration
     /// order. They run when the entry's exit runs them (see
@@ -857,10 +872,10 @@ pub struct Interpreter<'a> {
     drain_depth: usize,
     /// mpsc channel states (see [`ChannelState`]), keyed by the id
     /// carried inside the handle values.
-    channels: std::cell::RefCell<HashMap<u64, ChannelState>>,
+    channels: std::cell::RefCell<sparagmos_mir::FastMap<u64, ChannelState>>,
     /// `Wake` dispatch of modelled wakers (see [`WakeDispatch`]),
     /// keyed by the handle allocation's id.
-    pub(crate) wake_dispatch: std::cell::RefCell<HashMap<u64, WakeDispatch>>,
+    pub(crate) wake_dispatch: std::cell::RefCell<sparagmos_mir::FastMap<u64, WakeDispatch>>,
     /// The id the next created channel gets.
     next_channel: std::cell::RefCell<u64>,
     /// Open host files of the `std::fs::File` value model (see
@@ -874,7 +889,7 @@ pub struct Interpreter<'a> {
     /// writes need `&mut` access to one file while the table is
     /// borrowed.
     files: std::cell::RefCell<
-        HashMap<u64, std::cell::RefCell<std::fs::File>>,
+        sparagmos_mir::FastMap<u64, std::cell::RefCell<std::fs::File>>,
     >,
     /// Open host sockets of the `std::net` value model (see
     /// `socket_value` in `builtins::net`): the table holds the
@@ -885,7 +900,7 @@ pub struct Interpreter<'a> {
     /// entry is itself a cell for the same reason as the file
     /// entries.
     sockets: std::cell::RefCell<
-        HashMap<u64, std::cell::RefCell<SocketEntry>>,
+        sparagmos_mir::FastMap<u64, std::cell::RefCell<SocketEntry>>,
     >,
     /// The id the next opened file gets.
     next_file: std::cell::RefCell<u64>,
@@ -905,7 +920,7 @@ pub struct Interpreter<'a> {
     /// 0/1/2, the same-numbered table entry above them).
     /// Interior-mutable for the same reason as the file
     /// table.
-    desc_routes: std::cell::RefCell<HashMap<u64, DescRoute>>,
+    desc_routes: std::cell::RefCell<sparagmos_mir::FastMap<u64, DescRoute>>,
     /// The file-table id of the `/dev/null` entry the
     /// standard-input model hands out while descriptor 0
     /// is closed (see `null_file_id` in `interp::state`):
@@ -922,26 +937,26 @@ pub struct Interpreter<'a> {
     /// [`CommandState`]), keyed by the id inside the handle
     /// values. Interior-mutable for the same reason as the
     /// channel table.
-    commands: std::cell::RefCell<HashMap<u64, CommandState>>,
+    commands: std::cell::RefCell<sparagmos_mir::FastMap<u64, CommandState>>,
     /// The id the next created command gets.
     next_command: std::cell::RefCell<u64>,
     /// Live child processes started through the process host
     /// (see [`ChildState`]), keyed by the id inside the `Child`
     /// handle values. Interior-mutable for the same reason as
     /// the command table.
-    children: std::cell::RefCell<HashMap<u64, ChildState>>,
+    children: std::cell::RefCell<sparagmos_mir::FastMap<u64, ChildState>>,
     /// The id the next spawned child gets.
     next_child: std::cell::RefCell<u64>,
     /// Live `std::sync::Barrier` states (see
     /// [`BarrierState`]), keyed by the id inside the barrier
     /// handle values.
-    barriers: std::cell::RefCell<HashMap<u64, BarrierState>>,
+    barriers: std::cell::RefCell<sparagmos_mir::FastMap<u64, BarrierState>>,
     /// The id the next created barrier gets.
     next_barrier: std::cell::RefCell<u64>,
     /// Captured `core::fmt::Formatter` states (see
     /// [`FmtCapture`]), keyed by the id inside the formatter
     /// handle values.
-    formatters: std::cell::RefCell<HashMap<u64, FmtCapture>>,
+    formatters: std::cell::RefCell<sparagmos_mir::FastMap<u64, FmtCapture>>,
     /// The id the next captured formatter gets.
     next_formatter: std::cell::RefCell<u64>,
     /// The one-shot stream arm for captured formatters (see
@@ -956,12 +971,12 @@ pub struct Interpreter<'a> {
     pub(crate) fmt_stream_arm: bool,
     /// `core::fmt` builder states (see [`FmtBuilderState`]),
     /// keyed by the id inside the builder handle values.
-    fmt_builders: std::cell::RefCell<HashMap<u64, FmtBuilderState>>,
+    fmt_builders: std::cell::RefCell<sparagmos_mir::FastMap<u64, FmtBuilderState>>,
     /// The id the next created builder gets.
     next_fmt_builder: std::cell::RefCell<u64>,
     /// Live C variable argument lists (see [`VaListState`]),
     /// keyed by the id inside the va-list handle values.
-    va_lists: std::cell::RefCell<HashMap<u64, VaListState>>,
+    va_lists: std::cell::RefCell<sparagmos_mir::FastMap<u64, VaListState>>,
     /// The id the next created va list gets.
     next_va_list: std::cell::RefCell<u64>,
     /// The program-level heap allocation store: one storage per
@@ -974,7 +989,7 @@ pub struct Interpreter<'a> {
     /// consumed by `Box::into_raw` is never dropped, so its entry
     /// outlives the call, as a leaked allocation does). Interior-
     /// mutable because most execution paths hold only `&self`.
-    allocs: std::cell::RefCell<HashMap<u64, Value>>,
+    allocs: std::cell::RefCell<sparagmos_mir::FastMap<u64, Value>>,
     /// Allocations whose value a completed drop-glue session has
     /// dropped through a pointer (see the session-completion
     /// marking in `drop_glue`): the storage's value stays in
@@ -986,7 +1001,7 @@ pub struct Interpreter<'a> {
     /// second time, so glue reads (and only glue reads) treat a
     /// recorded allocation as empty. Entries are removed when
     /// the allocation is freed.
-    glue_dropped_allocs: std::cell::RefCell<std::collections::HashSet<u64>>,
+    glue_dropped_allocs: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
     /// The reverse registry for synthetic addresses that denote
     /// an allocation in the store: a synthetic address (see
     /// [`synthetic_address`]) -> the allocation id it denotes.
@@ -999,7 +1014,7 @@ pub struct Interpreter<'a> {
     /// such an address is minted and removed when the owning
     /// value's drop glue has run, so a live entry always denotes
     /// a live allocation.
-    address_owners: std::cell::RefCell<HashMap<u64, u64>>,
+    address_owners: std::cell::RefCell<sparagmos_mir::FastMap<u64, u64>>,
     /// The last-error code of the modelled Win32 `kernel32`
     /// pair (`SetLastError` / `GetLastError`, see
     /// `Builtin::Win32SetLastError`): one word per run. The
@@ -1021,7 +1036,7 @@ pub struct Interpreter<'a> {
     /// allocation holds one whole pointee value (a box's
     /// contents, a materialised constant), where the same
     /// pointer denotes the value itself.
-    elem_blocks: std::cell::RefCell<std::collections::HashSet<u64>>,
+    elem_blocks: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
     /// Targets of thin pointers that have been exposed as
     /// integers (a `PtrToInt` rvalue, or a scalar transmute
     /// flattening through a pointer shape), keyed by the
@@ -1039,7 +1054,7 @@ pub struct Interpreter<'a> {
     /// has no integer form to round-trip through. Entries are
     /// never removed; allocation ids are never reused, so a
     /// stale entry can never alias a later allocation.
-    exposed_targets: std::cell::RefCell<std::collections::HashMap<u64, RefTarget>>,
+    exposed_targets: std::cell::RefCell<sparagmos_mir::FastMap<u64, RefTarget>>,
     /// The function-pointer values whose synthetic address
     /// has been exposed as an integer (see
     /// [`Self::note_exposed_target`]): a function pointer's
@@ -1053,7 +1068,7 @@ pub struct Interpreter<'a> {
     /// (a `Value::FnPtr`, or a non-capturing closure value,
     /// which coerces to a function pointer) are recorded.
     exposed_fn_ptrs:
-        std::cell::RefCell<std::collections::HashMap<u64, Value>>,
+        std::cell::RefCell<sparagmos_mir::FastMap<u64, Value>>,
     /// Seeds of the functions' code images, keyed by body
     /// name (see [`Interpreter::fn_code_deref`]): the hash of
     /// a body's canonical form, from which the deterministic
@@ -1062,7 +1077,7 @@ pub struct Interpreter<'a> {
     /// free, and a function's image never changes within a
     /// run.
     code_seeds:
-        std::cell::RefCell<std::collections::HashMap<String, u64>>,
+        std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
     /// The declared type recorded for an allocation at its
     /// creation point (see [`Interpreter::record_alloc_ty`]):
     /// for an ordinary allocation, the pointee type it was
@@ -1079,13 +1094,13 @@ pub struct Interpreter<'a> {
     /// builtins hand out storage for a size, not a type) have
     /// no entry, and their positions keep the value-shape
     /// evidence they are judged by without one.
-    alloc_tys: std::cell::RefCell<HashMap<u64, Ty>>,
+    alloc_tys: std::cell::RefCell<sparagmos_mir::FastMap<u64, Ty>>,
     /// The id the next created allocation gets.
     next_alloc: std::cell::Cell<u64>,
     /// Pre-decoded bodies for the run loop (see [`crate::decode`]),
     /// decoded lazily per body and keyed by body address.
     decoded: std::cell::RefCell<
-        std::collections::HashMap<usize, std::rc::Rc<crate::decode::DecodedBody>>,
+        sparagmos_mir::FastMap<usize, std::rc::Rc<crate::decode::DecodedBody>>,
     >,
     /// The final state of the owned iterator a consumer builtin
     /// (`collect`, `from_iter`, `fold`, ...) has just driven to
@@ -1100,14 +1115,14 @@ pub struct Interpreter<'a> {
     /// Resolved ADT instance keys by bare ADT name (see
     /// [`Interpreter::adt_instance_key`]), memoised: the
     /// resolution scans the program's instance tables.
-    adt_instance_keys: std::cell::RefCell<HashMap<String, Option<String>>>,
+    adt_instance_keys: std::cell::RefCell<sparagmos_mir::FastMap<String, Option<String>>>,
     /// The typed views materialised from type-erased constant
     /// blocks, keyed by the view's rendering and mapping to
     /// the block the view was materialised from (see
     /// [`Interpreter::note_mat_origin`]): address resolution
     /// denotes a pointer to a view by its block, so a
     /// materialising cast preserves the pointer's identity.
-    mat_origins: std::cell::RefCell<HashMap<String, Value>>,
+    mat_origins: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
 }
 
 /// How an assignment's rvalue treats an operand that carries
@@ -1137,7 +1152,7 @@ enum PointerFlow {
 /// not the pointer itself, and is not a pointer read. Returns
 /// whether `flow` or `escaped` changed.
 fn note_pointer_operand(
-    flow: &mut std::collections::HashMap<usize, Vec<usize>>,
+    flow: &mut sparagmos_mir::FastMap<usize, Vec<usize>>,
     escaped: &mut Vec<bool>,
     dest: Option<&Place>,
     operand: &Operand,
@@ -1294,8 +1309,8 @@ fn body_stack_charge(body: &Body, size_of: &mut dyn FnMut(usize, &Ty) -> u64) ->
     }
     // Address escape: seeds and propagation, to a fixpoint
     // (the flow only grows).
-    let mut flow: std::collections::HashMap<usize, Vec<usize>> =
-        std::collections::HashMap::new();
+    let mut flow: sparagmos_mir::FastMap<usize, Vec<usize>> =
+        sparagmos_mir::FastMap::default();
     let mut escaped = vec![false; n];
     loop {
         let mut changed = false;
@@ -1536,7 +1551,7 @@ fn body_stack_charge(body: &Body, size_of: &mut dyn FnMut(usize, &Ty) -> u64) ->
     // assertion reading the value) observes the address; a
     // modelled builtin call does not -- except `black_box`,
     // whose whole contract is to observe its argument opaquely.
-    let mut escape_operand = |flow: &std::collections::HashMap<usize, Vec<usize>>,
+    let mut escape_operand = |flow: &sparagmos_mir::FastMap<usize, Vec<usize>>,
                               escaped: &mut Vec<bool>,
                               operand: &Operand| {
         if let Operand::Copy(place) | Operand::Move(place) = operand {
@@ -1713,11 +1728,10 @@ impl<'a> Interpreter<'a> {
         // disposition is part of the process state the
         // entry starts with (see `SigpipeInit`).
         let sigpipe_actions = match config.sigpipe.rt_init_handler() {
-            Some(handler) => HashMap::from([(
-                SIGPIPE,
-                SignalAction::runtime_init(handler),
-            )]),
-            None => HashMap::new(),
+            Some(handler) => [(SIGPIPE, SignalAction::runtime_init(handler))]
+                .into_iter()
+                .collect(),
+            None => sparagmos_mir::FastMap::default(),
         };
         Interpreter {
             program,
@@ -1740,15 +1754,19 @@ impl<'a> Interpreter<'a> {
                     f.body_names.iter().map(move |name| (name.clone(), i))
                 })
                 .collect(),
+            byte_layout_cache: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
+            layout_cache: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             coverage_split_pairs: {
-                let mut by_symbol: std::collections::HashMap<
+                let mut by_symbol: sparagmos_mir::FastMap<
                     &str,
                     Vec<usize>,
-                > = std::collections::HashMap::new();
+                > = sparagmos_mir::FastMap::default();
                 for (i, f) in program.coverage.functions.iter().enumerate() {
                     by_symbol.entry(f.symbol.as_str()).or_default().push(i);
                 }
-                let mut pairs = std::collections::HashMap::new();
+                let mut pairs = sparagmos_mir::FastMap::default();
                 for members in by_symbol.values() {
                     if members.len() != 2 {
                         continue;
@@ -1772,21 +1790,21 @@ impl<'a> Interpreter<'a> {
             },
             next_frame_id: 0,
             string_buffers: std::cell::RefCell::new(
-                std::collections::HashMap::new(),
+                sparagmos_mir::FastMap::default(),
             ),
             pending_string_buffer: std::cell::RefCell::new(None),
-            box_layouts: std::cell::RefCell::new(std::collections::HashMap::new()),
-            frame_info: std::cell::RefCell::new(std::collections::HashMap::new()),
-            body_slots: std::cell::RefCell::new(std::collections::HashMap::new()),
-            static_prices: std::cell::RefCell::new(std::collections::HashMap::new()),
+            box_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            frame_info: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            body_slots: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            static_prices: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             static_cursor: std::cell::Cell::new(STATICS_BASE),
-            heap_prices: std::cell::RefCell::new(std::collections::HashMap::new()),
+            heap_prices: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             heap_cursor: std::cell::Cell::new((0, 0)),
-            buffer_prices: std::cell::RefCell::new(std::collections::HashMap::new()),
+            buffer_prices: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             buffer_cursor: std::cell::Cell::new(BUFFER_BASE),
-            alloc_layouts: std::cell::RefCell::new(std::collections::HashMap::new()),
-            fat_values: std::cell::RefCell::new(std::collections::HashMap::new()),
-            vtable_words: std::cell::RefCell::new(std::collections::HashMap::new()),
+            alloc_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            fat_values: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            vtable_words: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             stdout_buffer_modelled: std::cell::Cell::new(false),
             output: String::new(),
             stdout_line_buffer: Vec::new(),
@@ -1804,7 +1822,7 @@ impl<'a> Interpreter<'a> {
             last_panic_stamp: std::cell::RefCell::new(None),
             in_panic_hook: false,
             hook_fired_depth: None,
-            panics_in_flight: std::cell::RefCell::new(HashMap::new()),
+            panics_in_flight: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             panic_note_spent: std::cell::Cell::new(false),
             alloc_failure_reported: std::cell::Cell::new(false),
             panic_report_suppressed: std::cell::Cell::new(false),
@@ -1814,16 +1832,16 @@ impl<'a> Interpreter<'a> {
             last_panic_origin: std::cell::RefCell::new(None),
             thread_stack_base: std::cell::Cell::new(0),
             entry_frame_id: std::cell::Cell::new(None),
-            statics: std::cell::RefCell::new(HashMap::new()),
-            statics_seeding: std::cell::RefCell::new(HashSet::new()),
-            threads: std::cell::RefCell::new(HashMap::new()),
-            frame_stack_sizes: std::cell::RefCell::new(HashMap::new()),
+            statics: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            statics_seeding: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
+            threads: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            frame_stack_sizes: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             pending_threads: std::cell::RefCell::new(
                 std::collections::BTreeSet::new(),
             ),
-            park_notified: std::cell::RefCell::new(HashSet::new()),
+            park_notified: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
             next_thread: std::cell::RefCell::new(2),
-            tls_dtors: std::cell::RefCell::new(HashMap::new()),
+            tls_dtors: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             signal_actions: std::cell::RefCell::new(sigpipe_actions),
             exit_handlers: std::cell::RefCell::new(Vec::new()),
             current_thread: std::cell::Cell::new(1),
@@ -1832,54 +1850,54 @@ impl<'a> Interpreter<'a> {
             drive_depth: 0,
             segment: None,
             drain_depth: 0,
-            channels: std::cell::RefCell::new(HashMap::new()),
-            wake_dispatch: std::cell::RefCell::new(HashMap::new()),
+            channels: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            wake_dispatch: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_channel: std::cell::RefCell::new(1),
-            files: std::cell::RefCell::new(HashMap::new()),
-            sockets: std::cell::RefCell::new(HashMap::new()),
+            files: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            sockets: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_file: std::cell::RefCell::new(3),
             errno_cell: std::cell::RefCell::new(None),
             desc_routes: std::cell::RefCell::new(
-                std::collections::HashMap::new(),
+                sparagmos_mir::FastMap::default(),
             ),
             null_file: std::cell::RefCell::new(None),
             dlopen_main_handle: std::cell::RefCell::new(None),
-            commands: std::cell::RefCell::new(HashMap::new()),
+            commands: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_command: std::cell::RefCell::new(1),
-            children: std::cell::RefCell::new(HashMap::new()),
+            children: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_child: std::cell::RefCell::new(1),
-            barriers: std::cell::RefCell::new(HashMap::new()),
+            barriers: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_barrier: std::cell::RefCell::new(1),
-            formatters: std::cell::RefCell::new(HashMap::new()),
+            formatters: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_formatter: std::cell::RefCell::new(1),
             fmt_stream_arm: false,
-            fmt_builders: std::cell::RefCell::new(HashMap::new()),
+            fmt_builders: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_fmt_builder: std::cell::RefCell::new(1),
-            va_lists: std::cell::RefCell::new(HashMap::new()),
+            va_lists: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_va_list: std::cell::RefCell::new(1),
-            allocs: std::cell::RefCell::new(HashMap::new()),
+            allocs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             glue_dropped_allocs: std::cell::RefCell::new(
-                std::collections::HashSet::new(),
+                sparagmos_mir::FastSet::default(),
             ),
             consumed_iter_final: std::cell::RefCell::new(None),
-            address_owners: std::cell::RefCell::new(HashMap::new()),
+            address_owners: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             win32_last_error: std::cell::Cell::new(0),
             win32_process_heap: std::cell::RefCell::new(None),
-            elem_blocks: std::cell::RefCell::new(std::collections::HashSet::new()),
+            elem_blocks: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
             exposed_targets: std::cell::RefCell::new(
-                std::collections::HashMap::new(),
+                sparagmos_mir::FastMap::default(),
             ),
             exposed_fn_ptrs: std::cell::RefCell::new(
-                std::collections::HashMap::new(),
+                sparagmos_mir::FastMap::default(),
             ),
             code_seeds: std::cell::RefCell::new(
-                std::collections::HashMap::new(),
+                sparagmos_mir::FastMap::default(),
             ),
-            alloc_tys: std::cell::RefCell::new(HashMap::new()),
+            alloc_tys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_alloc: std::cell::Cell::new(1),
-            decoded: std::cell::RefCell::new(std::collections::HashMap::new()),
-            adt_instance_keys: std::cell::RefCell::new(HashMap::new()),
-            mat_origins: std::cell::RefCell::new(HashMap::new()),
+            decoded: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            adt_instance_keys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            mat_origins: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             debug_ctl: None,
         }
     }
@@ -1888,7 +1906,7 @@ impl<'a> Interpreter<'a> {
     pub(crate) fn decoded_cache(
         &self,
     ) -> &std::cell::RefCell<
-        std::collections::HashMap<usize, std::rc::Rc<crate::decode::DecodedBody>>,
+        sparagmos_mir::FastMap<usize, std::rc::Rc<crate::decode::DecodedBody>>,
     > {
         &self.decoded
     }

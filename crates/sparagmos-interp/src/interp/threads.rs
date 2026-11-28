@@ -128,7 +128,7 @@ impl<'a> Interpreter<'a> {
     /// the segment's own values only, which a quantum of guest
     /// work already dwarfs.
     fn referenced_below_frames(segment: &[Frame], below: &[Frame]) -> Vec<u64> {
-        fn collect(value: &Value, out: &mut HashSet<u64>) {
+        fn collect(value: &Value, out: &mut sparagmos_mir::FastSet<u64>) {
             match value {
                 Value::Ref(RefTarget::Place { frame, .. }) => {
                     out.insert(*frame);
@@ -169,7 +169,7 @@ impl<'a> Interpreter<'a> {
                 _ => {}
             }
         }
-        let mut referenced = HashSet::new();
+        let mut referenced = sparagmos_mir::FastSet::default();
         for frame in segment {
             for local in &frame.locals {
                 collect(local, &mut referenced);
@@ -378,7 +378,7 @@ impl<'a> Interpreter<'a> {
     /// One scheduling pass (see [`Self::drain_threads`]).
     fn drain_threads_pass(&mut self, frames: &mut Vec<Frame>) -> InterpResult<bool> {
         let mut ran = false;
-        let mut visited: HashSet<u64> = HashSet::new();
+        let mut visited: sparagmos_mir::FastSet<u64> = sparagmos_mir::FastSet::default();
         loop {
             // The smallest unvisited pending id (the set's
             // size is the number of live threads — see the

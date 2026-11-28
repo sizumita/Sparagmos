@@ -17,18 +17,18 @@ pub(crate) struct Collected {
     /// Declared ABIs of the collected function instances, keyed
     /// by the `DefId` their bodies carry (see
     /// `Converter::fn_abis`).
-    pub(crate) fn_abis: std::collections::HashMap<sparagmos_mir::DefId, sparagmos_mir::Abi>,
+    pub(crate) fn_abis: sparagmos_mir::FastMap<sparagmos_mir::DefId, sparagmos_mir::Abi>,
     pub(crate) def_names: Vec<String>,
     /// Sparagmos ids of the definitions the compiler classifies
     /// as compiler intrinsics (see `Converter::intrinsic_defs`).
-    pub(crate) intrinsic_defs: std::collections::HashSet<sparagmos_mir::DefId>,
+    pub(crate) intrinsic_defs: sparagmos_mir::FastSet<sparagmos_mir::DefId>,
     /// Sparagmos ids of the coroutine-closure (async closure)
     /// definitions conversion met (see
     /// `Converter::async_closure_defs`).
-    pub(crate) async_closure_defs: std::collections::HashSet<sparagmos_mir::DefId>,
+    pub(crate) async_closure_defs: sparagmos_mir::FastSet<sparagmos_mir::DefId>,
     /// Vtable identities minted while decoding constants (see
     /// `Converter::vtable_identities`).
-    pub(crate) vtable_identities: std::collections::HashMap<
+    pub(crate) vtable_identities: sparagmos_mir::FastMap<
         u64,
         (
             sparagmos_mir::Ty,
@@ -96,16 +96,16 @@ pub(crate) struct Collected {
     pub(crate) adt_niches: sparagmos_mir::AdtNiches,
     /// Materialisation plans for pointer-cast pointee types,
     /// for the interpreter (see `Converter::mat_plans`).
-    pub(crate) mat_plans: std::collections::HashMap<String, sparagmos_interp::ir::MatPlan>,
+    pub(crate) mat_plans: sparagmos_mir::FastMap<String, sparagmos_interp::ir::MatPlan>,
     /// ADT instantiations whose drop glue the compiler certifies
     /// empty, for the interpreter (see `certify_drop_trivial`).
-    pub(crate) drop_trivial_adts: std::collections::HashSet<String>,
-    pub(crate) drop_no_impl_adts: std::collections::HashSet<String>,
+    pub(crate) drop_trivial_adts: sparagmos_mir::FastSet<String>,
+    pub(crate) drop_no_impl_adts: sparagmos_mir::FastSet<String>,
     /// The compiler's `needs_drop` verdict for every type a
     /// collected body's `core::mem::needs_drop` call asks
     /// about, for the interpreter (see `certify_needs_drop`).
-    pub(crate) needs_drop_verdicts: std::collections::HashMap<String, bool>,
-    pub(crate) dtor_bodies: std::collections::HashMap<String, String>,
+    pub(crate) needs_drop_verdicts: sparagmos_mir::FastMap<String, bool>,
+    pub(crate) dtor_bodies: sparagmos_mir::FastMap<String, String>,
     /// Number of leading entries of `bodies` that come from the main
     /// crate itself (the rest are auxiliary-crate functions). The
     /// entry point is only ever searched among these: an auxiliary
@@ -143,7 +143,7 @@ pub(crate) struct Collected {
     /// `#[track_caller]` instances (see
     /// `Converter::track_caller_defs`), for the interpreter.
     pub(crate) track_caller_defs:
-        std::collections::HashMap<sparagmos_mir::DefId, sparagmos_mir::ConstValue>,
+        sparagmos_mir::FastMap<sparagmos_mir::DefId, sparagmos_mir::ConstValue>,
     /// The `Fn` / `FnMut` / `FnOnce` vtable-shim location
     /// stamps (see `Converter::fn_shim_locations`), for the
     /// interpreter.
@@ -159,7 +159,7 @@ pub(crate) struct Collected {
     pub(crate) track_caller_coroutines: Vec<String>,
     /// Link symbols of the program's instances (see
     /// `Converter::link_symbols`), for the interpreter.
-    pub(crate) link_symbols: std::collections::HashMap<sparagmos_mir::DefId, String>,
+    pub(crate) link_symbols: sparagmos_mir::FastMap<sparagmos_mir::DefId, String>,
     /// The source-file table the bodies' source lines index into
     /// (see `Converter::source_files`), for the interpreter's
     /// debugger interface.

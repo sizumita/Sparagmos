@@ -1080,8 +1080,8 @@ impl Converter {
                 // The owner of each offset in this variant: the
                 // last field, in (offset, field index) order,
                 // among the fields at that offset.
-                let mut owner: std::collections::HashMap<u64, usize> =
-                    std::collections::HashMap::new();
+                let mut owner: sparagmos_mir::FastMap<u64, usize> =
+                    sparagmos_mir::FastMap::default();
                 let mut order: Vec<usize> = (0..offsets.len()).collect();
                 order.sort_by_key(|&i| (offsets[i], i));
                 for &i in &order {
@@ -1296,8 +1296,8 @@ impl Converter {
         // Field descriptors, in the shape's own terms: the
         // debuginfo name (with a by-reference capture's `_ref__`
         // prefix) and the field type's rendered tag.
-        let mut upvars: HashMap<usize, sm::AdtDebugField> = HashMap::new();
-        let mut saved: HashMap<(usize, usize), sm::AdtDebugField> = HashMap::new();
+        let mut upvars: sparagmos_mir::FastMap<usize, sm::AdtDebugField> = sparagmos_mir::FastMap::default();
+        let mut saved: sparagmos_mir::FastMap<(usize, usize), sm::AdtDebugField> = sparagmos_mir::FastMap::default();
         for cand in candidates.into_iter().filter(|c| c.base == base) {
             let converted_field = self.ty(&cand.fty);
             let tag = self.layout_key(&converted_field);
@@ -1349,7 +1349,7 @@ impl Converter {
             // Name every slot from the saved-local candidates:
             // a candidate's (variant, field) address names the
             // slot the layout map assigns to it.
-            let mut by_slot: HashMap<u32, sm::AdtDebugField> = HashMap::new();
+            let mut by_slot: sparagmos_mir::FastMap<u32, sm::AdtDebugField> = sparagmos_mir::FastMap::default();
             for ((v, f), field) in &saved {
                 let slot = slots.variants.get(*v)?.get(*f)?;
                 by_slot.insert(*slot, field.clone());

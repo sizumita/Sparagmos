@@ -41,8 +41,8 @@ thread_local! {
     /// this compilation, deduplicated by their program key
     /// (the `Instance::name` spelling, which is unique per
     /// instance), in resolution order.
-    static FN_INSTANCE_RECORDS: std::cell::RefCell<(HashSet<String>, Vec<Instance>)> =
-        std::cell::RefCell::new((HashSet::new(), Vec::new()));
+    static FN_INSTANCE_RECORDS: std::cell::RefCell<(sparagmos_mir::FastSet<String>, Vec<Instance>)> =
+        std::cell::RefCell::new((sparagmos_mir::FastSet::default(), Vec::new()));
 }
 
 /// Record a resolved instance for the display-name table.
@@ -80,7 +80,7 @@ pub fn drain_fn_display_names() -> Vec<(String, String, String)> {
     let Some(tcx) = compiler_tcx() else {
         return Vec::new();
     };
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen: sparagmos_mir::FastSet<String> = sparagmos_mir::FastSet::default();
     let mut table = Vec::new();
     for inst in &instances {
         let (result, _emitted) =
