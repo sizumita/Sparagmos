@@ -4327,9 +4327,13 @@ impl<'a> Interpreter<'a> {
             "core::cell::RefCell" | "std::cell::RefCell" => {
                 // The impl shows only the `value` field, as the
                 // inner value behind its `UnsafeCell`, or as
-                // `<borrowed>` while a borrow is outstanding (the
-                // `borrow` field's flag is nonzero then). The
-                // fields are located by their recorded names.
+                // `<borrowed>` when the value cannot be borrowed.
+                // std's impl goes through `try_borrow`, which fails
+                // only while a mutable borrow is outstanding: the
+                // `borrow` field's flag is an isize count that is
+                // negative only in that state, while shared borrows
+                // leave it positive and no borrow leaves it zero.
+                // The fields are located by their recorded names.
                 let named_field = |want: &str| -> Option<Value> {
                     variant_shape
                         .fields
@@ -4349,7 +4353,7 @@ impl<'a> Interpreter<'a> {
                 let borrowed = named_field("borrow")
                     .and_then(|b| unwrap_one(&b))
                     .and_then(|b| unwrap_one(&b))
-                    .map(|flag| !matches!(flag, Value::Int(0) | Value::Uint(0)));
+                    .map(|flag| matches!(flag, Value::Int(n) if n < 0));
                 if let (Some(borrowed), Some(stored)) = (borrowed, named_field("value")) {
                     let stored = if matches!(stored, Value::Ref(_)) {
                         self.resolve_value(frames, &stored)?
@@ -4357,6 +4361,14 @@ impl<'a> Interpreter<'a> {
                         stored
                     };
                     if borrowed {
+                        if options.alternate() {
+                            let inner_indent = indent + 4;
+                            return Ok(format!(
+                                "RefCell {{\n{}value: <borrowed>,\n{}}}",
+                                " ".repeat(inner_indent),
+                                " ".repeat(indent)
+                            ));
+                        }
                         return Ok("RefCell { value: <borrowed> }".to_string());
                     }
                     if let Some(inner) = unwrap_one(&stored) {
