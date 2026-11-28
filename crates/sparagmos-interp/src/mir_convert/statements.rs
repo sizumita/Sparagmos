@@ -3751,10 +3751,17 @@ impl<'a> Converter<'a> {
                                     // its outgoing register file
                                     // (the `extern "custom"` shape,
                                     // whose callers read the
-                                    // registers directly).
+                                    // registers directly). A never
+                                    // return needs no shape for the
+                                    // same reason: a body that ends
+                                    // in a tail call never comes
+                                    // back to read one.
                                     let unit_ret = matches!(
                                         body.local_decls.first().map(|d| &d.ty),
                                         Some(mir::Ty::Tuple(ts)) if ts.is_empty()
+                                    ) || matches!(
+                                        body.local_decls.first().map(|d| &d.ty),
+                                        Some(mir::Ty::Never)
                                     );
                                     if !bare_ret && !unit_ret {
                                         shape_ok = false;
