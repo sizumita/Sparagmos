@@ -154,6 +154,153 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Run the command's registered `pre_exec` closures,
+    /// as the child std forked would run them between the
+    /// fork and the exec, and report what the run settled
+    /// for the spawn (see [`PreExecOutcome`]).
+    ///
+    /// The model has no forked child to run them in, so
+    /// the closures run here, in the guest's own
+    /// interpreter, under a fork copy's isolation:
+    ///
+    /// - the allocation table is snapshotted beforehand
+    ///   and restored afterwards, so a closure's writes
+    ///   to the guest's memory (a shared `Arc` counter is
+    ///   the canonical case) never reach the parent --
+    ///   exactly the copy-on-write separation a fork
+    ///   gives, and an exec would discard the child's
+    ///   copy anyway;
+    /// - the host working directory and environment are
+    ///   snapshotted and restored the same way (the guest
+    ///   models both on the host process); a working
+    ///   directory the closures settle on is reported in
+    ///   the outcome and becomes the child's, overriding
+    ///   the command's own `cwd`;
+    /// - what the closures write to the guest's stdout
+    ///   and stderr is taken out of the guest's captured
+    ///   streams and reported in the outcome: those bytes
+    ///   are the child's, written before its program
+    ///   starts, and the spawn paths prepend them to the
+    ///   child's own streams;
+    /// - `process::id` / `getpid` answer with a child id
+    ///   distinct from the guest's own for the duration
+    ///   of the run;
+    /// - resource limits the closures set (the
+    ///   `setrlimit` model records them in the guest's
+    ///   limit table, never on the host process) are
+    ///   diffed against the snapshot and reported in the
+    ///   outcome, for the spawn request to carry to the
+    ///   process host.
+    ///
+    /// State the closures could touch beyond this list
+    /// (the descriptor routing, the file table) is not
+    /// snapshotted: a closure that rewires descriptors
+    /// for its child is outside what this run models,
+    /// and no target record's closure does so.
+    ///
+    /// The first closure that returns an `Err` ends the
+    /// run: std reports that error as the spawn's own
+    /// failure and the child never execs, which the
+    /// outcome's `error` carries back.
+    pub(super) fn run_pre_exec(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        state: &crate::interp::CommandState,
+    ) -> InterpResult<PreExecOutcome> {
+        if state.pre_exec.is_empty() {
+            return Ok(PreExecOutcome::default());
+        }
+        let allocs = self.allocs_snapshot();
+        let rlimits_before = self.guest_rlimits_snapshot();
+        let host_cwd = std::env::current_dir().ok();
+        let host_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+            std::env::vars_os().collect();
+        let output_lengths = self.output_lengths();
+        self.set_pre_exec_pid(Some(std::process::id().wrapping_add(1)));
+        let mut outcome = PreExecOutcome::default();
+        let mut run_result: InterpResult<()> = Ok(());
+        for closure in &state.pre_exec {
+            let callable = match closure {
+                Value::DynRef { .. } => {
+                    match self.dyn_callable(frames, closure) {
+                        Ok((callable, _)) => callable,
+                        Err(e) => {
+                            run_result = Err(e);
+                            break;
+                        }
+                    }
+                }
+                other => other.clone(),
+            };
+            match self.call_callable_to_completion(
+                frames,
+                &callable,
+                Vec::new(),
+            ) {
+                Ok(Value::Enum { variant: 1, fields })
+                    if fields.len() == 1 =>
+                {
+                    outcome.error = Some(fields.into_iter().next()
+                        .expect("one field"));
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    run_result = Err(e);
+                    break;
+                }
+            }
+        }
+        // The child's streams: what the closures wrote
+        // leaves the guest's captured streams here,
+        // however the run ended.
+        let (stdout, stderr) = self.take_output_since(output_lengths);
+        outcome.stdout = stdout.into_bytes();
+        outcome.stderr = stderr.into_bytes();
+        // The child's working directory, when the
+        // closures moved it.
+        if let (Some(before), Ok(now)) = (&host_cwd, std::env::current_dir()) {
+            if now != *before {
+                outcome.cwd = crate::platform::os_str_bytes(now.as_os_str())
+                    .map(|b| b.into_owned());
+            }
+        }
+        // The limits the closures set, diffed against
+        // the snapshot so an unrelated earlier setting
+        // does not ride along.
+        {
+            let after = self.guest_rlimits_snapshot();
+            for (resource, limits) in after.iter() {
+                if rlimits_before.get(resource) != Some(limits) {
+                    outcome.rlimits.push((*resource, limits.0, limits.1));
+                }
+            }
+        }
+        // Restore the parent's world: the fork copy's
+        // memory, limits, working directory and
+        // environment end with the run.
+        self.restore_allocs(allocs);
+        self.restore_guest_rlimits(rlimits_before);
+        self.set_pre_exec_pid(None);
+        if let Some(cwd) = &host_cwd {
+            let _ = std::env::set_current_dir(cwd);
+        }
+        {
+            let now: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+                std::env::vars_os().collect();
+            for (key, _) in &now {
+                if !host_env.iter().any(|(k, _)| k == key) {
+                    std::env::remove_var(key);
+                }
+            }
+            for (key, value) in &host_env {
+                std::env::set_var(key, value);
+            }
+        }
+        run_result?;
+        Ok(outcome)
+    }
+
     /// Start this command's program through the process host
     /// and register the child, returning the guest's
     /// `io::Result<Child>` value. `None` when no host is
@@ -631,6 +778,8 @@ pub(super) fn command_state_new(program: Vec<u8>) -> crate::interp::CommandState
         uid: None,
         gid: None,
         groups: None,
+        pre_exec: Vec::new(),
+        pre_exec_rlimits: Vec::new(),
     }
 }
 
@@ -1104,6 +1253,58 @@ pub(super) enum ChildWait {
     IoError(Value),
 }
 
+/// What a command's `pre_exec` run settled for its
+/// spawn (see [`Interpreter::run_pre_exec`]): the
+/// child's working directory when the closures moved
+/// it, the bytes the closures wrote to the child's
+/// stdout and stderr before its program starts, the
+/// resource limits they set for the child, and the
+/// `io::Error` value of the first closure that failed
+/// -- the spawn's own failure, when it is set.
+#[derive(Default)]
+pub(super) struct PreExecOutcome {
+    pub cwd: Option<Vec<u8>>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub rlimits: Vec<(i32, u64, u64)>,
+    pub error: Option<Value>,
+}
+
+impl PreExecOutcome {
+    /// Fold the run's settlement into the command state
+    /// a spawn is about to serve: the child's working
+    /// directory and limits replace the recorded ones.
+    pub(super) fn apply_to(
+        &self,
+        state: &mut crate::interp::CommandState,
+    ) {
+        if let Some(cwd) = &self.cwd {
+            state.cwd = Some(cwd.clone());
+        }
+        state.pre_exec_rlimits = self.rlimits.clone();
+    }
+
+    /// Prepend the closures' stream bytes to a finished
+    /// child's collected streams: the closures ran
+    /// before the child's program, so their bytes come
+    /// first in both streams.
+    pub(super) fn prepend_to(
+        &self,
+        outcome: &mut crate::interp::ToolRunOutcome,
+    ) {
+        if !self.stdout.is_empty() {
+            let mut stdout = self.stdout.clone();
+            stdout.extend_from_slice(&outcome.stdout);
+            outcome.stdout = stdout;
+        }
+        if !self.stderr.is_empty() {
+            let mut stderr = self.stderr.clone();
+            stderr.extend_from_slice(&outcome.stderr);
+            outcome.stderr = stderr;
+        }
+    }
+}
+
 /// The spawn request a command denotes, for the process
 /// host: the recorded builder state, the interpreter's own
 /// resolution of the program, and the stdio wiring the entry
@@ -1186,6 +1387,7 @@ fn process_spawn_request(
         uid: state.uid,
         gid: state.gid,
         groups: state.groups.clone(),
+        rlimits: state.pre_exec_rlimits.clone(),
     }
 }
 
@@ -1559,6 +1761,9 @@ pub(crate) fn command_lookup(canonical: &str) -> Option<Builtin> {
         "std::sys::process::env::CommandEnv::set" => Builtin::ProcessCommandEnvSet,
         "std::sys::process::env::CommandEnv::remove" => Builtin::ProcessCommandEnvRemove,
         "std::sys::process::env::CommandEnv::clear" => Builtin::ProcessCommandEnvClear,
+        "std::sys::process::unix::common::Command::pre_exec" => {
+            Builtin::ProcessCommandPreExec
+        }
         "std::sys::process::unix::common::Command::stdin" => Builtin::ProcessCommandStdio,
         "std::sys::process::unix::common::Command::stdout" => Builtin::ProcessCommandStdio,
         "std::sys::process::unix::common::Command::stderr" => Builtin::ProcessCommandStdio,
@@ -1593,6 +1798,12 @@ pub(crate) fn command_api_lookup(canonical: &str) -> Option<Builtin> {
         "std::os::unix::process::CommandExt::gid" => Builtin::ProcessCommandGid,
         "std::os::unix::process::CommandExt::groups" => Builtin::ProcessCommandGroups,
         "std::os::unix::process::CommandExt::arg0" => Builtin::ProcessCommandArg0,
+        "std::os::unix::process::CommandExt::pre_exec" => {
+            Builtin::ProcessCommandPreExec
+        }
+        "std::os::unix::process::CommandExt::before_exec" => {
+            Builtin::ProcessCommandPreExec
+        }
         "std::sys::process::unix::common::Command::set_arg_0" => {
             Builtin::ProcessCommandArg0
         }

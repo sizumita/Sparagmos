@@ -2844,6 +2844,27 @@ impl<'a> Interpreter<'a> {
                     Ok(vals.into_iter().next().expect("arity checked"))
                 }
             }
+            Builtin::ProcessCommandPreExec => {
+                arity(2)?;
+                let id = self.command_id_of(frames, &vals[0], name)?;
+                let closure = vals[1].clone();
+                self.with_command(id, |state| {
+                    state.pre_exec.push(closure);
+                })
+                .ok_or_else(|| {
+                    unsupported(format!(
+                        "call to {name} on a stale command handle"
+                    ))
+                })?;
+                // The sys entry returns unit; the public
+                // `CommandExt` entry returns the command
+                // itself for chaining.
+                if name.starts_with("std::sys::") {
+                    Ok(Value::Unit)
+                } else {
+                    Ok(vals.into_iter().next().expect("arity checked"))
+                }
+            }
             Builtin::FromRawFd => {
                 arity(1)?;
                 self.exec_from_raw_fd(frames, name, generic_args, &vals)
@@ -2927,6 +2948,20 @@ impl<'a> Interpreter<'a> {
                 match spawn_gate_error(self.tool_interception(), &state) {
                     Some(error) => Ok(err_result(error)),
                     None => {
+                        // The command's `pre_exec` closures
+                        // run in the child before its program
+                        // (see `run_pre_exec`): a closure
+                        // failure is the spawn's own failure,
+                        // and the run's settlement (the
+                        // child's working directory and
+                        // limits, its first stream bytes)
+                        // folds into the spawn below.
+                        let pre = self.run_pre_exec(frames, &state)?;
+                        if let Some(error) = pre.error {
+                            return Ok(err_result(error));
+                        }
+                        let mut state = state;
+                        pre.apply_to(&mut state);
                         // `Command::status` runs the program and
                         // reports its exit status: a configured
                         // tool program through the tool runner,
@@ -2940,7 +2975,8 @@ impl<'a> Interpreter<'a> {
                             let outcome =
                                 self.tool_or_host_outcome(&state, false)?;
                             match outcome {
-                                Some(Ok(outcome)) => {
+                                Some(Ok(mut outcome)) => {
+                                    pre.prepend_to(&mut outcome);
                                     // `status` inherits the
                                     // child's streams (it collects
                                     // no `Output`): what the
@@ -3002,6 +3038,32 @@ impl<'a> Interpreter<'a> {
                         // guest its `Child` handle.
                         if name == "std::process::Command::spawn" {
                             if let Some(result) = self.host_spawn(&state)? {
+                                // The closures' bytes are the
+                                // child's first stream bytes:
+                                // on an inherited stream they
+                                // join the guest's own stream
+                                // now, ahead of the child's own
+                                // bytes (which the wait relays
+                                // later); a piped stream's pipe
+                                // is the host child's, which the
+                                // closures never wrote to, so a
+                                // piped prefix is not modelled.
+                                if !pre.stdout.is_empty()
+                                    && stdio_route(state.stdout_stdio, false)
+                                        == StdioRoute::Relay
+                                {
+                                    self.push_output(
+                                        &String::from_utf8_lossy(&pre.stdout),
+                                    );
+                                }
+                                if !pre.stderr.is_empty()
+                                    && stdio_route(state.stderr_stdio, false)
+                                        == StdioRoute::Relay
+                                {
+                                    self.push_error_output(
+                                        &String::from_utf8_lossy(&pre.stderr),
+                                    );
+                                }
                                 return Ok(result);
                             }
                         }
@@ -3092,11 +3154,21 @@ impl<'a> Interpreter<'a> {
                 match spawn_gate_error(self.tool_interception(), &state) {
                     Some(error) => Ok(err_result(error)),
                     None => {
+                        // The `pre_exec` run (see
+                        // `run_pre_exec`): a closure failure
+                        // is the spawn's own failure.
+                        let pre = self.run_pre_exec(frames, &state)?;
+                        if let Some(error) = pre.error {
+                            return Ok(err_result(error));
+                        }
+                        let mut state = state;
+                        pre.apply_to(&mut state);
                         check_stdio_modelled(&state)?;
                         let outcome =
                             self.tool_or_host_outcome(&state, true)?;
                         match outcome {
-                            Some(Ok(outcome)) => {
+                            Some(Ok(mut outcome)) => {
+                                pre.prepend_to(&mut outcome);
                                 // `output` collects the streams
                                 // it pipes -- by default and on
                                 // an explicit pipe. A stream the
@@ -3177,6 +3249,16 @@ impl<'a> Interpreter<'a> {
                     // program is the call's normal return.
                     Some(error) => Ok(error),
                     None => {
+                        // The `pre_exec` run (see
+                        // `run_pre_exec`): a closure failure
+                        // is the error `exec` returns, as the
+                        // spawn failure it is.
+                        let pre = self.run_pre_exec(frames, &state)?;
+                        if let Some(error) = pre.error {
+                            return Ok(error);
+                        }
+                        let mut state = state;
+                        pre.apply_to(&mut state);
                         check_stdio_modelled(&state)?;
                         let outcome = match tool_outcome(
                             self.tool_interception(),
@@ -3187,7 +3269,8 @@ impl<'a> Interpreter<'a> {
                             None => self.host_outcome(&state, false)?,
                         };
                         match outcome {
-                            Some(Ok(outcome)) => {
+                            Some(Ok(mut outcome)) => {
+                                pre.prepend_to(&mut outcome);
                                 // The program replaces the guest:
                                 // what it prints joins the
                                 // guest's own streams (the
@@ -3539,7 +3622,9 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::ProcessId => {
                 arity(0)?;
-                Ok(Value::Uint(u128::from(std::process::id())))
+                Ok(Value::Uint(u128::from(
+                    self.pre_exec_pid().unwrap_or_else(std::process::id),
+                )))
             }
             Builtin::IoGetOsFunctions => {
                 arity(0)?;
@@ -11895,6 +11980,14 @@ impl<'a> Interpreter<'a> {
             Builtin::LibcGetpid => {
                 arity(0)?;
                 self.exec_libc_getpid()
+            }
+            Builtin::LibcSetrlimit => {
+                arity(2)?;
+                self.exec_libc_setrlimit(frames, name, &vals)
+            }
+            Builtin::LibcGetrlimit => {
+                arity(2)?;
+                self.exec_libc_getrlimit(frames, name, &vals)
             }
             Builtin::LibcClearenv => {
                 arity(0)?;

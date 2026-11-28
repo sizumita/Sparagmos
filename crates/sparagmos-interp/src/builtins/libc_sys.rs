@@ -169,7 +169,57 @@ impl<'a> Interpreter<'a> {
     /// id — the parent of every child the process model
     /// spawns for the guest.
     pub(super) fn exec_libc_getpid(&mut self) -> InterpResult<Value> {
-        Ok(Value::Int(std::process::id() as i128))
+        // Inside a `pre_exec` run the caller is the
+        // child the closures prepare, whose id is the
+        // run's child id, not the guest's own.
+        let pid = self
+            .pre_exec_pid()
+            .unwrap_or_else(std::process::id);
+        Ok(Value::Int(pid as i128))
+    }
+
+    /// `int setrlimit(int, const struct rlimit *)`:
+    /// record the limit in the guest's limit table and
+    /// report success. The host process's own limits are
+    /// never touched: in this model a limit the guest
+    /// sets is process state of the guest, and it takes
+    /// effect where the guest's own semantics apply it
+    /// -- on the child a spawn starts, whose spawn
+    /// request carries the limits a `pre_exec` run
+    /// recorded (see `run_pre_exec` in
+    /// `builtins::process` and the process host).
+    pub(super) fn exec_libc_setrlimit(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        let resource = as_i128(&vals[0], name)? as i32;
+        let target = self.deref_value(frames, &vals[1])?;
+        let soft = as_u128(&self.read_seq_at(frames, &target, 0)?, name)?;
+        let hard = as_u128(&self.read_seq_at(frames, &target, 1)?, name)?;
+        self.set_guest_rlimit(resource, soft as u64, hard as u64);
+        Ok(Value::Int(0))
+    }
+
+    /// `int getrlimit(int, struct rlimit *)`: write the
+    /// guest's recorded limit for the resource, or the
+    /// unlimited value (`RLIM_INFINITY` in both fields)
+    /// for one the guest has not set.
+    pub(super) fn exec_libc_getrlimit(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        let resource = as_i128(&vals[0], name)? as i32;
+        let (soft, hard) = self
+            .guest_rlimit(resource)
+            .unwrap_or((u64::MAX, u64::MAX));
+        let target = self.deref_value(frames, &vals[1])?;
+        self.write_seq_at(frames, &target, 0, Value::Uint(u128::from(soft)))?;
+        self.write_seq_at(frames, &target, 1, Value::Uint(u128::from(hard)))?;
+        Ok(Value::Int(0))
     }
 
     /// `int clearenv(void)`: the environment model is
@@ -688,6 +738,8 @@ pub(crate) fn libc_sys_lookup(canonical: &str) -> Option<Builtin> {
         "libc::getuid" | "libc::unix::getuid" => Builtin::LibcGetuid,
         "libc::getgid" | "libc::unix::getgid" => Builtin::LibcGetgid,
         "libc::getpid" | "libc::unix::getpid" => Builtin::LibcGetpid,
+        "libc::setrlimit" | "libc::unix::setrlimit" => Builtin::LibcSetrlimit,
+        "libc::getrlimit" | "libc::unix::getrlimit" => Builtin::LibcGetrlimit,
         "libc::clearenv" | "libc::unix::clearenv"
         | "libc::unix::linux_like::clearenv" => Builtin::LibcClearenv,
         "libc::prctl" | "libc::unix::prctl"

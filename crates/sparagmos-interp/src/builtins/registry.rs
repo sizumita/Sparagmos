@@ -1056,6 +1056,16 @@ pub enum Builtin {
     /// the command; the spawn request already carries it to
     /// the process host.
     ProcessCommandArg0,
+    /// `std::os::unix::process::CommandExt::pre_exec
+    /// (&mut self, f) -> &mut Command` and the sys entry
+    /// it forwards to, `std::sys::process::unix::common::
+    /// Command::pre_exec(&mut self, f)`: register the
+    /// closure on the command. The closure runs at spawn
+    /// time, in the child between the fork and the exec
+    /// (see `run_pre_exec` in `builtins::process`); the
+    /// sys entry returns unit, the public one returns the
+    /// receiver for chaining.
+    ProcessCommandPreExec,
     /// `std::os::fd::FromRawFd::from_raw_fd(i32) -> Self`:
     /// build the handle value of the `Self` type (a
     /// `File`, a `Stdio`) around a guest descriptor
@@ -2163,6 +2173,19 @@ pub enum Builtin {
     /// process host starts the guest's children from this
     /// process, so their parent id is this value).
     LibcGetpid,
+    /// `int setrlimit(int, const struct rlimit *)`:
+    /// record a resource limit in the guest's limit
+    /// table (see `exec_libc_setrlimit` in
+    /// `builtins::libc_sys`). The host process's own
+    /// limits are never touched: a limit the guest sets
+    /// takes effect where std would apply it, on the
+    /// child a `pre_exec` closure prepares.
+    LibcSetrlimit,
+    /// `int getrlimit(int, struct rlimit *)`: answer
+    /// from the guest's recorded limit table, with the
+    /// unlimited value for a resource the guest has not
+    /// set (see `exec_libc_getrlimit`).
+    LibcGetrlimit,
     /// `libc::clearenv() -> c_int`: clear the host
     /// environment (see `exec_libc_clearenv` in
     /// `builtins::libc_sys`): the guest's environment

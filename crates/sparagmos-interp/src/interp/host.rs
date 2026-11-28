@@ -158,6 +158,10 @@ pub struct ProcessSpawnRequest {
     /// The child's supplementary groups
     /// (`CommandExt::groups`).
     pub groups: Option<Vec<u32>>,
+    /// Resource limits the guest's `pre_exec` closures
+    /// set for the child (`(resource, soft, hard)`), to
+    /// be applied in the child before it execs.
+    pub rlimits: Vec<(i32, u64, u64)>,
 }
 
 /// The outcome of one finished child process: its exit code
