@@ -572,6 +572,46 @@ impl DriverProcessHost {
         {
             let _ = &request.groups;
         }
+        // The resource limits the guest's `pre_exec`
+        // closures set for the child (see
+        // `ProcessSpawnRequest::rlimits`): a `pre_exec`
+        // hook makes the `setrlimit` calls in the child
+        // before exec, the calls the guest's closures
+        // themselves would have made there, and a failure
+        // fails the spawn with the host error. A self-run
+        // is exempt: its child is this driver
+        // re-interpreting the guest, not the guest's own
+        // binary, and the driver cannot do its work under
+        // limits (an `RLIMIT_NOFILE` of zero above all)
+        // the guest set for a program that needs no new
+        // descriptors once loaded.
+        #[cfg(unix)]
+        {
+            if !self_run && !request.rlimits.is_empty() {
+                use std::os::unix::process::CommandExt as _;
+                let rlimits = request.rlimits.clone();
+                unsafe {
+                    cmd.pre_exec(move || {
+                        for (resource, soft, hard) in &rlimits {
+                            let limits = HostRlimit {
+                                cur: *soft,
+                                max: *hard,
+                            };
+                            if host_setrlimit(*resource, &limits) != 0 {
+                                return Err(
+                                    std::io::Error::last_os_error(),
+                                );
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = &request.rlimits;
+        }
         // The child starts with the `SIGPIPE`
         // disposition the guest's spawn semantics name
         // (see `ProcessSpawnRequest::child_sigpipe`):
@@ -665,6 +705,21 @@ extern "C" {
     fn host_signal(signum: i32, handler: usize) -> usize;
     #[link_name = "setgroups"]
     fn host_setgroups(count: usize, groups: *const u32) -> i32;
+    #[link_name = "setrlimit"]
+    fn host_setrlimit(
+        resource: i32,
+        limits: *const HostRlimit,
+    ) -> i32;
+}
+
+/// The host `struct rlimit` a `pre_exec` hook hands to
+/// `setrlimit`: two `rlim_t` fields (an unsigned 64-bit
+/// type on the hosts this driver serves).
+#[cfg(unix)]
+#[repr(C)]
+struct HostRlimit {
+    cur: u64,
+    max: u64,
 }
 
 impl sparagmos_interp::ProcessHostOps for DriverProcessHost {

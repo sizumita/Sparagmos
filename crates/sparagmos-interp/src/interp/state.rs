@@ -277,6 +277,22 @@ pub(crate) struct CommandState {
     /// The supplementary groups set through
     /// `CommandExt::groups`.
     pub groups: Option<Vec<u32>>,
+    /// The closures registered through
+    /// `CommandExt::pre_exec` (and the sys setter it
+    /// forwards to), in registration order: the boxed
+    /// `dyn FnMut() -> io::Result<()>` values the guest
+    /// handed over. They run in the child between the
+    /// fork and the exec (see `run_pre_exec` in
+    /// `builtins::process`); the values are only ever
+    /// called at spawn time, never at registration.
+    pub pre_exec: Vec<Value>,
+    /// The resource limits the `pre_exec` run recorded
+    /// for this spawn (see `run_pre_exec`): `(resource,
+    /// soft, hard)` triples the spawn request carries to
+    /// the process host, which applies them in the child.
+    /// Empty for a command state that did not come out of
+    /// a `pre_exec` run.
+    pub pre_exec_rlimits: Vec<(i32, u64, u64)>,
 }
 
 /// One live child process started through the process host

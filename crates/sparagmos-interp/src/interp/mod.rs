@@ -640,6 +640,22 @@ pub struct Interpreter<'a> {
     /// allocates its line buffer through the global allocator on
     /// first use, which a guest allocator observes.
     stdout_buffer_modelled: std::cell::Cell<bool>,
+    /// The process id a `pre_exec` closure observes while
+    /// it runs (see `run_pre_exec` in `builtins::process`):
+    /// the child the closure prepares is a different
+    /// process from the guest's own, so `process::id` and
+    /// `getpid` answer with this id for the duration of
+    /// the run. `None` outside a `pre_exec` run.
+    pre_exec_pid: std::cell::Cell<Option<u32>>,
+    /// The guest's recorded resource limits, by resource
+    /// number: `(soft, hard)` pairs set through the
+    /// `setrlimit` model (see `builtins::libc_sys`). The
+    /// host process's own limits are never touched; a
+    /// limit takes effect on the child a spawn starts,
+    /// through the spawn request.
+    guest_rlimits: std::cell::RefCell<
+        sparagmos_mir::FastMap<i32, (u64, u64)>,
+    >,
     /// Everything the guest wrote to its stdout (via the runtime
     /// print support) during the most recent run.
     output: String,
@@ -1835,6 +1851,10 @@ impl<'a> Interpreter<'a> {
             fat_values: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_words: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             stdout_buffer_modelled: std::cell::Cell::new(false),
+            pre_exec_pid: std::cell::Cell::new(None),
+            guest_rlimits: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
             output: String::new(),
             stdout_line_buffer: Vec::new(),
             error_output: String::new(),
@@ -2158,6 +2178,99 @@ impl<'a> Interpreter<'a> {
 
     pub(crate) fn push_output(&mut self, text: &str) {
         self.output.push_str(text);
+    }
+
+    /// The process id a `pre_exec` closure observes (see
+    /// the `pre_exec_pid` field), when a `pre_exec` run
+    /// is in progress.
+    pub(crate) fn pre_exec_pid(&self) -> Option<u32> {
+        self.pre_exec_pid.get()
+    }
+
+    /// Set (or clear) the `pre_exec` child id (see
+    /// [`Self::pre_exec_pid`]).
+    pub(crate) fn set_pre_exec_pid(&self, pid: Option<u32>) {
+        self.pre_exec_pid.set(pid);
+    }
+
+    /// A snapshot of the guest's recorded resource
+    /// limits (see the `guest_rlimits` field).
+    pub(crate) fn guest_rlimits_snapshot(
+        &self,
+    ) -> sparagmos_mir::FastMap<i32, (u64, u64)> {
+        self.guest_rlimits.borrow().clone()
+    }
+
+    /// Record one resource limit in the guest's table.
+    pub(crate) fn set_guest_rlimit(
+        &self,
+        resource: i32,
+        soft: u64,
+        hard: u64,
+    ) {
+        self.guest_rlimits
+            .borrow_mut()
+            .insert(resource, (soft, hard));
+    }
+
+    /// The guest's recorded limit for one resource, when
+    /// it has set one.
+    pub(crate) fn guest_rlimit(&self, resource: i32) -> Option<(u64, u64)> {
+        self.guest_rlimits.borrow().get(&resource).copied()
+    }
+
+    /// Restore the guest's limit table from a snapshot
+    /// (see [`Self::guest_rlimits_snapshot`]).
+    pub(crate) fn restore_guest_rlimits(
+        &self,
+        snapshot: sparagmos_mir::FastMap<i32, (u64, u64)>,
+    ) {
+        *self.guest_rlimits.borrow_mut() = snapshot;
+    }
+
+    /// The lengths of the captured guest stdout and
+    /// stderr, for a `pre_exec` run to measure what the
+    /// closures write (see `run_pre_exec` in
+    /// `builtins::process`).
+    pub(crate) fn output_lengths(&self) -> (usize, usize) {
+        (self.output.len(), self.error_output.len())
+    }
+
+    /// Take what the guest wrote to its stdout and
+    /// stderr since the lengths a matching
+    /// [`Self::output_lengths`] call recorded, removing
+    /// it from the captured streams: the bytes a
+    /// `pre_exec` closure wrote belong to the child it
+    /// prepares, not to the guest's own streams.
+    pub(crate) fn take_output_since(
+        &mut self,
+        lengths: (usize, usize),
+    ) -> (String, String) {
+        let stdout = self.output.split_off(lengths.0.min(self.output.len()));
+        let stderr =
+            self.error_output.split_off(lengths.1.min(self.error_output.len()));
+        (stdout, stderr)
+    }
+
+    /// A snapshot of the allocation table, for a
+    /// `pre_exec` run to restore afterwards (see
+    /// `run_pre_exec` in `builtins::process`): the child
+    /// a closure prepares is a fork copy, so its writes
+    /// to the guest's allocations must not reach the
+    /// parent's table.
+    pub(crate) fn allocs_snapshot(
+        &self,
+    ) -> sparagmos_mir::FastMap<u64, Value> {
+        self.allocs.borrow().clone()
+    }
+
+    /// Restore the allocation table from a snapshot
+    /// (see [`Self::allocs_snapshot`]).
+    pub(crate) fn restore_allocs(
+        &self,
+        snapshot: sparagmos_mir::FastMap<u64, Value>,
+    ) {
+        *self.allocs.borrow_mut() = snapshot;
     }
 
     /// Write bytes to the guest's standard output: the
