@@ -1083,20 +1083,14 @@ impl<'a> Interpreter<'a> {
                             // The plain read of the argument's
                             // pointee: when the argument reference
                             // denotes a real place, the guest body
-                            // receives that very reference, so a
-                            // `fmt` body writing through interior
-                            // mutability (`Cell`/`RefCell` under
-                            // `&self`) lands in the guest's
-                            // storage instead of failing on the
-                            // detached copy the read produces.
-                            let receiver = match &**target {
-                                Value::Ref(
-                                    RefTarget::Place { .. }
-                                    | RefTarget::Alloc { .. }
-                                    | RefTarget::Static { .. },
-                                ) => Some((**target).clone()),
-                                _ => None,
-                            };
+                            // receives a reference to that very
+                            // pointee, so a `fmt` body writing
+                            // through interior mutability
+                            // (`Cell`/`RefCell` under `&self`)
+                            // lands in the guest's storage instead
+                            // of failing on the detached copy the
+                            // read produces.
+                            let receiver = self.fmt_body_receiver(frames, target);
                             (self.resolve_value(frames, target)?, receiver)
                         }
                     },
@@ -1162,6 +1156,54 @@ impl<'a> Interpreter<'a> {
         } else {
             self.with_formatter(id, |capture| capture.buffer.push_str(text));
         }
+    }
+
+    /// The reference a guest `fmt` body receives as its
+    /// `&self` for the argument value `target`: a reference
+    /// denoting the argument's pointee in the guest's live
+    /// storage, so the body's field reads see the pointee
+    /// itself and its interior-mutability writes land where
+    /// the guest's own later reads look. The argument's own
+    /// reference is that reference when its place holds the
+    /// pointee value directly. When the place holds a
+    /// reference value instead -- the argument expression's
+    /// value is itself a reference: a `&self` / `&mut self`
+    /// parameter forwarded to `format!`, a reference stored
+    /// in a field -- the argument's reference denotes the
+    /// slot holding that reference, one indirection short
+    /// of the pointee, and a body projecting its fields
+    /// through it reads them against the reference value.
+    /// The stored reference denotes the pointee, so the
+    /// walk follows the stored-reference chain to the
+    /// innermost reference, the one whose place holds the
+    /// pointee. Only place / allocation / static targets
+    /// qualify: a detached value target has no live storage
+    /// to write back to and keeps the detached-copy
+    /// receiver `format_with_body` falls back to.
+    fn fmt_body_receiver(&self, frames: &[Frame], target: &Value) -> Option<Value> {
+        if !matches!(
+            target,
+            Value::Ref(
+                RefTarget::Place { .. } | RefTarget::Alloc { .. } | RefTarget::Static { .. }
+            )
+        ) {
+            return None;
+        }
+        let mut current = target.clone();
+        for _ in 0..64 {
+            let Ok(resolved) = self.deref_value(frames, &current) else {
+                break;
+            };
+            let Ok(stored) = self.read_resolved(frames, &resolved) else {
+                break;
+            };
+            if matches!(stored, Value::Ref(_)) {
+                current = stored;
+            } else {
+                break;
+            }
+        }
+        Some(current)
     }
 
     /// Run a guest `fmt` implementation body for `value`, if
