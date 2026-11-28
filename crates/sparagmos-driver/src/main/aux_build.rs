@@ -983,6 +983,19 @@ pub(crate) fn compile_aux(
         .arg(format!("--sysroot={sysroot}"))
         .arg("-L")
         .arg(format!("dependency={}", aux_dir.display()));
+    // The same directory as a native search path: an auxiliary
+    // crate built earlier in the chain can be a staticlib, whose
+    // artifact is a native library in this directory rather than
+    // a linkable crate artifact, and a dependent auxiliary crate
+    // naming it in a `#[link(name = ..., kind = "static")]`
+    // attribute searches the native paths only -- a
+    // `dependency=` path does not serve that search, so the
+    // dependent build fails with "could not find native static
+    // library" even though the staticlib was just built there
+    // (codegen-llvm/dllimports: the wrapper crate links the
+    // dummy staticlib both ways).
+    cmd.arg("-L")
+        .arg(format!("native={}", aux_dir.display()));
     // The harness's native support library (librust_test_helpers
     // .a, built once by the subset runner from the test tree's
     // rust_test_helpers.c): auxiliary crates that name it in a
