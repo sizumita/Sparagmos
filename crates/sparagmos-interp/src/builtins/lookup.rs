@@ -111,6 +111,7 @@ pub fn runtime_name_fallback(kind: Builtin) -> bool {
             | Builtin::PartialCmp
             | Builtin::OrdCmp
             | Builtin::PartialOrdRel(_)
+            | Builtin::RangeContains(_)
             | Builtin::CloneClone
             // The identity model: it returns its one argument
             // unchanged and needs nothing conversion bakes in,
@@ -647,6 +648,7 @@ pub fn lookup(canonical: &str) -> Option<Builtin> {
         .or_else(|| waker_lookup(canonical))
         .or_else(|| deref_lookup(canonical))
         .or_else(|| path_lookup(canonical))
+        .or_else(|| ranges_lookup(canonical))
         .or_else(|| strings_lookup(canonical))
         .or_else(|| panic_lookup(canonical))
         .or_else(|| str_search_lookup(canonical))

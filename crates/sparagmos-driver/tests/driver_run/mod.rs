@@ -36,6 +36,7 @@ mod panic_unwind;
 mod pointers;
 mod premain_ctors;
 mod process;
+mod range_contains;
 mod run_basics;
 mod rustdoc_path;
 mod stack_overflow;

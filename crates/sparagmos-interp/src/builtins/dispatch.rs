@@ -1632,6 +1632,69 @@ impl<'a> Interpreter<'a> {
                     fields: vec![start, end, Value::Bool(false)],
                 })
             }
+            Builtin::RangeContains(kind) => {
+                arity(2)?;
+                let range = self.resolve_value(frames, &vals[0])?;
+                let item = self.resolve_value(frames, &vals[1])?;
+                // The bounds as stored in the range value, in
+                // the layout `index_range` reads: `Range` and
+                // `RangeInclusive` carry [start, end, ..],
+                // `RangeFrom` [start], `RangeTo` /
+                // `RangeToInclusive` [end], `RangeFull` none.
+                let fields: Vec<Value> = match range {
+                    Value::Unit => Vec::new(),
+                    Value::Enum { fields, .. } => fields,
+                    Value::Tuple(fields) => fields,
+                    other => {
+                        return Err(InterpError::type_mismatch(
+                            format!("builtin {name}"),
+                            "range value",
+                            other.kind_name(),
+                        ))
+                    }
+                };
+                let bound = |i: usize| -> InterpResult<&Value> {
+                    fields.get(i).ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            format!("builtin {name}"),
+                            "range value with bounds",
+                            "a range value missing a bound",
+                        )
+                    })
+                };
+                // The bound comparisons of `RangeBounds::contains`,
+                // with `partial_cmp` semantics: an unordered pair
+                // (a NaN bound or item) makes the comparison
+                // false, exactly as the real `<=` / `<` do.
+                let le = |a: &Value, b: &Value| -> InterpResult<bool> {
+                    Ok(matches!(
+                        self.values_cmp(frames, a, b, None)?,
+                        Some(Ordering::Less | Ordering::Equal)
+                    ))
+                };
+                let lt = |a: &Value, b: &Value| -> InterpResult<bool> {
+                    Ok(matches!(
+                        self.values_cmp(frames, a, b, None)?,
+                        Some(Ordering::Less)
+                    ))
+                };
+                let contained = match kind {
+                    RangeContainsKind::Range => le(bound(0)?, &item)? && lt(&item, bound(1)?)?,
+                    RangeContainsKind::From => le(bound(0)?, &item)?,
+                    RangeContainsKind::To => lt(&item, bound(0)?)?,
+                    RangeContainsKind::Inclusive => {
+                        // An exhausted inclusive range contains
+                        // nothing: its `end_bound` is
+                        // `Excluded(start)`, so the two bounds
+                        // can never both hold.
+                        let exhausted = matches!(fields.get(2), Some(Value::Bool(true)));
+                        !exhausted && le(bound(0)?, &item)? && le(&item, bound(1)?)?
+                    }
+                    RangeContainsKind::ToInclusive => le(&item, bound(0)?)?,
+                    RangeContainsKind::Full => true,
+                };
+                Ok(Value::Bool(contained))
+            }
             Builtin::ThreadSpawn => {
                 arity(1)?;
                 let callable = vals.into_iter().next().expect("arity checked");

@@ -1925,6 +1925,7 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
             (Value::Int(x), Value::Uint(y)) => Some(int_uint_cmp(*x, *y)),
             (Value::Uint(x), Value::Int(y)) => Some(int_uint_cmp(*y, *x).reverse()),
             (Value::Float(x), Value::Float(y)) => x.partial_cmp(y),
+            (Value::Float128(x), Value::Float128(y)) => crate::f128::partial_cmp(*x, *y),
             (Value::Str(x), Value::Str(y)) => Some(x.as_bytes().cmp(y.as_bytes())),
             (Value::Bytes(x), Value::Bytes(y)) => Some(x.cmp(y)),
             (Value::Tuple(x), Value::Tuple(y)) => self.seq_cmp(frames, x, y)?,
