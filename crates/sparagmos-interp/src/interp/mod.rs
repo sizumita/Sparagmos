@@ -911,6 +911,15 @@ pub struct Interpreter<'a> {
     /// Interior-mutable for the same reason as the file
     /// table.
     errno_cell: std::cell::RefCell<Option<u64>>,
+    /// Whether the modelled `getrandom` source is still
+    /// considered available (see `builtins::random`): std's
+    /// `GETRANDOM_AVAILABLE` static, cleared for the rest
+    /// of the run by an `ENOSYS` / `EPERM` draw.
+    getrandom_available: std::cell::Cell<bool>,
+    /// Whether the modelled `/dev/urandom` fallback has
+    /// completed its pool wait (see `builtins::random`):
+    /// std's `URANDOM_READY` static.
+    urandom_ready: std::cell::Cell<bool>,
     /// Descriptor reroutings the guest's `dup2` / `close`
     /// calls record (see [`DescRoute`] and the `desc_*`
     /// accessors in `interp::state`): the route of a
@@ -1857,6 +1866,8 @@ impl<'a> Interpreter<'a> {
             sockets: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_file: std::cell::RefCell::new(3),
             errno_cell: std::cell::RefCell::new(None),
+            getrandom_available: std::cell::Cell::new(true),
+            urandom_ready: std::cell::Cell::new(false),
             desc_routes: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),

@@ -118,6 +118,18 @@ pub fn runtime_name_fallback(kind: Builtin) -> bool {
             // so a `black_box` function item invoked through a
             // value is served exactly as a direct call is.
             | Builtin::BlackBox
+            // The `Cell` value family: each arm computes
+            // from the receiver value alone (the held value
+            // read out of, or written through, the cell
+            // reference), so a generic-form call inside a
+            // kept-generic body (a `LocalKey` accessor's
+            // `Cell::<T>::get`) is served exactly as a
+            // `CallBuiltin` is.
+            | Builtin::CellNew
+            | Builtin::CellGet
+            | Builtin::CellSet
+            | Builtin::CellReplace
+            | Builtin::CellIntoInner
             // `ToOwned::to_owned` likewise computes from the
             // argument value alone (a `str` receiver's owned
             // form is the string itself, a slice's is its
@@ -636,6 +648,7 @@ pub fn lookup(canonical: &str) -> Option<Builtin> {
         .or_else(|| panic_hook_lookup(canonical))
         .or_else(|| time_now_lookup(canonical))
         .or_else(|| hash_lookup(canonical))
+        .or_else(|| random_lookup(canonical))
         .or_else(|| command_lookup(canonical))
         .or_else(|| io_error_lookup(canonical))
         .or_else(|| command_api_lookup(canonical))

@@ -949,6 +949,29 @@ impl<'a> Interpreter<'a> {
         })
     }
 
+    /// Whether the modelled `getrandom` source is still
+    /// considered available (see `builtins::random`).
+    pub(crate) fn getrandom_available(&self) -> bool {
+        self.getrandom_available.get()
+    }
+
+    /// Record the modelled `getrandom` source's
+    /// availability for the rest of the run.
+    pub(crate) fn set_getrandom_available(&self, available: bool) {
+        self.getrandom_available.set(available);
+    }
+
+    /// Whether the modelled `/dev/urandom` fallback has
+    /// completed its pool wait (see `builtins::random`).
+    pub(crate) fn urandom_ready(&self) -> bool {
+        self.urandom_ready.get()
+    }
+
+    /// Record the modelled pool wait as completed.
+    pub(crate) fn set_urandom_ready(&self) {
+        self.urandom_ready.set(true);
+    }
+
     /// Close the host socket behind table id `id` (the
     /// `SocketHandleDrop` plan's effect): removing the entry
     /// drops the host socket, closing the descriptor. An id

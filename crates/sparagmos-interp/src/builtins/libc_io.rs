@@ -507,7 +507,7 @@ impl<'a> Interpreter<'a> {
     /// preserving its shape; a thin pointer to an element
     /// position inside a sequence goes through the
     /// sequence access, byte by byte.
-    fn write_read_bytes(
+    pub(super) fn write_read_bytes(
         &mut self,
         frames: &mut Vec<Frame>,
         ptr: &Value,

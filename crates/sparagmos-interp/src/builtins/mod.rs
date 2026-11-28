@@ -64,6 +64,7 @@ mod path;
 mod pointer;
 mod primitives;
 mod process;
+mod random;
 mod ranges;
 mod registry;
 mod resolve;
@@ -108,6 +109,7 @@ pub(crate) use self::path::*;
 pub(crate) use self::pointer::*;
 pub(crate) use self::primitives::*;
 pub(crate) use self::process::*;
+pub(crate) use self::random::*;
 pub(crate) use self::ranges::*;
 pub(crate) use self::registry::*;
 pub(crate) use self::resolve::*;
@@ -245,6 +247,32 @@ mod tests {
             net_trait_method("std::net::TcpListener::bind"),
             None
         );
+    }
+
+    /// The randomness model's name lookup answers only the
+    /// one `Rng::fill_bytes` trait path, and its `Self` gate
+    /// accepts only the `SystemRng` spellings (through the
+    /// receiver's reference layers).
+    #[test]
+    fn rng_trait_method_matches_only_fill_bytes() {
+        assert_eq!(
+            rng_trait_method("std::random::Rng::fill_bytes"),
+            Some(Builtin::RngFillBytes)
+        );
+        assert_eq!(
+            rng_trait_method("core::random::Rng::fill_bytes"),
+            Some(Builtin::RngFillBytes)
+        );
+        assert_eq!(rng_trait_method("std::random::Rng"), None);
+        assert_eq!(
+            rng_trait_method("std::random::Distribution::sample"),
+            None
+        );
+        assert!(is_system_rng_self("std::random::SystemRng"));
+        assert!(is_system_rng_self("&mut std::random::SystemRng"));
+        assert!(is_system_rng_self("&mut &mut std::random::SystemRng"));
+        assert!(!is_system_rng_self("my_rng::MyRng"));
+        assert!(!is_system_rng_self("std::random::SystemRngHolder"));
     }
 
     /// Literal socket addresses resolve without any name

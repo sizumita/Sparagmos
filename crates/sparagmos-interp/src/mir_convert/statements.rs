@@ -2975,6 +2975,28 @@ impl<'a> Converter<'a> {
                             } else {
                                 None
                             }
+                        })
+                        // A `Rng::fill_bytes` call whose `Self`
+                        // instance has no converted body is
+                        // served by the randomness model, but
+                        // only for `SystemRng` (see
+                        // `builtins::rng_trait_method`): a
+                        // guest type's own `Rng` impl is the
+                        // faithful execution and must win, so
+                        // any other `Self` keeps the
+                        // missing-body failure.
+                        .or_else(|| {
+                            let self_tag = raw_generic_args.first().map(|ty| {
+                                crate::builtins::ty_tag(ty, self.names)
+                            });
+                            if self_tag
+                                .as_deref()
+                                .is_some_and(crate::builtins::is_system_rng_self)
+                            {
+                                crate::builtins::rng_trait_method(&canonical)
+                            } else {
+                                None
+                            }
                         });
                     if let Some(kind) = kind {
                         let mut ir_args = Vec::with_capacity(args.len());
