@@ -2155,11 +2155,19 @@ pub fn inline_asm_program(
     // general register numbered 16 or above and a vector
     // register at the same index would alias two architectural
     // registers the hardware keeps apart, so it stays outside
-    // the class.
+    // the class. A pure clobber (an `Out` operand with no
+    // place, the `clobber_abi` expansion) binds no slot and is
+    // inert — the operand gate above treats it the same way —
+    // so it takes no part in the aliasing: a `clobber_abi`
+    // block on AArch64 names every caller-saved register,
+    // general and vector alike, without binding any of them.
     {
         let mut gp_idx: Vec<u8> = Vec::new();
         let mut vec_idx: Vec<u8> = Vec::new();
         for op in operands {
+            if op.kind == AsmOperandKind::Out && op.out_place.is_none() {
+                continue;
+            }
             if let Some(name) = &op.reg_name {
                 if let Some(reg) = arch_reg_named(name) {
                     if aarch64_gp_name(name) {
