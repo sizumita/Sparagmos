@@ -24,6 +24,7 @@ mod dyn_vtable;
 mod env_values;
 mod feature_detect;
 mod ffi;
+mod fmt_body_place;
 mod fs_paths;
 mod generics;
 mod huge_stacks;
