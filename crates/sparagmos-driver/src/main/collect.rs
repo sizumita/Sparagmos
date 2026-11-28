@@ -1664,29 +1664,53 @@ fn collect() -> ControlFlow<()> {
             .failures
             .remove("dynamic dispatch target (virtual instance)");
     }
-    // A deferred trait method with a default body whose only
-    // demand failure is the virtual-instance one was never
-    // demanded as a monomorphic body: the demand came from
-    // dynamic-dispatch sites in generic bodies, and no vtable
-    // formation anywhere in the program names a concrete `Self`
-    // for it (a formed vtable would have credited the definition
-    // above). The default body is demandable in principle, so
-    // nothing convertible was left unconverted; drop the demand
-    // entry and the definition is accounted like an un-demanded
-    // one. A definition with any other failure, one an instance
-    // of which did convert, or a trait method without a default
-    // body (no body of its own exists to demand) keeps its
-    // accounting.
+    // A deferred definition whose only demand failure is the
+    // virtual-instance one: the virtual instance has no body of
+    // its own to convert — a `dyn` receiver's dispatch targets
+    // are the concrete instances, demanded at vtable formation
+    // sites by the dyn demand above. Two cases settle here:
+    //
+    // - An instance of the definition did convert (the common
+    //   shape is a trait default method called both concretely
+    //   and through a `&dyn Trait` parameter, where no vtable is
+    //   formed anywhere in the program for the parameter's
+    //   calls): every body this definition could supply is in
+    //   the program, so the virtual failure no longer stands
+    //   against it, exactly as a converted vtable instance
+    //   settles it above.
+    // - No instance converted, but the definition has a default
+    //   body: it was never demanded as a monomorphic body (the
+    //   demand came from dynamic-dispatch sites in generic
+    //   bodies, and no vtable formation anywhere in the program
+    //   names a concrete `Self` for it — a formed vtable would
+    //   have credited the definition above). The default body
+    //   is demandable in principle, so nothing convertible was
+    //   left unconverted; drop the demand entry and the
+    //   definition is accounted like an un-demanded one.
+    //
+    // A definition with any other failure, or a trait method
+    // without a default body of which no instance converted (no
+    // body of its own exists to demand), keeps its accounting.
     for dfn in &deferred {
-        let Some(demand) = demand_state.demands.get(&dfn.def) else {
-            continue;
+        let (converted, only_virtual) = match demand_state.demands.get(&dfn.def) {
+            Some(demand) => (
+                demand.converted,
+                demand.failures.len() == 1
+                    && demand
+                        .failures
+                        .contains_key("dynamic dispatch target (virtual instance)"),
+            ),
+            None => continue,
         };
-        if demand.converted > 0
-            || demand.failures.len() != 1
-            || !demand
-                .failures
-                .contains_key("dynamic dispatch target (virtual instance)")
-        {
+        if !only_virtual {
+            continue;
+        }
+        if converted > 0 {
+            if let Some(demand) = demand_state.demands.get_mut(&dfn.def) {
+                demand
+                    .failures
+                    .remove("dynamic dispatch target (virtual instance)");
+            }
             continue;
         }
         let has_default_body = guard_stable_mir_query("", || {
