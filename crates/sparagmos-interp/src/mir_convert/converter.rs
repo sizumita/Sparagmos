@@ -647,6 +647,24 @@ impl<'a> Converter<'a> {
         }
     }
 
+    /// The element alignment of a local's declared type when
+    /// the type is a sequence type: the alignment companion
+    /// of [`Self::local_elem_size`], recorded on the converted
+    /// body (see `ir::Body::local_elem_aligns`) for the same
+    /// reason -- the IR type drops the generic arguments the
+    /// alignment is computed from. Unlike the size, the
+    /// alignment is recorded for zero-sized elements too: an
+    /// empty buffer's dangling address is its element type's
+    /// alignment whatever the element's size.
+    fn local_elem_align(&self, ty: &mir::Ty) -> Option<u64> {
+        let elem = match ty {
+            mir::Ty::Array(elem, _) => elem,
+            mir::Ty::Adt(_, args) => args.first()?,
+            _ => return None,
+        };
+        self.ty_layout(elem).map(|(_, align)| align)
+    }
+
     /// The discriminant table of the body's return type, when
     /// that type is a fieldless (C-like) enum: the integer each
     /// variant stands for, in variant order. Baked into the
@@ -725,6 +743,11 @@ impl<'a> Converter<'a> {
             .local_decls
             .iter()
             .map(|decl| self.local_elem_size(&decl.ty))
+            .collect();
+        out.local_elem_aligns = body
+            .local_decls
+            .iter()
+            .map(|decl| self.local_elem_align(&decl.ty))
             .collect();
         out.local_sizes = body
             .local_decls

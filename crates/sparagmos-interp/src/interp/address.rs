@@ -2010,6 +2010,11 @@ impl<'a> Interpreter<'a> {
                     .get(*local)
                     .copied()
                     .flatten();
+                let root_elem_align = body
+                    .local_elem_aligns
+                    .get(*local)
+                    .copied()
+                    .flatten();
                 // An element position in a `Vec` value held
                 // in this local denotes the vector's data
                 // buffer — a heap allocation in the guest's
@@ -2030,6 +2035,7 @@ impl<'a> Interpreter<'a> {
                         projection,
                         root_ty,
                         root_elem_size,
+                        root_elem_align,
                         leaf_ty,
                     ) {
                         return Some(price);
@@ -2279,6 +2285,7 @@ impl<'a> Interpreter<'a> {
         projection: &[RefProj],
         root_ty: &Ty,
         root_elem_size: Option<u64>,
+        root_elem_align: Option<u64>,
         leaf_ty: Option<&Ty>,
     ) -> Option<u128> {
         let Ty::Adt(name) = root_ty else {
@@ -2342,18 +2349,30 @@ impl<'a> Interpreter<'a> {
         // The element denomination: the root type's own
         // walk first (it resolves through the one recorded
         // instance of the `Vec` type), then the element size
-        // conversion recorded for the local (the record that
-        // exists precisely because the IR root type drops
-        // the generic arguments), then the operand's
-        // declared pointee type. A program holding several
-        // `Vec` instances denominates through the fallbacks:
-        // the bare root name alone is ambiguous there.
+        // and alignment conversions recorded for the local
+        // (the records that exist precisely because the IR
+        // root type drops the generic arguments), then the
+        // operand's declared pointee type. A program holding
+        // several `Vec` instances denominates through the
+        // fallbacks: the bare root name alone is ambiguous
+        // there. The pointee leaf denominates only when it
+        // names a type: the type-erased unit pointee the
+        // core pointer helpers price through (`*const ()`)
+        // denominates nothing -- its size 0 and alignment 1
+        // are not the element's, and pricing an empty
+        // buffer's dangling address with them reports the
+        // buffer of a `Vec<usize>` at address 1, which the
+        // guest's own alignment precondition checks reject.
         let seq = self.sequence_elem(&WalkTy::Ty(root_ty.clone()));
+        let leaf_denom = match leaf_ty {
+            Some(Ty::Unit) | None => None,
+            Some(t) => Some(t),
+        };
         let elem_size = seq
             .as_ref()
             .and_then(|(size, _)| *size)
             .or(root_elem_size)
-            .or_else(|| leaf_ty.and_then(|t| self.ty_size_full(t)))?;
+            .or_else(|| leaf_denom.and_then(|t| self.ty_size_full(t)))?;
         let align = seq
             .as_ref()
             .and_then(|(_, elem_ty)| match elem_ty {
@@ -2362,7 +2381,8 @@ impl<'a> Interpreter<'a> {
                     u64::try_from(self.layout_of(tag)?.1).ok()
                 }
             })
-            .or_else(|| leaf_ty.and_then(|t| self.ty_align(t)))?;
+            .or(root_elem_align)
+            .or_else(|| leaf_denom.and_then(|t| self.ty_align(t)))?;
         let offset = self.projection_offset_with_root_elem(
             Some(root_ty),
             projection,

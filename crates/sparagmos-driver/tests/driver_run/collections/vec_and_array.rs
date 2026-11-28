@@ -292,3 +292,42 @@ fn run_mode_large_container_place_probes() {
         "total=719400 window=719400 arr=1542 first=0 last=1199\n",
     );
 }
+
+const MULTI_VEC_EMPTY_DRAIN_SRC: &str = r#"
+fn main() {
+    let other = Vec::<u32>::new();
+    println!("other {}", other.len());
+    let mut x = Vec::<usize>::new();
+    { let _d = x.drain(..); }
+    let mut s = String::new();
+    { let _d = s.drain(..); }
+    let mut b = Vec::<u8>::new();
+    { let _d = b.drain(..); }
+    println!("drains ok");
+}
+"#;
+
+#[test]
+fn run_mode_multi_vec_empty_drain() {
+    // Regression for the `threads-sendsync/
+    // sync-send-iterators-in-libcollections` shape: a program
+    // holding several `Vec` instances of different element
+    // types aborted (exit 134) in `Vec::drain`'s
+    // `slice::from_raw_parts` precondition check. The empty
+    // vector's buffer pointer is priced through the
+    // type-erased `*const ()` leaf the core pointer helpers
+    // use; with several `Vec` instances recorded, the type
+    // walk denominates nothing, and the pricing fell back to
+    // the erased leaf itself -- alignment 1 -- so the empty
+    // `Vec<usize>` buffer priced at the dangling address 1
+    // and the guest's alignment check rejected it. The
+    // buffer pricing now denominates the alignment from the
+    // conversion record for the local (`local_elem_aligns`)
+    // ahead of the leaf, and an erased unit leaf denominates
+    // neither size nor alignment.
+    run_ok(
+        "multi-vec-empty-drain",
+        MULTI_VEC_EMPTY_DRAIN_SRC,
+        "other 0\ndrains ok\n",
+    );
+}
