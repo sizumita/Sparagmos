@@ -62,7 +62,7 @@ fn main() {
     drop(vec);
     println!("sparse string drop ok");
 
-    let mut v2: Vec<String> = Vec::new();
+    let mut v2: Vec<String> = Vec::with_capacity(5_000_000);
     v2.push("a".to_string());
     v2.push("bb".to_string());
     unsafe { v2.set_len(5_000_000) }
@@ -91,7 +91,8 @@ fn main() {
 
     // Growing a materialised vector past the limit keeps its
     // stored elements.
-    let mut v5: Vec<u8> = vec![1, 2, 3];
+    let mut v5: Vec<u8> = Vec::with_capacity(5_000_000);
+    v5.extend_from_slice(&[1, 2, 3]);
     unsafe { v5.set_len(5_000_000) }
     assert_eq!(v5.len(), 5_000_000);
     assert_eq!(v5[0], 1);
