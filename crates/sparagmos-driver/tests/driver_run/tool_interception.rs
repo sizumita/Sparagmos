@@ -2323,3 +2323,88 @@ fn run_mode_tool_interception_binds_direct_extern_over_transitive_same_stem() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "same-stem guest ok\n", "stderr={stderr}");
 }
+
+const SYSROOT_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    let out = Command::new(&rustc)
+        .arg("--print")
+        .arg("sysroot")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "print sysroot failed");
+    let sysroot = String::from_utf8(out.stdout).unwrap();
+    let sysroot = sysroot.trim().to_string();
+    assert!(!sysroot.is_empty(), "print sysroot empty");
+
+    std::fs::write("t.rs", "pub fn f() -> u32 { 7 }\n").unwrap();
+
+    // Two-token spelling (the spelling run-make-support's
+    // `.sysroot()` emits): the compilation resolves against
+    // the named sysroot and succeeds; before, the value was
+    // taken for a second input and the forwarded flag met
+    // the conversion's own `--sysroot` as a duplicate
+    // ("Option 'sysroot' given more than once").
+    let out = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("--crate-type=rlib")
+        .arg("--out-dir")
+        .arg(".")
+        .arg("--sysroot")
+        .arg(&sysroot)
+        .arg("t.rs")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "two-token sysroot compile failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(std::path::Path::new("libt.rlib").exists(), "rlib artifact missing");
+
+    // Glued spelling: the same override, one token.
+    let out = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("--crate-type=rlib")
+        .arg("--out-dir")
+        .arg(".")
+        .arg(format!("--sysroot={sysroot}"))
+        .arg("t.rs")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "glued sysroot compile failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // A sysroot that does not resolve: the compilation
+    // fails, as under real rustc (the shape recipes use to
+    // check that resolution really reads the named sysroot).
+    let out = Command::new(&rustc)
+        .arg("--crate-type=rlib")
+        .arg("--out-dir")
+        .arg(".")
+        .arg("--sysroot")
+        .arg("./no_exists")
+        .arg("t.rs")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "bogus sysroot compile unexpectedly succeeded");
+
+    println!("sysroot guest ok");
+}
+"#;
+
+#[test]
+fn run_mode_tool_interception_honours_sysroot_override() {
+    let dir = temp_dir("tool-intercept-sysroot");
+    let src = fixture(&dir, "sysroot_guest.rs", SYSROOT_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "sysroot guest ok\n", "stderr={stderr}");
+}
