@@ -2545,6 +2545,194 @@ impl<'a> Interpreter<'a> {
     /// the type itself for tuples. `None` when the field's type
     /// is not recorded (it mentions a generic parameter at its
     /// head): place-walk type tracking ends there.
+    /// The extern type whose size or alignment the resolution
+    /// of `place` would have to compute, if any: a `Field` step
+    /// past the first field whose own type's layout depends on
+    /// an extern (`Foreign`) type, or that steps over an
+    /// extern-dependent field. Code generation answers such a
+    /// step with `panic_nounwind` ("attempted to compute the
+    /// size or alignment of extern type `T`"): the field's
+    /// offset is `align_up(end of the previous fields, align
+    /// of the field)`, and neither the alignment of an
+    /// extern-dependent type nor the size of an extern-dependent
+    /// preceding field is computable. A step to field 0 needs
+    /// neither (its offset is 0 whatever the alignment), and a
+    /// dereference or union field step sits at the base, so
+    /// those never answer here. The walk tracks the declared
+    /// type from the place's local through the projection,
+    /// exactly as [`Self::adt_field_ty`] tracking does; where
+    /// the tracking ends, no answer is given.
+    pub(crate) fn place_extern_offset_panic(
+        &self,
+        body: &Body,
+        place: &Place,
+    ) -> Option<String> {
+        let mut cur: Option<Ty> = body.local_ty(place.local).cloned();
+        let mut variant: usize = 0;
+        for elem in &place.projection {
+            match elem {
+                ProjectionElem::Deref => {
+                    variant = 0;
+                    cur = match cur {
+                        Some(Ty::Ref(inner)) => {
+                            Some((*inner).clone())
+                        }
+                        _ => return None,
+                    };
+                }
+                ProjectionElem::Downcast(v) => {
+                    variant = *v as usize;
+                }
+                ProjectionElem::Field(idx) => {
+                    let idx = *idx as usize;
+                    if idx > 0 {
+                        let cur_ty = cur.as_ref()?;
+                        for j in 0..idx {
+                            if let Some(fty) =
+                                self.adt_field_ty(cur_ty, variant, j)
+                            {
+                                if let Some(name) =
+                                    self.ty_extern_name(&fty)
+                                {
+                                    return Some(name);
+                                }
+                            }
+                        }
+                        if let Some(fty) =
+                            self.adt_field_ty(cur_ty, variant, idx)
+                        {
+                            if let Some(name) = self.ty_extern_name(&fty)
+                            {
+                                return Some(name);
+                            }
+                        }
+                    }
+                    cur = cur
+                        .as_ref()
+                        .and_then(|ty| self.adt_field_ty(ty, variant, idx));
+                    variant = 0;
+                    if cur.is_none() {
+                        return None;
+                    }
+                }
+                ProjectionElem::UnionField { idx, .. } => {
+                    cur = cur.as_ref().and_then(|ty| {
+                        self.adt_field_ty(ty, 0, *idx as usize)
+                    });
+                    variant = 0;
+                    if cur.is_none() {
+                        return None;
+                    }
+                }
+                ProjectionElem::Index(_)
+                | ProjectionElem::ConstantIndex { .. } => {
+                    variant = 0;
+                    cur = match cur {
+                        Some(Ty::Array(elem, _)) | Some(Ty::Slice(elem)) => {
+                            Some((*elem).clone())
+                        }
+                        _ => return None,
+                    };
+                }
+                ProjectionElem::Subslice { .. } => {}
+            }
+        }
+        None
+    }
+
+    /// The extern type whose size or alignment executing
+    /// `statement` would have to compute, if any: the places
+    /// a statement resolves outright -- an assignment's
+    /// destination, a reference formation's place, a moved or
+    /// copied place, a shaped store's or discriminant write's
+    /// place -- are priced when the statement executes, so a
+    /// `place_extern_offset_panic` on any of them is the
+    /// codegen panic the statement's execution raises.
+    pub(crate) fn statement_extern_offset_panic(
+        &self,
+        body: &Body,
+        statement: &Statement,
+    ) -> Option<String> {
+        match &statement.kind {
+            StatementKind::Assign(place, rvalue) => {
+                if let Some(name) = self.place_extern_offset_panic(body, place)
+                {
+                    return Some(name);
+                }
+                match rvalue {
+                    Rvalue::Ref(p) => self.place_extern_offset_panic(body, p),
+                    Rvalue::Use(Operand::Copy(p) | Operand::Move(p)) => {
+                        self.place_extern_offset_panic(body, p)
+                    }
+                    _ => None,
+                }
+            }
+            StatementKind::ShapedStore { place, .. }
+            | StatementKind::SetDiscriminant { place, .. } => {
+                self.place_extern_offset_panic(body, place)
+            }
+            _ => None,
+        }
+    }
+
+    /// The extern type a type's size or alignment depends on,
+    /// if any: the type is a foreign (extern) type itself, or
+    /// an ADT / tuple / array whose layout is computed from a
+    /// part that is. The name is the extern type's own name
+    /// (the last path segment, the spelling the codegen panic
+    /// message carries). Recursive ADT mentions are cut off by
+    /// the visited set: a foreign part reachable only through
+    /// a pointer does not count, which the pointer arms (they
+    /// do not recurse) already exclude.
+    fn ty_extern_name(&self, ty: &Ty) -> Option<String> {
+        let mut seen: Vec<String> = Vec::new();
+        self.ty_extern_name_walk(ty, &mut seen)
+    }
+
+    fn ty_extern_name_walk(
+        &self,
+        ty: &Ty,
+        seen: &mut Vec<String>,
+    ) -> Option<String> {
+        match ty {
+            Ty::Foreign(name) => Some(
+                name.rsplit("::").next().unwrap_or(name).to_string(),
+            ),
+            Ty::Adt(name) => {
+                if seen.iter().any(|n| n == name) {
+                    return None;
+                }
+                seen.push(name.clone());
+                let rows = crate::interp::project::adt_field_tys_of(
+                    self.program(),
+                    name,
+                )?;
+                let mut found = None;
+                'rows: for row in rows {
+                    for field in row {
+                        if let Some(fty) = field {
+                            if let Some(n) =
+                                self.ty_extern_name_walk(fty, seen)
+                            {
+                                found = Some(n);
+                                break 'rows;
+                            }
+                        }
+                    }
+                }
+                seen.pop();
+                found
+            }
+            Ty::Tuple(ts) => ts
+                .iter()
+                .find_map(|t| self.ty_extern_name_walk(t, seen)),
+            Ty::Array(elem, _) | Ty::Slice(elem) => {
+                self.ty_extern_name_walk(elem, seen)
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn adt_field_ty(&self, ty: &Ty, variant: usize, idx: usize) -> Option<Ty> {
         match ty {
             Ty::Adt(name) => self

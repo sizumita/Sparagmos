@@ -1065,6 +1065,36 @@ thread '{name}' ({tid}) panicked:
         }
     }
 
+    /// Computing the size or alignment of an extern type
+    /// (a field offset past an extern-dependent field, see
+    /// `place_extern_offset_panic`): code generation answers
+    /// with `panic_nounwind` carrying the message, so the run
+    /// prints that panic's report -- at the same fixed
+    /// `panic_nounwind` position as the validity assertion
+    /// abort -- and the non-unwinding line, then aborts. The
+    /// returned error is the abort the caller propagates.
+    pub(crate) fn extern_type_size_align_abort(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        extern_name: &str,
+    ) -> InterpError {
+        let message = format!(
+            "attempted to compute the size or alignment of extern type `{extern_name}`"
+        );
+        self.fire_nounwind_abort_panic(
+            frames,
+            (
+                "/rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panicking.rs"
+                    .to_string(),
+                225,
+                5,
+            ),
+            &message,
+            false,
+        );
+        InterpError::Abort { message }
+    }
+
     /// Call the guest's custom panic hook with a modelled
     /// `PanicHookInfo` (payload as a `dyn Any` reference, the
     /// location stamp, `can_unwind`). A panic raised by the
