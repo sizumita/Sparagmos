@@ -8381,6 +8381,45 @@ fn slice_iter_step_real(
     }
 }
 
+/// The `slice::Iter` state over a vector in its real
+/// aggregate form, built directly over the buffer the
+/// vector's pointer denotes: no element snapshot is taken,
+/// so iterating a vector whose elements live behind the
+/// buffer pointer (a collected child output past the
+/// aggregate limit; see the process builtins) does not
+/// materialise every element into a value first -- the
+/// snapshot of a tens-of-megabytes stream is itself the
+/// memory blowup that form exists to avoid. `None` when
+/// the argument denotes no such vector (the caller keeps
+/// its ordinary element reading).
+pub(super) fn real_form_vec_iter_state(
+    interp: &Interpreter,
+    frames: &[Frame],
+    arg: &Value,
+) -> Option<Value> {
+    let target = match arg {
+        Value::Ref(_) | Value::FatRef { .. } => {
+            interp.deref_value(frames, arg).ok()?
+        }
+        _ => return None,
+    };
+    let pointee = interp.read_resolved(frames, &target).ok()?;
+    let (_, len) = crate::builtins::vec_real_aggregate_parts(&pointee)?;
+    let ptr = Interpreter::real_vec_buffer_ptr(&pointee)?;
+    let Value::Ref(RefTarget::Alloc { id, projection }) = ptr else {
+        return None;
+    };
+    let at = |idx: usize| {
+        let mut projection = projection.clone();
+        projection.push(RefProj::Index(idx));
+        Value::Ref(RefTarget::Alloc {
+            id,
+            projection,
+        })
+    };
+    Some(slice_iter_state(at(0), at(len)))
+}
+
 pub(super) fn slice_iter_value(elems: Vec<Value>) -> Value {
     let len = elems.len();
     let snapshot = Value::Tuple(elems);

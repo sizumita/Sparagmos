@@ -470,9 +470,13 @@ impl<'a> Interpreter<'a> {
         // it by borrowing, so indexing a vector does not clone
         // every element before returning one element's reference.
         let base = self.read_resolved_ref(frames, &target)?;
+        // The declared length of the base in whichever form it
+        // holds: a vector in its real aggregate form counts
+        // its length slot, not its two bookkeeping fields (see
+        // `vec_value_len`).
         let len = match fat_len {
             Some(len) => len,
-            None => match base.len() {
+            None => match crate::interp::vec_value_len(&base).or_else(|| base.len()) {
                 Some(len) => len,
                 None => return Ok(None),
             },
@@ -500,6 +504,26 @@ impl<'a> Interpreter<'a> {
                 Resolved::Value(..) => unreachable!("returned above"),
             };
             return Ok(Some(refr));
+        }
+        // A vector in its real aggregate form (a collected
+        // child output past the aggregate limit; see the
+        // process builtins): the aggregate's fields are its
+        // bookkeeping, not its elements -- the element lives
+        // behind the buffer pointer, so the reference denotes
+        // the buffer element directly, as the slice-iterator
+        // state over this form does.
+        if crate::builtins::vec_real_aggregate_parts(&base).is_some() {
+            if let Some(Value::Ref(RefTarget::Alloc { id, projection })) =
+                Self::real_vec_buffer_ptr(&base)
+            {
+                let mut projection = projection;
+                projection.push(RefProj::Index(idx));
+                return Ok(Some(Value::Ref(RefTarget::Alloc {
+                    id,
+                    projection,
+                })));
+            }
+            return Ok(None);
         }
         if !matches!(
             &*base,
@@ -988,6 +1012,61 @@ impl<'a> Interpreter<'a> {
                 ))),
             };
         }
+        // A vector in the real aggregate form (see
+        // `vec_real_aggregate_parts`): the window is over the
+        // buffer allocation's bytes, not over the aggregate's
+        // two fields -- the bounds come from the recorded
+        // length and the window base is the buffer reference
+        // with a sub-slice step, so reads through the window
+        // alias the stored bytes without materialising them.
+        // The receiver is the vector place reference itself
+        // or the fat reference its deref produced over it.
+        let real_form_pointee = match receiver {
+            Value::FatRef { base, .. } => self.resolve_value(frames, base).ok(),
+            _ => self
+                .deref_value(frames, receiver)
+                .and_then(|target| self.read_resolved(frames, &target))
+                .ok(),
+        }
+        .and_then(|pointee| match pointee {
+            // The receiver may denote the vector through the
+            // fat reference its deref produced (a reference to
+            // a deref temporary): resolve one step further to
+            // the vector value itself.
+            Value::FatRef { ref base, .. } => self.resolve_value(frames, base).ok(),
+            other => Some(other),
+        });
+        let real_form_window = real_form_pointee.as_ref().and_then(|base| {
+            let (_, len) = crate::builtins::vec_real_aggregate_parts(base)?;
+            let buf = Self::real_vec_buffer_ptr(base)?;
+            let (id, projection) = match buf {
+                Value::Ref(RefTarget::Alloc { id, projection }) => {
+                    (id, projection)
+                }
+                Value::FatRef { base: inner, .. } => match *inner {
+                    Value::Ref(RefTarget::Alloc { id, projection }) => {
+                        (id, projection)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some((id, projection, len))
+        });
+        if let Some((id, mut projection, len)) = real_form_window {
+            let (start, end) = range_bounds(&kind, &bound, len as usize)?;
+            projection.push(RefProj::Subslice {
+                offset: start,
+                len: end - start,
+            });
+            return Ok(Value::FatRef {
+                base: Box::new(Value::Ref(RefTarget::Alloc {
+                    id,
+                    projection,
+                })),
+                len: (end - start) as u128,
+            });
+        }
         let (elems, len) = self.slice_elements_ref(frames, receiver)?;
         let len = usize::try_from(len).unwrap_or(usize::MAX);
         let (start, end) = range_bounds(&kind, &bound, len)?;
@@ -1164,6 +1243,61 @@ impl<'a> Interpreter<'a> {
         } else {
             RangeKindForIndex::Range
         };
+        // A vector in the real aggregate form (see
+        // `vec_real_aggregate_parts`): the window is over the
+        // buffer allocation's bytes, not over the aggregate's
+        // two fields -- the bounds come from the recorded
+        // length and the window base is the buffer reference
+        // with a sub-slice step, so reads through the window
+        // alias the stored bytes without materialising them.
+        // The receiver is the vector place reference itself
+        // or the fat reference its deref produced over it.
+        let real_form_pointee = match receiver {
+            Value::FatRef { base, .. } => self.resolve_value(frames, base).ok(),
+            _ => self
+                .deref_value(frames, receiver)
+                .and_then(|target| self.read_resolved(frames, &target))
+                .ok(),
+        }
+        .and_then(|pointee| match pointee {
+            // The receiver may denote the vector through the
+            // fat reference its deref produced (a reference to
+            // a deref temporary): resolve one step further to
+            // the vector value itself.
+            Value::FatRef { ref base, .. } => self.resolve_value(frames, base).ok(),
+            other => Some(other),
+        });
+        let real_form_window = real_form_pointee.as_ref().and_then(|base| {
+            let (_, len) = crate::builtins::vec_real_aggregate_parts(base)?;
+            let buf = Self::real_vec_buffer_ptr(base)?;
+            let (id, projection) = match buf {
+                Value::Ref(RefTarget::Alloc { id, projection }) => {
+                    (id, projection)
+                }
+                Value::FatRef { base: inner, .. } => match *inner {
+                    Value::Ref(RefTarget::Alloc { id, projection }) => {
+                        (id, projection)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            Some((id, projection, len))
+        });
+        if let Some((id, mut projection, len)) = real_form_window {
+            let (start, end) = range_bounds(&kind, &bound, len as usize)?;
+            projection.push(RefProj::Subslice {
+                offset: start,
+                len: end - start,
+            });
+            return Ok(Value::FatRef {
+                base: Box::new(Value::Ref(RefTarget::Alloc {
+                    id,
+                    projection,
+                })),
+                len: (end - start) as u128,
+            });
+        }
         // The receiver's effective length: a fat receiver's
         // carried length, otherwise the pointed-to value's length.
         let len: usize = match receiver {

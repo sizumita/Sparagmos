@@ -6,7 +6,7 @@ use crate::error::{InterpError, InterpResult};
 use crate::interp::{
     Frame, Interpreter,
 };
-use crate::value::Value;
+use crate::value::{RefTarget, Value};
 
 use super::*;
 
@@ -1423,14 +1423,68 @@ pub(super) fn stdio_route(
     }
 }
 
-pub(super) fn process_output_value(exit_code: i32, stdout: &[u8], stderr: &[u8]) -> Value {
-    Value::Enum {
-        variant: 0,
-        fields: vec![
-            exit_status_value(exit_code),
-            byte_vec_value(stdout),
-            byte_vec_value(stderr),
-        ],
+/// The largest collected stream the element-list form
+/// (`byte_vec_value`) may carry: past this many bytes the
+/// collected bytes take the real aggregate form instead
+/// (see `Interpreter::collected_bytes_value`).
+const COLLECTED_BYTES_AGGREGATE_LIMIT: usize = 4096;
+
+impl<'a> Interpreter<'a> {
+    /// A `std::process::Output` value over a collected
+    /// child's streams (see `collected_bytes_value` for the
+    /// streams' own shapes).
+    pub(super) fn process_output_value(
+        &self,
+        exit_code: i32,
+        stdout: &[u8],
+        stderr: &[u8],
+    ) -> Value {
+        Value::Enum {
+            variant: 0,
+            fields: vec![
+                exit_status_value(exit_code),
+                self.collected_bytes_value(stdout),
+                self.collected_bytes_value(stderr),
+            ],
+        }
+    }
+
+    /// The `Vec<u8>` value of one collected child stream.
+    ///
+    /// Small streams take the element-list form
+    /// (`byte_vec_value`), as they always have. A large
+    /// stream cannot: the element list stores one
+    /// interpreter `Value` per byte (tens of bytes each), so
+    /// a collected output of tens of megabytes -- the
+    /// `io-stdout-blocking-writes` record collects
+    /// 20 x 100 x 32 KiB = 62.5 MiB of child stdout --
+    /// materialised gigabytes in the parent, and every
+    /// clone of the `Output` value (a move, a field read, an
+    /// iteration step) multiplied them, blowing the
+    /// driver's per-record memory limit many times over
+    /// (measured past 20 GB of RSS for that record). A
+    /// large stream therefore takes the vector's real
+    /// aggregate form instead: the bytes live once, as a
+    /// byte block in a fresh allocation, the value is the
+    /// `[RawVec, len]` pair pointing at it, and cloning the
+    /// value is O(1) -- the same shape the guest's own
+    /// vector bodies build and consume.
+    fn collected_bytes_value(&self, bytes: &[u8]) -> Value {
+        if bytes.len() <= COLLECTED_BYTES_AGGREGATE_LIMIT {
+            return byte_vec_value(bytes);
+        }
+        let len = bytes.len();
+        let id = self.alloc_insert(Value::Bytes(bytes.to_vec()));
+        self.mark_elem_block(id);
+        self.record_alloc_layout(id, len as u64, 1);
+        let ptr = Value::Ref(RefTarget::Alloc {
+            id,
+            projection: Vec::new(),
+        });
+        Value::Enum {
+            variant: 0,
+            fields: vec![raw_vec_value(ptr, len), Value::Uint(len as u128)],
+        }
     }
 }
 

@@ -3057,7 +3057,7 @@ impl<'a> Interpreter<'a> {
                                     }
                                     StdioRoute::Discard => Vec::new(),
                                 };
-                                Ok(ok_result(process_output_value(
+                                Ok(ok_result(self.process_output_value(
                                     outcome.exit_code,
                                     &stdout,
                                     &stderr,
@@ -3271,7 +3271,7 @@ impl<'a> Interpreter<'a> {
                         } else {
                             empty
                         };
-                        Ok(ok_result(process_output_value(
+                        Ok(ok_result(self.process_output_value(
                             code, stdout, stderr,
                         )))
                     }
@@ -4315,6 +4315,39 @@ impl<'a> Interpreter<'a> {
                         .collect::<InterpResult<Vec<u8>>>()
                 };
                 let bytes = match &resolved {
+                    // A vector in its real aggregate form
+                    // over a byte block (a collected child
+                    // output past the aggregate limit; see
+                    // the process builtins): the bytes are
+                    // the block's, read directly instead of
+                    // through an element list the form does
+                    // not hold.
+                    Value::Enum { .. }
+                        if crate::builtins::vec_real_aggregate_parts(
+                            &resolved,
+                        )
+                        .is_some() =>
+                    {
+                        let ptr = Self::real_vec_buffer_ptr(&resolved)
+                            .ok_or_else(|| {
+                                InterpError::type_mismatch(
+                                    "String::from_utf8 argument",
+                                    "byte vector value",
+                                    resolved.kind_name(),
+                                )
+                            })?;
+                        let target = self.deref_value(frames, &ptr)?;
+                        match self.read_resolved(frames, &target)? {
+                            Value::Bytes(b) => b,
+                            other => {
+                                return Err(InterpError::type_mismatch(
+                                    "String::from_utf8 argument",
+                                    "byte block buffer",
+                                    other.kind_name(),
+                                ));
+                            }
+                        }
+                    }
                     Value::Enum { fields, .. } => byte_elements(fields)?,
                     // The sparse form: the declared length is
                     // the vector's content; the stored tail past
@@ -6165,7 +6198,13 @@ impl<'a> Interpreter<'a> {
                     || self_ty.starts_with("alloc::vec::Vec<")
                 {
                     let pointee = self.resolve_value(frames, &vals[0])?;
-                    let len = pointee.len().ok_or_else(|| {
+                    // The length of the value in either vector
+                    // form: the element list counts its fields,
+                    // the real aggregate form holds the count
+                    // in its length slot (a collected child
+                    // output past the aggregate limit takes
+                    // that form; see the process builtins).
+                    let len = crate::interp::vec_value_len(&pointee).ok_or_else(|| {
                         InterpError::type_mismatch(
                             "Deref::deref for Vec",
                             "array value",
@@ -8370,7 +8409,13 @@ impl<'a> Interpreter<'a> {
                 // so the query does not clone every element of the
                 // vector the way the owned resolution did.
                 let value = self.resolve_ref(frames, &vals[0])?;
-                let len = value.len().ok_or_else(|| {
+                // The length of the value in either vector
+                // form: the element list counts its fields,
+                // the real aggregate form holds the count in
+                // its length slot (a collected child output
+                // past the aggregate limit takes that form;
+                // see the process builtins).
+                let len = crate::interp::vec_value_len(&value).ok_or_else(|| {
                     InterpError::type_mismatch(
                         "Vec length",
                         "vector value",
@@ -8884,6 +8929,16 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::SliceIter => {
                 arity(1)?;
+                // A vector in its real aggregate form
+                // iterates over its buffer storage directly,
+                // with no element snapshot (see
+                // real_form_vec_iter_state in the iterator
+                // builtins).
+                if let Some(state) =
+                    real_form_vec_iter_state(self, frames, &vals[0])
+                {
+                    return Ok(state);
+                }
                 // A fat pointer whose formation regrouped its
                 // storage's elements iterates under the element
                 // type the call names, not the stored shape (see
@@ -9600,6 +9655,39 @@ impl<'a> Interpreter<'a> {
                         ))
                     }
                 };
+                // A vector in its real aggregate form (a
+                // collected child output past the aggregate
+                // limit; see the process builtins): the
+                // aggregate's fields are its bookkeeping, not
+                // its elements -- the element lives behind the
+                // buffer pointer, so the mutable reference
+                // denotes the buffer element directly, as the
+                // shared `Index` path does (see
+                // `index_place_ref`).
+                if let Ok(base) = self.read_resolved(frames, &target) {
+                    if crate::builtins::vec_real_aggregate_parts(&base).is_some() {
+                        let len = crate::interp::vec_value_len(&base).unwrap_or(0);
+                        if idx as u128 >= len {
+                            return Err(self.bounds_check_panic(
+                                frames,
+                                len as u128,
+                                idx as u128,
+                            ));
+                        }
+                        if let Some(Value::Ref(RefTarget::Alloc {
+                            id,
+                            projection,
+                        })) = Self::real_vec_buffer_ptr(&base)
+                        {
+                            let mut projection = projection;
+                            projection.push(RefProj::Index(idx));
+                            return Ok(Value::Ref(RefTarget::Alloc {
+                                id,
+                                projection,
+                            }));
+                        }
+                    }
+                }
                 match target {
                     Resolved::Place {
                         frame_pos,
@@ -9796,13 +9884,17 @@ impl<'a> Interpreter<'a> {
                     || self_ty.starts_with("alloc::vec::Vec<")
                 {
                     let pointee = self.resolve_value(frames, &vals[0])?;
-                    let len = pointee.len().ok_or_else(|| {
-                        InterpError::type_mismatch(
-                            "DerefMut::deref_mut for Vec",
-                            "array value",
-                            pointee.kind_name(),
-                        )
-                    })?;
+                    // The length of the value in either vector
+                    // form, as for `Deref::deref` (see there).
+                    let len = crate::interp::vec_value_len(&pointee)
+                        .or_else(|| pointee.len())
+                        .ok_or_else(|| {
+                            InterpError::type_mismatch(
+                                "DerefMut::deref_mut for Vec",
+                                "array value",
+                                pointee.kind_name(),
+                            )
+                        })?;
                     Ok(Value::FatRef {
                         base: Box::new(vals.into_iter().next().expect("arity checked")),
                         len,
@@ -12133,13 +12225,17 @@ impl<'a> Interpreter<'a> {
                 // vector, the shape `Vec`'s own deref
                 // produces.
                 let pointee = self.resolve_value(frames, &value)?;
-                let len = pointee.len().ok_or_else(|| {
-                    InterpError::type_mismatch(
-                        "From::from to a borrowed Cow slice",
-                        "array value",
-                        pointee.kind_name(),
-                    )
-                })?;
+                // The length of the value in either vector
+                // form, as for `Deref::deref` (see there).
+                let len = crate::interp::vec_value_len(&pointee)
+                    .or_else(|| pointee.len())
+                    .ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "From::from to a borrowed Cow slice",
+                            "array value",
+                            pointee.kind_name(),
+                        )
+                    })?;
                 Value::FatRef {
                     base: Box::new(value),
                     len,
@@ -12487,6 +12583,15 @@ impl<'a> Interpreter<'a> {
                     })
                     .and_then(ty_from_tag),
             };
+            // A vector in its real aggregate form iterates
+            // over its buffer storage directly, with no
+            // element snapshot (see
+            // `real_form_vec_iter_state`).
+            if let Some(state) =
+                real_form_vec_iter_state(self, frames, &value)
+            {
+                return Ok(state);
+            }
             let regrouped = elem_ty
                 .as_ref()
                 .and_then(|elem_ty| {
