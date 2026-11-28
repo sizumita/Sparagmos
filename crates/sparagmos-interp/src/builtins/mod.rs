@@ -131,7 +131,8 @@ pub use self::lookup::{
 pub(crate) use self::lookup::is_file_io_call;
 pub use self::names::{canonical_name, ty_tag, ty_tag_full};
 pub use self::registry::{
-    BitOp, Builtin, FastFloatOp, FetchOp, FloatOp, FsSysOp, PathPart, RelOp, SatOp, SimdOp,
+    BitOp, Builtin, FastFloatOp, FetchOp, FloatOp, FsSysOp, PathPart, RangeContainsKind, RelOp,
+    SatOp, SimdOp,
     TrimSide,
 };
 

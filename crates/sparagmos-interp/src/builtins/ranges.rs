@@ -6,6 +6,8 @@ use std::cmp::Ordering;
 use crate::error::{InterpError, InterpResult};
 use crate::value::Value;
 
+use super::{Builtin, RangeContainsKind};
+
 
 /// Peel one-field wrapper aggregates off a value: reading through
 /// a raw pointer into a transparent wrapper (`UnsafeCell<T>`, the
@@ -506,4 +508,41 @@ fn uint_arg(value: &Value, name: &str) -> InterpResult<u64> {
             other.kind_name(),
         )),
     }
+}
+
+/// Registration fragment of the builtin name registry: the
+/// range `contains` surface.
+///
+/// One contiguous slice of the table that [`lookup`] chains in
+/// registry order; the fragment lives with the family that
+/// serves these builtins, so a new name is registered here, in
+/// the family's own module, and nowhere else.
+///
+/// [`lookup`]: super::lookup
+pub(crate) fn ranges_lookup(canonical: &str) -> Option<Builtin> {
+    if !canonical.ends_with("::contains") {
+        return None;
+    }
+    // Checked longest-name first (`RangeToInclusive` also
+    // contains `RangeTo`). The `RangeBounds` trait path itself
+    // is excluded: its receiver is an arbitrary `RangeBounds`
+    // impl, not necessarily one of the range values modelled
+    // here (an impl-qualified `<Range as RangeBounds>::contains`
+    // name still names the range type, and is served).
+    let kind = if canonical.contains("RangeToInclusive") {
+        RangeContainsKind::ToInclusive
+    } else if canonical.contains("RangeInclusive") {
+        RangeContainsKind::Inclusive
+    } else if canonical.contains("RangeFrom") {
+        RangeContainsKind::From
+    } else if canonical.contains("RangeTo") {
+        RangeContainsKind::To
+    } else if canonical.contains("RangeFull") {
+        RangeContainsKind::Full
+    } else if canonical.contains("ops::Range") && !canonical.contains("RangeBounds") {
+        RangeContainsKind::Range
+    } else {
+        return None;
+    };
+    Some(Builtin::RangeContains(kind))
 }

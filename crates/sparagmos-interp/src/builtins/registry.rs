@@ -373,6 +373,16 @@ pub enum Builtin {
     FmtBuilderFinish { exhaustive: bool },
     /// `std::ops::RangeInclusive::new(start, end)`.
     RangeInclusiveNew,
+    /// The `contains(&item) -> bool` method of a `std::ops`
+    /// range type (the inherent method, and the
+    /// `RangeBounds::contains` it delegates to): the answer is
+    /// the bound comparison the `RangeBounds` impl spells out.
+    /// The concrete `contains` bodies are `pub const fn`s whose
+    /// instances are not always collected -- for `f16` the call
+    /// reaches the interpreter in its generic form
+    /// (`std::ops::RangeToInclusive::<Idx>::contains`) with no
+    /// converted body at all.
+    RangeContains(RangeContainsKind),
     /// `std::iter::IntoIterator::into_iter(value)`.
     IntoIter,
     /// `std::iter::Iterator::next(&mut iter)`.
@@ -2513,6 +2523,26 @@ pub enum NetSysOp {
     UdpTtl,
     UdpTakeError,
     UdpSetNonblocking,
+}
+
+/// Which `std::ops` range type a [`Builtin::RangeContains`]
+/// call is on: the field layout of the range value and the
+/// bound comparison `contains` performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeContainsKind {
+    /// `Range { start, end }`: `start <= item < end`.
+    Range,
+    /// `RangeFrom { start }`: `start <= item`.
+    From,
+    /// `RangeTo { end }`: `item < end`.
+    To,
+    /// `RangeInclusive { start, end, exhausted }`:
+    /// `start <= item <= end`, and nothing once exhausted.
+    Inclusive,
+    /// `RangeToInclusive { end }`: `item <= end`.
+    ToInclusive,
+    /// `RangeFull`: every item.
+    Full,
 }
 
 /// A relational operator selected by a `PartialOrd` method.
