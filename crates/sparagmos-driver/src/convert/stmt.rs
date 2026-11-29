@@ -208,7 +208,7 @@ impl Converter {
         Some(sm::Operand::Constant(Box::new(constant)))
     }
 
-    pub(crate) fn terminator_kind(&mut self, body: &mir::Body, term: &mir::Terminator) -> sm::TerminatorKind {
+    pub(crate) fn terminator_kind(&mut self, body: &mir::Body, bb_index: usize, term: &mir::Terminator) -> sm::TerminatorKind {
         use mir::TerminatorKind as TK;
         match &term.kind {
             TK::Goto { target } => sm::TerminatorKind::Goto { target: bb(*target) },
@@ -303,7 +303,8 @@ impl Converter {
                 // never a reason to drop the whole body here.
                 let ops: Vec<sm::InlineAsmOperand> = operands
                     .iter()
-                    .map(|op| self.asm_operand(body, op))
+                    .enumerate()
+                    .map(|(op_index, op)| self.asm_operand(body, bb_index, op_index, op))
                     .collect();
                 let targets = self.asm_targets(body, *destination, options, &ops);
                 sm::TerminatorKind::InlineAsm {
@@ -326,6 +327,8 @@ impl Converter {
     fn asm_operand(
         &mut self,
         body: &mir::Body,
+        bb_index: usize,
+        op_index: usize,
         op: &mir::InlineAsmOperand,
     ) -> sm::InlineAsmOperand {
         let raw = op.raw_rpr.as_str();
@@ -370,7 +373,31 @@ impl Converter {
             None
         };
         let call_sig = if raw.starts_with("SymFn {") {
-            static_name.as_deref().and_then(|name| self.asm_call_sig(name))
+            static_name.as_deref().and_then(|name| {
+                // The instance this operand denotes, read
+                // through the internal MIR of the compiler
+                // (Stable MIR drops the operand value, generic
+                // arguments included; see `asm_sym_fn_instance`).
+                // Recording it as a constant function mention is
+                // what gets its body converted: a function
+                // referenced only as an asm `sym` operand (a
+                // generic function instantiated at the operand,
+                // a trait default method) is mentioned nowhere
+                // else the demand scans walk. The mention is
+                // credited only when the resolved instance is
+                // the very function the raw form of the operand
+                // names.
+                let sym_instance = asm_sym_fn_instance(body, bb_index, op_index)
+                    .filter(|inst| asm_sym_ref_matches_def(&inst.def.def_id().name(), name));
+                if let Some(inst) = &sym_instance {
+                    self.note_const_fn(inst);
+                }
+                self.asm_call_sig(name).or_else(|| {
+                    sym_instance
+                        .as_ref()
+                        .and_then(|inst| self.asm_call_sig_of_instance(inst))
+                })
+            })
         } else {
             None
         };
@@ -494,6 +521,38 @@ impl Converter {
             .ok()
             .flatten()
         })?;
+        self.asm_call_sig_shape(def.name(), sig, None)
+    }
+
+    /// The asm call signature of one resolved instance (see
+    /// [`Self::asm_call_sig`]): the shape is taken from the
+    /// instance's own signature, whose generic arguments are
+    /// the ones the mentioning operand carries, and the name
+    /// is the definition the instance resolves to -- the name
+    /// its converted body is registered under.
+    pub(crate) fn asm_call_sig_of_instance(
+        &mut self,
+        inst: &Instance,
+    ) -> Option<sm::AsmCallSig> {
+        let sig = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Some(guarded_ty_kind(&inst.ty())?.fn_sig()?.skip_binder())
+        }))
+        .ok()
+        .flatten()?;
+        self.asm_call_sig_shape(inst.def.def_id().name(), sig, Some(inst.name()))
+    }
+
+    /// The register-passing shape of one function signature
+    /// under the asm call model (see [`Self::asm_call_sig`]):
+    /// `None` for a variadic callee, an ABI family outside the
+    /// model, a non-scalar parameter or return, or more
+    /// register-passed parameters than the family carries.
+    fn asm_call_sig_shape(
+        &mut self,
+        name: String,
+        sig: rustc_public::ty::FnSig,
+        instance_name: Option<String>,
+    ) -> Option<sm::AsmCallSig> {
         if sig.c_variadic {
             return None;
         }
@@ -541,10 +600,11 @@ impl Converter {
             _ => Some(asm_scalar(output)?),
         };
         Some(sm::AsmCallSig {
-            name: def.name(),
+            name,
             abi,
             params,
             ret,
+            instance_name,
         })
     }
 
@@ -611,6 +671,7 @@ impl Converter {
             abi,
             params,
             ret,
+            instance_name: None,
         })
     }
 

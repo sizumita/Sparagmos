@@ -363,6 +363,7 @@ impl<'a> Interpreter<'a> {
                     };
                     let mut sig = sig.clone();
                     sig.name = name;
+                    sig.instance_name = None;
                     self.exec_asm_call(frames, &mut arch, &mut arch_written, &sig)?;
                     for (a, slot) in bound.iter().enumerate() {
                         if let Some(i) = slot {
@@ -847,7 +848,25 @@ impl<'a> Interpreter<'a> {
         // asm calls compose. Non-naked callees run their own
         // code before any asm block of theirs, so for them the
         // state is not forwarded.
-        let callee_is_naked = self.program.get(&sig.name).is_some_and(|b| {
+        // The body this call enters: an instance-resolved
+        // signature (see `AsmCallSig::instance_name`) names one
+        // monomorphic instance of the definition, whose body is
+        // registered under the plain definition name when it is
+        // the first instance converted and under the suffixed
+        // display name afterwards; the suffixed key, when it
+        // exists, is unambiguously this instance's body.
+        let callee_key = match &sig.instance_name {
+            Some(instance) => {
+                let suffixed = format!("{} [{}]", sig.name, instance);
+                if self.program.get(&suffixed).is_some() {
+                    suffixed
+                } else {
+                    sig.name.clone()
+                }
+            }
+            None => sig.name.clone(),
+        };
+        let callee_is_naked = self.program.get(&callee_key).is_some_and(|b| {
             b.blocks.len() == 1
                 && matches!(
                     &b.blocks[0].terminator,
@@ -868,7 +887,7 @@ impl<'a> Interpreter<'a> {
         } else {
             None
         };
-        let result = self.call_sync(frames, &sig.name, args);
+        let result = self.call_sync(frames, &callee_key, args);
         if callee_is_naked {
             self.pending_asm_incoming = saved_incoming;
         }

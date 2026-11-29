@@ -4771,6 +4771,7 @@ fn inline_asm_aarch64_bl_calls_through_w0() {
         )],
     );
     let sig = mir::AsmCallSig {
+        instance_name: None,
         name: "test::f1".to_string(),
         abi: mir::AsmAbi::SysV64,
         params: vec![],

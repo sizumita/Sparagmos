@@ -1776,3 +1776,70 @@ fn run_mode_naked_variadic_stack_bodies() {
     // seeding (registers, `al`, and stack slots).
     run_ok("asm-naked-variadic", ASM_NAKED_VARIADIC_SRC, "6 6\n");
 }
+
+const ASM_SYM_INSTANCE_SRC: &str = r#"
+use std::arch::{asm, naked_asm};
+
+#[repr(transparent)]
+struct Thing(u64);
+
+trait BitwiseNot {
+    #[unsafe(naked)]
+    unsafe extern "custom" fn bitwise_not() {
+        naked_asm!("not rax", "ret");
+    }
+}
+
+impl BitwiseNot for Thing {}
+
+#[unsafe(naked)]
+unsafe extern "C" fn type_generic<T>() {
+    naked_asm!("mov rax, {}", "ret", const std::mem::size_of::<T>());
+}
+
+#[unsafe(naked)]
+unsafe extern "C" fn const_generic<const N: u64>() {
+    naked_asm!("mov rax, {}", "ret", const N);
+}
+
+fn main() {
+    let mut x: u64 = 42;
+    unsafe { asm!("call {}", sym Thing::bitwise_not, inout("rax") x) };
+    assert_eq!(x, !42u64);
+
+    let a: usize;
+    let b: usize;
+    unsafe {
+        asm!("call {}", sym type_generic::<u8>, out("rax") a);
+        asm!("call {}", sym type_generic::<u128>, out("rax") b);
+    }
+    assert_eq!((a, b), (1, 16));
+
+    let c: u64;
+    let d: u64;
+    unsafe {
+        asm!("call {}", sym const_generic::<42>, out("rax") c);
+        asm!("call {}", sym const_generic::<84>, out("rax") d);
+    }
+    assert_eq!((c, d), (42, 84));
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_asm_sym_instances_of_generic_and_trait_naked_fns() {
+    // A function referenced only as an asm `sym` operand is
+    // mentioned nowhere the demand scans walk (Stable MIR
+    // drops the value of the operand), so the instances the
+    // operand denotes -- a trait default method instance for
+    // the concrete self type, and one instance per generic
+    // argument set -- used to stay unconverted and the call
+    // ended at "unknown function". Each instance now converts
+    // and the call enters the body of its own instance: the
+    // two `size_of` instances answer differently.
+    run_ok(
+        "asm-sym-instance",
+        ASM_SYM_INSTANCE_SRC,
+        "ok\n",
+    );
+}

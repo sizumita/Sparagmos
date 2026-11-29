@@ -39,6 +39,7 @@ use rustc_public::{CrateDef, CrateDefType};
 use sparagmos_mir as sm;
 
 mod global_asm;
+mod asm_sym;
 mod guard;
 mod tail_call;
 mod unsafe_binder;
@@ -68,6 +69,7 @@ mod helpers;
 // not referenced through this facade at all; both are intentional,
 // so the unused-imports lint is allowed at the top of this file.
 pub(crate) use self::global_asm::*;
+pub(crate) use self::asm_sym::*;
 pub use self::guard::*;
 pub use self::tail_call::*;
 pub use self::unsafe_binder::*;

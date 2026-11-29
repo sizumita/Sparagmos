@@ -1563,6 +1563,17 @@ impl Conv {
                 Some(v) => Some(Self::asm_scalar(v)?),
                 None => None,
             },
+            instance_name: match f
+                .iter()
+                .find(|(name, _)| name == "instance_name")
+                .map(|(_, v)| v)
+            {
+                Some(v) => match as_opt(v)? {
+                    Some(Node::Str(s)) => Some(s.clone()),
+                    _ => None,
+                },
+                None => None,
+            },
         })
     }
 

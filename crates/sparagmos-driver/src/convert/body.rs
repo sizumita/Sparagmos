@@ -1048,7 +1048,7 @@ impl Converter {
                 .collect(),
             terminator: self.terminator_line(body, bb),
         };
-        let terminator = self.terminator_kind(body, &bb.terminator);
+        let terminator = self.terminator_kind(body, bb_index as usize, &bb.terminator);
         let mut data = sm::BasicBlockData::new(sm::Terminator::new(terminator));
         data.statements = statements;
         // Stable MIR (1.100.0) does not expose `is_cleanup`; the

@@ -262,6 +262,19 @@ pub struct AsmCallSig {
     pub abi: AsmAbi,
     pub params: Vec<AsmScalar>,
     pub ret: Option<AsmScalar>,
+    /// The compiler's name of the one monomorphic instance the
+    /// operand denotes, when conversion resolved the operand to
+    /// an instance (an asm `sym` operand naming a generic
+    /// function or a trait method; see the driver's
+    /// `asm_sym_fn_instance`). Several instances of one
+    /// definition share `name` (the definition's name, under
+    /// which the first converted instance is registered); the
+    /// instance name tells the executor which registered body
+    /// is this operand's (later instances are registered under
+    /// the display name `name [instance_name]`). `None` for a
+    /// signature resolved from the definition alone, where the
+    /// plain name is the only key there is.
+    pub instance_name: Option<String>,
 }
 
 /// An architectural x86-64 register, named literally by an asm
@@ -2542,6 +2555,7 @@ mod tests {
         // assignment whatever ABI the callee's own signature
         // resolved to.
         let sig = AsmCallSig {
+            instance_name: None,
             name: "test::f1".to_string(),
             abi: AsmAbi::SysV64,
             params: vec![],
@@ -2563,6 +2577,7 @@ mod tests {
             prog.steps,
             vec![AsmStep::Call {
                 sig: AsmCallSig {
+                    instance_name: None,
                     name: "test::f1".to_string(),
                     abi: AsmAbi::Aapcs64,
                     params: vec![],
@@ -2728,6 +2743,7 @@ mod tests {
     fn inline_asm_program_explicit_operands_and_call() {
         use AsmOperandKind::*;
         let sig = AsmCallSig {
+            instance_name: None,
             name: "test::foo".to_string(),
             abi: AsmAbi::SysV64,
             params: vec![AsmScalar::Int {
@@ -2833,6 +2849,7 @@ mod tests {
         use AsmOperandKind::*;
         // A call through a function-pointer register operand.
         let shape = AsmCallSig {
+            instance_name: None,
             name: String::new(),
             abi: AsmAbi::SysV64,
             params: vec![],
@@ -2846,6 +2863,7 @@ mod tests {
         // The same operand read as a value stays out.
         let mut fp2 = asm_op(In, 64);
         fp2.fn_call_sig = Some(AsmCallSig {
+            instance_name: None,
             name: String::new(),
             abi: AsmAbi::SysV64,
             params: vec![],
