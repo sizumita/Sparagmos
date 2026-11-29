@@ -3193,6 +3193,84 @@ impl<'a> Interpreter<'a> {
                     .get(&frame.func)
                     .and_then(|body| body.local_ty(Local(*local)))
                     .cloned();
+                // A reference-typed local holding a reference
+                // value, addressed by a structural step (a field
+                // or downcast step): the step addresses the
+                // pointee, not the reference value itself. This
+                // shape arises when a reference value is stored
+                // as data and a receiver is later formed from
+                // the storing place -- the `fmt::Arguments`
+                // value slot holds the `&T` itself, so a method
+                // call on the argument resolves to the slot
+                // local, one reference level short of the
+                // pointee the step addresses. Follow the stored
+                // reference and read its target with the same
+                // projection. A wrapper-typed local (a `Box` /
+                // `Unique` / `NonNull` ADT, whose stored form is
+                // also a reference value) is not this shape: its
+                // declared type is the ADT, and its field steps
+                // address the wrapper's own fields, which the
+                // projector below judges.
+                if let Value::Ref(_) = base {
+                    let structural = matches!(
+                        projection.first(),
+                        Some(RefProj::Field(_)) | Some(RefProj::Downcast(_))
+                    );
+                    if structural && matches!(root_ty, Some(Ty::Ref(_))) {
+                        if let Ok(followed) = self.deref_value(frames, base) {
+                            let progresses = match &followed {
+                                Resolved::Place {
+                                    frame_pos: fp,
+                                    local: l,
+                                    projection: p,
+                                } => !(*fp == *frame_pos && *l == *local && p.is_empty()),
+                                _ => true,
+                            };
+                            if progresses {
+                                let combined = match followed {
+                                    Resolved::Place {
+                                        frame_pos: fp,
+                                        local: l,
+                                        projection: mut p,
+                                    } => {
+                                        p.extend_from_slice(projection);
+                                        Resolved::Place {
+                                            frame_pos: fp,
+                                            local: l,
+                                            projection: p,
+                                        }
+                                    }
+                                    Resolved::Static {
+                                        name,
+                                        projection: mut p,
+                                    } => {
+                                        p.extend_from_slice(projection);
+                                        Resolved::Static {
+                                            name,
+                                            projection: p,
+                                        }
+                                    }
+                                    Resolved::Alloc {
+                                        id,
+                                        projection: mut p,
+                                    } => {
+                                        p.extend_from_slice(projection);
+                                        Resolved::Alloc {
+                                            id,
+                                            projection: p,
+                                        }
+                                    }
+                                    Resolved::Value(v, mut p) => {
+                                        p.extend_from_slice(projection);
+                                        Resolved::Value(v, p)
+                                    }
+                                };
+                                return self
+                                    .read_resolved_typed(frames, &combined, ty);
+                            }
+                        }
+                    }
+                }
                 let value = match self.project_value_ref_t(
                     base,
                     projection,
