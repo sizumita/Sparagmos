@@ -1547,6 +1547,39 @@ class SanitizerVerdictScopeTests(unittest.TestCase):
                 "//@ compile-flags: -Z sanitizer=leak\n"
                 "//@ run-fail\nfn main() {}\n")))
 
+    def test_dataflow_run_pass_is_classified(self):
+        # Issue #1140: dataflow is run-pass, but its verdict is
+        # the labels the DFSan instrumentation propagated --
+        # asserted by the program through the dfsan_* runtime
+        # API -- not the program merely running clean, so it
+        # joins the run-fail family in this bucket instead of
+        # dying in the native link.
+        scope = run.sanitizer_scope(self.rec(), self.view(
+            "//@ compile-flags: -Zsanitizer=dataflow "
+            "-Zsanitizer-dataflow-abilist=dataflow-abilist.txt\n"
+            "//@ run-pass\nfn main() {}\n"))
+        self.assertIsNotNone(scope)
+        reason, bucket = scope
+        self.assertEqual(bucket,
+                         "not attempted (sanitizer instrumentation)")
+        self.assertIn("-Z sanitizer=dataflow", reason)
+        self.assertIn("dfsan_*", reason)
+
+    def test_transparent_run_pass_sanitizers_stay_attempted(self):
+        # memory-passing (sanitizer=memory, run-pass) asserts
+        # nothing about the sanitizer: running clean under
+        # plain execution reproduces its verdict.
+        self.assertIsNone(run.sanitizer_scope(self.rec(), self.view(
+            "//@ compile-flags: -Z sanitizer=memory\n"
+            "//@ run-pass\nfn main() {}\n")))
+        # A run-fail dataflow view takes the generic run-fail
+        # reason, not the label-propagation one.
+        scope = run.sanitizer_scope(self.rec(), self.view(
+            "//@ compile-flags: -Z sanitizer=dataflow\n"
+            "//@ run-fail\nfn main() {}\n"))
+        self.assertIsNotNone(scope)
+        self.assertIn("diagnostic pattern", scope[0])
+
 
 class CompileExpectationTests(unittest.TestCase):
     def test_ui_default_is_check_fail(self):

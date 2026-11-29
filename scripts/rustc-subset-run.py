@@ -5352,18 +5352,45 @@ def sanitizer_scope(rec, view):
     compilation and run remain legitimate (the host profile's
     needs-sanitizer-* rules already gate them); only the
     execution verdict is out of scope. See issue #532.
+
+    DataFlowSanitizer is the one run-pass exception (issue
+    #1140). Its verdict is not the instrumented program merely
+    running clean: the program calls the DFSan runtime's own
+    `dfsan_*` API and asserts on the labels the instrumentation
+    propagated through its loads, stores and copies, so the
+    asserted values exist only inside an instrumented binary --
+    the `dfsan_*` externs have no implementation outside it,
+    and a native link against the uninstrumented sysroot std
+    fails for want of the `.dfsan` wrappers of the std
+    functions the instrumented code calls. Every other
+    run-pass sanitizer test (the cfi family, memory-passing)
+    stays attempted: there the sanitizer is transparent when
+    the program runs clean, which plain execution of the same
+    program reproduces.
     """
     if rec["nature"] != "exec":
         return None
-    # Only a run-fail verdict is the sanitizer's report: a
-    # run-pass sanitizer test (the cfi family, memory-passing,
-    # dataflow) is judged on the instrumented program running
-    # clean, which plain execution of the same program
-    # reproduces -- those stay attempted.
-    if run_mode(view) != "run-fail":
-        return None
     name = _sanitizer_flag_name(view)
     if name is None:
+        return None
+    mode = run_mode(view)
+    if mode == "run-pass" and "dataflow" in name.split(","):
+        return (
+            f"compile-flags request -Z sanitizer={name}: "
+            "the verdict is the DataFlowSanitizer label "
+            "propagation the program asserts through the "
+            "dfsan_* runtime API (labels created and carried "
+            "by LLVM instrumentation through loads, stores "
+            "and copies), which no execution of the "
+            "uninstrumented program under Sparagmos can "
+            "reproduce",
+            "not attempted (sanitizer instrumentation)")
+    # Otherwise only a run-fail verdict is the sanitizer's
+    # report: a run-pass sanitizer test (the cfi family,
+    # memory-passing) is judged on the instrumented program
+    # running clean, which plain execution of the same
+    # program reproduces -- those stay attempted.
+    if mode != "run-fail":
         return None
     return (
         f"compile-flags request -Z sanitizer={name}: "
