@@ -1412,17 +1412,21 @@ fn main() {
     unsafe {
         let p = v.as_mut_ptr() as *mut u8;
         // A u16 write at byte offset 2 lands in the upper half
-        // of element 0 only.
-        *(p.add(2) as *mut u16) = 0xAABB;
+        // of element 0 only. The accesses are the unaligned
+        // forms: the plain dereferences of the offset-3 and
+        // offset-1 pointers are misaligned, which a
+        // debug-assertions build (the harness's conversion)
+        // rejects before the access itself is judged.
+        (p.add(2) as *mut u16).write_unaligned(0xAABB);
         println!("{:08x} {:08x}", v[0], v[1]);
         // A u16 write at byte offset 3 straddles elements 0
         // and 1: its low byte is element 0's top byte, its
         // high byte element 1's bottom byte.
-        *(p.add(3) as *mut u16) = 0xCCDD;
+        (p.add(3) as *mut u16).write_unaligned(0xCCDD);
         println!("{:08x} {:08x}", v[0], v[1]);
         // A u16 read at byte offset 1 composes across the
         // bytes of element 0.
-        println!("{:04x}", *(p.add(1) as *const u16));
+        println!("{:04x}", (p.add(1) as *const u16).read_unaligned());
     }
 }
 "#;
