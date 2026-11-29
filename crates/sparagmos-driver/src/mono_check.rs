@@ -4678,6 +4678,56 @@ impl<'tcx> RequiredConstWalk<'tcx> {
                 return;
             }
         }
+        // The nested bodies this body creates: an async block
+        // or async closure value is an aggregate in the body
+        // that creates it, and no mentioned item names it --
+        // the recorded mentions cover calls, drops, unsizing
+        // casts and closures coerced to function pointers only.
+        // The collector still collects the nested body of a
+        // collected instance (its code is part of the
+        // instance's code generation), and a runaway
+        // instantiation chain that passes through an async
+        // block -- a function whose async block calls the
+        // function again with a fresh async closure, the
+        // post-mono-higher-ranked-hang shape -- is invisible
+        // to the walk without this edge: the walk stops at
+        // the outer function, the chain below it is never
+        // descended, and the collector's recursion-limit
+        // verdict for the chain is never replayed. Follow
+        // the aggregate into the nested instance, with the
+        // same panic discipline as a mention (a deeply
+        // nested chain's shallower edges resolve cleanly
+        // where a deeper one may hit a ceiling; abandoning
+        // one edge never strands the body's other edges).
+        for data in body.basic_blocks.iter() {
+            for stmt in &data.statements {
+                let rustc_middle::mir::StatementKind::Assign(assign) = &stmt.kind else {
+                    continue;
+                };
+                let rustc_middle::mir::Rvalue::Aggregate(kind, _) = &assign.1 else {
+                    continue;
+                };
+                let (def_id, args) = match **kind {
+                    rustc_middle::mir::AggregateKind::Coroutine(def_id, args) => {
+                        (def_id, args)
+                    }
+                    rustc_middle::mir::AggregateKind::CoroutineClosure(def_id, args) => {
+                        (def_id, args)
+                    }
+                    _ => continue,
+                };
+                let Some(args) = self.monomorphize(instance, args) else {
+                    continue;
+                };
+                let nested = rustc_middle::ty::Instance::new_raw(def_id, args);
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.enqueue(nested);
+                }));
+                if self.finding.is_some() {
+                    return;
+                }
+            }
+        }
         // Constant operands of the reachable blocks: the scan
         // evaluates each one and chases the value into the
         // allocations it points at (which can hold further
