@@ -191,12 +191,61 @@ class TableTest(unittest.TestCase):
         self.assertEqual(bts.TIER3_STD["x86_64-win7-windows-msvc"], full)
         self.assertEqual(bts.TIER3_STD["x86_64h-apple-darwin"], full)
 
+    def test_increment6_entries(self):
+        ca = ("core", "alloc")
+        self.assertEqual(bts.TIER3_STD["aarch64-kmc-solid_asp3"], ca)
+        self.assertEqual(bts.TIER3_STD["aarch64-nintendo-switch-freestanding"], ca)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-helenos"], ca)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-managarm-mlibc"], ca)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-teeos"], ca)
+        self.assertEqual(bts.TIER3_STD["aarch64_be-unknown-none-softfloat"], ca)
+        self.assertEqual(bts.TIER3_STD["armv4t-none-eabi"], ca)
+        self.assertEqual(bts.TIER3_STD["armv6-none-eabi"], ca)
+        self.assertEqual(bts.TIER3_STD["armv6-none-eabihf"], ca)
+        self.assertEqual(bts.TIER3_STD["armv7-rtems-eabihf"], ca)
+        self.assertEqual(bts.TIER3_STD["armv7-unknown-trusty"], ca)
+        self.assertEqual(bts.TIER3_STD["armv7a-kmc-solid_asp3-eabi"], ca)
+        self.assertEqual(bts.TIER3_STD["armv7a-kmc-solid_asp3-eabihf"], ca)
+        self.assertEqual(bts.TIER3_STD["hexagon-unknown-none-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["hexagon-unknown-qurt"], ca)
+        self.assertEqual(bts.TIER3_STD["i686-pc-nto-qnx700"], ca)
+        self.assertEqual(bts.TIER3_STD["i686-unknown-helenos"], ca)
+        self.assertEqual(bts.TIER3_STD["powerpc-unknown-helenos"], ca)
+        self.assertEqual(bts.TIER3_STD["powerpc64-sony-ps3"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32im-risc0-zkvm-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32ima-unknown-none-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32imac-unknown-nuttx-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32imac-unknown-xous-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32imafc-unknown-nuttx-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32imc-unknown-nuttx-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv32imfc-unknown-none-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv64gc-unknown-managarm-mlibc"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv64gc-unknown-nuttx-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv64im-unknown-none-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["riscv64imac-unknown-nuttx-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["sparc64-unknown-helenos"], ca)
+        self.assertEqual(bts.TIER3_STD["thumbv6-none-eabi"], ca)
+        self.assertEqual(bts.TIER3_STD["thumbv7a-vex-v5"], ca)
+        self.assertEqual(bts.TIER3_STD["x86_64-lynx-lynxos178"], ca)
+        self.assertEqual(bts.TIER3_STD["x86_64-unknown-helenos"], ca)
+        self.assertEqual(bts.TIER3_STD["x86_64-unknown-linux-none"], ca)
+        self.assertEqual(bts.TIER3_STD["x86_64-unknown-managarm-mlibc"], ca)
+        self.assertEqual(bts.TIER3_STD["x86_64-unknown-trusty"], ca)
+        self.assertEqual(bts.TIER3_STD["xtensa-esp32s2-none-elf"], ca)
+        self.assertEqual(bts.TIER3_STD["xtensa-esp32s3-none-elf"], ca)
+
     def test_table_entry_set_is_the_union(self):
         self.assertEqual(set(bts.TIER3_STD), {
+            "aarch64-kmc-solid_asp3",
+            "aarch64-nintendo-switch-freestanding",
+            "aarch64-unknown-helenos",
             "aarch64-unknown-linux-pauthtest",
+            "aarch64-unknown-managarm-mlibc",
+            "aarch64-unknown-teeos",
             "aarch64-unknown-trusty",
             "aarch64-uwp-windows-msvc",
             "aarch64_be-unknown-linux-gnu",
+            "aarch64_be-unknown-none-softfloat",
             "aarch64v8r-unknown-none",
             "aarch64v8r-unknown-none-softfloat",
             "amdgcn-amd-amdhsa",
@@ -206,7 +255,14 @@ class TableTest(unittest.TestCase):
             "arm64e-apple-tvos",
             "armebv7r-none-eabi",
             "armebv7r-none-eabihf",
+            "armv4t-none-eabi",
             "armv5te-none-eabi",
+            "armv6-none-eabi",
+            "armv6-none-eabihf",
+            "armv7-rtems-eabihf",
+            "armv7-unknown-trusty",
+            "armv7a-kmc-solid_asp3-eabi",
+            "armv7a-kmc-solid_asp3-eabihf",
             "armv7k-apple-watchos",
             "armv7s-apple-ios",
             "avr-none",
@@ -214,8 +270,12 @@ class TableTest(unittest.TestCase):
             "bpfel-unknown-none",
             "csky-unknown-linux-gnuabiv2",
             "hexagon-unknown-linux-musl",
+            "hexagon-unknown-none-elf",
+            "hexagon-unknown-qurt",
             "i386-apple-ios",
             "i686-apple-darwin",
+            "i686-pc-nto-qnx700",
+            "i686-unknown-helenos",
             "i686-uwp-windows-gnu",
             "i686-uwp-windows-msvc",
             "i686-win7-windows-gnu",
@@ -244,31 +304,54 @@ class TableTest(unittest.TestCase):
             "mipsisa64r6-unknown-linux-gnuabi64",
             "mipsisa64r6el-unknown-linux-gnuabi64",
             "msp430-none-elf",
+            "powerpc-unknown-helenos",
             "powerpc-unknown-linux-gnuspe",
             "powerpc64-ibm-aix",
+            "powerpc64-sony-ps3",
             "riscv32e-unknown-none-elf",
             "riscv32em-unknown-none-elf",
             "riscv32emc-unknown-none-elf",
             "riscv32gc-unknown-linux-gnu",
             "riscv32gc-unknown-linux-musl",
+            "riscv32im-risc0-zkvm-elf",
+            "riscv32ima-unknown-none-elf",
+            "riscv32imac-unknown-nuttx-elf",
+            "riscv32imac-unknown-xous-elf",
+            "riscv32imafc-unknown-nuttx-elf",
+            "riscv32imc-unknown-nuttx-elf",
+            "riscv32imfc-unknown-none-elf",
             "riscv64gc-unknown-fuchsia",
+            "riscv64gc-unknown-managarm-mlibc",
+            "riscv64gc-unknown-nuttx-elf",
+            "riscv64im-unknown-none-elf",
+            "riscv64imac-unknown-nuttx-elf",
             "s390x-unknown-none-softfloat",
             "sparc-unknown-linux-gnu",
             "sparc-unknown-none-elf",
+            "sparc64-unknown-helenos",
             "thumbv4t-none-eabi",
             "thumbv5te-none-eabi",
+            "thumbv6-none-eabi",
             "thumbv7a-pc-windows-msvc",
             "thumbv7a-uwp-windows-msvc",
+            "thumbv7a-vex-v5",
             "wasm64-unknown-unknown",
             "x86_64-apple-tvos",
             "x86_64-apple-watchos-sim",
+            "x86_64-lynx-lynxos178",
             "x86_64-pc-cygwin",
+            "x86_64-unknown-helenos",
             "x86_64-unknown-hermit",
+            "x86_64-unknown-linux-none",
+            "x86_64-unknown-managarm-mlibc",
+            "x86_64-unknown-trusty",
             "x86_64-uwp-windows-gnu",
             "x86_64-uwp-windows-msvc",
             "x86_64-win7-windows-gnu",
             "x86_64-win7-windows-msvc",
             "x86_64h-apple-darwin",
+            "xtensa-esp32s2-none-elf",
+            "xtensa-esp32s3-none-elf",
         })
 
 

@@ -787,12 +787,19 @@ on push and schedule runs, and on dispatch runs when the
   (uwp windows-gnu and windows-msvc, win7 gnu/msvc, the
   thumbv7a windows-msvc pair and pc-cygwin),
   wasm64) are built with the full `core,std,panic_unwind`
-  set; its remaining triples -- the bare-metal family
-  (aarch64 trusty and both v8r float variants, amdgcn, avr,
-  bpf, msp430, the arm/mips/mipsel/riscv -none targets,
-  s390x none-softfloat, sparc-none) and m68k linux, whose
-  full std fails inside its LLVM backend -- with
-  `core,alloc`. xtensa-esp32-none-elf stays outside the
+  set; its remaining triples with `core,alloc` -- the
+  bare-metal family (aarch64 trusty and both v8r float
+  variants, amdgcn, avr, bpf, msp430, the arm/mips/mipsel/
+  riscv -none targets, s390x none-softfloat, sparc-none,
+  the kmc-solid_asp3 triples, nintendo-switch-freestanding,
+  teeos, rtems, the hexagon none/qurt pair, sony-ps3,
+  risc0-zkvm, the riscv nuttx-elf/xous-elf bare-metal
+  forms, thumbv6-none, vex-v5, x86_64 linux-none and
+  trusty, and the xtensa esp32s2/esp32s3 none-elf pair)
+  and the OS triples whose full std does not build with
+  this compiler (m68k linux, which fails inside its LLVM
+  backend, the helenos and managarm-mlibc families,
+  lynxos178 and i686-pc-nto-qnx700). xtensa-esp32-none-elf stays outside the
   table: its backend cannot build even core. Two entries
   (amdgcn-amd-amdhsa, avr-none) are built for a pinned
   `-C target-cpu` -- gfx900 and atmega328p, the cpus the
@@ -802,10 +809,13 @@ on push and schedule runs, and on dispatch runs when the
   guest compile with a target-cpu ABI mismatch. The
   table also covers every triple named by the all-targets
   census records targets-macho.rs and targets-pe.rs, so
-  those two records are attempted; the remaining blocked
-  compile-check records are the three naming
-  xtensa-esp32-none-elf and targets-elf.rs, which names
-  135 further triples. The measure-host jobs do not run this
+  those two records are attempted. Of the 136 further
+  triples targets-elf.rs names, the table covers the 40
+  whose largest buildable set is `core,alloc`; its 95
+  full-set triples are deferred because together they
+  would exceed the repository cache budget, so the
+  remaining blocked compile-check records are the three
+  naming xtensa-esp32-none-elf and targets-elf.rs itself. The measure-host jobs do not run this
   step; the table's triples are judged in the Linux class.
 
 ### Stage 4 (the rustdoc harness)
