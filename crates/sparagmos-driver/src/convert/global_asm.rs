@@ -490,6 +490,13 @@ impl Converter {
             if !tcx.is_foreign_item(tcx_id) {
                 continue;
             }
+            // The same guard as the `sym` pass above: a
+            // declaration that requires monomorphization has
+            // no mono symbol to look a label up by (and
+            // asking `Instance::mono` for one panics).
+            if tcx.generics_of(tcx_id).requires_monomorphization(tcx) {
+                continue;
+            }
             let symbol = tcx
                 .symbol_name(rustc_middle::ty::Instance::mono(tcx, tcx_id))
                 .name
@@ -519,6 +526,16 @@ impl Converter {
         text: &str,
         existing: &sparagmos_mir::FastSet<&str>,
     ) -> Option<(String, sm::Body, sm::DefId, String)> {
+        // A generic target is outside the plain class: it has
+        // no single monomorphic symbol to name a segment by
+        // (asking `Instance::mono` for one panics), and the
+        // body this pass synthesizes is keyed by the plain
+        // declaration name, which no single instantiation
+        // owns. It keeps no synthesized body, exactly as
+        // before this pass existed.
+        if tcx.generics_of(fn_def_id).requires_monomorphization(tcx) {
+            return None;
+        }
         // The label naming the function in the template: the
         // placeholder of its own `sym` operand, or the literal
         // symbol the compiler assigns it.
