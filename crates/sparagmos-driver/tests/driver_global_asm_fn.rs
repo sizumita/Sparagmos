@@ -170,3 +170,81 @@ fn main() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
 }
+
+/// The `tests/ui/asm/global-asm-with-lifetimes.rs` shape: a
+/// `sym` operand naming one instantiation of a generic
+/// function. The collection pass used to ask `Instance::mono`
+/// for the target's symbol and the compiler ICE'd ("has type
+/// parameters"), crashing the whole conversion. A generic
+/// target is outside the plain class — it has no single mono
+/// symbol and no plain-name body — so the pass now skips it
+/// and the crate converts as it did before the pass existed.
+#[test]
+fn global_asm_sym_generic_fn_target_keeps_no_body() {
+    let stdout = run_ok(
+        "generic-sym",
+        "generic_sym.rs",
+        r#"fn foo<T>() {}
+
+core::arch::global_asm!("/* {} */", sym foo::<&'static ()>);
+
+fn main() {
+    println!("done");
+}
+"#,
+    );
+    assert_eq!(stdout, "done\n");
+}
+
+/// The `tests/ui/asm/asm-with-nested-closure.rs` shape: the
+/// `sym` operand names a const-generic function (its argument
+/// is a const block holding a closure). Same ICE as the
+/// type-parameter case ("has const parameters") before the
+/// guard; the target is skipped now.
+#[test]
+fn global_asm_sym_const_generic_fn_target_keeps_no_body() {
+    let stdout = run_ok(
+        "const-generic-sym",
+        "const_generic_sym.rs",
+        r#"fn foo<const N: usize>() {}
+
+core::arch::global_asm!("/* {} */", sym foo::<{
+    || {};
+    0
+}>);
+
+fn main() {
+    println!("done");
+}
+"#,
+    );
+    assert_eq!(stdout, "done\n");
+}
+
+/// The `tests/ui/asm/global-asm-mono-sym-fn.rs` shape: the
+/// `sym` operand names a trait method, whose declaration
+/// carries the trait's parameters, so `Instance::mono` on it
+/// ICE'd the same way. The operand is skipped now; the item
+/// defines nothing the pass can serve.
+#[test]
+fn global_asm_sym_trait_method_target_keeps_no_body() {
+    let stdout = run_ok(
+        "trait-method-sym",
+        "trait_method_sym.rs",
+        r#"trait Foo {
+    fn bar();
+}
+
+impl Foo for i32 {
+    fn bar() {}
+}
+
+core::arch::global_asm!("/* {} */", sym <i32 as Foo>::bar);
+
+fn main() {
+    println!("done");
+}
+"#,
+    );
+    assert_eq!(stdout, "done\n");
+}
