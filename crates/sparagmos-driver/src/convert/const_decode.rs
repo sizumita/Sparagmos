@@ -987,13 +987,45 @@ impl Converter {
                     return None;
                 };
                 if layout_count != count { return None; }
+                if stride.bytes() == 1
+                    && matches!(elem.kind(), TyKind::RigidTy(RigidTy::Uint(SmirUintTy::U8)))
+                {
+                    // A byte array materialises as the raw `Bytes`
+                    // value at any count -- the form byte arrays
+                    // take in reference position, and the form the
+                    // over-bound path below already gave them in
+                    // value position. Decoding one element by
+                    // element instead produced a tuple of scalar
+                    // values for the same constant, so the value
+                    // form of a `[u8; N]` depended on which position
+                    // it was decoded in. The copy materialises
+                    // `count` bytes: charge them against the shared
+                    // expansion budget before allocating, like the
+                    // byte-copying arms of `decode_ref` do -- the
+                    // accounting is the same one the element-wise
+                    // decode's per-element charges summed to, so a
+                    // declared count the budget cannot cover (and
+                    // repeated copies of one shared byte array,
+                    // reached through references) stays undecoded
+                    // exactly as before. An uninitialised byte
+                    // inside the array fails the read, as the
+                    // element-wise decode's did.
+                    if !self.spend_const_budget(count as usize) {
+                        return None;
+                    }
+                    let end = offset.checked_add(count as usize)?;
+                    let range = alloc.bytes.get(offset..end)?;
+                    let mut bytes = Vec::with_capacity(count as usize);
+                    for byte in range {
+                        bytes.push((*byte)?);
+                    }
+                    return Some(sm::ConstValue::Bytes(bytes));
+                }
                 if count > MAX_CONST_ARRAY_ELEMS {
                     // Past the element-wise bound, an array still
                     // materialises when its elements are provably
-                    // present in the allocation: a byte array as
-                    // the raw bytes themselves -- the form byte
-                    // arrays take in reference position, and byte
-                    // slices in value position above -- and any
+                    // present in the allocation (byte arrays take
+                    // the `Bytes` path above, at any count): any
                     // other element type element by element,
                     // exactly as under the bound. The resource
                     // concern behind the bound -- a declared
@@ -1016,37 +1048,6 @@ impl Converter {
                     // either; the shared expansion budget spent
                     // by every recursive decode bounds those
                     // (see `MAX_CONST_TOTAL_ELEMS`).
-                    if stride.bytes() == 1
-                        && matches!(elem.kind(), TyKind::RigidTy(RigidTy::Uint(SmirUintTy::U8)))
-                    {
-                        // The copy materialises `count` bytes:
-                        // charge them against the shared expansion
-                        // budget before allocating, like the
-                        // byte-copying arms of `decode_ref` do.
-                        // The presence check above bounds one
-                        // decode by the allocation, but a table of
-                        // references to one shared array reaches
-                        // this arm once per element, so without
-                        // the charge the copies add up past the
-                        // budget.
-                        if !self.spend_const_budget(count as usize) {
-                            return None;
-                        }
-                        // Read the array's own byte range, not
-                        // the whole allocation: a static's
-                        // storage is routinely padded past the
-                        // value with uninitialised bytes, which
-                        // must not fail the decode -- but an
-                        // uninitialised byte inside the array
-                        // does.
-                        let end = offset.checked_add(count as usize)?;
-                        let range = alloc.bytes.get(offset..end)?;
-                        let mut bytes = Vec::with_capacity(count as usize);
-                        for byte in range {
-                            bytes.push((*byte)?);
-                        }
-                        return Some(sm::ConstValue::Bytes(bytes));
-                    }
                     let stride_bytes = stride.bytes();
                     if stride_bytes == 0 {
                         // A zero-sized element type stores
