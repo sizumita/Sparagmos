@@ -2307,6 +2307,12 @@ pub(crate) fn artifact_run(
     tail.push(env_path.display().to_string());
     tail.push("--guest-program-name".to_string());
     tail.push(program_name);
+    // The path `current_exe()` answers with in the recorded
+    // program's run: the artifact's registered path (the
+    // path this lookup settled on), not the driver
+    // subprocess's own executable.
+    tail.push("--guest-exe-path".to_string());
+    tail.push(path.display().to_string());
     // The arguments travel as command-line strings, or in
     // an arguments file when one is not valid UTF-8 (see
     // `push_guest_args`).
@@ -2382,6 +2388,11 @@ pub(crate) struct SelfRunContext {
     /// them too -- the process host's own self-spawn route
     /// passes the flag to its children the same way.
     pub(crate) process_host: bool,
+    /// The `current_exe()` path this run was given (see
+    /// `--guest-exe-path`), replayed to a self-spawn child:
+    /// the child is the same program, so its executable
+    /// identity is the same.
+    pub(crate) guest_exe_path: Option<String>,
 }
 
 /// Run the guest program itself for a spawn the interpreter
@@ -2464,6 +2475,10 @@ pub(crate) fn self_run(
     tail.push(env_path.display().to_string());
     tail.push("--guest-program-name".to_string());
     tail.push(program_name);
+    if let Some(path) = &ctx.guest_exe_path {
+        tail.push("--guest-exe-path".to_string());
+        tail.push(path.clone());
+    }
     // The child's guest stdout writes through to the stream
     // this spawn wired as its stdout, as a native child's
     // would (see `InterpConfig::stdout_sink`).

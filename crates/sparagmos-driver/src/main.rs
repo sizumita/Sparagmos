@@ -1039,6 +1039,7 @@ fn driver_main_inner() {
     let mut guest_env_file: Option<String> = None;
     let mut guest_cwd: Option<String> = None;
     let mut guest_program_name: Option<String> = None;
+    let mut guest_exe_path: Option<String> = None;
     let mut edition = "2021".to_string();
     let mut sysroot: Option<String> = None;
     let mut rustc_args: Vec<String> = Vec::new();
@@ -1089,6 +1090,13 @@ fn driver_main_inner() {
                 i += 1;
                 guest_program_name = Some(argv.get(i).cloned().unwrap_or_else(|| {
                     eprintln!("--guest-program-name needs a value");
+                    exit_process(2);
+                }));
+            }
+            "--guest-exe-path" => {
+                i += 1;
+                guest_exe_path = Some(argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--guest-exe-path needs a value");
                     exit_process(2);
                 }));
             }
@@ -1347,6 +1355,7 @@ fn driver_main_inner() {
                 rustc_args: rustc_args.clone(),
                 aux_specs,
                 aux_lib_specs,
+                guest_exe_path: guest_exe_path.clone(),
                 children: std::sync::Mutex::new(
                     sparagmos_mir::FastMap::default(),
                 ),
@@ -1567,6 +1576,7 @@ fn driver_main_inner() {
             .collect(),
         rustc_args: rustc_args.clone(),
         process_host: guest_process_host,
+        guest_exe_path: guest_exe_path.clone(),
     };
     args.extend(rustc_args);
     if !aux_built.is_empty() {
@@ -1897,6 +1907,7 @@ fn driver_main_inner() {
                     guest_stderr_file.as_deref(),
                     guest_stdout_passthrough,
                     guest_program_name.as_deref(),
+                    guest_exe_path.as_deref(),
                     process_host,
                     &self_ctx,
                     mode == Mode::CoverageRun,

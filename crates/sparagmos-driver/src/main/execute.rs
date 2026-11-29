@@ -67,6 +67,7 @@ pub(crate) fn execute(
     guest_stderr_file: Option<&str>,
     guest_stdout_passthrough: bool,
     program_name: Option<&str>,
+    guest_exe_path: Option<&str>,
     process_host: Option<sparagmos_interp::ProcessHost>,
     self_ctx: &SelfRunContext,
     coverage_report: bool,
@@ -147,6 +148,7 @@ pub(crate) fn execute(
     let config = sparagmos_interp::InterpConfig {
         guest_args: guest_args.to_vec(),
         program_path: program_name.to_string(),
+        guest_exe_path: guest_exe_path.map(|path| path.as_bytes().to_vec()),
         overflow_checks,
         panic_abort,
         stack_protector,

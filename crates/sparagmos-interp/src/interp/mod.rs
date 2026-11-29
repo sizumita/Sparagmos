@@ -223,6 +223,17 @@ pub struct InterpConfig {
     /// Empty when no invocation path is known; `env::args` then
     /// yields just the guest arguments.
     pub program_path: String,
+    /// The path `std::env::current_exe()` answers with for
+    /// this run, when the host names one separately from the
+    /// host process's own executable. A run that reconstructs
+    /// another program's execution (an artifact run answering
+    /// a recipe: the driver subprocess interprets the recorded
+    /// source, but the program the recipe built and ran is the
+    /// artifact) sets this to that program's registered path;
+    /// `None` keeps the standing model, under which the
+    /// builtins answer with the host process's own
+    /// `current_exe()`.
+    pub guest_exe_path: Option<Vec<u8>>,
     /// The main compilation's overflow-checks setting, as the
     /// driver resolved it from the compilation's flags. Overflow
     /// assertions (see `TerminatorKind::Assert::overflow`) fire
@@ -310,6 +321,7 @@ impl Default for InterpConfig {
             thread_stack_size: 2 * 1024 * 1024,
             guest_args: Vec::new(),
             program_path: String::new(),
+            guest_exe_path: None,
             overflow_checks: true,
             panic_abort: false,
             stack_protector: false,
@@ -1744,6 +1756,13 @@ impl<'a> Interpreter<'a> {
     /// The guest program's argv[0] (see [`InterpConfig::program_path`]).
     pub fn program_path(&self) -> &str {
         &self.config.program_path
+    }
+
+    /// The path `current_exe()` answers with for this run
+    /// when the host named one (see
+    /// [`InterpConfig::guest_exe_path`]).
+    pub fn guest_exe_path(&self) -> Option<&[u8]> {
+        self.config.guest_exe_path.as_deref()
     }
 
     /// Whether the guest was compiled with overflow checks

@@ -3653,10 +3653,18 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::CurrentExe => {
                 arity(0)?;
-                let path = std::env::current_exe().map_err(|e| {
-                    unsupported(format!("current_exe is not available in this run: {e}"))
-                })?;
-                Ok(ok_result(pathbuf_value(&host_path_bytes(&path)?)))
+                let bytes = match self.guest_exe_path() {
+                    Some(bytes) => bytes.to_vec(),
+                    None => {
+                        let path = std::env::current_exe().map_err(|e| {
+                            unsupported(format!(
+                                "current_exe is not available in this run: {e}"
+                            ))
+                        })?;
+                        host_path_bytes(&path)?
+                    }
+                };
+                Ok(ok_result(pathbuf_value(&bytes)))
             }
             Builtin::ProcessId => {
                 arity(0)?;
@@ -4224,6 +4232,10 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::EnvCurrentExe => {
                 arity(0)?;
+                if let Some(bytes) = self.guest_exe_path() {
+                    let bytes = bytes.to_vec();
+                    return Ok(io_result_ok(pathbuf_value(&bytes)));
+                }
                 Ok(match std::env::current_exe() {
                     Ok(path) => {
                         io_result_ok(pathbuf_value(&host_path_bytes(&path)?))
