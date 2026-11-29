@@ -9056,6 +9056,28 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::VecAsPtr => {
                 arity(1)?;
+                // An empty vector has no buffer storage: its
+                // data pointer is the element type's dangling
+                // address, a value independent of the vector's
+                // own storage and lifetime. Form it directly
+                // rather than as the first-element place target
+                // below: a pointer formed from a temporary
+                // vector and read after the temporary was
+                // dropped or moved out still denotes that
+                // address, while the place target would price
+                // from a local that no longer holds the vector
+                // and fall back to the local's slot address.
+                if let Ok(target) = self.deref_value(frames, &vals[0]) {
+                    if let Ok(held) = self.read_resolved(frames, &target) {
+                        if crate::builtins::vec_stored_len(&held) == Some(0) {
+                            let elem_tag =
+                                generic_args.first().map(String::as_str).unwrap_or("");
+                            if let Some((_, align)) = self.layout_of(elem_tag) {
+                                return Ok(Value::Ref(RefTarget::Address(align as u64)));
+                            }
+                        }
+                    }
+                }
                 // The receiver reference retargeted at the first
                 // element: the pointer every buffer consumer
                 // (offsets, copies, reads) resolves against the
