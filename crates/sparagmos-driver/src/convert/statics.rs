@@ -636,3 +636,167 @@ fn const_fn_targets(value: &sm::ConstValue) -> Vec<sm::DefId> {
         _ => Vec::new(),
     }
 }
+
+/// Whether this compilation is optimised (its opt-level is
+/// above 0): the session's own resolution of its argument
+/// list, asked under the screening the driver's speculative
+/// questions require. Outside a compilation context the
+/// answer is no -- the unoptimised reading, under which
+/// `identify_static_copy` identifies nothing.
+fn session_merges_constants() -> bool {
+    screen_question(|| {
+        let tcx = compiler_tcx()?;
+        Some(tcx.sess.opts.optimize != rustc_session::config::OptLevel::No)
+    })
+    .unwrap_or(false)
+}
+
+/// The largest initialiser a detached constant copy is
+/// identified against (see `identify_static_copy`): the copies
+/// this identification exists for are the scalar and small
+/// aggregate constants a const generic argument or a constant
+/// propagation step materialises, and a larger allocation is
+/// a table or buffer whose contents repeating a static's would
+/// be a coincidence of bulk data, not a lost identity.
+const MAX_STATIC_COPY_BYTES: usize = 512;
+
+impl Converter {
+    /// The local static whose storage a detached constant
+    /// allocation copies, when the identification is exact.
+    ///
+    /// A reference constant's provenance usually names its
+    /// pointee allocation directly, and a pointee in a static
+    /// resolves to the static itself (the static arm of
+    /// `decode_ref`). But a value that passed through a const
+    /// generic argument -- or another constant evaluation the
+    /// compiler materialised as its own allocation -- can carry
+    /// a plain memory allocation holding a byte-for-byte copy
+    /// of a static's initialiser instead: the identity that the
+    /// value is a reference *to that static* is lost in the
+    /// materialisation, and the decoded reference denotes a
+    /// detached snapshot, so an address comparison against the
+    /// static itself (a `ptr::eq` the guest performs) answers
+    /// false. Native codegen merges such a constant with the
+    /// identical static it duplicates (the merged-globals
+    /// behaviour the `const_generics` ui test's optimised
+    /// revision pins), so the copy and the static share an
+    /// address there. This identification restores the same
+    /// sharing in the conversion: a qualifying allocation is
+    /// decoded as a reference to the one static it copies.
+    ///
+    /// The identification is deliberately narrow. The target
+    /// must be a whole, immutable, provenance-free allocation
+    /// no larger than `MAX_STATIC_COPY_BYTES` (a copy carrying
+    /// pointers names its pointees, and its identity question
+    /// is theirs, not a byte comparison's), the pointee type
+    /// must be the static's declared type, and exactly one
+    /// local static may carry the contents: two statics with
+    /// identical initialisers leave the copy unidentified,
+    /// since it names neither. Foreign statics have no
+    /// initialiser to compare against and never participate.
+    /// Mutable statics never participate either: a copy of a
+    /// mutable static's initial contents is a snapshot of one
+    /// moment, not the storage.
+    pub(crate) fn identify_static_copy(
+        &mut self,
+        inner: &rustc_public::ty::Ty,
+        target: &Allocation,
+    ) -> Option<mir::mono::StaticDef> {
+        if target.bytes.is_empty()
+            || target.bytes.len() > MAX_STATIC_COPY_BYTES
+            || !target.provenance.ptrs.is_empty()
+            || target.mutability != mir::Mutability::Not
+        {
+            return None;
+        }
+        if self.static_copy_index.is_none() {
+            // The merging this identification models is an
+            // optimising codegen step: an unoptimised build
+            // keeps a constant copy and the static it duplicates
+            // at distinct addresses, and the guest can observe
+            // the distinction, so in such a session nothing is
+            // ever identified (the index stays empty).
+            self.static_copy_index = Some(if session_merges_constants() {
+                self.build_static_copy_index()
+            } else {
+                sparagmos_mir::FastMap::default()
+            });
+        }
+        let index = self.static_copy_index.as_ref()?;
+        index
+            .get(&(*inner, target.align, target.bytes.clone()))?
+            .clone()
+    }
+
+    /// Build the content index `identify_static_copy`
+    /// consults: every local static whose initialiser is
+    /// immutable, provenance-free and within the size cap,
+    /// keyed by its declared type, alignment and exact
+    /// initialiser bytes. Evaluating the initialisers charges
+    /// the materialisation-work budget of the decode in
+    /// flight, so the budgets are snapshotted before and
+    /// restored after: the build is the conversion's own
+    /// bookkeeping, invisible to the decode that triggered it.
+    /// The evaluations themselves stay in the initialiser
+    /// cache, where the decodes that follow reuse them.
+    fn build_static_copy_index(
+        &mut self,
+    ) -> sparagmos_mir::FastMap<
+        (rustc_public::ty::Ty, u64, Vec<Option<u8>>),
+        Option<mir::mono::StaticDef>,
+    > {
+        let mut index = sparagmos_mir::FastMap::default();
+        let saved_budget = self.const_budget;
+        let saved_scan_budget = self.const_scan_budget;
+        let saved_work_budget = self.const_work_budget;
+        let saved_budget_failed = self.const_budget_failed;
+        let saved_scan_failed = self.const_scan_failed;
+        let saved_work_failed = self.const_work_failed;
+        let items = scan_question(|| rustc_public::all_local_items()).unwrap_or_default();
+        for item in items.iter() {
+            if !matches!(item.kind(), rustc_public::ItemKind::Static) {
+                continue;
+            }
+            let Ok(def) = mir::mono::StaticDef::try_from(item.clone()) else {
+                continue;
+            };
+            if static_is_foreign(&def) {
+                continue;
+            }
+            let Some(alloc) =
+                scan_question(|| self.static_initializer(&def)).flatten()
+            else {
+                continue;
+            };
+            if alloc.bytes.is_empty()
+                || alloc.bytes.len() > MAX_STATIC_COPY_BYTES
+                || !alloc.provenance.ptrs.is_empty()
+                || alloc.mutability != mir::Mutability::Not
+            {
+                continue;
+            }
+            let id = self.crate_def_id(&def);
+            let Some(ty) = self.static_tys.get(&id).cloned() else {
+                continue;
+            };
+            let key = (ty, alloc.align, alloc.bytes.clone());
+            match index.entry(key) {
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    // A second static with the same contents:
+                    // the key names no single static.
+                    *e.get_mut() = None;
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(Some(def));
+                }
+            }
+        }
+        self.const_budget = saved_budget;
+        self.const_scan_budget = saved_scan_budget;
+        self.const_work_budget = saved_work_budget;
+        self.const_budget_failed = saved_budget_failed;
+        self.const_scan_failed = saved_scan_failed;
+        self.const_work_failed = saved_work_failed;
+        index
+    }
+}
