@@ -127,6 +127,32 @@ impl<'a> Converter<'a> {
                         return format!("<{self_name} as {trait_path}>::{method}");
                     }
                 }
+                // The same naming for `ToOwned::to_owned`, whose
+                // designated server is likewise a builtin model
+                // (see `runtime_name_fallback`): the model selects
+                // the owned shape from the borrowed type -- a
+                // `CStr` receiver owns a `CString` aggregate, a
+                // `Path` a `PathBuf`, a `str` the string itself --
+                // and the receiver value alone cannot denominate
+                // it (a `CStr` and a byte slice are the same fat
+                // byte value, a `Path` and a `str` the same string
+                // value). Name the value by its impl instance, the
+                // name a collected impl body would carry, so the
+                // run-time name fallback recovers the borrowed
+                // type from the name and hands it to the model as
+                // its generic argument. The bare trait path leaves
+                // the model to guess from the value, and it
+                // returns the borrowed shape where the owned
+                // aggregate belongs.
+                if matches!(
+                    name.as_str(),
+                    "std::borrow::ToOwned::to_owned" | "core::borrow::ToOwned::to_owned"
+                ) {
+                    if let Some(self_ty) = args.first() {
+                        let self_name = self.concrete_ty_name(self_ty);
+                        return format!("<{self_name} as {trait_path}>::{method}");
+                    }
+                }
             }
         }
         if self.bodies.contains_key(&key) {

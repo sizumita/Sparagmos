@@ -190,6 +190,102 @@ fn main() {
     );
 }
 
+/// The fn-item value for a `CStr` receiver: a `CString`'s owned
+/// shape is an aggregate whose field is the owned box, not the
+/// byte string the borrowed receiver denotes. The value is named
+/// by its impl instance (`<std::ffi::CStr as ToOwned>::to_owned`),
+/// so the name fallback hands the borrowed type to the model;
+/// named by the bare trait path the model returned the bytes and
+/// the run stopped with "type mismatch in assignment: expected
+/// Adt(\"std::ptr::Unique\"), found bytes".
+#[test]
+fn fn_item_cstr_to_owned_yields_cstring() {
+    run_ok_both_opts(
+        "fn-item-cstr",
+        r#"
+fn main() {
+    use std::ffi::{CStr, CString};
+    let f: fn(&CStr) -> CString = std::borrow::ToOwned::to_owned;
+    let s = f(c"hi");
+    assert_eq!(s, CString::new("hi").unwrap());
+    println!("{:?}", s);
+}
+"#,
+        "\"hi\"\n",
+    );
+}
+
+/// The same fn item handed to `Option::map_or_else`, the shape
+/// the optimized `fmt::format` body itself uses.
+#[test]
+fn map_or_else_cstr_to_owned() {
+    run_ok_both_opts(
+        "map-or-else-cstr",
+        r#"
+fn main() {
+    use std::ffi::{CStr, CString};
+    let o: Option<&CStr> = Some(c"hi");
+    let s: CString = o.map_or_else(
+        || CString::new("").unwrap(),
+        std::borrow::ToOwned::to_owned,
+    );
+    println!("{:?}", s);
+}
+"#,
+        "\"hi\"\n",
+    );
+}
+
+/// The fn-item value for a `Path` receiver must yield a
+/// `PathBuf` aggregate, not the string value the receiver
+/// denotes (its `Deref` refuses a plain string), and the same
+/// for an `OsStr` receiver yielding an `OsString`.
+#[test]
+fn fn_item_path_and_osstr_to_owned() {
+    run_ok_both_opts(
+        "fn-item-path-osstr",
+        r#"
+fn main() {
+    use std::ffi::{OsStr, OsString};
+    use std::path::{Path, PathBuf};
+    let f: fn(&Path) -> PathBuf = std::borrow::ToOwned::to_owned;
+    println!("{}", f(Path::new("a/b")).display());
+    let g: fn(&OsStr) -> OsString = std::borrow::ToOwned::to_owned;
+    println!("{:?}", g(OsStr::new("os")));
+}
+"#,
+        "a/b\n\"os\"\n",
+    );
+}
+
+/// At opt-level 0 `map_or_else` is not inlined, so the fn item
+/// reaches `FnOnce::call_once` inside the kept `Option` body --
+/// the same body-less serving, exercised from the other side.
+#[test]
+fn map_or_else_path_to_owned_opt0() {
+    let dir = temp_dir("map-or-else-path-o0");
+    let path = fixture(
+        &dir,
+        "case.rs",
+        r#"
+fn main() {
+    use std::path::{Path, PathBuf};
+    let o: Option<&Path> = Some(Path::new("a/b"));
+    let p: PathBuf = o.map_or_else(PathBuf::new, std::borrow::ToOwned::to_owned);
+    println!("{}", p.display());
+}
+"#,
+    );
+    let out = run_driver_extra(&path, &["--rustc-arg", "-Copt-level=0"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "map_or_else Path to_owned must run at opt-level 0; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "a/b\n");
+}
+
 /// Guard: the slice receiver of the same builtin still yields a
 /// vector of the elements (the `str` shape must not swallow the
 /// `[T]::to_owned` shape).
