@@ -64,13 +64,24 @@ mod vec_slice;
 /// Tests spawn the driver per case and used to leave every
 /// fixture directory behind (#537); the registry keeps the
 /// per-test `temp_dir` shape and sweeps at exit instead.
+/// The exit sweep only runs on paths the process itself
+/// reaches: a test process killed at a timeout or by the
+/// host never runs it, and every fixture directory it had
+/// already created then stays behind forever -- on the dev
+/// host 8 killed processes accounted for 10,346 orphaned
+/// `sparagmos-driver-run-*` directories. The first fixture
+/// registration therefore also reaps the orphans earlier
+/// processes left (see `reap_stale_fixture_dirs`).
 static SCRATCH_DIRS: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
 fn register_scratch_dir(dir: &std::path::Path) {
     static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| unsafe {
-        let _ = libc::atexit(remove_scratch_dirs);
+    INSTALL.call_once(|| {
+        reap_stale_fixture_dirs();
+        unsafe {
+            let _ = libc::atexit(remove_scratch_dirs);
+        }
     });
     if let Ok(mut dirs) = SCRATCH_DIRS.lock() {
         if !dirs.iter().any(|d| d == dir) {
@@ -85,6 +96,173 @@ extern "C" fn remove_scratch_dirs() {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
+}
+
+/// The prefix of this test binary's fixture directory names
+/// in the system temp directory; the next segment is the
+/// creating process's pid and the rest is the per-test tag
+/// (`sparagmos-driver-run-{pid}-{tag}`, see `temp_dir`).
+const FIXTURE_DIR_PREFIX: &str = "sparagmos-driver-run-";
+
+/// How long a fixture directory must go unmodified before
+/// the orphan reaper (see `reap_stale_fixture_dirs`) may
+/// remove it. The creator's death is the primary signal;
+/// the age margin covers pid recycling and a killed
+/// process's children briefly writing into its fixture
+/// dirs. One hour is far beyond any single test run's
+/// lifetime. The driver's own scratch reaper uses the same
+/// margin for the same reason (see `reap_stale_scratch` in
+/// the driver binary).
+const FIXTURE_REAP_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Parse the creator pid out of a fixture directory name
+/// (`sparagmos-driver-run-{pid}-{tag}`). Only a plain
+/// positive `pid_t` followed by a `-` and a tag is accepted:
+/// pid 0 and negative values are process-group addresses
+/// to `kill`, never a creator, and a name without the tag
+/// segment is not one this binary produced.
+fn fixture_dir_pid(file_name: &std::ffi::OsStr) -> Option<u32> {
+    let name = file_name.to_str()?;
+    let rest = name.strip_prefix(FIXTURE_DIR_PREFIX)?;
+    let (pid_part, tag) = rest.split_once('-')?;
+    if pid_part.is_empty() || tag.is_empty() || !pid_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid: u32 = pid_part.parse().ok()?;
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    Some(pid)
+}
+
+/// Whether a process with `pid` currently exists. Signal 0
+/// performs the existence check without delivering a
+/// signal; EPERM means the process exists but is owned by
+/// another user, which is still alive for the reaper's
+/// purpose. On platforms without signals the answer is
+/// conservatively "alive": the reaper then removes nothing
+/// there. Mirrors the driver binary's probe of the same
+/// name.
+fn fixture_process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Whether the orphan reaper may remove a fixture
+/// directory: its creator is another process, that process
+/// is gone, and the directory has been unmodified for at
+/// least `FIXTURE_REAP_MIN_AGE` (see there).
+fn fixture_dir_reapable(pid: u32, own_pid: u32, alive: bool, age: std::time::Duration) -> bool {
+    pid != own_pid && !alive && age >= FIXTURE_REAP_MIN_AGE
+}
+
+/// Remove fixture directories under `base` whose creating
+/// test process is gone (see `fixture_dir_reapable`). The
+/// exit-time sweep in `remove_scratch_dirs` cannot cover
+/// them: it never runs when the test process is killed.
+/// Best-effort throughout: a directory a concurrent reaper
+/// already removed, or one that cannot be read, is not an
+/// error.
+fn reap_stale_fixture_dirs_in(base: &Path) {
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let Some(pid) = fixture_dir_pid(&entry.file_name()) else {
+            continue;
+        };
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
+        }
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        let age = now.duration_since(modified).unwrap_or_default();
+        if fixture_dir_reapable(pid, own_pid, fixture_process_alive(pid), age) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// Reap orphaned fixture directories from the system temp
+/// directory (see `reap_stale_fixture_dirs_in`). Runs once
+/// per test process, at the first fixture registration:
+/// test runs are frequent, so the sweep keeps up with the
+/// orphans killed runs leave behind.
+fn reap_stale_fixture_dirs() {
+    reap_stale_fixture_dirs_in(&std::env::temp_dir());
+}
+
+#[test]
+fn fixture_dir_names_parse_only_plain_creator_pids() {
+    let pid_of = |n: &str| fixture_dir_pid(std::ffi::OsStr::new(n));
+    assert_eq!(pid_of("sparagmos-driver-run-1-sort"), Some(1));
+    assert_eq!(pid_of("sparagmos-driver-run-4194304-a-b-c"), Some(4194304));
+    assert_eq!(pid_of("sparagmos-driver-run-0-sort"), None);
+    assert_eq!(pid_of("sparagmos-driver-run--1-sort"), None);
+    assert_eq!(pid_of("sparagmos-driver-run-12x-sort"), None);
+    assert_eq!(pid_of("sparagmos-driver-run-99999999999-sort"), None);
+    assert_eq!(pid_of("sparagmos-driver-run-42"), None);
+    assert_eq!(pid_of("sparagmos-driver-run-42-"), None);
+    assert_eq!(pid_of("sparagmos-driver-out-42-sort"), None);
+    assert!(fixture_dir_reapable(7, 42, false, FIXTURE_REAP_MIN_AGE));
+    assert!(!fixture_dir_reapable(42, 42, false, FIXTURE_REAP_MIN_AGE));
+    assert!(!fixture_dir_reapable(7, 42, true, FIXTURE_REAP_MIN_AGE));
+    assert!(!fixture_dir_reapable(
+        7,
+        42,
+        false,
+        FIXTURE_REAP_MIN_AGE - std::time::Duration::from_secs(1)
+    ));
+}
+
+#[test]
+fn stale_fixture_dirs_from_dead_processes_are_reaped() {
+    // Pids above every kernel's pid cap (Linux: 2^22, macOS:
+    // below 100_000) cannot belong to a live process.
+    const DEAD_PID: u32 = 999_999_999;
+    let base = temp_dir("reap-probe");
+    let stale = base.join(format!("sparagmos-driver-run-{DEAD_PID}-stale"));
+    let young = base.join(format!("sparagmos-driver-run-{}-young", DEAD_PID - 1));
+    let live = base.join(format!("sparagmos-driver-run-{}-live", std::process::id()));
+    let other = base.join("sparagmos-driver-run-notapid-stale");
+    for fake in [&stale, &young, &live, &other] {
+        std::fs::create_dir_all(fake).unwrap();
+        std::fs::write(fake.join("marker"), b"x").unwrap();
+    }
+    // Age the stale, live and non-matching dirs past the
+    // reaper's margin; the young one keeps fresh timestamps.
+    let long_ago = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        - 2 * 60 * 60) as libc::time_t;
+    for aged in [&stale, &live, &other] {
+        let c_path = std::ffi::CString::new(aged.to_str().unwrap()).unwrap();
+        let times = libc::utimbuf {
+            actime: long_ago,
+            modtime: long_ago,
+        };
+        assert_eq!(unsafe { libc::utime(c_path.as_ptr(), &times) }, 0);
+    }
+    reap_stale_fixture_dirs_in(&base);
+    assert!(!stale.exists(), "dead creator + old: reaped");
+    assert!(young.exists(), "dead creator but young: kept");
+    assert!(live.exists(), "live creator: kept");
+    assert!(other.exists(), "not a fixture dir name: kept");
 }
 
 fn fixture(dir: &Path, name: &str, src: &str) -> PathBuf {
