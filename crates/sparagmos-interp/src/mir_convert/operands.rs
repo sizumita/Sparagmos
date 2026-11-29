@@ -395,6 +395,28 @@ impl<'a> Converter<'a> {
             mir::ConstValue::Scalar(s) => return self.convert_scalar(s, ctx),
             mir::ConstValue::Str(s) => ir::Constant::Str(s.clone()),
             mir::ConstValue::Bytes(b) => {
+                // A byte constant whose context is the array or
+                // slice value itself -- a `[u8; N]` field of an
+                // aggregate constant, a DST struct's `[u8]` tail --
+                // is denominated as its elements: the value model
+                // holds an array as the tuple of its elements, and
+                // a bare byte block in that slot is read as one
+                // opaque value where the element sequence belongs
+                // (a `Simd` constant's array field reads back as a
+                // `(bytes, uninit)` pair; a promoted DST pointee's
+                // tail renders as an address). Behind a pointer
+                // the bytes stay the pointee data, below.
+                if matches!(
+                    ctx,
+                    Some(mir::Ty::Array(elem, _) | mir::Ty::Slice(elem))
+                        if matches!(&**elem, mir::Ty::Uint(mir::UintTy::U8))
+                ) {
+                    return Ok(ir::Constant::Tuple(
+                        b.iter()
+                            .map(|byte| ir::Constant::Uint(u128::from(*byte)))
+                            .collect(),
+                    ));
+                }
                 // The bytes are the elements themselves only for
                 // byte-sized elements (the fmt pieces template is the
                 // canonical case); wider elements are packed
