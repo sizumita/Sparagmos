@@ -57,8 +57,12 @@ compiletest judges them by coverage output, not by program
 output, so the driver produces the coverage-map dump and the
 llvm-cov style report from the interpreter's own counted
 execution for comparison. The coverage-run-rustdoc suite's
-exec record stays among the carried not-attempted records,
-under the coverage bucket (see `coverage_scope` below). The
+exec record is judged on the same path: its verdict is the
+llvm-cov report over the merged counters of the test binary
+and of every doctest binary (see `coverage_rustdoc_attempt`
+below). On the JIT path neither suite is judged, and the
+records are carried as not attempted under the coverage
+bucket (see `coverage_scope` below). The
 exec records of the ui suite's codegen/ subtree whose
 directive view carries `//@ known-bug:` belong to no stage
 either: the test pins the codegen backend's current
@@ -4735,6 +4739,9 @@ def coverage_attempt(rec, view, path, driver_bin, revision,
     failure-status, as compiletest checks it) against the
     .coverage snapshot. Returns a stage1_attempt-shaped dict.
     """
+    if rec["suite"] == "coverage-run-rustdoc":
+        return coverage_rustdoc_attempt(rec, view, path, driver_bin,
+                                        revision, rust_dir)
     res = {"status": "not-attempted", "reason": "", "bucket": "",
            "mode": "coverage"}
     blocker = stage1_view_blocker(view)
@@ -4893,6 +4900,305 @@ def coverage_attempt(rec, view, path, driver_bin, revision,
         return res
 
 
+def doctest_test_id(filename, line, number):
+    """rustdoc's per-doctest test id (librustdoc's
+    CreateRunnableDocTests): the source file's name with every
+    non-ASCII-alphanumeric character replaced by `_`, the
+    doctest's scraped line, and a per-(file, line) counter.
+    The id names the doctest's generated inner main function
+    (`_doctest_main_<id>`), so it is part of the coverage
+    mapping's symbol set."""
+    file = "".join(
+        c if (c.isascii() and c.isalnum()) else "_" for c in filename)
+    return f"{file}_{line}_{number}"
+
+
+def doctest_source(doctest_code, test_id):
+    """The compilation source of one extracted doctest, in the
+    shape rustdoc's `generate_unique_doctest` builds for a
+    standalone test run: the crate-level code, then — when the
+    doctest is wrapped — a `main` whose body is the uniquely
+    named inner function (named for the tooling around
+    `-C instrument-coverage`: several doctest binaries link
+    into one coverage report, and their generated mains must
+    not share a symbol) holding the doctest's own code, then
+    the call of that inner function. `doctest_code` is the
+    pinned rustdoc's extraction output for the doctest (its
+    own wrapper text names a plain inner function; the test
+    id form is reconstructed here from `returns_result`)."""
+    crate_level = doctest_code["crate_level"]
+    wrapper = doctest_code.get("wrapper")
+    if wrapper is None:
+        return crate_level + doctest_code["code"]
+    inner = f"_doctest_main_{test_id}"
+    attr = "#[allow(non_snake_case)] "
+    if wrapper["returns_result"]:
+        before = (
+            f"fn main() {{ {attr}fn {inner}() -> "
+            "core::result::Result<(), impl core::fmt::Debug> {\n")
+        after = f"\n}} {inner}().unwrap() }}"
+    else:
+        before = f"fn main() {{ {attr}fn {inner}() {{\n"
+        after = f"\n}} {inner}() }}"
+    return crate_level + before + doctest_code["code"] + after
+
+
+def doctest_line_offset(doctest_code):
+    """The line offset of a doctest compilation: the value
+    rustdoc's `generate_unique_doctest` returns and the runner
+    subtracts from the doctest's scraped line to form the
+    compilation's `UNSTABLE_RUSTDOC_TEST_LINE`. It counts the
+    `#![allow(unused)]` line and any global test attributes
+    (the crate level's `#![...]` lines), the injected
+    `extern crate` for the documented crate (two source lines,
+    counted once), and the wrapper's opening line; the
+    doctest's own crate/module attributes and its hoisted
+    `extern crate` lines are not counted."""
+    crate_level = doctest_code["crate_level"]
+    offset = sum(
+        1 for ln in crate_level.splitlines() if ln.startswith("#!["))
+    if "extern crate r#" in crate_level:
+        offset += 1
+    if doctest_code.get("wrapper") is not None:
+        offset += 1
+    return offset
+
+
+def coverage_rustdoc_attempt(rec, view, path, driver_bin, revision,
+                             rust_dir):
+    """Judge the coverage-run-rustdoc suite's record.
+
+    compiletest judges this suite by the coverage-run
+    comparison alone, over a merged report: the test binary is
+    compiled with `-C instrument-coverage` and executed, its
+    doctests are run under `rustdoc --test` with instrument
+    coverage, and the llvm-cov text report rendered from every
+    binary's merged counters is compared with the test's
+    `.coverage` snapshot. The guest side mirrors that assembly
+    from the driver's coverage machinery: the test compilation
+    and each doctest compilation run in the driver's
+    coverage-run mode writing counts dumps (see
+    `--coverage-counts-out`), the doctest compilations are the
+    ones the pinned rustdoc's extraction describes — each
+    presented to the compiler as a doctest source of the
+    original file at rustdoc's line offset (see
+    `--doc-test-path` / `--doc-test-line`), so their coverage
+    regions land on the original file's lines as the native
+    doctest binaries' do — and the driver's coverage-merge
+    mode renders the one report from the merged dumps.
+    Returns a stage1_attempt-shaped dict."""
+    res = {"status": "not-attempted", "reason": "", "bucket": "",
+           "mode": "coverage"}
+    blocker = stage1_view_blocker(view)
+    if blocker:
+        res["reason"] = blocker
+        res["bucket"] = header_bucket(blocker)
+        return res
+    status, why = applicability(view)
+    if status == "out-of-environment":
+        res["reason"] = why
+        res["bucket"] = "out of environment"
+        return res
+    if status == "unevaluatable":
+        res["reason"] = why
+        res["bucket"] = "not attempted (unevaluatable condition)"
+        return res
+    aux_specs = []
+    if not rec["single_file"]:
+        aux_specs, aux_err = resolve_aux_specs(
+            path, revision, top_proc_macro=False)
+        if aux_err:
+            res["reason"] = aux_err
+            res["bucket"] = "out of stage-1 scope (multi-file)"
+            return res
+    edition = attempt_edition(view)
+    src_base = suite_root(path)
+    stem = path.stem
+    with tempfile.TemporaryDirectory(prefix="subset-run-") as td:
+        flags = compile_flags(view, src_base, td)
+        screened = screen_flags(flags, targets={HOST_TARGET})
+        if screened:
+            res["reason"] = screened
+            res["bucket"] = "not attempted (compile-flags)"
+            return res
+        pm_args, pm_err = proc_macro_extern_args(path, view, edition)
+        if pm_err:
+            res["reason"] = pm_err
+            res["bucket"] = "auxiliary crate build failure"
+            return res
+        # As in coverage_attempt: compiletest's coverage modes
+        # set the instrumentation and the optimisation level;
+        # the test's own compile-flags follow.
+        args = ["-C", "instrument-coverage", "-Copt-level=2"] \
+            + flags + pm_args
+        env_pairs, env_unset = view_env(view, "exec-env",
+                                        "unset-exec-env",
+                                        src_base, td)
+        cenv, cunset = view_env(view, "rustc-env", "unset-rustc-env",
+                                src_base, td)
+        denv = dict(cenv)
+        denv.update(env_pairs)
+        denv.setdefault("RUST_TEST_TMPDIR", td)
+        dunset = env_unset + [u for u in cunset if u not in env_unset]
+        use_color = any(
+            "--use-color" in f.split()
+            for f in view.values("llvm-cov-flags"))
+
+        def judged_failure(kind, reason):
+            if kind == "unsupported":
+                res["status"] = "unsupported"
+            else:
+                res["status"] = "fail"
+            res["reason"] = reason
+            res["bucket"] = bucket_reason(reason)
+            return res
+
+        # The test binary's own run, as a counts dump.
+        main_dump = str(Path(td) / "main.counts")
+        got, kind, reason = coverage_side(
+            driver_bin, "coverage-run", path, edition, td, args,
+            aux_specs, denv, dunset, aux_env_scrub=tuple(cenv),
+            driver_flags=["--coverage-counts-out", main_dump])
+        if kind != "result":
+            return judged_failure(kind, reason)
+        failure = view.values("failure-status")
+        want_status = 0
+        if failure:
+            try:
+                want_status = int(failure[0])
+            except ValueError:
+                res["status"] = "fail"
+                res["reason"] = \
+                    f"unparseable failure-status: {failure[0]!r}"
+                res["bucket"] = "coverage output mismatch"
+                return res
+        if got["exit_code"] != want_status:
+            res["status"] = "fail"
+            res["reason"] = (
+                f"coverage-run guest exit {got['exit_code']} "
+                f"does not match the expected status "
+                f"{want_status}")
+            res["bucket"] = "coverage output mismatch"
+            return res
+
+        # The doctest compilations, from the pinned rustdoc's
+        # own extraction (the harness side of the verdict, as
+        # compiletest's rustdoc invocation is): its JSON names
+        # every doctest's wrapped source and scraped line.
+        sbin = sysroot_bin()
+        if not sbin:
+            res["reason"] = "no reference sysroot for rustdoc"
+            res["bucket"] = "out of environment"
+            return res
+        ext = run_cmd(
+            [str(Path(sbin) / "rustdoc"), "--edition", edition,
+             "-Z", "unstable-options", "--output-format", "doctest",
+             "--crate-name", "workaround_for_79771", str(path)],
+            timeout=DRIVER_TIMEOUT, cwd=td,
+            env_extra=dict(BOOTSTRAP_ENV))
+        if ext["timeout"] or ext["exit_code"] != 0:
+            res["status"] = "fail"
+            res["reason"] = (
+                "rustdoc doctest extraction failed: "
+                + first_error_line(ext["stderr"]))
+            res["bucket"] = "coverage output mismatch"
+            return res
+        try:
+            extracted = json.loads(ext["stdout"])
+            doctests = extracted["doctests"]
+        except (ValueError, KeyError, TypeError) as e:
+            res["status"] = "fail"
+            res["reason"] = f"rustdoc doctest extraction unreadable: {e}"
+            res["bucket"] = "coverage output mismatch"
+            return res
+
+        dumps = [main_dump]
+        seen_ids = {}
+        for dt in doctests:
+            attrs = dt["doctest_attributes"]
+            code = dt["doctest_code"]
+            # A doctest rustdoc does not compile (not Rust, or
+            # ignored) contributes no binary to the merge.
+            if code is None or not attrs["rust"] \
+                    or attrs["ignore"] != "None":
+                continue
+            if attrs["no_run"]:
+                # A no-run doctest's binary is compiled but
+                # never executed: its mapping joins the merge
+                # with zero counters, a shape the counts-dump
+                # assembly does not produce. The suite's single
+                # record has no such doctest.
+                res["reason"] = (
+                    f"doctest at line {dt['line']} is no_run: "
+                    "its unexecuted coverage mapping is not "
+                    "assembled (issue #514)")
+                res["bucket"] = "not attempted (coverage instrumentation)"
+                return res
+            key = (dt["file"], dt["line"])
+            number = seen_ids.get(key, 0)
+            seen_ids[key] = number + 1
+            test_id = doctest_test_id(
+                Path(dt["file"]).name, dt["line"], number)
+            synth = Path(td) / "rust_out.rs"
+            synth.write_text(doctest_source(code, test_id))
+            dump = str(Path(td) / f"doctest{len(dumps)}.counts")
+            test_line = dt["line"] - doctest_line_offset(code)
+            got, kind, reason = coverage_side(
+                driver_bin, "coverage-run", synth,
+                attrs["edition"] or edition, td,
+                ["-C", "instrument-coverage"], aux_specs, denv,
+                dunset, aux_env_scrub=tuple(cenv),
+                driver_flags=["--coverage-counts-out", dump,
+                              "--doc-test-path", str(path),
+                              "--doc-test-line", str(test_line)])
+            if kind != "result":
+                return judged_failure(kind, reason)
+            if got["exit_code"] != 0:
+                res["status"] = "fail"
+                res["reason"] = (
+                    f"doctest at line {dt['line']} guest exit "
+                    f"{got['exit_code']} does not match the "
+                    "expected status 0")
+                res["bucket"] = "coverage output mismatch"
+                return res
+            dumps.append(dump)
+
+        # The merged report over every compilation's counters.
+        argv = [str(driver_bin), "coverage-merge"]
+        for dump in dumps:
+            argv += ["--coverage-counts-in", dump]
+        if use_color:
+            argv.append("--coverage-color")
+        merged = run_cmd(argv, timeout=DRIVER_TIMEOUT, cwd=td,
+                         env_extra=dict(BOOTSTRAP_ENV))
+        if merged["timeout"] or merged["exit_code"] != 0:
+            res["status"] = "fail"
+            res["reason"] = (
+                "coverage-merge failed: "
+                + first_error_line(merged["stderr"]))
+            res["bucket"] = "coverage output mismatch"
+            return res
+        snap = path.with_name(f"{stem}.coverage")
+        want = snap.read_text(errors="ignore") \
+            if snap.exists() else ""
+        try:
+            mine = normalize_coverage_output(merged["stdout"],
+                                             path.parent)
+        except ValueError as e:
+            res["status"] = "fail"
+            res["reason"] = f"coverage-run report malformed: {e}"
+            res["bucket"] = "coverage output mismatch"
+            return res
+        if mine != want:
+            res["status"] = "fail"
+            res["reason"] = _coverage_diff_detail(
+                "coverage-run", snap.name, want, mine)
+            res["bucket"] = "coverage output mismatch"
+            return res
+        res["status"] = "pass"
+        return res
+
+
 def fill_coverage_result(rec, rust_dir, driver_bin, out):
     """Stage-1 judging for a coverage-suite record: each
     revision is judged by coverage_attempt, and the record
@@ -4966,11 +5272,16 @@ def fill_coverage_result(rec, rust_dir, driver_bin, out):
 # interpreter -- which counts the physical counters as the
 # guest's coverage statements execute -- and prints the
 # llvm-cov style report; both outputs are compared under
-# compiletest's own normalisation. The JIT path produces no
-# coverage verdict, and the coverage-run-rustdoc suite stays
-# not attempted: its single record's verdict also runs the
-# test's doctests under rustdoc --test with instrument
-# coverage, which no stage performs (issue #514).
+# compiletest's own normalisation. The coverage-run-rustdoc
+# suite's single record is judged the same way over a merged
+# report: its verdict also runs the test's doctests under
+# rustdoc --test with instrument coverage, so stage 1 runs
+# the test compilation and each doctest compilation the
+# pinned rustdoc's extraction describes as coverage-run
+# counts dumps and merges them with the driver's
+# coverage-merge mode (coverage_rustdoc_attempt). The JIT
+# path produces no coverage verdict for either suite
+# (issue #514).
 COVERAGE_SUITES = ("coverage", "coverage-run-rustdoc")
 
 
@@ -5012,10 +5323,11 @@ def coverage_scope(rec):
             "executed, its doctests are run under "
             "rustdoc --test with instrument-coverage, and the "
             "merged counters are compared with the test's "
-            ".coverage snapshot. The verdict never reduces to "
-            "plain execution; Sparagmos implements neither "
-            "the coverage counters/regions rustc-codegen-llvm "
-            "materialises nor the llvm-cov report path "
+            ".coverage snapshot. Stage 1 judges this record "
+            "on the interpreter path "
+            "(coverage_rustdoc_attempt); the path consulting "
+            "this classification (the JIT path, or a run with "
+            "stage 1 off) produces no coverage verdict "
             "(issue #514)",
             "not attempted (coverage instrumentation)")
     return None
@@ -5221,7 +5533,7 @@ def fill_result(rec, rust_dir, driver_bin, out, jit=False):
         out["reason"], out["bucket"] = scope
         return
     if not jit and rec["nature"] == "exec" \
-            and rec["suite"] == "coverage":
+            and rec["suite"] in COVERAGE_SUITES:
         fill_coverage_result(rec, rust_dir, driver_bin, out)
         return
     scope = coverage_scope(rec)
@@ -9964,7 +10276,8 @@ def main():
 
     def is_candidate(r):
         return (r["nature"] == "exec"
-                and r["suite"] in ("ui", "ui-fulldeps", "coverage")
+                and r["suite"] in ("ui", "ui-fulldeps", "coverage",
+                                   "coverage-run-rustdoc")
                 and not r["env_excluded"]
                 and (r["single_file"] or has_aux_directives(r)))
 

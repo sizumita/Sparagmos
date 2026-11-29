@@ -160,6 +160,7 @@ extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_public;
+extern crate rustc_session;
 extern crate rustc_span;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -591,6 +592,14 @@ enum Mode {
     /// compiletest's coverage-run mode compares); the process
     /// exit code is the guest's own.
     CoverageRun,
+    /// `coverage-merge`: merge the counts dumps of several
+    /// coverage runs (`--coverage-counts-in`, repeatable) and
+    /// print the one llvm-cov style report over the merged
+    /// counters. No compilation happens in this mode: it is
+    /// the assembly step of a verdict that spans several
+    /// compilations (the coverage-run-rustdoc suite's test
+    /// binary plus its doctest binaries).
+    CoverageMerge,
 }
 
 impl Mode {
@@ -630,6 +639,19 @@ static EXECUTION_FIRST_MODE: std::sync::atomic::AtomicBool =
 /// and a compilation verdict must not pre-empt execution there.
 static COMPILE_VERDICT_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// The doctest presentation of this process's compilation, when
+/// the caller named one (`--doc-test-path` / `--doc-test-line`):
+/// the input file's source is handed to the compiler as a
+/// doctest source of the named original file at the named line
+/// offset — the presentation rustdoc compiles doctests under
+/// (its stdin input carries `FileName::doc_test_source_code`),
+/// so the coverage capture records the doctest's regions
+/// against the original file's lines, as the native doctest
+/// binary's mapping does. The tuple is (original path, line
+/// offset, source text); read by `ConversionCallbacks::config`.
+static DOC_TEST_INPUT: Mutex<Option<(String, isize, String)>> =
+    Mutex::new(None);
 
 /// The stack size of the thread the driver runs on: the
 /// interpreter's evaluation, projection and value walks are
@@ -698,6 +720,75 @@ fn remove_process_scratch() {
 fn exit_process(code: i32) -> ! {
     remove_process_scratch();
     std::process::exit(code)
+}
+
+/// The `coverage-merge` mode's whole work (see
+/// [`Mode::CoverageMerge`]): read every `--coverage-counts-in`
+/// dump, merge them into one table and counter set (see
+/// `CoverageMapping::merge`), and print the merged report.
+/// Exits the process: 0 on success, 1 for an unreadable or
+/// malformed dump, 2 for a malformed invocation.
+fn coverage_merge_main(args: &[String]) -> ! {
+    let mut dumps: Vec<String> = Vec::new();
+    let mut color = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--coverage-counts-in" => {
+                i += 1;
+                match args.get(i) {
+                    Some(path) => dumps.push(path.clone()),
+                    None => {
+                        eprintln!("--coverage-counts-in needs a path");
+                        exit_process(2);
+                    }
+                }
+            }
+            "--coverage-color" => color = true,
+            other => {
+                eprintln!(
+                    "sparagmos-driver coverage-merge: unexpected argument {other}"
+                );
+                exit_process(2);
+            }
+        }
+        i += 1;
+    }
+    if dumps.is_empty() {
+        eprintln!("sparagmos-driver coverage-merge: no counts dumps given");
+        exit_process(2);
+    }
+    let mut table = sparagmos_mir::CoverageMapping::default();
+    let mut counts: Vec<Vec<u64>> = Vec::new();
+    for path in &dumps {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!(
+                    "sparagmos-driver coverage-merge: cannot read counts dump {path}: {e}"
+                );
+                exit_process(1);
+            }
+        };
+        match sparagmos_driver::coverage::read_counts_dump(&text) {
+            Ok((other, other_counts)) => {
+                table.merge(&other, &mut counts, &other_counts)
+            }
+            Err(e) => {
+                eprintln!(
+                    "sparagmos-driver coverage-merge: bad counts dump {path}: {e}"
+                );
+                exit_process(1);
+            }
+        }
+    }
+    use std::io::Write;
+    let report =
+        sparagmos_driver::coverage::render_report(&table, &counts, color);
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(report.as_bytes());
+    let _ = out.flush();
+    exit_process(0)
 }
 
 /// The prefix of the compile flow's scratch output directory
@@ -894,11 +985,15 @@ fn driver_main_inner() {
         Some("run") => Mode::Run,
         Some("coverage-map") => Mode::CoverageMap,
         Some("coverage-run") => Mode::CoverageRun,
+        Some("coverage-merge") => Mode::CoverageMerge,
         Some("run-jit") => Mode::RunJit,
         Some("jit-compile") => Mode::JitCompile,
         Some("debug") => Mode::Debug,
         _ => Mode::Convert,
     };
+    if mode == Mode::CoverageMerge {
+        coverage_merge_main(&argv[2..]);
+    }
     let run_mode = mode.is_run();
     COMPILE_VERDICT_MODE.store(
         mode.is_compile_verdict(),
@@ -934,6 +1029,9 @@ fn driver_main_inner() {
     let mut compiletest_check_mode = false;
     let mut dep_info_verdict = false;
     let mut coverage_color = false;
+    let mut coverage_counts_out: Option<String> = None;
+    let mut doc_test_path: Option<String> = None;
+    let mut doc_test_line: Option<isize> = None;
     let mut dump_path: Option<String> = None;
     let mut compiler_stdout: Option<String> = None;
     let mut guest_stderr_file: Option<String> = None;
@@ -1111,6 +1209,31 @@ fn driver_main_inner() {
             "--coverage-color" => {
                 coverage_color = true;
             }
+            "--coverage-counts-out" => {
+                i += 1;
+                coverage_counts_out = Some(argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--coverage-counts-out needs a path");
+                    exit_process(2);
+                }));
+            }
+            "--doc-test-path" => {
+                i += 1;
+                doc_test_path = Some(argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--doc-test-path needs a path");
+                    exit_process(2);
+                }));
+            }
+            "--doc-test-line" => {
+                i += 1;
+                let raw = argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--doc-test-line needs a line number");
+                    exit_process(2);
+                });
+                doc_test_line = Some(raw.parse().unwrap_or_else(|_| {
+                    eprintln!("--doc-test-line needs a line number: {raw}");
+                    exit_process(2);
+                }));
+            }
             "--tool-program" => {
                 i += 1;
                 tool_programs.push(argv.get(i).cloned().unwrap_or_else(|| {
@@ -1126,7 +1249,7 @@ fn driver_main_inner() {
                 }));
             }
             "-h" | "--help" => {
-    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
+    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
                 return;
             }
             other if input.is_none() && !other.starts_with('-') => {
@@ -1612,6 +1735,31 @@ fn driver_main_inner() {
             }
         }
     }
+    // A doctest presentation (see DOC_TEST_INPUT) replaces the
+    // compiler's view of the input: the file on disk stays the
+    // invocation's input for every path-based purpose (auxiliary
+    // binding declarations are read from it, the entry point is
+    // resolved in it), while the compiler itself sees the
+    // doctest source named as the original file.
+    match (&doc_test_path, doc_test_line) {
+        (Some(path), Some(line)) => {
+            let source = std::fs::read_to_string(&input).unwrap_or_else(|e| {
+                eprintln!(
+                    "sparagmos-driver: cannot read doctest source {input}: {e}"
+                );
+                exit_process(2);
+            });
+            *DOC_TEST_INPUT.lock().unwrap() =
+                Some((path.clone(), line, source));
+        }
+        (None, None) => {}
+        _ => {
+            eprintln!(
+                "sparagmos-driver: --doc-test-path and --doc-test-line must be given together"
+            );
+            exit_process(2);
+        }
+    }
     let previous_hook = begin_panic_capture();
     let mut stdout_guard = match &compiler_stdout {
         Some(path) => StdoutToStderr::to_file(std::path::Path::new(path)),
@@ -1753,6 +1901,7 @@ fn driver_main_inner() {
                     &self_ctx,
                     mode == Mode::CoverageRun,
                     coverage_color,
+                    coverage_counts_out.as_deref(),
                 ));
             }
             print_convert_report(&c, &input);

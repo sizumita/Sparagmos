@@ -71,6 +71,7 @@ pub(crate) fn execute(
     self_ctx: &SelfRunContext,
     coverage_report: bool,
     coverage_color: bool,
+    coverage_counts_out: Option<&str>,
 ) -> i32 {
     // The name the program reads as its argv[0]: the input
     // path by default (the stand-in for the compiled binary's
@@ -388,18 +389,41 @@ pub(crate) fn execute(
         }
     };
     if coverage_report {
-        // The llvm-cov style report rendered from the run's
-        // counted counters: the coverage-run mode's stdout, in
-        // place of the guest's own (discarded above).
-        use std::io::Write;
-        let report = sparagmos_driver::coverage::render_report(
-            &program.coverage,
-            &run.coverage_counts,
-            coverage_color,
-        );
-        let mut out = std::io::stdout().lock();
-        let _ = out.write_all(report.as_bytes());
-        let _ = out.flush();
+        if let Some(path) = coverage_counts_out {
+            // The run's table and counted counters go to the
+            // named dump instead of a rendered report: the
+            // caller merges several compilations' dumps with
+            // the coverage-merge mode (the coverage-run-rustdoc
+            // verdict spans the test binary and every doctest
+            // binary). A run the interpreter could not execute
+            // (exit 2) writes no dump: its counters are not a
+            // verdict, and the exit code already reports it.
+            if exit_code != 2 {
+                let dump = sparagmos_driver::coverage::write_counts_dump(
+                    &program.coverage,
+                    &run.coverage_counts,
+                );
+                if let Err(e) = std::fs::write(path, dump) {
+                    eprintln!(
+                        "sparagmos-driver run: cannot write coverage counts dump {path}: {e}"
+                    );
+                    return 2;
+                }
+            }
+        } else {
+            // The llvm-cov style report rendered from the run's
+            // counted counters: the coverage-run mode's stdout, in
+            // place of the guest's own (discarded above).
+            use std::io::Write;
+            let report = sparagmos_driver::coverage::render_report(
+                &program.coverage,
+                &run.coverage_counts,
+                coverage_color,
+            );
+            let mut out = std::io::stdout().lock();
+            let _ = out.write_all(report.as_bytes());
+            let _ = out.flush();
+        }
     }
     exit_code
 }

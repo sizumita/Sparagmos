@@ -204,12 +204,21 @@ on push and schedule runs, and on dispatch runs when the
   counts. The runner compares both outputs against the
   snapshots under compiletest's own normalisation (issue
   #514). The JIT path produces no coverage verdict. The
-  `coverage-run-rustdoc` suite's single record stays not
-  attempted under the bucket `not attempted (coverage
-  instrumentation)`: its verdict also runs the file's
-  doctests under `rustdoc --test` with instrument coverage
-  and merges their counters, which no stage performs. The
-  denominator is unaffected.
+  `coverage-run-rustdoc` suite's single record is judged the
+  same way over a merged report: its verdict also runs the
+  file's doctests under `rustdoc --test` with instrument
+  coverage and merges their counters, so stage 1 runs the
+  test compilation and each doctest compilation the pinned
+  rustdoc's extraction describes as `coverage-run` counts
+  dumps — a doctest compilation is presented to the compiler
+  as a doctest source of the original file at rustdoc's line
+  offset, so its regions land on the original file's lines as
+  the native doctest binaries' do — and the driver's
+  `coverage-merge` mode renders the one report from the
+  merged dumps (a record an earlier compilation already
+  carries under a different mapping contributes nothing to
+  the merge, as in the native reader). The denominator is
+  unaffected.
 - A compile-check view whose compile-flags request printed
   output -- a `-Zunpretty` dump or a `--print` answer -- in
   the `ui`, `ui-fulldeps` or `crashes` suites is judged as a

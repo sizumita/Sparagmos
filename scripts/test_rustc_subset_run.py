@@ -1034,11 +1034,11 @@ class RustdocHostToolScopeTests(unittest.TestCase):
 class CoverageScopeTests(unittest.TestCase):
     """exec records of the coverage suites (issue #514).
 
-    The coverage-run-rustdoc classification, and the coverage
-    classification on the JIT path, return before any file or
-    process side is touched. The coverage suite itself is
-    judged by stage 1 on the interpreter path; the first test
-    drives that path with the process side stubbed.
+    Both suites are judged by stage 1 on the interpreter path;
+    the tests drive those paths with the process side stubbed.
+    The coverage classification (the JIT path, or a run with
+    stage 1 off) returns before any file or process side is
+    touched.
     """
 
     def rec(self, suite, nature="exec"):
@@ -1084,8 +1084,77 @@ class CoverageScopeTests(unittest.TestCase):
             self.assertEqual(res["status"], "pass", res)
             self.assertEqual(res["mode"], "coverage")
 
-    def test_coverage_run_rustdoc_needs_coverage_instrumentation(self):
-        res = self.run_rec("coverage-run-rustdoc")
+    def test_coverage_run_rustdoc_is_judged_by_stage_1(self):
+        # The suite's verdict is the merged coverage report over
+        # the test binary and its doctest binaries: with the
+        # process side stubbed (rustdoc extraction naming one
+        # doctest, every coverage run succeeding, the merge
+        # returning the snapshot's report), the record passes.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            test_dir = root / "tests" / "coverage-run-rustdoc"
+            test_dir.mkdir(parents=True)
+            (test_dir / "t.rs").write_text(
+                "//! ```\n//! assert_eq!(1, 1);\n//! ```\n"
+                "fn main() {}\n")
+            (test_dir / "t.coverage").write_text(
+                "   LL|      1|fn main() {}\n\n")
+            extraction = {
+                "format_version": 2,
+                "doctests": [{
+                    "file": "t.rs",
+                    "line": 1,
+                    "doctest_attributes": {
+                        "rust": True, "no_run": False,
+                        "ignore": "None", "edition": None},
+                    "doctest_code": {
+                        "crate_level": "#![allow(unused)]\n",
+                        "code": "assert_eq!(1, 1);",
+                        "wrapper": {"before": "fn main() {\n",
+                                    "after": "\n}",
+                                    "returns_result": False}},
+                    "original_code": "assert_eq!(1, 1);",
+                    "name": "t.rs - (line 1)",
+                }],
+            }
+            seen = []
+
+            def fake_run_cmd(argv, **kw):
+                seen.append(argv)
+                if "--output-format" in argv:
+                    return {"exit_code": 0, "timeout": False,
+                            "stdout": json.dumps(extraction),
+                            "stderr": ""}
+                mode = argv[1]
+                if mode == "coverage-run":
+                    assert "--coverage-counts-out" in argv, argv
+                    return {"exit_code": 0, "timeout": False,
+                            "stdout": "", "stderr": ""}
+                assert mode == "coverage-merge", argv
+                return {"exit_code": 0, "timeout": False,
+                        "stdout": "    1|      1|fn main() {}\n\n",
+                        "stderr": ""}
+
+            with unittest.mock.patch.object(run, "run_cmd",
+                                            fake_run_cmd):
+                res = run.process_test(
+                    self.rec("coverage-run-rustdoc"), root,
+                    Path("/fake/driver"))
+            self.assertEqual(res["status"], "pass", res)
+            self.assertEqual(res["mode"], "coverage")
+            # The doctest side ran on a synthesized rust_out.rs
+            # presented as a doctest of the original file.
+            doctest_runs = [
+                a for a in seen
+                if len(a) > 1 and a[1] == "coverage-run"
+                and any("rust_out" in x for x in a)]
+            self.assertEqual(len(doctest_runs), 1, seen)
+            argv = doctest_runs[0]
+            self.assertIn("--doc-test-path", argv)
+            self.assertIn("--doc-test-line", argv)
+
+    def test_coverage_run_rustdoc_classification_on_the_jit_path(self):
+        res = self.run_rec("coverage-run-rustdoc", jit=True)
         self.assertEqual(res["status"], "not-attempted")
         self.assertEqual(res["bucket"],
                          "not attempted (coverage instrumentation)")
@@ -1108,6 +1177,79 @@ class CoverageScopeTests(unittest.TestCase):
         self.assertIsNone(
             run.coverage_scope(self.rec("coverage",
                                         nature="compile-check")))
+
+
+class DoctestAssemblyTests(unittest.TestCase):
+    """The doctest compilations of the coverage-run-rustdoc
+    verdict (issue #514): rustdoc's test id, wrapped source and
+    line offset, reconstructed from its extraction output."""
+
+    def code(self, crate_level="#![allow(unused)]\n", code="x();",
+             wrapper="plain"):
+        if wrapper == "plain":
+            wrap = {"before": "fn main() {\n", "after": "\n}",
+                    "returns_result": False}
+        elif wrapper == "result":
+            wrap = {"before": "fn main() { fn _inner() -> "
+                              "core::result::Result<(), "
+                              "impl core::fmt::Debug> {\n",
+                    "after": "\n} _inner().unwrap() }",
+                    "returns_result": True}
+        else:
+            wrap = None
+        return {"crate_level": crate_level, "code": code,
+                "wrapper": wrap}
+
+    def test_test_id_replaces_non_alphanumerics(self):
+        self.assertEqual(
+            run.doctest_test_id("doctest.rs", 18, 0),
+            "doctest_rs_18_0")
+        self.assertEqual(
+            run.doctest_test_id("my file-v2.rs", 3, 1),
+            "my_file_v2_rs_3_1")
+
+    def test_wrapped_source_names_a_unique_inner_main(self):
+        src = run.doctest_source(self.code(), "doctest_rs_18_0")
+        self.assertEqual(
+            src,
+            "#![allow(unused)]\n"
+            "fn main() { #[allow(non_snake_case)] "
+            "fn _doctest_main_doctest_rs_18_0() {\n"
+            "x();"
+            "\n} _doctest_main_doctest_rs_18_0() }")
+
+    def test_result_wrapper_unwraps_the_inner_call(self):
+        src = run.doctest_source(self.code(wrapper="result"), "t_1_0")
+        self.assertIn(
+            "fn _doctest_main_t_1_0() -> "
+            "core::result::Result<(), impl core::fmt::Debug> {",
+            src)
+        self.assertTrue(
+            src.endswith("\n} _doctest_main_t_1_0().unwrap() }"))
+
+    def test_unwrapped_doctest_keeps_its_own_main(self):
+        src = run.doctest_source(
+            self.code(code="fn main() {}", wrapper=None), "t_1_0")
+        self.assertEqual(src, "#![allow(unused)]\nfn main() {}")
+
+    def test_line_offset_counts_only_rustdocs_lines(self):
+        # The allow line and the wrapper count; a hoisted
+        # `extern crate` line does not.
+        code = self.code(
+            crate_level="#![allow(unused)]\n"
+                        "extern crate doctest_crate;\n")
+        self.assertEqual(run.doctest_line_offset(code), 2)
+        # Without a wrapper only the allow line counts.
+        code = self.code(crate_level="#![allow(unused)]\n\n\n"
+                                     "extern crate doctest_crate;\n",
+                         wrapper=None)
+        self.assertEqual(run.doctest_line_offset(code), 1)
+        # The injected documented-crate extern counts once.
+        code = self.code(
+            crate_level="#![allow(unused)]\n"
+                        "#[allow(unused_extern_crates)]\n"
+                        "extern crate r#workaround;\n")
+        self.assertEqual(run.doctest_line_offset(code), 3)
 
 
 class KnownBugScopeTests(unittest.TestCase):

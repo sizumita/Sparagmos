@@ -194,4 +194,209 @@ impl CoverageMapping {
             .iter()
             .position(|f| f.body_names.iter().any(|n| n == body_name))
     }
+
+    /// Merge another compilation's table and execution counts
+    /// into this one, the way `llvm-cov` merges the coverage
+    /// mappings of every object file of a linked test: a record
+    /// whose identity — symbol, counter expressions, per-BCB
+    /// terms and physical counters, and mappings (compared with
+    /// file ids resolved through each table's own file table) —
+    /// matches a record already present is the same function
+    /// materialised by two compilations, and its physical
+    /// counts add into the existing record (the merged record
+    /// is used when either side is). A record whose symbol is
+    /// already carried by an earlier compilation under a
+    /// different mapping is dropped: the native reader keys a
+    /// function by its name and mapping hash, and a later
+    /// object whose record for that name hashes differently
+    /// contributes nothing (the clash that leaves a doctest's
+    /// own `main` unshown when the generated doctest mains
+    /// share its name). Records of one and the same compilation
+    /// never drop each other (a split record pair shares its
+    /// symbol within one table). A record with no match is
+    /// appended, its mappings rewritten onto this table's file
+    /// table (extended by path, in first-appearance order).
+    /// `counts` and `other_counts` are the per-record physical
+    /// counter vectors belonging to `self` and `other`; both
+    /// are indexed by record position in their own table.
+    pub fn merge(
+        &mut self,
+        other: &CoverageMapping,
+        counts: &mut Vec<Vec<u64>>,
+        other_counts: &[Vec<u64>],
+    ) {
+        // The symbols an earlier compilation already placed:
+        // an incoming record naming one of them under a
+        // different mapping is dropped (see above). Records
+        // appended by this very merge are not in the set, so a
+        // split pair inside `other` keeps both halves.
+        let earlier_symbols: std::collections::HashSet<String> =
+            self.functions.iter().map(|f| f.symbol.clone()).collect();
+        // Resolve the other table's file ids onto this table's,
+        // extending the file table by path where a file is new.
+        let mut file_remap: Vec<u32> = Vec::with_capacity(other.files.len());
+        for path in &other.files {
+            let id = match self.files.iter().position(|p| p == path) {
+                Some(pos) => pos as u32,
+                None => {
+                    self.files.push(path.clone());
+                    (self.files.len() - 1) as u32
+                }
+            };
+            file_remap.push(id);
+        }
+        for (index, function) in other.functions.iter().enumerate() {
+            let mut remapped = function.clone();
+            for mapping in &mut remapped.mappings {
+                mapping.file = file_remap[mapping.file as usize];
+            }
+            let other_values: &[u64] = other_counts.get(index).map(Vec::as_slice).unwrap_or(&[]);
+            let existing = self.functions.iter().position(|f| {
+                f.symbol == remapped.symbol
+                    && f.expressions == remapped.expressions
+                    && f.term_for_bcb == remapped.term_for_bcb
+                    && f.counter_for_bcb == remapped.counter_for_bcb
+                    && f.num_counters == remapped.num_counters
+                    && f.mappings == remapped.mappings
+            });
+            if existing.is_none() && earlier_symbols.contains(remapped.symbol.as_str()) {
+                // Same name as an earlier compilation's record,
+                // different mapping: the native reader drops it.
+                continue;
+            }
+            match existing {
+                Some(pos) => {
+                    let record = &mut self.functions[pos];
+                    record.is_used |= remapped.is_used;
+                    record.binary_only &= remapped.binary_only;
+                    for name in remapped.body_names {
+                        if !record.body_names.contains(&name) {
+                            record.body_names.push(name);
+                        }
+                    }
+                    let mine = counts.get_mut(pos);
+                    match mine {
+                        Some(values) => {
+                            if values.len() < other_values.len() {
+                                values.resize(other_values.len(), 0);
+                            }
+                            for (dst, src) in values.iter_mut().zip(other_values.iter()) {
+                                *dst = dst.saturating_add(*src);
+                            }
+                        }
+                        None => {
+                            while counts.len() <= pos {
+                                counts.push(Vec::new());
+                            }
+                            counts[pos] = other_values.to_vec();
+                        }
+                    }
+                }
+                None => {
+                    counts.resize(self.functions.len(), Vec::new());
+                    self.functions.push(remapped);
+                    counts.push(other_values.to_vec());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn record(symbol: &str, file: u32, line: u32, counters: u32) -> CovFunction {
+        CovFunction {
+            symbol: symbol.to_string(),
+            name: symbol.to_string(),
+            is_used: true,
+            binary_only: false,
+            split_home_copy: false,
+            body_names: vec![symbol.to_string()],
+            expressions: Vec::new(),
+            mappings: vec![CovMapping {
+                kind: CovMappingKind::Code { bcb: 0 },
+                file,
+                start_line: line,
+                start_col: 1,
+                end_line: line,
+                end_col: 10,
+            }],
+            term_for_bcb: vec![Some(CovTerm::Counter(0))],
+            counter_for_bcb: vec![Some(0)],
+            num_counters: counters,
+        }
+    }
+
+    fn table(files: &[&str], functions: Vec<CovFunction>) -> CoverageMapping {
+        CoverageMapping {
+            files: files.iter().map(|s| s.to_string()).collect(),
+            functions,
+        }
+    }
+
+    #[test]
+    fn identical_records_sum_their_counts() {
+        let mut mine = table(&["cwd", "a.rs"], vec![record("f", 1, 3, 1)]);
+        let other = table(&["cwd", "a.rs"], vec![record("f", 1, 3, 1)]);
+        let mut counts = vec![vec![2]];
+        mine.merge(&other, &mut counts, &[vec![5]]);
+        assert_eq!(mine.functions.len(), 1);
+        assert_eq!(counts, vec![vec![7]]);
+    }
+
+    #[test]
+    fn new_files_are_appended_and_mappings_remapped() {
+        let mut mine = table(&["cwd", "a.rs"], vec![record("f", 1, 3, 1)]);
+        let other = table(&["cwd", "b.rs"], vec![record("g", 1, 4, 1)]);
+        let mut counts = vec![vec![2]];
+        mine.merge(&other, &mut counts, &[vec![1]]);
+        assert_eq!(mine.files, vec!["cwd", "a.rs", "b.rs"]);
+        assert_eq!(mine.functions[1].mappings[0].file, 2);
+        assert_eq!(counts, vec![vec![2], vec![1]]);
+    }
+
+    #[test]
+    fn a_clashing_record_from_a_later_compilation_is_dropped() {
+        // Two compilations carrying the same symbol under
+        // different mappings (the doctest `main` clash): the
+        // later record contributes nothing.
+        let mut mine = table(&["cwd", "a.rs"], vec![record("f", 1, 3, 1)]);
+        let other = table(&["cwd", "a.rs"], vec![record("f", 1, 9, 1)]);
+        let mut counts = vec![vec![2]];
+        mine.merge(&other, &mut counts, &[vec![5]]);
+        assert_eq!(mine.functions.len(), 1);
+        assert_eq!(mine.functions[0].mappings[0].start_line, 3);
+        assert_eq!(counts, vec![vec![2]]);
+    }
+
+    #[test]
+    fn a_split_pair_within_one_compilation_keeps_both_records() {
+        // The same symbol twice in ONE table (a split record
+        // pair) is not a cross-compilation clash: both records
+        // survive a merge into an empty table.
+        let mut mine = table(&["cwd", "a.rs"], vec![]);
+        let other = table(
+            &["cwd", "a.rs"],
+            vec![record("f", 1, 3, 1), record("f", 1, 9, 1)],
+        );
+        let mut counts = vec![];
+        mine.merge(&other, &mut counts, &[vec![2], vec![5]]);
+        assert_eq!(mine.functions.len(), 2);
+        assert_eq!(counts, vec![vec![2], vec![5]]);
+    }
+
+    #[test]
+    fn an_unused_twin_merges_into_the_used_record() {
+        let mut unused = record("f", 1, 3, 1);
+        unused.is_used = false;
+        let mut mine = table(&["cwd", "a.rs"], vec![unused]);
+        let other = table(&["cwd", "a.rs"], vec![record("f", 1, 3, 1)]);
+        let mut counts = vec![vec![0]];
+        mine.merge(&other, &mut counts, &[vec![4]]);
+        assert_eq!(mine.functions.len(), 1);
+        assert!(mine.functions[0].is_used);
+        assert_eq!(counts, vec![vec![4]]);
+    }
 }
