@@ -568,7 +568,7 @@ pub enum ScalarShape {
     /// fabricating a `char`.
     Char,
     /// A thin pointer: flattened as its synthetic address (the
-    /// identity [`crate::interp::synthetic_address`] assigns the
+    /// identity the address model assigns the
     /// pointer value), constructed as an address-only reference
     /// holding the pattern — the same reading the pointer <->
     /// integer transmutes give a bare pointer, extended to the
@@ -578,7 +578,7 @@ pub enum ScalarShape {
     /// A function pointer: flattened as its synthetic address,
     /// like a thin data pointer, but construction recovers the
     /// callable value the address was exposed for (see
-    /// `Interpreter::exposed_fn_ptrs`), which is what a
+    /// `Interpreter::fn_by_addr` side table), which is what a
     /// niche-encoded `Option<fn()>` payload holds. The leaf is
     /// distinct from [`Self::Ptr`] so the recovery stays
     /// specific to function-pointer destinations: an address

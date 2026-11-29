@@ -1489,6 +1489,7 @@ impl<'a> Interpreter<'a> {
         if weak == 0 {
             let inner = self.alloc_base(id)?;
             if count_leaf(&inner, 0) == Some(0) {
+                self.release_alloc_address(id);
                 self.allocs.borrow_mut().remove(&id);
             }
         }

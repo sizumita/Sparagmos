@@ -98,7 +98,7 @@ pub(super) fn render_lldb_compact(
             render_adt_lldb_compact(interp, shape, *variant, fields, nested, depth)
         }
         Value::Ref(_) | Value::DynRef { .. } | Value::FnPtr(_) => {
-            let addr = crate::interp::synthetic_address(value)?;
+            let addr = interp.pointer_address(&[], value, None)?;
             Some(format!("0x{addr:x}"))
         }
         Value::FatRef { base, .. } => {
@@ -111,7 +111,7 @@ pub(super) fn render_lldb_compact(
                     return Some(format!("\"{}\"", escape_str(&text)));
                 }
             }
-            let addr = crate::interp::synthetic_address(value)?;
+            let addr = interp.pointer_address(&[], value, None)?;
             Some(format!("0x{addr:x}"))
         }
         Value::Closure { .. } | Value::Coroutine { .. } => {
@@ -180,7 +180,7 @@ fn render_adt_lldb_compact(
 ) -> Option<String> {
     let vshape = shape.variants.get(variant as usize)?;
     if matches!(shape.kind, sparagmos_mir::AdtShapeKind::Union) {
-        let values = union_field_values(&vshape.fields, fields);
+        let values = union_field_values(interp, &vshape.fields, fields);
         let parts = union_parts_lldb(interp, vshape, depth, |i| {
             values.get(i).cloned().flatten()
         })?;

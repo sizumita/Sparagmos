@@ -587,7 +587,7 @@ fn ensure_real_vec_buffer_storage(
     let storage_less = match &ptr {
         Value::Ref(RefTarget::Null) => true,
         Value::Ref(RefTarget::Address(addr)) => {
-            interp.address_owner(*addr).is_none()
+            !interp.address_has_storage(*addr)
         }
         _ => false,
     };

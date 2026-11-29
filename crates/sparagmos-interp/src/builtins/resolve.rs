@@ -435,20 +435,37 @@ impl<'a> Interpreter<'a> {
         let mut fat_len: Option<u128> = None;
         loop {
             let follows = match &*cur {
-                Value::Ref(RefTarget::Null) | Value::Ref(RefTarget::Address(_)) => false,
+                Value::Ref(RefTarget::Null) => false,
+                // An address-only pointer follows when the
+                // address names storage in the guest address
+                // space (a frame slot, an allocation, a
+                // static, an interned constant): the byte
+                // model resolves it to that storage, exactly
+                // as `deref_value`'s address arm does, so a
+                // pointer reconstructed from its address word
+                // (a fat pointer's transmute round trip)
+                // reaches its pointee through here too. An
+                // address naming no storage — a raw integer
+                // cast to a pointer, a dangling address —
+                // denotes no data and resolves to itself.
+                Value::Ref(RefTarget::Address(addr)) => {
+                    self.resolve_address(frames, *addr).is_some()
+                }
                 // The fat pointers `deref_value` resolves to
                 // themselves: a self-contained base (an element
                 // aggregate, a sparse sequence) or an
-                // address-only base, which has no pointee to
-                // reach. The guard here must name exactly the
-                // shapes `deref_value` names, or following such
-                // a pointer spins.
+                // address-only base naming no storage, which
+                // has no pointee to reach. The guard here must
+                // name exactly the shapes `deref_value` names,
+                // or following such a pointer spins.
                 Value::FatRef { base, .. }
                     if matches!(
                         &**base,
-                        Value::Tuple(_)
-                            | Value::SparseVec { .. }
-                            | Value::Ref(RefTarget::Address(_))
+                        Value::Tuple(_) | Value::SparseVec { .. }
+                    ) || matches!(
+                        &**base,
+                        Value::Ref(RefTarget::Address(addr))
+                            if self.resolve_address(frames, *addr).is_none()
                     ) =>
                 {
                     false

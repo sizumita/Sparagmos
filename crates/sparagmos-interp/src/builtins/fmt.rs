@@ -2197,7 +2197,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let storage_less = match target {
                     RefTarget::Null => true,
-                    RefTarget::Address(addr) => self.address_owner(*addr).is_none(),
+                    RefTarget::Address(addr) => !self.address_has_storage(*addr),
                     _ => false,
                 };
                 if !raw_pointer && storage_less {
@@ -2225,17 +2225,16 @@ impl<'a> Interpreter<'a> {
         }
         // A function pointer's only formatting is its address:
         // `Debug` for a function pointer prints the address it
-        // denotes, and `Pointer` is the same text. The model
-        // has no machine addresses; the synthetic address of
-        // the named function is the deterministic stand-in the
-        // pointer-identity model already assigns it, so two
-        // formattings of the same function agree and distinct
-        // functions differ, which is all a guest can observe.
+        // denotes, and `Pointer` is the same text. The address
+        // is the function's code slot in the address model, so
+        // two formattings of the same function agree and
+        // distinct functions differ, which is all a guest can
+        // observe.
         if let Value::FnPtr(_) = value {
             return match trait_ {
                 FmtTrait::Debug | FmtTrait::Pointer => {
-                    let address = crate::interp::synthetic_address(value).unwrap_or(0);
-                    Ok(format_pointer(address as u64, options))
+                    let address = self.pointer_address(&[], value, None).unwrap_or(0);
+                    Ok(format_pointer(address, options))
                 }
                 FmtTrait::DebugNoop => Ok(String::new()),
                 _ => Err(unsupported(format!(
@@ -3016,7 +3015,7 @@ impl<'a> Interpreter<'a> {
         if word & 0b11 != 0b01 {
             return Ok(None);
         }
-        let Some(id) = self.address_owner(word.wrapping_sub(1)) else {
+        let Some(id) = self.heap_alloc_at(word.wrapping_sub(1)) else {
             return Ok(None);
         };
         // The payload: the `Custom` value in the allocation,

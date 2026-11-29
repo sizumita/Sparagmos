@@ -706,6 +706,7 @@ impl<'a> Interpreter<'a> {
     ) -> Option<u128> {
         let compared = self.raw_pointer_operand_compared(frames, value, layers)?;
         self.pointer_address(frames, &compared, leaf_ty)
+            .map(u128::from)
     }
 
     /// The pointer value an operand of a raw-pointer
@@ -746,13 +747,29 @@ impl<'a> Interpreter<'a> {
     ) -> Option<(u128, u128)> {
         let compared = self.raw_pointer_operand_compared(frames, value, layers)?;
         let Value::DynRef {
-            concrete, traits, ..
+            concrete,
+            traits,
+            drop_glue,
+            type_id,
+            vtable_methods,
+            ..
         } = &compared
         else {
             return None;
         };
         let addr = self.pointer_address(frames, &compared, None)?;
-        Some((addr, crate::interp::vtable_word(concrete, traits)))
+        let word = self.vtable_address_for_pair(
+            concrete,
+            traits,
+            crate::interp::VtableTemplate {
+                concrete: concrete.clone(),
+                traits: traits.clone(),
+                glue: drop_glue.as_deref().cloned(),
+                type_id: *type_id,
+                vtable_methods: vtable_methods.clone(),
+            },
+        );
+        Some((u128::from(addr), u128::from(word)))
     }
 
     /// The comparison key of one operand of a slice
@@ -785,7 +802,7 @@ impl<'a> Interpreter<'a> {
             }
             _ => return None,
         };
-        Some((addr, len))
+        Some((u128::from(addr), len))
     }
 
     /// Raw-pointer equality under the type's own `PartialEq`
@@ -1777,13 +1794,29 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
             match v {
                 Value::Ref(RefTarget::Null) => Some((0, None)),
                 Value::DynRef {
-                    concrete, traits, ..
-                } => self
+                    concrete,
+                    traits,
+                    drop_glue,
+                    type_id,
+                    vtable_methods,
+                    ..
+                } => self.pointer_address(frames, v, None).map(|addr| {
+                    let word = self.vtable_address_for_pair(
+                        concrete,
+                        traits,
+                        crate::interp::VtableTemplate {
+                            concrete: concrete.clone(),
+                            traits: traits.clone(),
+                            glue: drop_glue.as_deref().cloned(),
+                            type_id: *type_id,
+                            vtable_methods: vtable_methods.clone(),
+                        },
+                    );
+                    (u128::from(addr), Some(u128::from(word)))
+                }),
+                Value::Ref(_) | Value::FnPtr(_) | Value::Closure { .. } => self
                     .pointer_address(frames, v, None)
-                    .map(|addr| (addr, Some(crate::interp::vtable_word(concrete, traits)))),
-                Value::Ref(_) | Value::FnPtr(_) | Value::Closure { .. } => {
-                    self.pointer_address(frames, v, None).map(|addr| (addr, None))
-                }
+                    .map(|addr| (u128::from(addr), None)),
                 _ => None,
             }
         };

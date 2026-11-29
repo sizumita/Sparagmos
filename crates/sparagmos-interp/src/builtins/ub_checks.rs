@@ -276,9 +276,9 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The `addr()` of one pointer argument of a diverted helper
-    /// call: priced with the argument's pointee type, exactly as
-    /// the pointer-to-integer cast the collected body performs,
-    /// including the cast's exposure side effect.
+    /// call: addressed with the argument's pointee type, exactly
+    /// as the pointer-to-integer cast the collected body
+    /// performs.
     fn ub_check_pointer_addr(
         &self,
         frames: &[Frame],
@@ -290,13 +290,10 @@ impl<'a> Interpreter<'a> {
         let value = &vals[idx];
         let leaf = crate::interp::operand_pointee_ty(body, &args[idx]);
         match self.pointer_address(frames, value, leaf.as_ref()) {
-            Some(addr) => {
-                self.note_exposed_target(addr as u64, value);
-                Ok(addr)
-            }
+            Some(addr) => Ok(u128::from(addr)),
             None => Err(InterpError::type_mismatch(
                 "ub-check helper",
-                "a pointer with a priceable address",
+                "a pointer with a derivable address",
                 format!("{value:?}"),
             )),
         }

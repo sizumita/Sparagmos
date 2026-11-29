@@ -841,6 +841,7 @@ impl<'a> Interpreter<'a> {
                 let rhs = self.eval_src(frames, body, rhs)?;
                 eval_binary(*op, &lhs, &rhs, dest_ty, false, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
+                        .map(u128::from)
                 })
                 .map(|(v, _)| v)
             }
@@ -851,6 +852,7 @@ impl<'a> Interpreter<'a> {
                 let rhs = self.eval_src(frames, body, rhs)?;
                 let (v, overflowed) = eval_binary(*op, &lhs, &rhs, dest_ty, true, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
+                        .map(u128::from)
                 })?;
                 Ok(Value::Tuple(vec![v, Value::Bool(overflowed)]))
             }
@@ -968,7 +970,9 @@ impl<'a> Interpreter<'a> {
                     DSrc::Const(_, ty) => ty.clone(),
                     _ => None,
                 };
-                eval_cast(&v, src_ty.as_ref(), ty)
+                eval_cast(&v, src_ty.as_ref(), ty, &|v| {
+                    self.pointer_address(frames, v, None).map(u128::from)
+                })
             }
             DRvalue::Len(dplace, place) => {
                 let value = self.read_dplace(frames, body, dplace)?;
@@ -1010,10 +1014,7 @@ impl<'a> Interpreter<'a> {
                 let leaf = Self::dsrc_pointee_ty(body, src);
                 let value = self.eval_src(frames, body, src)?;
                 match self.pointer_address(frames, &value, leaf.as_ref()) {
-                    Some(addr) => {
-                        self.note_exposed_target(addr as u64, &value);
-                        Ok(Value::Uint(addr))
-                    }
+                    Some(addr) => Ok(Value::Uint(u128::from(addr))),
                     None => Err(InterpError::TypeMismatch {
                         context: "pointer-to-integer transmute".to_string(),
                         expected: "a pointer value".to_string(),
@@ -1024,8 +1025,8 @@ impl<'a> Interpreter<'a> {
             DRvalue::IntToPtr(src) => {
                 let value = self.eval_src(frames, body, src)?;
                 match value {
-                    Value::Int(i) => Ok(self.materialized_ptr(i as u64)),
-                    Value::Uint(u) => Ok(self.materialized_ptr(u as u64)),
+                    Value::Int(i) => Ok(self.ptr_from_address(frames, i as u64)),
+                    Value::Uint(u) => Ok(self.ptr_from_address(frames, u as u64)),
                     other => Err(InterpError::type_mismatch(
                         "integer-to-pointer transmute",
                         "an integer value",
@@ -1048,7 +1049,7 @@ impl<'a> Interpreter<'a> {
                                 )
                             })?
                         };
-                        eval_cast(&Value::Int(discr), None, ty)
+                        eval_cast(&Value::Int(discr), None, ty, &|_| None)
                     }
                     other => Err(InterpError::type_mismatch(
                         "enum-to-integer transmute",
@@ -1156,7 +1157,6 @@ mod dispatch_prototype {
     //!
     //! `cargo test -p sparagmos-interp --release dispatch_prototype -- --ignored --nocapture`
     use super::eval_binary;
-    use crate::interp::synthetic_address;
     use crate::ir::BinOp;
     use crate::value::Value;
     use std::time::Instant;
@@ -1191,13 +1191,13 @@ mod dispatch_prototype {
     fn add_ll(ctx: &mut Ctx, dst: u32, a: u32, b: u32) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = ctx.slots[b as usize].clone();
-        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &synthetic_address).unwrap();
+        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = v;
     }
     fn add_lc(ctx: &mut Ctx, dst: u32, a: u32, c: u128) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = Value::Uint(c);
-        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &synthetic_address).unwrap();
+        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = v;
     }
     fn mov(ctx: &mut Ctx, dst: u32, a: u32) {
@@ -1208,13 +1208,13 @@ mod dispatch_prototype {
     fn lt_ll(ctx: &mut Ctx, dst: u32, a: u32, b: u32) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = ctx.slots[b as usize].clone();
-        let (v, _) = eval_binary(BinOp::Lt, &lhs, &rhs, None, false, &synthetic_address).unwrap();
+        let (v, _) = eval_binary(BinOp::Lt, &lhs, &rhs, None, false, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = v;
     }
     fn checked_add_ll(ctx: &mut Ctx, dst: u32, a: u32, b: u32) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = ctx.slots[b as usize].clone();
-        let (v, overflowed) = eval_binary(BinOp::Add, &lhs, &rhs, None, true, &synthetic_address).unwrap();
+        let (v, overflowed) = eval_binary(BinOp::Add, &lhs, &rhs, None, true, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = Value::Tuple(vec![v, Value::Bool(overflowed)]);
     }
 

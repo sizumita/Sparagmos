@@ -2414,85 +2414,67 @@ impl<'a> Interpreter<'a> {
 
 impl<'a> Interpreter<'a> {
     /// The callable a frame's rewritten return address names,
-    /// if its stack was smashed: the frame's past-end bytes
-    /// (see `Frame::past_end_bytes`) hold, at two or more
-    /// distinct pointer-sized windows of one local, the same
-    /// value, and that value is the exposed address of a
-    /// function the program holds a body for. A fill that
-    /// walks a pointer up the stack writing one function
-    /// address (the `tests/ui/abi/stack-protector.rs` shape)
-    /// leaves that pattern in every slot it crosses, the
-    /// return-address slot among them; a single stray window
-    /// or a repeated non-function value is not a return
-    /// address this model will take, and keeps the ordinary
-    /// return. The window with the most repetitions wins;
-    /// ties break toward the lowest first position, so the
-    /// answer is deterministic.
+    /// if its stack was smashed: the word at the frame's
+    /// return-address slot — the first word past the frame's
+    /// slot extent, where the native return address sits —
+    /// as the frame's past-end bytes recorded it (see
+    /// `Frame::past_end_bytes`). A fill that walks a pointer
+    /// up the stack writing one function address (the
+    /// `tests/ui/abi/stack-protector.rs` shape) overwrites
+    /// that slot among the slots it crosses; the slot's own
+    /// word, resolved through the code-address side table,
+    /// is the hijacked target. A word that names no function
+    /// the program holds a body for is not a return address
+    /// this model will take, and keeps the ordinary return.
+    ///
+    /// This replaces the earlier window-count heuristic (the
+    /// R2 audit's instruction for migration increment M1-2):
+    /// the heuristic scanned every past-end window of every
+    /// local for a repeated function address, which could
+    /// name a target the return slot itself never held. In
+    /// the byte model the return slot is one word at one
+    /// address, and its own word decides — ambiguous smashed
+    /// cases therefore resolve differently from the heuristic
+    /// where the two disagree.
     fn smashed_return_target(&self, frame: &Frame) -> Option<Value> {
-        use std::collections::HashMap;
-        // (address -> (windows, first position)) per local.
-        let mut by_local: HashMap<usize, HashMap<u64, (usize, usize)>> = HashMap::new();
-        let mut locals: Vec<usize> = frame.past_end_bytes.keys().map(|(l, _)| *l).collect();
-        locals.sort_unstable();
-        locals.dedup();
-        for local in locals {
-            let mut positions: Vec<usize> = frame
-                .past_end_bytes
-                .keys()
-                .filter(|(l, _)| *l == local)
-                .map(|(_, p)| *p)
-                .collect();
-            positions.sort_unstable();
-            for start in positions.iter().copied() {
-                let mut bytes = [0u8; 8];
-                let mut complete = true;
-                for (i, b) in bytes.iter_mut().enumerate() {
-                    match frame.past_end_bytes.get(&(local, start + i)) {
-                        Some(v) => *b = *v,
-                        None => {
-                            complete = false;
-                            break;
-                        }
+        let layout = self.slot_layout(&frame.func)?;
+        let extent = layout.extent;
+        for (local, slot) in layout.slots.iter().enumerate() {
+            let Some(slot) = slot else { continue };
+            if extent < *slot {
+                continue;
+            }
+            let start = (extent - slot) as usize;
+            let mut bytes = [0u8; 8];
+            let mut complete = true;
+            for (i, b) in bytes.iter_mut().enumerate() {
+                match frame.past_end_bytes.get(&(local, start + i)) {
+                    Some(v) => *b = *v,
+                    None => {
+                        complete = false;
+                        break;
                     }
                 }
-                if !complete {
-                    continue;
-                }
-                let addr = u64::from_le_bytes(bytes);
-                if addr == 0 {
-                    continue;
-                }
-                let entry = by_local
-                    .entry(local)
-                    .or_default()
-                    .entry(addr)
-                    .or_insert((0, start));
-                entry.0 += 1;
-                entry.1 = entry.1.min(start);
             }
-        }
-        let mut best: Option<(usize, usize, u64)> = None;
-        for (_, addrs) in by_local.iter() {
-            for (addr, (windows, first)) in addrs.iter() {
-                if *windows < 2 {
-                    continue;
-                }
-                let candidate = (*windows, usize::MAX - *first, *addr);
-                if best.is_none() || candidate > best.unwrap() {
-                    best = Some(candidate);
-                }
+            if !complete {
+                continue;
             }
-        }
-        let (_, _, addr) = best?;
-        let callable = self.exposed_fn_ptrs.borrow().get(&addr).cloned()?;
-        if let Value::FnPtr(name) = &callable {
-            if self.program.get(name).is_none() {
+            let addr = u64::from_le_bytes(bytes);
+            if addr == 0 {
+                continue;
+            }
+            let callable =
+                self.exposed_callable(&Value::Uint(u128::from(addr)))?;
+            if let Value::FnPtr(name) = &callable {
+                if self.program.get(name).is_none() {
+                    return None;
+                }
+            } else {
                 return None;
             }
-        } else {
-            return None;
+            return Some(callable);
         }
-        Some(callable)
+        None
     }
 
     /// Execute a return from the top frame: deliver the return
@@ -3213,6 +3195,7 @@ impl<'a> Interpreter<'a> {
                     .or_else(|| operand_address_pointee_ty(body, &pair.1));
                 eval_binary(*op, &lhs, &rhs, dest_ty, false, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
+                        .map(u128::from)
                 })
                 .map(|(v, _)| v)
             }
@@ -3223,6 +3206,7 @@ impl<'a> Interpreter<'a> {
                     .or_else(|| operand_address_pointee_ty(body, &pair.1));
                 let (v, overflowed) = eval_binary(*op, &lhs, &rhs, dest_ty, true, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
+                        .map(u128::from)
                 })?;
                 Ok(Value::Tuple(vec![v, Value::Bool(overflowed)]))
             }
@@ -3357,7 +3341,9 @@ impl<'a> Interpreter<'a> {
             Rvalue::Cast(operand, ty) => {
                 let v = self.eval_operand(frames, body, operand)?;
                 let src_ty = cast_src_ty(body, operand);
-                eval_cast(&v, src_ty.as_ref(), ty)
+                eval_cast(&v, src_ty.as_ref(), ty, &|v| {
+                    self.pointer_address(frames, v, None).map(u128::from)
+                })
             }
             Rvalue::Unsize(operand, meta) => {
                 let v = self.eval_operand(frames, body, operand)?;
@@ -3367,10 +3353,7 @@ impl<'a> Interpreter<'a> {
                 let value = self.eval_operand(frames, body, operand)?;
                 let leaf = operand_address_pointee_ty(body, operand);
                 match self.pointer_address(frames, &value, leaf.as_ref()) {
-                    Some(addr) => {
-                        self.note_exposed_target(addr as u64, &value);
-                        Ok(Value::Uint(addr))
-                    }
+                    Some(addr) => Ok(Value::Uint(u128::from(addr))),
                     None => Err(InterpError::TypeMismatch {
                         context: "pointer-to-integer transmute".to_string(),
                         expected: "a pointer value".to_string(),
@@ -3380,10 +3363,9 @@ impl<'a> Interpreter<'a> {
             }
             Rvalue::FnPtrToPtr(operand) => {
                 let value = self.eval_operand(frames, body, operand)?;
-                match synthetic_address(&value) {
+                match self.pointer_address(frames, &value, None) {
                     Some(addr) => {
-                        self.note_exposed_target(addr as u64, &value);
-                        Ok(Value::Ref(RefTarget::Address(addr as u64)))
+                        Ok(Value::Ref(RefTarget::Address(addr)))
                     }
                     None => Err(InterpError::TypeMismatch {
                         context: "function-pointer-to-pointer cast".to_string(),
@@ -3484,8 +3466,8 @@ impl<'a> Interpreter<'a> {
             Rvalue::IntToPtr(operand) => {
                 let value = self.eval_operand(frames, body, operand)?;
                 match value {
-                    Value::Int(i) => Ok(self.materialized_ptr(i as u64)),
-                    Value::Uint(u) => Ok(self.materialized_ptr(u as u64)),
+                    Value::Int(i) => Ok(self.ptr_from_address(frames, i as u64)),
+                    Value::Uint(u) => Ok(self.ptr_from_address(frames, u as u64)),
                     other => Err(InterpError::type_mismatch(
                         "integer-to-pointer transmute",
                         "an integer value",
@@ -3574,7 +3556,7 @@ impl<'a> Interpreter<'a> {
                                 )
                             })?
                         };
-                        eval_cast(&Value::Int(discr), None, ty)
+                        eval_cast(&Value::Int(discr), None, ty, &|_| None)
                     }
                     other => Err(InterpError::type_mismatch(
                         "enum-to-integer transmute",
@@ -3626,7 +3608,7 @@ impl<'a> Interpreter<'a> {
                                     )
                                 })?
                             };
-                            eval_cast(&Value::Int(discr), None, ty)
+                            eval_cast(&Value::Int(discr), None, ty, &|_| None)
                         }
                         other => Err(InterpError::type_mismatch(
                             "slice enum-to-integer transmute",

@@ -3500,7 +3500,7 @@ fn transmute_ref_to_raw_ptr_reads_through() {
 }
 
 #[test]
-fn transmute_ptr_to_ptr_keeps_the_synthetic_address() {
+fn transmute_ptr_to_ptr_keeps_the_address() {
     // fn f() -> bool { _1 = 41; _2 = &raw const _1; _3 = transmute(_2) as *const u8;
     //                  _4 = transmute(_3) as usize; _5 = transmute(_2) as usize;
     //                  return _4 == _5 }

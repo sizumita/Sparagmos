@@ -670,7 +670,7 @@ impl<'a> Interpreter<'a> {
         // constant has no store entry yet, and the
         // write-back below hands out a reference to it.
         self.ensure_static_seeded(&static_key)?;
-        let addr = self.static_price(&static_key) as u64;
+        let addr = self.static_address(&static_key);
         match dst {
             sparagmos_mir::AsmDst::Operand(idx, _) => {
                 slots[*idx] = addr;
@@ -760,7 +760,7 @@ impl<'a> Interpreter<'a> {
                 });
             };
             self.ensure_static(&key, seed)?;
-            let bits = self.static_price(&key) as u64;
+            let bits = self.static_address(&key);
             (key, bits)
         } else {
             let Some(key) = self.resolve_asm_static_key(static_name) else {
@@ -771,7 +771,7 @@ impl<'a> Interpreter<'a> {
                 });
             };
             self.ensure_static_seeded(&key)?;
-            let bits = self.static_price(&key) as u64;
+            let bits = self.static_address(&key);
             (key, bits)
         };
         let completes = match src {

@@ -225,7 +225,16 @@ impl<'a> Interpreter<'a> {
         let value = self.eval_constant(seed);
         self.statics_seeding.borrow_mut().remove(name);
         let value = value?;
-        self.statics.borrow_mut().insert(name.to_string(), value);
+        self.statics
+            .borrow_mut()
+            .insert(name.to_string(), value.clone());
+        // Mirror the seed into the static's memory (see
+        // `mirror_write`): the byte image agrees with the
+        // store from the moment the storage exists.
+        if let Some(ty) = self.program().static_tys.get(name).cloned() {
+            let addr = self.static_address(name);
+            self.mirror_value_at(addr, &ty, &value);
+        }
         Ok(())
     }
 
@@ -411,26 +420,8 @@ impl<'a> Interpreter<'a> {
             .ok_or_else(|| self.missing_alloc(id))
     }
 
-    /// Register `addr` as a synthetic address denoting
-    /// allocation `id` in the store (see the `address_owners`
-    /// field): the reverse lookup a guest needs when a value it
-    /// owns is named only by the address an owning word carries.
-    pub(crate) fn register_address_owner(&self, addr: u64, id: u64) {
-        self.address_owners.borrow_mut().insert(addr, id);
-    }
 
-    /// The allocation a registered synthetic address denotes, if
-    /// the address is registered.
-    pub(crate) fn address_owner(&self, addr: u64) -> Option<u64> {
-        self.address_owners.borrow().get(&addr).copied()
-    }
 
-    /// Remove and return the allocation a registered synthetic
-    /// address denotes: its owner's drop glue has run, so the
-    /// address denotes nothing from here on.
-    pub(crate) fn take_address_owner(&self, addr: u64) -> Option<u64> {
-        self.address_owners.borrow_mut().remove(&addr)
-    }
 
     /// Remove allocation `id` from the store (its owning box's
     /// drop glue has completed). Removing an id that is not
@@ -522,7 +513,22 @@ impl<'a> Interpreter<'a> {
         self.elem_block_widths.borrow().get(&id).copied().flatten()
     }
 
+    /// Return allocation `id`'s heap range to the guest
+    /// allocator (see `alloc_address`): the address denotes
+    /// nothing from here on, and a later allocation may reuse
+    /// the range, as a native free allows.
+    pub(crate) fn release_alloc_address(&self, id: u64) {
+        if let Some(addr) = self.alloc_addrs.borrow_mut().remove(&id) {
+            if let Some((_, extent, align)) =
+                self.heap_ranges.borrow_mut().remove(&addr)
+            {
+                self.memory.borrow().dealloc(addr, extent, align);
+            }
+        }
+    }
+
     pub(crate) fn free_alloc(&self, id: u64) {
+        self.release_alloc_address(id);
         self.allocs.borrow_mut().remove(&id);
         self.glue_dropped_allocs.borrow_mut().remove(&id);
         self.elem_blocks.borrow_mut().remove(&id);

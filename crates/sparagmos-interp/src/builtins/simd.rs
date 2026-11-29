@@ -6,7 +6,7 @@ use crate::error::{InterpError, InterpResult};
 use crate::interp::{
     float_to_int,
     float_to_uint,
-    round_to_f16, synthetic_address,
+    round_to_f16,
     Frame, Interpreter,
 };
 use crate::value::{RefTarget, Value};
@@ -499,8 +499,8 @@ impl<'a> Interpreter<'a> {
                 let mut out = Vec::with_capacity(lanes.len());
                 for lane in lanes.iter() {
                     let addr = self
-                        .arithmetic_price(lane, None, Some(frames))
-                        .or_else(|| synthetic_address(lane))
+                        .pointer_address(frames, lane, None)
+                        .map(u128::from)
                         .ok_or_else(|| {
                         unsupported("simd_expose_provenance of this lane is not runtime-supported")
                     })?;

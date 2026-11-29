@@ -13,9 +13,9 @@
 //! view walks — and scalar leaves go through the codec's own
 //! encode/decode pair, which mirrors the pure arms of
 //! `flatten_scalar` / `construct_scalar` in `values.rs` (those
-//! are `Interpreter` methods because they price pointers
-//! through the legacy synthetic-address machinery; a pointer
-//! leaf here is simply the address word, which is the byte
+//! are `Interpreter` methods because they resolve pointers
+//! through the interpreter's address model; a pointer leaf
+//! here is simply the address word, which is the byte
 //! model's semantics). Every load honours the allocation's
 //! init map through [`GuestMemory`]'s read paths: decoding a
 //! scalar from uninitialised bytes is the interpreter's

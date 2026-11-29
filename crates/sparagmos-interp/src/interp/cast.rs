@@ -542,7 +542,12 @@ pub(crate) fn cast_src_ty(body: &Body, operand: &Operand) -> Option<Ty> {
     }
 }
 
-pub(crate) fn eval_cast(v: &Value, src_ty: Option<&Ty>, ty: &Ty) -> InterpResult<Value> {
+pub(crate) fn eval_cast(
+    v: &Value,
+    src_ty: Option<&Ty>,
+    ty: &Ty,
+    addr_of: &dyn Fn(&Value) -> Option<u128>,
+) -> InterpResult<Value> {
     match ty {
         Ty::Int(it) => {
             // A float source saturates; it does not wrap like an
@@ -554,10 +559,13 @@ pub(crate) fn eval_cast(v: &Value, src_ty: Option<&Ty>, ty: &Ty) -> InterpResult
                 return Ok(Value::Int(f128::to_int(*a, it.bits())));
             }
             // A pointer source (a pointer-to-integer transmute)
-            // yields the pointer's synthetic address.
+            // yields the pointer's address. A pointer whose
+            // root carries no address in the live model (a
+            // dead frame's place) reads as 0, the null word:
+            // the pointer is dangling by construction.
             if matches!(v, Value::Ref(_) | Value::FatRef { .. } | Value::FnPtr(_)) {
                 return Ok(Value::Int(wrap_signed(
-                    synthetic_addr(v) as i128,
+                    addr_of(v).unwrap_or(0) as i128,
                     it.bits(),
                 )));
             }
@@ -583,9 +591,12 @@ pub(crate) fn eval_cast(v: &Value, src_ty: Option<&Ty>, ty: &Ty) -> InterpResult
                 return Ok(Value::Uint(f128::to_uint(*a, ut.bits())));
             }
             // A pointer source (a pointer-to-integer transmute)
-            // yields the pointer's synthetic address.
+            // yields the pointer's address (see the signed arm).
             if matches!(v, Value::Ref(_) | Value::FatRef { .. } | Value::FnPtr(_)) {
-                return Ok(Value::Uint(wrap_unsigned(synthetic_addr(v), ut.bits())));
+                return Ok(Value::Uint(wrap_unsigned(
+                    addr_of(v).unwrap_or(0),
+                    ut.bits(),
+                )));
             }
             let raw = match v {
                 Value::Int(a) => *a as u128,

@@ -1,80 +1,11 @@
-//! Pointer arithmetic: synthetic addresses, layouts and slot pricing.
+//! Pointer arithmetic: addresses, layouts and slot offsets.
 
 use super::*;
 use crate::error::{InterpError, InterpResult};
 
 use crate::value::{RefProj, RefTarget, Value};
 
-/// The synthetic address of a pointer value (see
-/// [`crate::ir::Rvalue::PtrToInt`]): an FNV-1a hash of the reference
-/// target, mapped into a non-zero, 65536-aligned range. The same
-/// target always yields the same address within a run, so equality,
-/// null and alignment checks on transmuted pointers behave as they
-/// do natively; distinct targets collide only on a hash collision.
-/// A target carrying a trailing byte displacement
-/// ([`RefProj::ByteOffset`]) yields its base target's slot address
-/// plus the displacement instead of a slot of its own, so the
-/// transmuted address of a byte-displaced pointer moves exactly
-/// as the native one does.
-/// The slot size is 2^16, not 2^12, because a place in this model
-/// can carry an alignment that large (`#[repr(align(0x10000))]`):
-/// with 4096-byte slots the address of such a place is a multiple
-/// of 4096 but not of its own alignment, and the compiler's
-/// alignment precondition checks abort the guest.
-/// The hash contributes 44 bits (2^44 aligned slots): truncating
-/// it further makes collisions observable at realistic allocation
-/// counts (a 20-bit truncation collided 4 times among 3,000
-/// allocations), while the range still fits a guest `usize` with
-/// headroom, so a pointer -> integer -> pointer round trip keeps
-/// the address.
-pub(crate) fn synthetic_address(value: &Value) -> Option<u128> {
-    // An address-only pointer's address is the stored integer
-    // itself (address 0 is the null address).
-    if let Value::Ref(RefTarget::Address(addr)) = value {
-        return Some(*addr as u128);
-    }
-    if matches!(value, Value::Ref(RefTarget::Null)) {
-        // The null pointer's address is 0, as natively: `is_null`
-        // and address comparisons depend on it.
-        return Some(0);
-    }
-    // A dyn fat pointer over an address-only base denotes that
-    // base address: over the null pointer it is the null
-    // pointer (address 0, as above), and over a stored integer
-    // address it is that address -- the vtable word does not
-    // move the data pointer.
-    if let Value::DynRef { base, .. } = value {
-        if let Value::Ref(RefTarget::Address(addr)) = &**base {
-            return Some(*addr as u128);
-        }
-        if matches!(&**base, Value::Ref(RefTarget::Null)) {
-            return Some(0);
-        }
-    }
-    let (stripped, offset) = strip_trailing_offsets_value(value);
-    address_key(&stripped).map(|key| displaced_address(&key, offset))
-}
 
-/// The address a key's slot denotes under a byte displacement:
-/// the slot address plus the displacement. A zero displacement
-/// is the slot itself. The slot range starts at 2^32, far above
-/// any displacement a guest's pointer arithmetic computes, so
-/// the sum stays positive and distinct from the null address; a
-/// displacement that would leave the positive range (not
-/// reachable from a real pointer-arithmetic chain) keeps the
-/// slot address.
-fn displaced_address(key: &str, offset: i128) -> u128 {
-    let slot = hash_address_key(key);
-    if offset == 0 {
-        return slot;
-    }
-    let moved = slot as i128 + offset;
-    if moved > 0 {
-        moved as u128
-    } else {
-        slot
-    }
-}
 
 /// A reference target with its trailing byte displacements
 /// removed, together with their sum. Pointer arithmetic whose
@@ -148,130 +79,284 @@ fn split_trailing_byte_offsets(target: &RefTarget) -> (RefTarget, i128) {
     }
 }
 
-/// A pointer value with its trailing byte displacements split
-/// off (see [`split_trailing_byte_offsets`]): the value the
-/// remaining target denotes, and the summed displacement. Fat
-/// and dyn pointers displace their base value.
-fn strip_trailing_offsets_value(value: &Value) -> (Value, i128) {
-    match value {
-        Value::Ref(target) => {
-            let (target, total) = split_trailing_byte_offsets(target);
-            (Value::Ref(target), total)
+impl<'a> Interpreter<'a> {
+    /// The byte offset a projection denotes from its root's
+    /// base, walked with the type cursor and the stored-value
+    /// cursor in parallel, each step denominated by whichever
+    /// cursor can price it (the fallback the root arms end in
+    /// after the pure type walk): the type walk knows the
+    /// sizes of fields the value leaves uninitialised, and
+    /// the value walk knows the shape of aggregates whose
+    /// types the walk cannot resolve (associated-type fields,
+    /// ambiguous bare ADT names). A step neither cursor can
+    /// denominate ends the walk, as in the pure walks. An
+    /// `Index(0)` step the type cursor cannot denominate
+    /// keeps the type cursor: the step is the array-cast
+    /// shape (`&*(alloc as *const [T; 1])`), whose element is
+    /// the root itself, and its own displacement is zero
+    /// whatever the element size.
+    fn hybrid_projection_offset(
+        &self,
+        root_ty: Option<&Ty>,
+        root: Option<&Value>,
+        projection: &[RefProj],
+        leaf_ty: Option<&Ty>,
+    ) -> Option<i128> {
+        let mut ty_cur: Option<WalkTy> = root_ty.map(|t| WalkTy::Ty(t.clone()));
+        let mut val_cur: Option<Value> = root.cloned();
+        let mut variant: u32 = 0;
+        let mut offset: i128 = 0;
+        // A step no cursor can denominate ends the walk
+        // with no offset: answering with the denominable
+        // prefix's offset would merge every position past
+        // the step into the prefix's one address, and the
+        // guest distinguishes those positions by address
+        // (a sort copies between the elements of an array
+        // this walk cannot denominate). The caller's
+        // identity fall-back names the position instead.
+        macro_rules! bail {
+            () => {{
+                return None;
+            }};
         }
-        Value::FatRef { base, len } => {
-            let (base, total) = strip_trailing_offsets_value(base);
-            (
-                Value::FatRef {
-                    base: Box::new(base),
-                    len: *len,
-                },
-                total,
-            )
+        // The value-side element size. A stored value's
+        // storage size is a true stride only for the forms
+        // whose model storage is their type's layout: a byte
+        // string's elements are bytes, and a word-shaped
+        // element (a reference, a fat reference) is stored at
+        // its type's size. A string element's storage size
+        // is its byte length, not the string type's size,
+        // and an aggregate's storage sum omits the padding
+        // its type's layout carries — denominating a step
+        // from either misprices the position (an element of
+        // a `String` array at the first element's byte
+        // length, neither the element stride nor an aligned
+        // address). The leaf type denominates when it names
+        // a sized type; the type-erased unit pointee
+        // denominates nothing, as in `vec_buffer_address`.
+        let storage_stride = |value: &Value| -> Option<u64> {
+            match value {
+                Value::Ref(_) => Some(8),
+                Value::FatRef { .. } | Value::DynRef { .. } => Some(16),
+                _ => None,
+            }
+        };
+        let elem_size_of = |value: &Value| -> Option<u64> {
+            let leaf_denom = match leaf_ty {
+                Some(Ty::Unit) | None => None,
+                Some(t) => self.ty_size_full(t),
+            };
+            match value {
+                Value::Bytes(_) | Value::Str(_) => Some(1),
+                Value::Tuple(items) => items
+                    .first()
+                    .and_then(storage_stride)
+                    .or(leaf_denom),
+                Value::SparseVec { elems, .. } => elems
+                    .first()
+                    .and_then(storage_stride)
+                    .or(leaf_denom),
+                _ => None,
+            }
+        };
+        fn element_at(value: &Value, idx: usize) -> Option<Value> {
+            match value {
+                Value::Bytes(b) => b
+                    .get(idx)
+                    .or_else(|| b.first())
+                    .map(|b| Value::Uint(u128::from(*b))),
+                Value::Str(t) => t
+                    .as_bytes()
+                    .get(idx)
+                    .or_else(|| t.as_bytes().first())
+                    .map(|b| Value::Uint(u128::from(*b))),
+                Value::Tuple(items) => {
+                    items.get(idx).or_else(|| items.first()).cloned()
+                }
+                Value::SparseVec { elems, .. } => {
+                    elems.get(idx).or_else(|| elems.first()).cloned()
+                }
+                _ => None,
+            }
         }
-        Value::DynRef {
-            base,
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
-        } => {
-            let (base, total) = strip_trailing_offsets_value(base);
-            (
-                Value::DynRef {
-                    base: Box::new(base),
-                    concrete: concrete.clone(),
-                    traits: traits.clone(),
-                    drop_glue: drop_glue.clone(),
-                    type_id: *type_id,
-                    vtable_methods: vtable_methods.clone(),
-                },
-                total,
-            )
+        fn field_at(value: &Value, idx: usize) -> Option<Value> {
+            match value {
+                Value::Tuple(fields) | Value::Enum { fields, .. } => {
+                    fields.get(idx).cloned()
+                }
+                Value::Bytes(b) => {
+                    b.get(idx).map(|b| Value::Uint(u128::from(*b)))
+                }
+                _ => None,
+            }
         }
-        _ => (value.clone(), 0),
+        for step in projection {
+            match step {
+                RefProj::ByteOffset(d) => {
+                    offset += d;
+                    ty_cur = None;
+                    val_cur = None;
+                }
+                RefProj::Field(idx) => {
+                    let ty_off = ty_cur
+                        .as_ref()
+                        .and_then(|c| self.field_offset(c, variant, *idx));
+                    match ty_off {
+                        Some(off) => {
+                            offset += i128::from(off);
+                            ty_cur = ty_cur.as_ref().and_then(|c| {
+                                self.field_walk_ty(c, variant, *idx)
+                            });
+                        }
+                        None => {
+                            let value = match val_cur.as_ref() {
+                                Some(v) => v,
+                                None => bail!(),
+                            };
+                            let mut at: usize = 0;
+                            match value {
+                                Value::Tuple(fields)
+                                | Value::Enum { fields, .. } => {
+                                    // Only a word-shaped field
+                                    // (a reference, a fat
+                                    // reference) is stored at
+                                    // its type's size, so only
+                                    // word-shaped predecessors
+                                    // denominate a field step
+                                    // from the value side; a
+                                    // string predecessor's
+                                    // storage size is its byte
+                                    // length, and an aggregate's
+                                    // omits its padding.
+                                    for f in fields.iter().take(*idx) {
+                                        match f {
+                                            Value::Ref(_) => at += 8,
+                                            Value::FatRef { .. }
+                                            | Value::DynRef { .. } => {
+                                                at += 16
+                                            }
+                                            _ => bail!(),
+                                        }
+                                    }
+                                }
+                                Value::Bytes(_) => {
+                                    at = *idx;
+                                }
+                                _ => bail!(),
+                            }
+                            offset += i128::try_from(at).ok()?;
+                            ty_cur = None;
+                        }
+                    }
+                    val_cur = val_cur.as_ref().and_then(|v| field_at(v, *idx));
+                }
+                RefProj::Index(i) => {
+                    let ty_step = ty_cur
+                        .as_ref()
+                        .and_then(|c| self.sequence_elem(c));
+                    match ty_step {
+                        Some((elem_size, elem_ty)) => {
+                            let elem_size = match elem_size {
+                                Some(sz) => sz,
+                                None => bail!(),
+                            };
+                            offset += i128::try_from(*i).ok()?
+                                * i128::from(elem_size);
+                            ty_cur = Some(elem_ty);
+                        }
+                        None => {
+                            // A zero index denominates nothing:
+                            // its displacement is zero whatever
+                            // the element size, so the step
+                            // prices even when neither cursor
+                            // can size the element.
+                            if *i != 0 {
+                                let value = match val_cur.as_ref() {
+                                    Some(v) => v,
+                                    None => bail!(),
+                                };
+                                let elem = match elem_size_of(value) {
+                                    Some(sz) => sz,
+                                    None => bail!(),
+                                };
+                                offset += i128::try_from(*i).ok()?
+                                    * i128::from(elem);
+                                ty_cur = None;
+                            }
+                        }
+                    }
+                    val_cur = val_cur
+                        .as_ref()
+                        .and_then(|v| element_at(v, *i));
+                }
+                RefProj::Subslice {
+                    offset: start,
+                    ..
+                } => {
+                    let ty_step = ty_cur
+                        .as_ref()
+                        .and_then(|c| self.sequence_elem(c));
+                    match ty_step {
+                        Some((elem_size, elem_ty)) => {
+                            let elem_size = match elem_size {
+                                Some(sz) => sz,
+                                None => bail!(),
+                            };
+                            offset += i128::try_from(*start).ok()?
+                                * i128::from(elem_size);
+                            ty_cur = Some(elem_ty);
+                        }
+                        None => {
+                            if *start != 0 {
+                                let value = match val_cur.as_ref() {
+                                    Some(v) => v,
+                                    None => bail!(),
+                                };
+                                let elem = match elem_size_of(value) {
+                                    Some(sz) => sz,
+                                    None => bail!(),
+                                };
+                                offset += i128::try_from(*start).ok()?
+                                    * i128::from(elem);
+                                ty_cur = None;
+                            }
+                        }
+                    }
+                    // The window's first element is the shape
+                    // oracle for the steps that follow.
+                    val_cur = val_cur
+                        .as_ref()
+                        .and_then(|v| element_at(v, *start));
+                }
+                RefProj::Downcast(v) => {
+                    variant = *v;
+                    if matches!(val_cur, Some(Value::Enum { .. })) {
+                        // The stored enum already carries the
+                        // active variant's fields.
+                    } else if val_cur.is_some() {
+                        bail!()
+                    }
+                }
+                RefProj::UnionField { idx, .. } => {
+                    // A union's fields all sit at its base.
+                    ty_cur = None;
+                    val_cur = val_cur.as_ref().and_then(|v| field_at(v, *idx));
+                }
+                RefProj::View(_) => {}
+                _ => bail!(),
+            }
+        }
+        Some(offset)
     }
+
 }
 
-/// The identity key a pointer value's synthetic address is
-/// hashed from: a rendering of the target the value denotes.
-/// Two values with the same key are the same pointer for every
-/// address purpose in the model; [`Interpreter::pointer_address`]
-/// hashes a normalised form of this key (see
-/// [`Interpreter::canonical_target`]).
-fn address_key(value: &Value) -> Option<String> {
-    Some(match value {
-        Value::Ref(target) => format!("ref:{target:?}"),
-        Value::FatRef { base, len } => format!("fat:{base:?}:{len}"),
-        Value::FnPtr(name) => format!("fn:{name}"),
-        // A non-capturing closure value is a function pointer (it
-        // coerces to one); its address identity is its body.
-        Value::Closure { def, env } if env.is_empty() => format!("closure:{def}"),
-        // A dyn fat pointer's data address is its base pointer's
-        // identity together with the concrete type (two dyn values
-        // over the same base but different concrete types are
-        // different values' pointers in this model).
-        Value::DynRef { base, concrete, .. } => format!("dyn:{base:?}:{concrete}"),
-        // A bare string or byte value is the data itself in
-        // this model (see `deref_value` in `interp/memory.rs`):
-        // a `&str` materialised as bare string data, such as a
-        // caller-location stamp's file string, reaches the
-        // pointer-address machinery (pointer-to-integer
-        // transmutes, the `core::ub_checks` predicates) as the
-        // data value, not as a reference to it. Its address
-        // identity is its contents, as a fat pointer over the
-        // same string already keys on the base's rendering.
-        Value::Str(text) => format!("str:{}:{text}", text.len()),
-        Value::Bytes(bytes) => format!("bytes:{}:{bytes:?}", bytes.len()),
-        _ => return None,
-    })
-}
 
-/// Hash an address identity key into the synthetic address
-/// range (see [`synthetic_address`] for the range's contract:
-/// non-zero, 65536-aligned, 44 bits of hash).
-fn hash_address_key(key: &str) -> u128 {
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    }
-    let h = fnv1a(key.as_bytes());
-    // The same 44 hash bits the 4096-slot mapping used, selecting
-    // one of 2^44 slots of 2^16 bytes each: widening the slot
-    // keeps every distinctness property of the field while making
-    // each address a multiple of 2^16 (see [`synthetic_address`]).
-    0x1_0000_0000u128 + u128::from((h >> 12) & 0xFFF_FFFF_FFFF) * 0x1_0000
-}
 
-/// Base of the synthetic stack region: frame bases descend
-/// from here (see [`Interpreter::register_frame_base`]). The
-/// region sits above the synthetic-hash range, and stack
-/// addresses stay far below the statics and heap regions, so
-/// the four address spaces never interleave.
-const STACK_TOP: u128 = 1 << 56;
 
-/// Base of the synthetic statics region: static storages are
-/// priced upward from here in first-pricing order.
-pub(crate) const STATICS_BASE: u128 = 1 << 61;
 
-/// Base of the synthetic heap region: allocation-store
-/// allocations are priced upward from here in allocation-id
-/// order (allocation ids are issued in creation order and
-/// never reused, so heap addresses order as the allocations
-/// were created, as natively).
-const HEAP_BASE: u128 = 1 << 62;
 
-/// Base of the synthetic buffer region: the data buffers of
-/// `Vec` values held in frame locals are priced upward from
-/// here in first-pricing order (see
-/// [`Interpreter::buffer_price`]). The region sits above the
-/// synthetic-hash range and below the statics region, so
-/// buffer addresses interleave with neither.
-pub(crate) const BUFFER_BASE: u128 = (1 << 60) + (1 << 59);
+
 
 /// Retention bound for the arithmetic model's frame bases
 /// (see the `frame_info` field on the interpreter): one entry
@@ -290,13 +375,12 @@ const FRAME_INFO_LIMIT: usize = 16_384;
 /// just returned still sees the arithmetic price.
 const FRAME_INFO_RECENT: u64 = 4_096;
 
-/// The address a zero-sized root denotes: no storage backs
-/// it, so — exactly as codegen prices such a pointer — the
-/// address is the type's alignment, the canonical dangling
-/// address (`NonNull::dangling`, an empty allocation's buffer
-/// pointer, a reference to a zero-sized temporary).
-fn dangling_address(align: u64) -> u128 {
-    u128::from(align.max(1))
+/// The address of a zero-sized root: the type's alignment,
+/// the canonical dangling address (`NonNull::dangling`, an
+/// empty allocation's buffer pointer, a reference to a
+/// zero-sized temporary).
+fn dangling_address(align: u64) -> u64 {
+    align.max(1)
 }
 
 /// The dangling address of a zero-sized root, displaced by
@@ -307,8 +391,8 @@ fn dangling_address(align: u64) -> u128 {
 /// on a dangling pointer) moves the address exactly as it
 /// does natively. A displacement that would leave the
 /// positive range keeps the dangling address, as
-/// `displaced_address` keeps the slot.
-fn dangling_displaced(align: u64, projection: &[RefProj]) -> u128 {
+/// `displaced` keeps the base.
+fn dangling_displaced(align: u64, projection: &[RefProj]) -> u64 {
     let base = dangling_address(align);
     let mut sum: i128 = 0;
     for step in projection {
@@ -316,7 +400,7 @@ fn dangling_displaced(align: u64, projection: &[RefProj]) -> u128 {
             sum += d;
         }
     }
-    base.checked_add_signed(sum).unwrap_or(base)
+    displaced(base, sum).unwrap_or(base)
 }
 
 /// The byte offset of field `idx` of the aggregate at
@@ -353,14 +437,24 @@ fn align_up_u128(value: u128, align: u64) -> u128 {
     (value + a - 1) / a * a
 }
 
-/// A root price plus a signed byte displacement, kept only
-/// when the result is a guest-representable address.
-fn displaced_price(base: u128, offset: i128) -> Option<u128> {
-    let p = base as i128 + offset;
+/// A base address displaced by a byte offset: `None` when
+/// the displacement leaves the address space (a negative
+/// displacement from a small base, or an overflow).
+pub(crate) fn displaced(base: u64, offset: i128) -> Option<u64> {
+    let p = i128::from(base) + offset;
     if p >= 0 && p < (1i128 << 64) {
-        Some(p as u128)
+        Some(p as u64)
     } else {
         None
+    }
+}
+
+/// Round an address down to an alignment (a power of two).
+fn align_down_u64(value: u64, align: u64) -> u64 {
+    if align <= 1 {
+        value
+    } else {
+        value & !(align - 1)
     }
 }
 
@@ -370,8 +464,12 @@ fn displaced_price(base: u128, offset: i128) -> Option<u128> {
 /// a local the layout does not price (its declared size is
 /// unknown) — and the frame's total extent in bytes.
 pub(crate) struct SlotLayout {
-    slots: Vec<Option<u64>>,
-    extent: u64,
+    pub(crate) slots: Vec<Option<u64>>,
+    pub(crate) extent: u64,
+    /// The frame's alignment: the greatest alignment of any
+    /// local it prices. A frame's base is aligned to it, as a
+    /// native frame's is to its most-aligned local.
+    pub(crate) align: u64,
 }
 
 /// The block successors the storage-liveness dataflow runs
@@ -1000,14 +1098,14 @@ enum WalkTy {
 /// The order of two pointers into the same target, from the
 /// positions they denote in it: `None` for pointers into
 /// different targets, and for same-target positions whose order
-/// the projections do not determine. The synthetic addresses are
-/// unordered hashes, so an ordering the guest computes between
-/// two positions of one allocation — the `offset_from`
-/// precondition checks (`self >= origin`), the pointer pairs of
-/// the slice iterators — must be answered here: natively those
-/// positions have a definite order, and a hash order that
-/// happens to invert it makes a well-formed program read as a
-/// UB violation.
+/// the projections do not determine. An ordering the guest
+/// computes between two positions of one allocation — the
+/// `offset_from` precondition checks (`self >= origin`), the
+/// pointer pairs of the slice iterators — is answered here,
+/// from the positions themselves: two spellings of one
+/// position (an index step, a byte displacement) denote the
+/// same place, and only the projection walk says where each
+/// position sits.
 pub(crate) fn positional_order(a: &RefTarget, b: &RefTarget) -> Option<std::cmp::Ordering> {
 
     match (a, b) {
@@ -1103,109 +1201,60 @@ fn compare_projections(a: &[RefProj], b: &[RefProj]) -> Option<std::cmp::Orderin
     }
 }
 
-/// The metadata word a `dyn` fat pointer flattens to: a
-/// stable identity for the (concrete type, trait bounds) pair
-/// the vtable serves, in the same synthetic-address space
-/// [`synthetic_address`] assigns. The word names the vtable
-/// rather than denoting storage; only the interpreter's
-/// fat-value table turns a pattern carrying it back into the
-/// pointer value it came from.
-pub(crate) fn vtable_word(concrete: &str, traits: &[String]) -> u128 {
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    }
-    let key = format!("vtable:{concrete}:{}", traits.join("+"));
-    0x1_0000_0000u128 + u128::from(fnv1a(key.as_bytes()) & 0xFF_FFFF_FFFF_F000)
-}
 
-/// The data word a string value's fat pointer flattens to:
-/// an identity for the string's bytes in the synthetic
-/// address space. A string constant's storage has no other
-/// address in this model, and equal contents pool to one
-/// constant natively, so the bytes are the identity.
-pub(crate) fn str_data_word(s: &str) -> u128 {
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    }
-    let mut key = b"str:".to_vec();
-    key.extend_from_slice(s.as_bytes());
-    0x1_0000_0000u128 + u128::from(fnv1a(&key) & 0xFF_FFFF_FFFF_F000)
-}
 
-/// The data word a fat pointer flattens to: the base
-/// pointer's synthetic address where it has one. A base the
-/// address space does not cover (a byte string: a constant
-/// slice's storage in this model) gets an identity word
-/// keyed by the base value's own representation, the keying
-/// `synthetic_address` itself uses for its targets.
-pub(crate) fn data_word(base: &Value) -> u128 {
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    }
-    if let Some(addr) = synthetic_address(base) {
-        return addr;
-    }
-    let key = format!("fatbase:{base:?}");
-    0x1_0000_0000u128 + u128::from(fnv1a(key.as_bytes()) & 0xFF_FFFF_FFFF_F000)
-}
 
 #[test]
-fn synthetic_addresses_do_not_collide_at_scale() {
+fn pointer_addresses_do_not_collide_at_scale() {
     // A few thousand distinct allocation targets (a realistic
     // live-allocation count for one program) must all receive
-    // distinct synthetic addresses: a guest that keys a map by
-    // pointer address or asserts address distinctness observes
-    // any collision as two live objects sharing an address.
+    // distinct addresses: a guest that keys a map by pointer
+    // address or asserts address distinctness observes any
+    // collision as two live objects sharing an address.
+    let program = Program::new();
+    let interp = Interpreter::new(&program);
     let mut seen = sparagmos_mir::FastSet::default();
     for id in 0..3000u64 {
         let v = Value::Ref(RefTarget::Alloc {
             id,
             projection: Vec::new(),
         });
-        let addr = synthetic_address(&v).expect("address");
+        let addr = interp.pointer_address(&[], &v, None).expect("address");
         assert!(seen.insert(addr), "collision at allocation {id}");
     }
 }
 
 #[test]
-fn synthetic_address_of_bare_string_data_is_content_keyed() {
+fn pointer_address_of_bare_string_data_is_content_keyed() {
+    // Bare string/byte data interns in the const region keyed
+    // by content: equal contents share one address (as pooled
+    // constants do natively), distinct contents differ.
+    let program = Program::new();
+    let interp = Interpreter::new(&program);
     let a = Value::Str("probe::file.rs".to_string());
     let b = Value::Str("probe::file.rs".to_string());
     let c = Value::Str("probe::other.rs".to_string());
-    let addr = synthetic_address(&a).expect("bare str address");
-    assert_eq!(synthetic_address(&b), Some(addr));
-    assert_ne!(synthetic_address(&c), Some(addr));
+    let addr = interp.pointer_address(&[], &a, None).expect("bare str address");
+    assert_eq!(interp.pointer_address(&[], &b, None), Some(addr));
+    assert_ne!(interp.pointer_address(&[], &c, None), Some(addr));
     assert_ne!(addr, 0);
     let bytes = Value::Bytes(b"probe".to_vec());
-    assert!(synthetic_address(&bytes).is_some());
+    assert!(interp.pointer_address(&[], &bytes, None).is_some());
     assert_ne!(
-        synthetic_address(&bytes),
-        synthetic_address(&Value::Str("probe".to_string()))
+        interp.pointer_address(&[], &bytes, None),
+        interp.pointer_address(&[], &Value::Str("probe".to_string()), None)
     );
 }
 
 #[test]
-fn synthetic_address_moves_with_trailing_byte_displacement() {
+fn pointer_address_moves_with_trailing_byte_displacement() {
+    let program = Program::new();
+    let interp = Interpreter::new(&program);
     let base = Value::Ref(RefTarget::Alloc {
         id: 7,
         projection: Vec::new(),
     });
-    let base_addr = synthetic_address(&base).expect("address");
+    let base_addr = interp.pointer_address(&[], &base, None).expect("address");
     let displaced = |d: i128| {
         Value::Ref(RefTarget::Alloc {
             id: 7,
@@ -1215,24 +1264,36 @@ fn synthetic_address_moves_with_trailing_byte_displacement() {
     // A byte-displaced pointer's address is the base target's
     // address plus the displacement -- the relation the
     // compiler's inserted alignment checks key on.
-    assert_eq!(synthetic_address(&displaced(1)), Some(base_addr + 1));
-    assert_eq!(synthetic_address(&displaced(-8)), Some(base_addr - 8));
+    assert_eq!(
+        interp.pointer_address(&[], &displaced(1), None),
+        Some(base_addr + 1)
+    );
+    assert_eq!(
+        interp.pointer_address(&[], &displaced(-8), None),
+        Some(base_addr - 8)
+    );
     // Consecutive trailing displacements accumulate.
     let twice = Value::Ref(RefTarget::Alloc {
         id: 7,
         projection: vec![RefProj::ByteOffset(3), RefProj::ByteOffset(4)],
     });
-    assert_eq!(synthetic_address(&twice), Some(base_addr + 7));
-    // A displacement in the middle of a projection is part of
-    // the target's identity, not a priced displacement: the
-    // address is a slot of its own, as before.
+    assert_eq!(
+        interp.pointer_address(&[], &twice, None),
+        Some(base_addr + 7)
+    );
+    // A first-field step after a byte displacement prices
+    // exactly: the field sits at offset 0 of the displaced
+    // position, so the address is the displaced base — where
+    // the old hash model gave the position an identity slot
+    // of its own, unrelated to the base.
     let middle = Value::Ref(RefTarget::Alloc {
         id: 7,
         projection: vec![RefProj::ByteOffset(1), RefProj::Field(0)],
     });
-    let middle_addr = synthetic_address(&middle).expect("address");
-    assert_eq!(middle_addr % 0x1_0000, 0);
-    assert_ne!(middle_addr, base_addr + 1);
+    assert_eq!(
+        interp.pointer_address(&[], &middle, None),
+        Some(base_addr + 1)
+    );
 }
 
 impl<'a> Interpreter<'a> {
@@ -1287,91 +1348,295 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// The synthetic address of a pointer value with the
-    /// size-aware normalisation [`synthetic_address`] cannot
-    /// perform on the value alone: an element position in a
-    /// zero-sized element sequence denotes the same address
-    /// whatever its index — the position's byte displacement is
-    /// zero — so the identity key is hashed from the target with
-    /// such positions normalised to the sequence's base (see
-    /// [`Self::canonical_target`]), and a denominated trailing
-    /// element step converts to the byte displacement it
-    /// denotes, so the spellings of one position share one
-    /// address. Every other position keeps the plain synthetic
-    /// identity: the address returned here differs from
-    /// [`synthetic_address`]'s only where an element step was
-    /// actually normalised.
-    /// `leaf_ty` is the declared pointee type of the operand the
-    /// value was read from, when the caller knows it: it prices
-    /// the normalisation of targets whose root type the
-    /// interpreter does not record (allocations, constant
-    /// aggregates).
+    /// The canonical address of a pointer value: the address
+    /// is the pointer's identity for every address purpose in
+    /// the model — pointer-to-integer casts produce it,
+    /// equality and ordering compare it, alignment checks
+    /// read it (migration increment M1-2: pointers are
+    /// addresses in the guest memory substrate, see the
+    /// `memory` field). The address is derived from the
+    /// storage the value denotes: a place at its frame base
+    /// plus its stack slot plus the projection's byte
+    /// displacement, a static at its statics-region address,
+    /// an allocation at its heap-region address, a bare value
+    /// root at its interned const-region address, a function
+    /// at its code-range slot, a zero-sized root at its
+    /// alignment. Element positions are normalised first (see
+    /// [`Self::canonical_target`]): a zero-sized element
+    /// position is the sequence's base, and a denominated
+    /// trailing element step converts to the byte displacement
+    /// it denotes, so the spellings of one position share one
+    /// address. `None` where the model cannot derive an
+    /// address (a place in a frame whose base was evicted, a
+    /// projection whose displacement is not derivable).
+    /// `leaf_ty` is the declared pointee type of the operand
+    /// the value was read from, when the caller knows it: it
+    /// denominates the normalisation of targets whose root
+    /// type the interpreter does not record (allocations,
+    /// constant aggregates).
     pub(crate) fn pointer_address(
         &self,
         frames: &[Frame],
         value: &Value,
         leaf_ty: Option<&Ty>,
-    ) -> Option<u128> {
-        if matches!(
-            value,
-            Value::Ref(RefTarget::Address(_)) | Value::Ref(RefTarget::Null)
-        ) {
-            return synthetic_address(value);
-        }
-        // A dyn fat pointer over an address-only base has the
-        // base's address (see `synthetic_address`).
-        if let Value::DynRef { base, .. } = value {
-            if matches!(
-                &**base,
-                Value::Ref(RefTarget::Address(_)) | Value::Ref(RefTarget::Null)
-            ) {
-                return synthetic_address(value);
+    ) -> Option<u64> {
+        self.pointer_address_impl(frames, value, leaf_ty)
+    }
+
+    fn pointer_address_impl(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+        leaf_ty: Option<&Ty>,
+    ) -> Option<u64> {
+        match value {
+            Value::Ref(RefTarget::Address(addr)) => Some(self.address_word(*addr)),
+            Value::Ref(RefTarget::Null) => Some(0),
+            Value::Ref(target) => match target {
+                // A value root keeps one part of its canonical
+                // form: the identity substitution a materialised
+                // constant block's typed view carries (the view
+                // denotes the block, see `note_mat_origin`), so
+                // the base is substituted before pricing. The
+                // projection is priced as spelled, like every
+                // other root: the canonicalisation's backward
+                // walk would absorb a trailing `Index(0)` step
+                // into the root, losing the first-element shape
+                // `target_address`'s empty-fat-value rule keys
+                // on.
+                RefTarget::Value(base, projection) => {
+                    let base = match self
+                        .mat_origins
+                        .borrow()
+                        .get(&format!("{base:?}"))
+                    {
+                        Some(origin) => origin.clone(),
+                        None => (**base).clone(),
+                    };
+                    let target = RefTarget::Value(
+                        Box::new(base),
+                        projection.clone(),
+                    );
+                    let (target, offset) =
+                        split_trailing_byte_offsets(&target);
+                    let base_addr = self
+                        .target_address(frames, &target, leaf_ty)
+                        .or_else(|| self.intern_value_address(value))?;
+                    displaced(base_addr, offset)
+                }
+                // Place, static and allocation roots price
+                // from the target as spelled: the projection
+                // walk in `target_address` denominates every
+                // step it can (an element step is index x
+                // element size from the root's own types,
+                // exactly the canonical form's displacement),
+                // and the first-element shapes the vec-buffer
+                // and empty-sequence rules key on reach them
+                // verbatim — the canonicalisation absorbs an
+                // `Index(0)` step into the root, which would
+                // lose the distinction between a sequence's
+                // first element and the sequence value itself.
+                //
+                // A target the walk cannot denominate at all
+                // (a local with no recorded slot, a step no
+                // denomination covers) still needs the address
+                // the guest's own address-observing machinery
+                // asks for — std's ub-checks and pointer-to-
+                // integer casts are defined for every pointer
+                // value. The reference value itself is interned
+                // in the const region, keyed by its rendered
+                // form: the address is a real carve in the guest
+                // address space, stable for the target, distinct
+                // from every other target's, and it resolves
+                // back to the value through the const ranges.
+                // Dereferences never use it — they resolve
+                // through the legacy stores, as every deref in
+                // this increment does.
+                _ => self
+                    .target_address(frames, target, leaf_ty)
+                    .or_else(|| self.intern_value_address(value)),
             }
+            // A fat pointer's data address is its base's: the
+            // metadata word is not part of the address.
+            Value::FatRef { base, .. } => {
+                let elem = match leaf_ty {
+                    Some(Ty::Slice(elem)) => Some(&**elem),
+                    _ => None,
+                };
+                let base = self.canonical_base_value(frames, base, elem);
+                self.pointer_address(frames, &base, leaf_ty)
+                    .or_else(|| self.intern_value_address(value))
+            }
+            Value::DynRef { base, .. } => match base.as_ref() {
+                // A trait object's data pointer over a bare
+                // value (a `&dyn` formed on an inline payload):
+                // the payload's address is its interned
+                // const-region address, as a reference to the
+                // same value prices.
+                Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. } => {
+                    self.pointer_address(frames, base, None)
+                }
+                _ => self.pointer_address(
+                    frames,
+                    &Value::Ref(crate::value::RefTarget::value(
+                        (**base).clone(),
+                    )),
+                    None,
+                ),
+            },
+            // A one-field wrapper around a pointer (a
+            // `NonNull`, a one-variant wrapper enum) is the
+            // pointer it wraps for address purposes, the same
+            // transparency `FnPtr::from_ptr`'s unwrapping
+            // applies.
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                self.pointer_address(frames, &fields[0], leaf_ty)
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                self.pointer_address(frames, &items[0], leaf_ty)
+            }
+            Value::FnPtr(name) => Some(self.fn_address(name)),
+            Value::Closure { def, env } if env.is_empty() => {
+                Some(self.fn_address(def))
+            }
+            // A bare string or byte value is the data itself
+            // in this model (see `deref_value` in
+            // `interp/memory.rs`): a `&str` materialised as
+            // bare string data, such as a caller-location
+            // stamp's file string, reaches the pointer-address
+            // machinery as the data value, not as a reference
+            // to it. Its address is its interned const-region
+            // address, keyed by its contents, as pooled
+            // constants share one address natively. A
+            // capturing closure interns the same way.
+            Value::Str(_) | Value::Bytes(_) | Value::Closure { .. } => {
+                self.intern_value_address(value)
+            }
+            _ => None,
         }
-        // The arithmetic address model (see
-        // [`Self::arithmetic_price`]): where it derives an
-        // address, that address — not the synthetic hash —
-        // is the pointer's identity, so two storages the
-        // compiler's stack colouring would share a slot
-        // compare equal, a packed field's address is its
-        // base plus its layout offset, and a zero-sized
-        // root's address is its alignment, as natively.
-        if let Some(price) = self.arithmetic_price(value, leaf_ty, Some(frames)) {
-            return Some(price);
-        }
-        match self.canonical_address_key(frames, value, leaf_ty) {
-            Some((key, offset)) => Some(displaced_address(&key, offset)),
-            None => synthetic_address(value),
+    }
+
+    /// A raw address word's canonical form: a word naming a
+    /// vtable identity (the form a converted vtable constant
+    /// still carries in this increment) denotes the vtable's
+    /// real address in the const region; every other word is
+    /// already an address and passes through.
+    pub(crate) fn address_word(&self, addr: u64) -> u64 {
+        if self.program().vtable_identities.contains_key(&addr) {
+            self.vtable_address_for(addr)
+        } else {
+            addr
         }
     }
 
     /// Record the stack base of a freshly pushed frame (see
-    /// the `frame_info` field): the new frame's slot area sits
-    /// one frame extent below the caller's base; the entry
-    /// frame's sits one extent below the stack top. A frame
-    /// id that already has a base keeps it. A body whose slot
-    /// layout is unknown still advances the chain by a
-    /// minimal extent, so its callees' frames price normally.
+    /// the `frame_info` field): the new frame's slot area
+    /// sits one frame extent below the nearest registered
+    /// caller's base in the current thread's guest stack
+    /// region; the entry frame's sits one extent below the
+    /// region's top. A frame id that already has a base keeps
+    /// it. A body whose slot layout is unknown still advances
+    /// the chain by a minimal extent, so its callees' frames
+    /// address normally. A descent that would cross the
+    /// region's base starts a fresh region instead (see
+    /// [`Self::carve_stack_region`]).
     pub(crate) fn register_frame_base(&self, frames: &[Frame], id: u64, func: &str) {
-        let mut info = self.frame_info.borrow_mut();
-        if info.contains_key(&id) {
+        if self.frame_info.borrow().contains_key(&id) {
             return;
         }
-        let caller_base = frames
-            .last()
-            .and_then(|f| info.get(&f.id).map(|(_, b)| *b));
-        let extent = self
-            .slot_layout(func)
-            .map(|l| u128::from(l.extent))
-            .unwrap_or(16);
-        let base = match caller_base {
-            Some(cb) => cb - extent,
-            None => STACK_TOP - extent,
+        let caller_base = frames.iter().rev().find_map(|f| {
+            self.frame_info
+                .borrow()
+                .get(&f.id)
+                .map(|(_, b)| *b)
+        });
+        let (extent, align) = match self.slot_layout(func) {
+            Some(l) => (l.extent, l.align.max(16)),
+            None => (16, 16),
         };
+        let base = self.stack_base_below(caller_base, extent, align);
+        let mut info = self.frame_info.borrow_mut();
         info.insert(id, (func.to_string(), base));
+        self.stack_ranges.borrow_mut().insert(base, (id, extent));
         if info.len() > FRAME_INFO_LIMIT {
             self.evict_frame_bases(&mut info, frames, id);
         }
+    }
+
+    /// The base for a frame of `extent` bytes and alignment
+    /// `align` descending from `caller_base` in the current
+    /// thread's stack region (from the region's top when
+    /// there is no caller), starting a fresh region when the
+    /// descent would cross the current region's base.
+    fn stack_base_below(
+        &self,
+        caller_base: Option<u64>,
+        extent: u64,
+        align: u64,
+    ) -> u64 {
+        let tid = self.current_thread_id();
+        let top = self.thread_stack_top(tid);
+        let candidate = match caller_base {
+            Some(cb) if cb >= extent => align_down_u64(cb - extent, align),
+            _ => align_down_u64(top - extent, align),
+        };
+        let region_base = self
+            .stack_regions
+            .borrow()
+            .get(&tid)
+            .and_then(|regions| regions.last().copied());
+        match region_base {
+            Some(rb) if candidate < rb => {
+                let top = self.carve_stack_region(tid);
+                align_down_u64(top - extent, align)
+            }
+            _ => candidate,
+        }
+    }
+
+    /// The top of the current stack region of thread `tid`,
+    /// carving the thread's first region when it has none.
+    fn thread_stack_top(&self, tid: u64) -> u64 {
+        if let Some(base) = self
+            .stack_regions
+            .borrow()
+            .get(&tid)
+            .and_then(|regions| regions.last().copied())
+        {
+            let len = self
+                .memory
+                .borrow()
+                .classify(base)
+                .map(|info| info.len)
+                .unwrap_or(0);
+            return base + len;
+        }
+        self.carve_stack_region(tid)
+    }
+
+    /// Carve a fresh guest stack region for thread `tid` and
+    /// return its top. The region is sized from the thread's
+    /// configured stack budget (see `InterpConfig`): the
+    /// substrate commits lazily on Unix, so the reservation
+    /// costs address space, not pages.
+    fn carve_stack_region(&self, tid: u64) -> u64 {
+        let budget = if tid == 1 {
+            self.config.main_stack_size
+        } else {
+            self.config.thread_stack_size
+        };
+        let len = (budget as u64).saturating_mul(2).max(1 << 22);
+        let base = self
+            .memory
+            .borrow_mut()
+            .add_stack(len)
+            .expect("guest stack region reservation");
+        self.stack_regions
+            .borrow_mut()
+            .entry(tid)
+            .or_default()
+            .push(base);
+        base + len
     }
 
     /// Drop retained frame bases (see the `frame_info` field)
@@ -1382,16 +1647,15 @@ impl<'a> Interpreter<'a> {
     /// stack in `frames`, every parked segment's own frames and
     /// the frames below them they reference all keep theirs, so
     /// a place priced while its frame can still be named keeps
-    /// its arithmetic price. Pricing a pointer into a frame
-    /// whose base was dropped falls back to the synthetic-hash
-    /// price, the model's standing answer where it cannot
-    /// derive an arithmetic one. If the thread table is
-    /// momentarily borrowed, eviction is deferred to a later
+    /// its address. A pointer into a frame whose base was
+    /// dropped has no derivable address, the model's standing
+    /// answer where it cannot derive one. If the thread table
+    /// is momentarily borrowed, eviction is deferred to a later
     /// registration rather than risk dropping a parked frame's
     /// base.
     fn evict_frame_bases(
         &self,
-        info: &mut sparagmos_mir::FastMap<u64, (String, u128)>,
+        info: &mut sparagmos_mir::FastMap<u64, (String, u64)>,
         frames: &[Frame],
         newest: u64,
     ) {
@@ -1421,7 +1685,9 @@ impl<'a> Interpreter<'a> {
             if info.len() <= target {
                 break;
             }
-            info.remove(&id);
+            if let Some((_, base)) = info.remove(&id) {
+                self.stack_ranges.borrow_mut().remove(&base);
+            }
         }
     }
 
@@ -1515,7 +1781,7 @@ impl<'a> Interpreter<'a> {
 
     /// The slot layout of the body named `func`, computed
     /// once and cached (see the `body_slots` field).
-    fn slot_layout(&self, func: &str) -> Option<std::rc::Rc<SlotLayout>> {
+    pub(crate) fn slot_layout(&self, func: &str) -> Option<std::rc::Rc<SlotLayout>> {
         if let Some(hit) = self.body_slots.borrow().get(func) {
             return hit.clone();
         }
@@ -1587,7 +1853,7 @@ impl<'a> Interpreter<'a> {
                 // A `Vec` local takes no slot from the
                 // recorded sizes: its positions are
                 // denominated in the buffer and identity
-                // domains (see `vec_buffer_price`), and a
+                // domains (see `vec_buffer_address`), and a
                 // slot would re-denominate its root — the
                 // spelling the vector's data pointers
                 // carry, as the base of the slice fat
@@ -2407,46 +2673,22 @@ impl<'a> Interpreter<'a> {
         // is at least one slot of the frame alignment.
         let extent = u64::try_from(align_up_u128(u128::from(extent), 16).max(16))
             .ok()?;
-        Some(SlotLayout { slots, extent })
+        Some(SlotLayout {
+            slots,
+            extent,
+            align: aligns.iter().copied().max().unwrap_or(1),
+        })
     }
 
-    /// The arithmetic address of a pointer value (see
-    /// [`Self::pointer_address`]): the price codegen's
-    /// address assignment implies — a place at its frame
-    /// base plus its stack slot plus the projection's byte
-    /// displacement, a static in the statics region, an
-    /// allocation in the heap region, a zero-sized root at
-    /// its alignment — or `None` where the model cannot
-    /// derive it, in which case the caller keeps the
-    /// synthetic-hash price.
-    pub(crate) fn arithmetic_price(
-        &self,
-        value: &Value,
-        leaf_ty: Option<&Ty>,
-        frames: Option<&[Frame]>,
-    ) -> Option<u128> {
-        match value {
-            Value::Ref(target) => self.price_target(target, leaf_ty, frames),
-            // A fat pointer's data address is its base's: the
-            // metadata word is not part of the address.
-            Value::FatRef { base, .. } => {
-                self.arithmetic_price(base, leaf_ty, frames)
-            }
-            Value::DynRef { base, .. } => {
-                self.arithmetic_price(base, None, frames)
-            }
-            _ => None,
-        }
-    }
 
-    /// The arithmetic address of the storage a target
-    /// denotes (see [`Self::arithmetic_price`]).
-    fn price_target(
+    /// The address of the storage a target denotes (see
+    /// [`Self::pointer_address`]).
+    fn target_address(
         &self,
+        frames: &[Frame],
         target: &RefTarget,
         leaf_ty: Option<&Ty>,
-        frames: Option<&[Frame]>,
-    ) -> Option<u128> {
+    ) -> Option<u64> {
         match target {
             RefTarget::Place {
                 frame,
@@ -2478,59 +2720,88 @@ impl<'a> Interpreter<'a> {
                 // in this local denotes the vector's data
                 // buffer — a heap allocation in the guest's
                 // semantics, not the local's own storage — so
-                // it prices from the buffer's own base (see
-                // `vec_buffer_price`), not from the local's
+                // it addresses from the buffer's own base (see
+                // `vec_buffer_address`), not from the local's
                 // slot: the slot is sized by the `Vec` value's
                 // footprint, and walking a buffer-sized
-                // element space from it prices the buffer's
+                // element space from it addresses the buffer's
                 // positions over every neighbouring storage.
                 // Only the frame-carrying entry points can
                 // see the root's current value.
-                if let Some(frames) = frames {
-                    if let Some(price) = self.vec_buffer_price(
-                        frames,
-                        *frame,
-                        *local,
-                        projection,
-                        root_ty,
-                        root_elem_size,
-                        root_elem_align,
-                        leaf_ty,
-                    ) {
-                        return Some(price);
-                    }
+                if let Some(addr) = self.vec_buffer_address(
+                    frames,
+                    *frame,
+                    *local,
+                    projection,
+                    root_ty,
+                    root_elem_size,
+                    root_elem_align,
+                    leaf_ty,
+                ) {
+                    return Some(addr);
                 }
                 // A first-element position in an empty
                 // sequence value denotes a buffer the value
                 // does not have: its address is the element
                 // type's dangling address (see
-                // `empty_sequence_price`). Only the
+                // `empty_sequence_address`). Only the
                 // frame-carrying entry points can see the
                 // root's current value.
-                if let Some(frames) = frames {
-                    if let Some(price) = self.empty_sequence_price(
-                        frames, *frame, *local, projection, root_ty,
-                    ) {
-                        return Some(price);
-                    }
+                if let Some(addr) = self.empty_sequence_address(
+                    frames, *frame, *local, projection, root_ty,
+                ) {
+                    return Some(addr);
                 }
                 let layout = self.slot_layout(&func)?;
                 let slot = layout.slots.get(*local).copied()??;
                 let root_field_layouts = body.local_field_layouts.get(*local);
-                let offset = self.projection_offset_with_root_layout(
-                    Some(root_ty),
-                    projection,
-                    leaf_ty,
-                    root_elem_size,
-                    root_field_layouts,
-                )?;
-                displaced_price(base + u128::from(slot), offset)
+                let offset = self
+                    .projection_offset_with_root_layout(
+                        Some(root_ty),
+                        projection,
+                        leaf_ty,
+                        root_elem_size,
+                        root_field_layouts,
+                    )
+                    .or_else(|| {
+                        let root = frames
+                            .iter()
+                            .find(|f| f.id == *frame)
+                            .and_then(|f| f.locals.get(*local));
+                        self.hybrid_projection_offset(
+                            Some(root_ty),
+                            root,
+                            projection,
+                            leaf_ty,
+                        )
+                    })?;
+                displaced(base.checked_add(slot)?, offset)
             }
             RefTarget::Static { name, projection } => {
-                let root_ty = self.program().static_tys.get(name);
-                let offset =
-                    self.projection_offset(root_ty, projection, leaf_ty)?;
-                displaced_price(self.static_price(name), offset)
+                // The type tables are keyed by the static's
+                // own name; a thread-local's key names its
+                // owning thread first (see `static_address`).
+                let base_name = name
+                    .strip_prefix("\u{1}tls\u{1}")
+                    .and_then(|rest| rest.split_once('\u{1}').map(|(_, n)| n))
+                    .unwrap_or(name);
+                let root_ty = self.program().static_tys.get(base_name);
+                let offset = self
+                    .projection_offset(root_ty, projection, leaf_ty)
+                    .or_else(|| {
+                        self.projection_offset(None, projection, leaf_ty)
+                    })
+                    .or_else(|| {
+                        let stored =
+                            self.statics.borrow().get(name).cloned();
+                        self.hybrid_projection_offset(
+                            root_ty,
+                            stored.as_ref(),
+                            projection,
+                            leaf_ty,
+                        )
+                    })?;
+                displaced(self.static_address(name), offset)
             }
             RefTarget::Alloc { id, projection } => {
                 if let Some((size, align)) = self.alloc_layout(*id) {
@@ -2551,19 +2822,25 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let root_ty = self.alloc_ty(*id);
-                let offset = self.projection_offset(
-                    root_ty.as_ref(),
-                    projection,
-                    leaf_ty,
-                )?;
-                displaced_price(self.heap_price(*id), offset)
+                let offset = self
+                    .projection_offset(root_ty.as_ref(), projection, leaf_ty)
+                    .or_else(|| {
+                        let stored = self.allocs.borrow().get(id).cloned();
+                        self.hybrid_projection_offset(
+                            root_ty.as_ref(),
+                            stored.as_ref(),
+                            projection,
+                            leaf_ty,
+                        )
+                    })?;
+                displaced(self.alloc_address(*id)?, offset)
             }
             RefTarget::Value(base, projection) => {
                 // An empty fat pointer's element-0 position is
                 // its base pointer itself (see the FatRef arm of
-                // `project_value`): the position prices as the
-                // base pointer prices, not as a synthetic slot
-                // of the fat value, so a data pointer extracted
+                // `project_value`): the position addresses as
+                // the base pointer addresses, not as a slot of
+                // the fat value, so a data pointer extracted
                 // from an empty slice constant compares equal
                 // to the dangling pointer it was formed from.
                 if let Value::FatRef {
@@ -2572,7 +2849,7 @@ impl<'a> Interpreter<'a> {
                 } = base.as_ref()
                 {
                     if matches!(projection.as_slice(), [RefProj::Index(0)]) {
-                        return self.arithmetic_price(inner, leaf_ty, frames);
+                        return self.pointer_address(frames, inner, leaf_ty);
                     }
                 }
                 // A scalar-free value tree is zero-sized
@@ -2589,33 +2866,35 @@ impl<'a> Interpreter<'a> {
                         return Some(dangling_displaced(align, projection));
                     }
                 }
-                if projection.is_empty() {
-                    return None;
-                }
-                // The root prices as the bare value target
-                // does (its synthetic-hash slot); the
-                // projection's displacement is arithmetic
+                // The root addresses as the bare value itself
+                // does (its interned const-region address);
+                // the projection's displacement is arithmetic
                 // where derivable.
-                let root = Value::Ref(RefTarget::Value(base.clone(), Vec::new()));
-                let key = address_key(&root)?;
+                let root = self.intern_value_address(base)?;
+                if projection.is_empty() {
+                    return Some(root);
+                }
                 let offset =
                     self.projection_offset(None, projection, leaf_ty)?;
-                displaced_price(hash_address_key(&key), offset)
+                displaced(root, offset)
             }
-            RefTarget::Address(addr) => Some(u128::from(*addr)),
+            RefTarget::Address(addr) => Some(self.address_word(*addr)),
             RefTarget::Null => Some(0),
         }
     }
 
-    /// The synthetic address of a static storage's base,
-    /// assigned from the statics region on first use: each
-    /// static occupies at least its alignment's worth of the
-    /// region, so distinct statics — zero-sized ones
-    /// included — never share an address, and none lands on
-    /// the dangling address its alignment would name.
-    pub(crate) fn static_price(&self, name: &str) -> u128 {
-        if let Some(p) = self.static_prices.borrow().get(name) {
-            return *p;
+    /// The real address of a static storage's base, carved
+    /// from the statics region of the guest address space:
+    /// at load for every static the program's tables name
+    /// (see [`Self::init_address_space`]), or on first demand
+    /// for a name the load pass did not cover. Each static
+    /// occupies at least its alignment's worth of the region,
+    /// so distinct statics — zero-sized ones included — never
+    /// share an address, and none lands on the dangling
+    /// address its alignment would name.
+    pub(crate) fn static_address(&self, name: &str) -> u64 {
+        if let Some(a) = self.static_addrs.borrow().get(name) {
+            return *a;
         }
         // A thread-local storage's key names its owning thread
         // before the static's own name (see `tls_store_key`); the
@@ -2644,7 +2923,11 @@ impl<'a> Interpreter<'a> {
         }) = self.program().static_seeds.get(base_name)
         {
             if other != base_name && projection.is_empty() {
-                return self.static_price(other);
+                let addr = self.static_address(other);
+                self.static_addrs
+                    .borrow_mut()
+                    .insert(name.to_string(), addr);
+                return addr;
             }
         }
         // The alignment the static's own attributes demand can
@@ -2657,13 +2940,21 @@ impl<'a> Interpreter<'a> {
             Some(declared) => align.max(*declared),
             None => align,
         };
-        let price = align_up_u128(self.static_cursor.get(), align);
-        self.static_cursor
-            .set(price + u128::from(size.max(align).max(1)));
-        self.static_prices
+        let extent = size.max(align).max(1);
+        let addr = {
+            let mut mem = self.memory.borrow_mut();
+            mem.alloc_static(extent, align)
+                .or_else(|| mem.alloc(extent, align))
+                .expect("guest address space exhausted for a static")
+        };
+        self.static_addrs
             .borrow_mut()
-            .insert(name.to_string(), price);
-        price
+            .insert(name.to_string(), addr);
+        self.static_ranges
+            .borrow_mut()
+            .entry(addr)
+            .or_insert_with(|| (base_name.to_string(), extent));
+        addr
     }
 
     /// The (size, align) an allocation was created with,
@@ -2690,41 +2981,45 @@ impl<'a> Interpreter<'a> {
         self.alloc_layouts.borrow_mut().insert(id, (size, align));
     }
 
-    /// The synthetic address of an allocation's base (see
-    /// the `heap_prices` field): prices follow allocation-id
-    /// order, each allocation occupying its layout's extent,
-    /// so two live allocations' addresses order as they were
-    /// created and never overlap. An allocation whose layout
-    /// is unknown reserves a nominal extent so later
-    /// allocations still price; only an address comparison
-    /// against an un-layouted allocation's interior can
-    /// observe the approximation.
-    fn heap_price(&self, id: u64) -> u128 {
-        if let Some(p) = self.heap_prices.borrow().get(&id) {
-            return *p;
+    /// The real address of an allocation's base (see the
+    /// `alloc_addrs` field), carved from the heap region of
+    /// the guest address space on first demand through the
+    /// guest allocator: the allocation occupies its layout's
+    /// extent (at least its alignment's worth, so two live
+    /// allocations never share an address), and a freed
+    /// allocation's range returns to the allocator exactly
+    /// as a native free returns it. An allocation whose
+    /// layout is unknown reserves a nominal extent; only an
+    /// address comparison against an un-layouted allocation's
+    /// interior can observe the approximation. `None` only
+    /// when the address space itself is exhausted.
+    pub(crate) fn alloc_address(&self, id: u64) -> Option<u64> {
+        if let Some(a) = self.alloc_addrs.borrow().get(&id) {
+            return Some(*a);
         }
-        let (mut next_id, mut cursor) = self.heap_cursor.get();
-        if next_id == 0 {
-            next_id = 1;
-            cursor = HEAP_BASE;
+        let (size, align) = self.alloc_layout(id).unwrap_or((4096, 8));
+        let extent = size.max(align).max(1);
+        let addr = self.memory.borrow().alloc(extent, align)?;
+        self.alloc_addrs.borrow_mut().insert(id, addr);
+        self.heap_ranges
+            .borrow_mut()
+            .insert(addr, (id, extent, align));
+        // Mirror the stored value into the allocation's
+        // memory, so the byte image agrees with the store
+        // from the moment the address exists (best effort:
+        // the codec covers the shapes it knows).
+        let stored = self.allocs.borrow().get(&id).cloned();
+        if let (Some(value), Some(ty)) = (stored, self.alloc_ty(id)) {
+            self.mirror_value_at(addr, &ty, &value);
         }
-        let mut prices = self.heap_prices.borrow_mut();
-        while next_id <= id {
-            let (size, align) = self.alloc_layout(next_id).unwrap_or((16, 8));
-            let price = align_up_u128(cursor, align);
-            prices.insert(next_id, price);
-            cursor = price + u128::from(size.max(align).max(1));
-            next_id += 1;
-        }
-        self.heap_cursor.set((next_id, cursor));
-        prices[&id]
+        Some(addr)
     }
 
-    /// The price of an element position in the data buffer
+    /// The address of an element position in the data buffer
     /// of a `Vec` value held in a frame local (see
-    /// [`Self::price_target`]): the buffer's base in the
-    /// buffer region plus the projection's byte displacement,
-    /// so one buffer has one price base and its positions sit
+    /// [`Self::target_address`]): the buffer's base in the
+    /// heap region plus the projection's byte displacement,
+    /// so one buffer has one address base and its positions sit
     /// at exact element steps from it. `None` when the root
     /// is not a `Vec` place holding a vector value, the
     /// projection does not step into the buffer (its first
@@ -2736,7 +3031,7 @@ impl<'a> Interpreter<'a> {
     /// dangling address displaced by the projection's
     /// offset, so an empty buffer has the one price domain
     /// too.
-    fn vec_buffer_price(
+    fn vec_buffer_address(
         &self,
         frames: &[Frame],
         frame_id: u64,
@@ -2746,7 +3041,7 @@ impl<'a> Interpreter<'a> {
         root_elem_size: Option<u64>,
         root_elem_align: Option<u64>,
         leaf_ty: Option<&Ty>,
-    ) -> Option<u128> {
+    ) -> Option<u64> {
         let Ty::Adt(name) = root_ty else {
             return None;
         };
@@ -2849,47 +3144,60 @@ impl<'a> Interpreter<'a> {
             root_elem_size,
         )?;
         if cap == 0 {
-            return displaced_price(dangling_address(align), offset);
+            return displaced(dangling_address(align), offset);
         }
-        let base = self.buffer_price(frame_id, local, cap, elem_size, align);
-        displaced_price(base, offset)
+        let base = self.buffer_address(frame_id, local, cap, elem_size, align);
+        displaced(base, offset)
     }
 
-    /// The synthetic address of the data buffer of the
-    /// `Vec` value held in the (`frame`, `local`) place,
-    /// assigned from the buffer region on first pricing:
-    /// each buffer reserves its capacity's extent
-    /// (`cap x elem_size` — the extent the guest can observe
-    /// the buffer spanning), so two live buffers' priced
-    /// ranges never overlap, and a buffer's positions price
-    /// at exact element steps from the one base for as long
-    /// as the value stays in its local. A buffer keeps the
-    /// base and the extent it was first priced with; a
-    /// growth past that extent after first pricing is the
-    /// one approximation, of the same kind [`Self::heap_price`]
-    /// documents for an allocation whose layout is unknown.
-    fn buffer_price(
+    /// The real address of the data buffer of the `Vec`
+    /// value held in the (`frame`, `local`) place, carved
+    /// from the heap region of the guest address space on
+    /// first pricing: each buffer reserves its capacity's
+    /// extent (`cap x elem_size` — the extent the guest can
+    /// observe the buffer spanning), so two live buffers'
+    /// ranges never overlap, and a buffer's positions
+    /// address at exact element steps from the one base for
+    /// as long as the value stays in its local. A buffer
+    /// keeps the base and the extent it was first priced
+    /// with; a growth past that extent after first pricing
+    /// is the one approximation, of the same kind
+    /// [`Self::alloc_address`] documents for an allocation
+    /// whose layout is unknown.
+    fn buffer_address(
         &self,
         frame: u64,
         local: usize,
         cap: u128,
         elem_size: u64,
         elem_align: u64,
-    ) -> u128 {
-        if let Some(p) = self.buffer_prices.borrow().get(&(frame, local)) {
-            return *p;
+    ) -> u64 {
+        if let Some(a) = self.buffer_addrs.borrow().get(&(frame, local)) {
+            return *a;
         }
         let align = elem_align.max(1);
-        let extent = u128::from(elem_size)
-            .saturating_mul(cap)
-            .max(u128::from(align))
-            .max(1);
-        let price = align_up_u128(self.buffer_cursor.get(), align);
-        self.buffer_cursor.set(price + extent);
-        self.buffer_prices
+        let extent = u64::try_from(
+            u128::from(elem_size)
+                .saturating_mul(cap)
+                .max(u128::from(align))
+                .max(1),
+        )
+        .unwrap_or(u64::MAX);
+        let addr = {
+            let from_heap = self.memory.borrow().alloc(extent, align);
+            match from_heap {
+                Some(addr) => addr,
+                None => self
+                    .memory
+                    .borrow_mut()
+                    .alloc_const(extent, align)
+                    .expect("guest address space exhausted for a Vec buffer"),
+            }
+        };
+        self.buffer_addrs
             .borrow_mut()
-            .insert((frame, local), price);
-        price
+            .insert((frame, local), addr);
+        addr
     }
 
     /// The price of a first-element position in an empty
@@ -2902,14 +3210,14 @@ impl<'a> Interpreter<'a> {
     /// trailing byte displacements), the root's current
     /// value is not an empty sequence aggregate, or the
     /// root type does not denote a sequence.
-    fn empty_sequence_price(
+    fn empty_sequence_address(
         &self,
         frames: &[Frame],
         frame_id: u64,
         local: usize,
         projection: &[RefProj],
         root_ty: &Ty,
-    ) -> Option<u128> {
+    ) -> Option<u64> {
         let mut end = projection.len();
         let mut byte_offset: i128 = 0;
         while end > 0 {
@@ -2943,7 +3251,7 @@ impl<'a> Interpreter<'a> {
                 u64::try_from(self.layout_of(tag)?.1).ok()?
             }
         };
-        displaced_price(dangling_address(align), byte_offset)
+        displaced(dangling_address(align), byte_offset)
     }
 
     /// The byte displacement a projection denotes from its
@@ -2955,9 +3263,9 @@ impl<'a> Interpreter<'a> {
     /// it; without one, only the sequence positions a leaf
     /// type denominates from the end (a heap buffer's
     /// element positions) are priced. `None` when any step's
-    /// displacement is not derivable — the caller falls
-    /// back to synthetic-hash pricing for the whole target.
-    fn projection_offset(
+    /// displacement is not derivable — the caller derives
+    /// no address for the whole target.
+    pub(crate) fn projection_offset(
         &self,
         root_ty: Option<&Ty>,
         projection: &[RefProj],
@@ -3191,7 +3499,7 @@ impl<'a> Interpreter<'a> {
         let (base, mut fat_len) = match &pointer {
             Value::Ref(RefTarget::Null) => (0i128, None),
             Value::Ref(RefTarget::Address(addr))
-                if self.address_owner(*addr).is_none() =>
+                if !self.address_has_storage(*addr) =>
             {
                 (i128::from(*addr), None)
             }
@@ -3199,7 +3507,7 @@ impl<'a> Interpreter<'a> {
                 let base = match &**base {
                     Value::Ref(RefTarget::Null) => 0i128,
                     Value::Ref(RefTarget::Address(addr))
-                        if self.address_owner(*addr).is_none() =>
+                        if !self.address_has_storage(*addr) =>
                     {
                         i128::from(*addr)
                     }
@@ -3350,6 +3658,11 @@ impl<'a> Interpreter<'a> {
         for step in projection {
             match step {
                 RefProj::ByteOffset(d) => offset += d,
+                // The first field of an aggregate sits at
+                // offset 0 in the model's declaration-order
+                // layout, so the step denominates exactly,
+                // whatever the aggregate's type.
+                RefProj::Field(0) => {}
                 RefProj::Index(i) => {
                     if sequence_step {
                         return None;
@@ -3445,57 +3758,6 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// The address identity key of a pointer value with its
-    /// element positions normalised (see
-    /// [`Self::pointer_address`]), together with the trailing
-    /// byte displacement the key's slot is displaced by (see
-    /// [`split_trailing_byte_offsets`]); `None` exactly when
-    /// [`address_key`] has no key for the value.
-    fn canonical_address_key(
-        &self,
-        frames: &[Frame],
-        value: &Value,
-        leaf_ty: Option<&Ty>,
-    ) -> Option<(String, i128)> {
-        match value {
-            Value::Ref(target) => {
-                let target = self.canonical_target(frames, target, leaf_ty);
-                let (target, offset) = split_trailing_byte_offsets(&target);
-                Some((format!("ref:{target:?}"), offset))
-            }
-            Value::FatRef { base, len } => {
-                // The base target's element positions are
-                // denominated in the slice's element type.
-                let elem = match leaf_ty {
-                    Some(Ty::Slice(elem)) => Some(&**elem),
-                    _ => None,
-                };
-                let base = self.canonical_base_value(frames, base, elem);
-                let (base, offset) = strip_trailing_offsets_value(&base);
-                Some((format!("fat:{base:?}:{len}"), offset))
-            }
-            Value::DynRef { base, .. } => {
-                // A trait-object pointer's address identity is
-                // its data pointer's: the vtable it carries is
-                // metadata, not part of the address -- the same
-                // delegation `arithmetic_price` makes for the
-                // arithmetic domain. Keying the wrapper itself
-                // would give a borrow that recovered its `dyn`
-                // identity at formation (see
-                // `Interpreter::dyn_borrow_source`) a different
-                // address from the thin borrow of the very same
-                // place, splitting field-offset pointer
-                // comparisons between the two forms. The vtable
-                // distinction between two wide pointers is kept
-                // in `eval_binary`'s comparison key, not here.
-                self.canonical_address_key(frames, base, leaf_ty)
-            }
-            _ => {
-                let (stripped, offset) = strip_trailing_offsets_value(value);
-                address_key(&stripped).map(|key| (key, offset))
-            }
-        }
-    }
 
     /// A fat pointer's base value with its target normalised
     /// (see [`Self::canonical_target`]); a non-reference base
@@ -6203,15 +6465,17 @@ mod ptr_equality_tests {
         projection: Vec<RefProj>,
         leaf: Option<&Ty>,
     ) -> Option<u128> {
-        interp.arithmetic_price(
-            &Value::Ref(RefTarget::Place {
-                frame: 7,
-                local,
-                projection,
-            }),
-            leaf,
-            Some(frames),
-        )
+        interp
+            .pointer_address(
+                frames,
+                &Value::Ref(RefTarget::Place {
+                    frame: 7,
+                    local,
+                    projection,
+                }),
+                leaf,
+            )
+            .map(u128::from)
     }
 
     fn slots_of(interp: &Interpreter, func: &str) -> Vec<Option<u64>> {
@@ -6886,12 +7150,8 @@ mod ptr_equality_tests {
         assert_eq!(tail, root + 1);
     }
 
-    /// Statics occupy the statics region in declaration
-    /// order at their own alignments: a u64 static followed
-    /// by a unit static puts the second exactly 8 past the
-    /// first, and the first at the region base.
     #[test]
-    fn statics_price_in_the_statics_region() {
+    fn statics_address_in_the_statics_region() {
         let mut program = Program::new();
         program
             .static_tys
@@ -6902,27 +7162,25 @@ mod ptr_equality_tests {
         let interp = Interpreter::new(&program);
         let price = |name: &str| {
             interp
-                .arithmetic_price(
+                .pointer_address(
+                    &[],
                     &Value::Ref(RefTarget::Static {
                         name: name.to_string(),
                         projection: vec![],
                     }),
                     None,
-                    None,
                 )
-                .expect("static price")
+                .expect("static address")
         };
         let a = price("probe::A");
         let b = price("probe::B");
-        assert_eq!(a, 1u128 << 61);
+        assert_ne!(a, 0);
+        assert_eq!(a % 8, 0, "the u64 static sits at its alignment");
         assert_eq!(b - a, 8);
     }
 
-    /// Heap allocations price in creation order at their
-    /// recorded alignments, and an element position is the
-    /// base plus the element displacement.
     #[test]
-    fn alloc_prices_follow_creation_order() {
+    fn alloc_addresses_follow_creation_order() {
         let program = Program::new();
         let interp = Interpreter::new(&program);
         let id1 = interp.alloc_insert(Value::Tuple(vec![]));
@@ -6935,16 +7193,16 @@ mod ptr_equality_tests {
         interp.record_alloc_layout(id2, 8, 8);
         let price = |id: u64, projection: Vec<RefProj>| {
             interp
-                .arithmetic_price(
+                .pointer_address(
+                    &[],
                     &Value::Ref(RefTarget::Alloc { id, projection }),
                     Some(&Ty::Uint(UintTy::U32)),
-                    None,
                 )
-                .expect("alloc price")
+                .expect("alloc address")
         };
         let base1 = price(id1, vec![]);
         let base2 = price(id2, vec![]);
-        assert_eq!(base1, 1u128 << 62);
+        assert_ne!(base1, 0);
         assert_eq!(base2 - base1, 16);
         assert_eq!(price(id1, vec![RefProj::Index(2)]) - base1, 8);
     }
@@ -6969,7 +7227,7 @@ mod ptr_equality_tests {
         });
         let p0 = Value::FatRef { base: Box::new(base.clone()), len: 0 };
         let p1 = Value::FatRef { base: Box::new(base), len: 1 };
-        let addr_of = |v: &Value| interp.pointer_address(&[], v, None);
+        let addr_of = |v: &Value| interp.pointer_address(&[], v, None).map(u128::from);
         let lt = eval_binary(BinOp::Lt, &p0, &p1, None, false, &addr_of)
             .expect("lt");
         assert_eq!(lt.0, Value::Bool(true));
@@ -7016,12 +7274,12 @@ mod ptr_equality_tests {
             type_id: None,
             vtable_methods: Vec::new(),
         };
-        let addr_of = |v: &Value| interp.pointer_address(&[], v, None);
+        let addr_of = |v: &Value| interp.pointer_address(&[], v, None).map(u128::from);
         let eq = eval_binary(BinOp::Eq, &d1, &d2, None, false, &addr_of)
             .expect("eq");
         assert_eq!(eq.0, Value::Bool(false));
-        let w1 = vtable_word("probe::C", &["probe::T1".to_string()]);
-        let w2 = vtable_word("probe::C", &["probe::T2".to_string()]);
+        let w1 = crate::interp::vtable_key("probe::C", &["probe::T1".to_string()]);
+        let w2 = crate::interp::vtable_key("probe::C", &["probe::T2".to_string()]);
         assert_ne!(w1, w2);
         let cmp = eval_binary(BinOp::Cmp, &d1, &d2, None, false, &addr_of)
             .expect("cmp");
@@ -7185,7 +7443,15 @@ mod ptr_equality_tests {
             .expect("a3");
         let b0 = place_price(&interp, &frames, 2, vec![RefProj::Index(0)], None)
             .expect("b0");
-        assert!(a0 >= BUFFER_BASE, "buffer positions price in the buffer region");
+        assert_eq!(
+            interp
+                .memory
+                .borrow()
+                .classify(a0 as u64)
+                .map(|r| r.kind),
+            Some(crate::interp::guestmem::RegionKind::Heap),
+            "buffer positions address in the heap region"
+        );
         assert_eq!(a3 - a0, 12, "element steps are exact within a buffer");
         assert!(
             b0 >= a0 + 16 || a0 >= b0 + 32,
@@ -7205,7 +7471,15 @@ mod ptr_equality_tests {
         // The Vec value itself (no element step) still
         // prices as the local's storage, in the stack region.
         let root = place_price(&interp, &frames, 1, vec![], None).expect("root");
-        assert!(root < BUFFER_BASE, "the Vec place itself keeps slot pricing");
+        assert_eq!(
+            interp
+                .memory
+                .borrow()
+                .classify(root as u64)
+                .map(|r| r.kind),
+            Some(crate::interp::guestmem::RegionKind::Stack),
+            "the Vec place itself keeps its stack slot address"
+        );
     }
 
     /// A zero-capacity `Vec` has no buffer: every element
@@ -7230,17 +7504,16 @@ mod ptr_equality_tests {
         assert_eq!(p3, 4 + 12, "later positions displace from the same base");
     }
 
-    /// The canonical (key, offset) of a place target in the
-    /// probe frame (see [`Interpreter::canonical_address_key`]).
-    fn place_canonical_key(
+    /// The address of a place target in the probe frame.
+    fn place_address(
         interp: &Interpreter,
         frames: &[Frame],
         local: usize,
         projection: Vec<RefProj>,
         leaf: Option<&Ty>,
-    ) -> (String, i128) {
+    ) -> u64 {
         interp
-            .canonical_address_key(
+            .pointer_address(
                 frames,
                 &Value::Ref(RefTarget::Place {
                     frame: 7,
@@ -7249,18 +7522,19 @@ mod ptr_equality_tests {
                 }),
                 leaf,
             )
-            .expect("canonical key")
+            .expect("place address")
     }
 
-    /// Stage 2 of the cross-form identity design: in the
-    /// canonical domain, a trailing element step the walk
-    /// denominates converts to the byte displacement it
-    /// denotes, so the `Index`, `Subslice` then `Index(0)`,
-    /// and plain byte-displacement spellings of one position
-    /// share one (key, offset); distinct positions and
-    /// distinct roots stay distinct.
+    /// A trailing element step the walk denominates converts
+    /// to the byte displacement it denotes, so the `Index`,
+    /// `Subslice` then `Index(0)`, and plain byte-displacement
+    /// spellings of one position share one address, and
+    /// distinct positions stay distinct. (Distinct roots in
+    /// this stub body are dead locals whose slots the layout
+    /// may reuse, as a native frame reuses dead storage, so
+    /// root distinctness is not asserted here.)
     #[test]
-    fn canonical_trailing_element_step_converts() {
+    fn address_trailing_element_step_converts() {
         let mut program = Program::new();
         let block = BasicBlockData::new(vec![], TerminatorKind::Return);
         program.add_function(Body::new(
@@ -7283,14 +7557,15 @@ mod ptr_equality_tests {
                 Value::Tuple(elems),
             ],
         )];
-        let by_index = place_canonical_key(
+        interp.register_frame_base(&frames, 7, "probe::f");
+        let by_index = place_address(
             &interp,
             &frames,
             1,
             vec![RefProj::Index(2)],
             None,
         );
-        let by_subslice = place_canonical_key(
+        let by_subslice = place_address(
             &interp,
             &frames,
             1,
@@ -7300,7 +7575,7 @@ mod ptr_equality_tests {
             ],
             None,
         );
-        let by_byte_offset = place_canonical_key(
+        let by_byte_offset = place_address(
             &interp,
             &frames,
             1,
@@ -7315,34 +7590,39 @@ mod ptr_equality_tests {
             by_index, by_byte_offset,
             "byte displacement spells the index position"
         );
-        assert_eq!(by_index.1, 8, "the offset is index x element size");
-        let other_pos = place_canonical_key(
+        let root = place_address(&interp, &frames, 1, vec![], None);
+        assert_eq!(by_index, root + 8, "the offset is index x element size");
+        let other_pos = place_address(
             &interp,
             &frames,
             1,
             vec![RefProj::Index(3)],
             None,
         );
-        assert_eq!(other_pos.0, by_index.0, "same root key");
-        assert_eq!(other_pos.1, 12, "distinct positions keep distinct offsets");
-        let other_root = place_canonical_key(
+        assert_eq!(
+            other_pos,
+            by_index + 4,
+            "distinct positions keep distinct addresses"
+        );
+        let other_root = place_address(
             &interp,
             &frames,
             2,
             vec![RefProj::Index(2)],
             None,
         );
-        assert_ne!(other_root.0, by_index.0, "distinct roots keep distinct keys");
-        assert_eq!(other_root.1, 8);
+        let root2 = place_address(&interp, &frames, 2, vec![], None);
+        assert_eq!(other_root, root2 + 8);
     }
 
     /// The recorded root element size denominates the root
-    /// step in the canonical walk where the root type cannot
-    /// (a bare ADT name denoting several recorded instances),
-    /// exactly as it does in the arithmetic walk; without the
-    /// record the step keeps its index verbatim — today's key.
+    /// step in the address walk where the root type cannot
+    /// (a bare ADT name denoting several recorded instances);
+    /// without the record the walk cannot denominate the
+    /// step and no structural address is derivable for the
+    /// position.
     #[test]
-    fn canonical_root_step_uses_the_recorded_elem_size() {
+    fn address_root_step_uses_the_recorded_elem_size() {
         let mut program = Program::new();
         program
             .adt_layouts
@@ -7362,44 +7642,67 @@ mod ptr_equality_tests {
             vec![block],
         );
         body.local_elem_sizes = vec![None, Some(4), None];
+        // The bare ADT name's size is likewise unrecoverable
+        // from the type (several recorded instances), so
+        // conversion's recorded local sizes give the locals
+        // their slots, as they do in a converted body.
+        body.local_sizes = vec![None, Some(12), Some(12)];
         program.add_function(body);
         let interp = Interpreter::new(&program);
         let frames = vec![probe_frame(
             "probe::f",
             vec![Value::Unit, Value::Tuple(vec![]), Value::Tuple(vec![])],
         )];
-        let recorded = place_canonical_key(
+        interp.register_frame_base(&frames, 7, "probe::f");
+        let recorded = place_address(
             &interp,
             &frames,
             1,
             vec![RefProj::Index(3)],
             None,
         );
+        let root1 = place_address(&interp, &frames, 1, vec![], None);
         assert_eq!(
-            recorded.1, 12,
+            recorded,
+            root1 + 12,
             "the recorded size denominates the root step"
         );
-        let unrecorded = place_canonical_key(
-            &interp,
-            &frames,
-            2,
-            vec![RefProj::Index(3)],
-            None,
+        // Without the record the walk cannot denominate the
+        // step, so no structural address is derivable for the
+        // position (the target itself still resolves for
+        // derefs). `pointer_address` still answers — the
+        // guest's address-observing machinery is defined for
+        // every pointer — with the reference's interned
+        // identity: stable for the target, and distinct from
+        // every structurally priced position.
+        let unrecorded = RefTarget::Place {
+            frame: 7,
+            local: 2,
+            projection: vec![RefProj::Index(3)],
+        };
+        assert_eq!(interp.target_address(&frames, &unrecorded, None), None);
+        let interned = interp
+            .pointer_address(&frames, &Value::Ref(unrecorded.clone()), None)
+            .expect("interned identity");
+        assert_eq!(
+            interp
+                .pointer_address(&frames, &Value::Ref(unrecorded), None)
+                .expect("interned identity"),
+            interned,
+            "the interned identity is stable for the target"
         );
-        assert_eq!(unrecorded.1, 0, "no displacement is absorbed");
-        assert!(
-            unrecorded.0.contains("Index(3)"),
-            "an undenominable step keeps its index in the key: {}",
-            unrecorded.0
-        );
+        assert_ne!(interned, recorded);
+        assert_ne!(interned, root1);
+        let root2 = place_address(&interp, &frames, 2, vec![], None);
+        assert_ne!(root2, 0);
     }
 
-    /// Only the trailing element step converts: an element
-    /// step in the middle of a projection stays structural
-    /// (part of the target's identity), while a trailing one
-    /// after a field step converts as usual.
+    /// An element step in the middle of a projection prices
+    /// by the same walk as a trailing one: the address is the
+    /// root's address plus the walk's displacement, whichever
+    /// position the step sits at.
     #[test]
-    fn canonical_mid_projection_step_stays_structural() {
+    fn address_mid_projection_step_prices_by_the_walk() {
         let mut program = Program::new();
         let block = BasicBlockData::new(vec![], TerminatorKind::Return);
         program.add_function(Body::new(
@@ -7423,27 +7726,24 @@ mod ptr_equality_tests {
             "probe::f",
             vec![Value::Unit, Value::Tuple(vec![]), Value::Tuple(vec![])],
         )];
-        let mid = place_canonical_key(
+        interp.register_frame_base(&frames, 7, "probe::f");
+        let mid = place_address(
             &interp,
             &frames,
             1,
             vec![RefProj::Index(1), RefProj::Field(0)],
             None,
         );
-        assert_eq!(mid.1, 0);
-        assert!(
-            mid.0.contains("Index(1)"),
-            "a mid-projection element step stays in the key: {}",
-            mid.0
-        );
-        let trailing = place_canonical_key(
+        let root1 = place_address(&interp, &frames, 1, vec![], None);
+        assert_eq!(mid, root1 + 4);
+        let trailing = place_address(
             &interp,
             &frames,
             2,
             vec![RefProj::Field(0), RefProj::Index(2)],
             None,
         );
-        let trailing_bytes = place_canonical_key(
+        let trailing_bytes = place_address(
             &interp,
             &frames,
             2,
@@ -7451,47 +7751,445 @@ mod ptr_equality_tests {
             None,
         );
         assert_eq!(trailing, trailing_bytes);
-        assert_eq!(trailing.1, 8);
+        let root2 = place_address(&interp, &frames, 2, vec![], None);
+        assert_eq!(trailing, root2 + 8);
     }
 
     /// The backward walk (allocation and value roots, whose
     /// root type is not recorded) converts its trailing
     /// element step from the leaf's element size, drops a
-    /// zero-sized one as before, and keeps a step the leaf
-    /// cannot denominate verbatim.
+    /// zero-sized one as before, and prices no structural
+    /// address for a step the leaf cannot denominate (the
+    /// target itself still resolves for derefs, and
+    /// `pointer_address` answers with the interned identity).
     #[test]
-    fn canonical_bwd_trailing_step_converts_from_the_leaf() {
+    fn address_bwd_trailing_step_converts_from_the_leaf() {
         let program = Program::new();
         let interp = Interpreter::new(&program);
         let id = interp.alloc_insert(Value::Tuple(vec![]));
-        let key_of = |projection: Vec<RefProj>, leaf: Option<&Ty>| {
+        let addr_of = |projection: Vec<RefProj>, leaf: Option<&Ty>| {
             interp
-                .canonical_address_key(
+                .pointer_address(
                     &[],
                     &Value::Ref(RefTarget::Alloc { id, projection }),
                     leaf,
                 )
-                .expect("canonical key")
+                .expect("alloc address")
         };
+        let base = addr_of(vec![], None);
         let elem = Ty::Uint(UintTy::U32);
-        let by_index = key_of(vec![RefProj::Index(2)], Some(&elem));
-        let by_bytes = key_of(vec![RefProj::ByteOffset(8)], Some(&elem));
+        let by_index = addr_of(vec![RefProj::Index(2)], Some(&elem));
+        let by_bytes = addr_of(vec![RefProj::ByteOffset(8)], Some(&elem));
         assert_eq!(by_index, by_bytes);
-        assert_eq!(by_index.1, 8);
+        assert_eq!(by_index, base + 8);
         // A zero-sized leaf drops the step to the base, as
         // before the conversion existed.
-        let zero = key_of(
+        let zero = addr_of(
             vec![RefProj::Index(5)],
             Some(&Ty::Array(Box::new(Ty::Unit), 0)),
         );
-        assert_eq!(zero.1, 0);
-        assert_eq!(zero.0, by_bytes.0, "the position merges into the base key");
-        // A leaf that denominates nothing keeps the step.
-        let unknown = key_of(
-            vec![RefProj::Index(2)],
-            Some(&Ty::Adt("probe::Unrecorded".to_string())),
+        assert_eq!(zero, base, "the position merges into the base address");
+        // A leaf that denominates nothing derives no
+        // structural address: the walk cannot price the step
+        // (the target itself still resolves for derefs).
+        // `pointer_address` still answers with the
+        // reference's interned identity, as it does for
+        // every target the walk cannot denominate.
+        let undenominated = RefTarget::Alloc {
+            id,
+            projection: vec![RefProj::Index(2)],
+        };
+        assert_eq!(
+            interp.target_address(
+                &[],
+                &undenominated,
+                Some(&Ty::Adt("probe::Unrecorded".to_string())),
+            ),
+            None
         );
-        assert_eq!(unknown.1, 0);
-        assert!(unknown.0.contains("Index(2)"));
+        let interned = interp
+            .pointer_address(
+                &[],
+                &Value::Ref(undenominated),
+                Some(&Ty::Adt("probe::Unrecorded".to_string())),
+            )
+            .expect("interned identity");
+        assert_ne!(interned, base);
+        assert_ne!(interned, by_index);
+    }
+}
+
+
+impl<'a> Interpreter<'a> {
+    /// Assign the load-time addresses of the address model
+    /// (migration increment M1-2): every function's code slot
+    /// in the code range, every vtable identity's word block
+    /// in the const region, and every static storage's extent
+    /// in the statics region. Called once from
+    /// `Interpreter::with_config`, so an address is stable
+    /// from the run's first step; heap allocations, `Vec`
+    /// buffers and interned constants carve theirs on first
+    /// demand (see [`Self::alloc_address`],
+    /// [`Self::buffer_address`], [`Self::intern_value_address`]).
+    pub(crate) fn init_address_space(&self) {
+        // Code slots: one per body, in name order, so the
+        // assignment is deterministic for a given program.
+        // The slot stride leaves room for a function's code
+        // image below the next function's slot (see
+        // `fn_code_deref` in `interp/memory.rs`).
+        let mut names: Vec<&String> = self.program().functions.keys().collect();
+        names.sort();
+        let slot: u64 =
+            if (names.len() as u64).saturating_mul(0x1_0000) <= crate::interp::guestmem::CODE_LEN {
+                0x1_0000
+            } else {
+                0x1000
+            };
+        {
+            let mut addrs = self.fn_addrs.borrow_mut();
+            let mut by_addr = self.fn_by_addr.borrow_mut();
+            for (i, name) in names.iter().enumerate() {
+                let addr = crate::interp::guestmem::CODE_BASE + (i as u64) * slot;
+                addrs.insert((*name).clone(), addr);
+                by_addr.insert(addr, (*name).clone());
+            }
+        }
+        // Vtable identities: a word block per identity in
+        // the const region, with its identity record in the
+        // address-keyed side table.
+        let mut ids: Vec<u64> =
+            self.program().vtable_identities.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.vtable_address_for(id);
+        }
+        // Statics: every storage the program's tables name.
+        let mut statics: Vec<String> =
+            self.program().static_seeds.keys().cloned().collect();
+        for name in self.program().static_tys.keys() {
+            if !self.program().static_seeds.contains_key(name) {
+                statics.push(name.clone());
+            }
+        }
+        for name in &statics {
+            self.static_address(name);
+        }
+    }
+
+    /// The const-region address of a bare value root (see
+    /// [`Self::pointer_address`]): the value is interned by
+    /// its rendered form, so equal contents share one address
+    /// — as pooled constants do natively — and distinct
+    /// contents never share one. The value itself is kept in
+    /// `const_values` for resolution, and a string's or byte
+    /// string's bytes are written into the region at intern
+    /// time, so the address denotes readable storage from the
+    /// moment it exists.
+    pub(crate) fn intern_value_address(&self, value: &Value) -> Option<u64> {
+        let key = format!("{value:?}");
+        if let Some(a) = self.const_addrs.borrow().get(&key) {
+            return Some(*a);
+        }
+        let size: u64 = match value {
+            Value::Str(text) => (text.len() as u64).max(1),
+            Value::Bytes(bytes) => (bytes.len() as u64).max(1),
+            _ => value_storage_size(value)
+                .map(|n| n as u64)
+                .unwrap_or(16)
+                .max(1),
+        };
+        // A pointer value interned as an identity (a target
+        // the structural walk cannot denominate, priced by
+        // `pointer_address`'s fall-back) is carved with the
+        // identity-slot extent the address model has always
+        // used, 2^16 bytes: the guest measures spans from a
+        // pointer (a copy's element size times its count, a
+        // sort's element ranges), and densely packed
+        // identities would put the next identity inside the
+        // previous one's span, reading as overlapping ranges
+        // to the copy preconditions. Data interns (strings,
+        // byte strings, payloads) pack densely: their spans
+        // are their own lengths.
+        let carve = if matches!(
+            value,
+            Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. }
+        ) {
+            size.max(1 << 16)
+        } else {
+            size
+        };
+        let addr = {
+            let mut mem = self.memory.borrow_mut();
+            mem.alloc_const(carve, 16)
+                .or_else(|| mem.alloc(carve, 16))?
+        };
+        self.const_addrs
+            .borrow_mut()
+            .insert(key.clone(), addr);
+        self.const_values
+            .borrow_mut()
+            .insert(key.clone(), value.clone());
+        self.const_ranges
+            .borrow_mut()
+            .insert(addr, (key, carve));
+        match value {
+            Value::Str(text) => {
+                let _ = self
+                    .memory
+                    .borrow_mut()
+                    .write_bytes(addr, text.as_bytes());
+            }
+            Value::Bytes(bytes) => {
+                let _ = self.memory.borrow_mut().write_bytes(addr, bytes);
+            }
+            _ => {}
+        }
+        Some(addr)
+    }
+
+    /// Whether an address denotes storage in the guest
+    /// address space: a live heap allocation, a static, an
+    /// interned constant, a live frame's extent, a vtable
+    /// block, or a function's code slot. The byte-model
+    /// replacement for the address-owner registry's existence
+    /// checks: an address with storage resolves through the
+    /// region it belongs to; an address with none is a raw
+    /// number the guest formed.
+    pub(crate) fn address_has_storage(&self, addr: u64) -> bool {
+        if addr == 0 {
+            return false;
+        }
+        {
+            let ranges = self.heap_ranges.borrow();
+            if let Some((base, (_, size, _))) = ranges.range(..=addr).next_back() {
+                if addr < base + size {
+                    return true;
+                }
+            }
+        }
+        if self
+            .static_ranges
+            .borrow()
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(base, (_, size))| addr < base + size)
+        {
+            return true;
+        }
+        if self
+            .const_ranges
+            .borrow()
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(base, (_, size))| addr < base + size)
+        {
+            return true;
+        }
+        if self
+            .stack_ranges
+            .borrow()
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(base, (_, extent))| addr < base + extent)
+        {
+            return true;
+        }
+        if self.vtable_ids.borrow().contains_key(&addr) {
+            return true;
+        }
+        self.fn_by_addr
+            .borrow()
+            .range(..=addr)
+            .next_back()
+            .is_some_and(|(base, _)| addr < base + 0x1_0000)
+    }
+}
+
+
+impl<'a> Interpreter<'a> {
+    /// The storage a raw address denotes, resolved against
+    /// the address model's range tables (migration increment
+    /// M1-2): a live heap allocation, a live frame's slot
+    /// extent, a static, or an interned constant. `None` for
+    /// an address no storage owns: a raw number the guest
+    /// formed, a code address (the code deref is
+    /// `fn_code_deref`'s domain), a vtable's address, or an
+    /// address in a frame whose base was evicted. This is
+    /// the resolution a dereference of an address-only
+    /// pointer performs; derefs of pointers that still carry
+    /// their target resolve through the target as before.
+    pub(crate) fn resolve_address(
+        &self,
+        frames: &[Frame],
+        addr: u64,
+    ) -> Option<Resolved> {
+        // Heap: the allocation whose range contains the
+        // address; a displacement inside it is a byte offset
+        // from its base.
+        {
+            let ranges = self.heap_ranges.borrow();
+            if let Some((base, (id, size, _))) =
+                ranges.range(..=addr).next_back()
+            {
+                let (base, id, size) = (*base, *id, *size);
+                drop(ranges);
+                if addr < base + size || addr == base {
+                    let off = addr - base;
+                    let projection = if off > 0 {
+                        vec![RefProj::ByteOffset(off as i128)]
+                    } else {
+                        Vec::new()
+                    };
+                    return Some(Resolved::Alloc {
+                        id,
+                        projection,
+                    });
+                }
+            }
+        }
+        // Stack: the frame whose extent contains the
+        // address; the position resolves to the local whose
+        // slot holds it.
+        {
+            let ranges = self.stack_ranges.borrow();
+            if let Some((base, (frame_id, extent))) =
+                ranges.range(..=addr).next_back()
+            {
+                let (base, frame_id, extent) = (*base, *frame_id, *extent);
+                drop(ranges);
+                if addr < base + extent {
+                    if let Some(resolved) = self.resolve_stack_address(
+                        frames,
+                        frame_id,
+                        addr - base,
+                    ) {
+                        return Some(resolved);
+                    }
+                }
+            }
+        }
+        // Statics.
+        {
+            let ranges = self.static_ranges.borrow();
+            if let Some((base, (name, size))) =
+                ranges.range(..=addr).next_back()
+            {
+                let (base, name, size) = (*base, name.clone(), *size);
+                drop(ranges);
+                if addr < base + size || addr == base {
+                    let off = addr - base;
+                    let projection = if off > 0 {
+                        vec![RefProj::ByteOffset(off as i128)]
+                    } else {
+                        Vec::new()
+                    };
+                    return Some(Resolved::Static {
+                        name,
+                        projection,
+                    });
+                }
+            }
+        }
+        // Interned constants.
+        {
+            let ranges = self.const_ranges.borrow();
+            if let Some((base, (key, size))) =
+                ranges.range(..=addr).next_back()
+            {
+                let (base, key, size) = (*base, key.clone(), *size);
+                drop(ranges);
+                if addr < base + size || addr == base {
+                    let value =
+                        self.const_values.borrow().get(&key)?.clone();
+                    let off = addr - base;
+                    let projection = if off > 0 {
+                        vec![RefProj::ByteOffset(off as i128)]
+                    } else {
+                        Vec::new()
+                    };
+                    return Some(Resolved::Value(value, projection));
+                }
+            }
+        }
+        None
+    }
+
+    /// The place a byte offset inside a live frame's extent
+    /// denotes: the local whose slot holds the position. A
+    /// slot several locals share in turn (the colouring's
+    /// reuse) resolves to the one holding a value, when
+    /// exactly one does; the position inside the slot is a
+    /// byte offset from the local's root.
+    fn resolve_stack_address(
+        &self,
+        frames: &[Frame],
+        frame_id: u64,
+        offset: u64,
+    ) -> Option<Resolved> {
+        let frame_pos = self.frame_pos(frames, frame_id).ok()?;
+        let frame = frames.get(frame_pos)?;
+        let layout = self.slot_layout(&frame.func)?;
+        let mut best: Option<u64> = None;
+        for slot in layout.slots.iter().flatten() {
+            if *slot <= offset && best.is_none_or(|b| *slot > b) {
+                best = Some(*slot);
+            }
+        }
+        let slot = best?;
+        let sharing: Vec<usize> = layout
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| **s == Some(slot))
+            .map(|(l, _)| l)
+            .collect();
+        let live: Vec<usize> = sharing
+            .iter()
+            .copied()
+            .filter(|l| {
+                !matches!(frame.locals.get(*l), Some(Value::Uninit) | None)
+            })
+            .collect();
+        let chosen = if live.len() == 1 {
+            live[0]
+        } else {
+            *sharing.first()?
+        };
+        let intra = offset - slot;
+        let projection = if intra > 0 {
+            vec![RefProj::ByteOffset(intra as i128)]
+        } else {
+            Vec::new()
+        };
+        Some(Resolved::Place {
+            frame_pos,
+            local: chosen,
+            projection,
+        })
+    }
+}
+
+
+impl<'a> Interpreter<'a> {
+    /// The allocation whose heap range contains `addr`, if
+    /// any: the recovery a packed word naming an allocation
+    /// by address + tag performs (the `io::Error` `Custom`
+    /// payload's owner word, the modelled Win32 heap blocks).
+    /// The entry leaves the table when the allocation is
+    /// freed, so a hit always denotes a live allocation.
+    pub(crate) fn heap_alloc_at(&self, addr: u64) -> Option<u64> {
+        let hit = {
+            let ranges = self.heap_ranges.borrow();
+            ranges
+                .range(..=addr)
+                .next_back()
+                .map(|(base, (id, size, _))| (*base, *id, *size))
+        };
+        match hit {
+            Some((base, id, size)) if addr < base + size || addr == base => {
+                Some(id)
+            }
+            _ => None,
+        }
     }
 }

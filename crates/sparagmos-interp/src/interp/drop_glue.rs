@@ -1372,16 +1372,16 @@ impl<'a> Interpreter<'a> {
                             continue;
                         }
                         // The word minus the tag is the
-                        // registered synthetic address of the
-                        // payload's allocation. Take the
-                        // registration out before the payload's
-                        // destructor runs (the address denotes
-                        // nothing from here on), then drop the
+                        // address of the payload's allocation
+                        // (see `heap_alloc_at`): the allocation
+                        // the packed word names. Its range entry
+                        // leaves the table when the payload's
+                        // own drop frees it, then drop the
                         // boxed trait object the payload's `Custom`
                         // value holds (its error field) in a
                         // nested session rooted at the allocation,
                         // as the real owner drop does.
-                        let Some(id) = self.take_address_owner(word.wrapping_sub(1)) else {
+                        let Some(id) = self.heap_alloc_at(word.wrapping_sub(1)) else {
                             continue;
                         };
                         let nested = GlueSession {

@@ -191,6 +191,25 @@ fn structural_ptr_order(lhs: &Value, rhs: &Value) -> Option<std::cmp::Ordering> 
     Some(pos_a.0.cmp(&pos_b.0))
 }
 
+/// The comparison discriminator of a vtable: a structural
+/// hash of the (concrete type, trait set) pair a `dyn` value
+/// carries. Two values of the same pair share the key and
+/// two of different pairs (barring a hash collision) do not,
+/// which is all the wide-pointer comparison in `eval_binary`
+/// asks of it.
+pub(crate) fn vtable_key(concrete: &str, traits: &[String]) -> u128 {
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+    let key = format!("vtable:{concrete}:{}", traits.join("+"));
+    u128::from(fnv1a(key.as_bytes()))
+}
+
 pub(crate) fn eval_binary(
     op: BinOp,
     lhs: &Value,
@@ -513,7 +532,7 @@ pub(crate) fn eval_binary(
     }
     // Pointer operations: MIR compares raw pointers and function
     // pointers directly. Equality is address identity in the
-    // synthetic-address model (the same identity `PtrToInt`
+    // address model (the same identity `PtrToInt`
     // exposes), as resolved by `addr_of` -- the caller supplies
     // the size-aware resolution ([`Interpreter::pointer_address`])
     // so that element positions in a zero-sized sequence compare
@@ -523,10 +542,10 @@ pub(crate) fn eval_binary(
     // defined on the resolved addresses, which is deterministic
     // within a run -- except between two pointers into the same
     // storage, whose order is their position order (see
-    // `positional_order` and `structural_ptr_order`): the
-    // synthetic address hashes the whole target, projections
-    // included, so it orders two positions of one buffer
-    // arbitrarily, while the guest's pointer preconditions
+    // `positional_order` and `structural_ptr_order`): a hash of
+    // the whole target, projections included, would order two
+    // positions of one buffer arbitrarily, while the guest's
+    // pointer preconditions
     // (`offset_from_unsigned`'s `self >= origin`, an iterator's
     // `end >= ptr`) are stated on the real order. A position
     // order is consulted only between distinct resolved
@@ -536,10 +555,9 @@ pub(crate) fn eval_binary(
         let key = |v: &Value| -> Option<(u128, Option<u128>)> {
             match v {
                 // The null pointer's address is 0, matching an
-                // address-only pointer holding address 0 (the
-                // synthetic range keeps `PtrToInt` of null itself
-                // non-zero, a model choice the comparison relation
-                // does not inherit).
+                // address-only pointer holding address 0 (and
+                // `PtrToInt` of null itself, which is likewise 0
+                // in the address model).
                 Value::Ref(RefTarget::Null) => Some((0, None)),
                 Value::FatRef { len, .. } => addr_of(v).map(|a| (a, Some(*len))),
                 // A dyn fat pointer's metadata word is its vtable,
@@ -549,18 +567,19 @@ pub(crate) fn eval_binary(
                 // pointers over one address -- the null address
                 // included -- with different vtables, which native
                 // wide-pointer equality keeps distinct, so the
-                // comparison key carries the vtable word — the
-                // very word the pointer flattens to (see
-                // `vtable_word`), so the comparison order and
-                // the flattened representation's order agree —
-                // alongside the address (the address itself, for
-                // null checks and `PtrToInt`, stays the base's).
+                // comparison key carries the vtable key — a
+                // structural hash of the (concrete type, trait
+                // set) pair — alongside the address (the address
+                // itself, for null checks and `PtrToInt`, stays
+                // the base's). The key is a comparison
+                // discriminator only: it is not an address, and
+                // nothing outside this comparison reads it.
                 Value::DynRef {
                     concrete, traits, ..
                 } => addr_of(v).map(|a| {
                     (
                         a,
-                        Some(vtable_word(concrete, traits)),
+                        Some(vtable_key(concrete, traits)),
                     )
                 }),
                 Value::Ref(_) | Value::FnPtr(_) => addr_of(v).map(|a| (a, None)),
@@ -908,182 +927,6 @@ pub(crate) fn float_to_uint(v: f64, bits: u32) -> u128 {
     }
 }
 
-/// A stand-in numeric address for a pointer value. Places in this
-/// value model have no real addresses, but an address is still
-/// observable through pointer-to-integer transmutes — most
-/// importantly the alignment precondition checks rustc emits
-/// around raw-pointer dereferences, which compute
-/// `addr & (align - 1) == 0`. The synthetic address is a pure
-/// function of the pointer's target: the same target always yields
-/// the same address, distinct targets yield distinct addresses
-/// (up to the mixing hash), and every address is a multiple of
-/// 65536, so the alignment check holds for any alignment up to
-/// 2^16 — the largest a place in this model can carry in practice
-/// (`#[repr(align(0x10000))]`). A reference to a constant aggregate
-/// has no place identity; it shares one reserved address.
-pub(crate) fn synthetic_addr(v: &Value) -> u128 {
-    fn mix(h: &mut u128, x: u128) {
-        // FNV-1a over the value's limbs.
-        for limb in [x as u64, (x >> 64) as u64] {
-            *h ^= limb as u128;
-            *h = h.wrapping_mul(0x100_0000_01b3);
-        }
-    }
-    if matches!(v, Value::Ref(RefTarget::Null)) {
-        return 0;
-    }
-    let mut h: u128 = 0xcbf2_9ce4_8422_2325;
-    match v {
-        Value::Ref(RefTarget::Place {
-            frame,
-            local,
-            projection,
-        }) => {
-            mix(&mut h, *frame as u128);
-            mix(&mut h, *local as u128);
-            for step in projection {
-                let (tag, n) = match step {
-                    RefProj::Field(i) => (1u128, *i as u128),
-                    RefProj::UnionField { idx, table } => {
-                        (5u128, ((*table as u128) << 64) | (*idx as u128))
-                    }
-                    RefProj::Index(i) => (2u128, *i as u128),
-                    RefProj::Downcast(i) => (3u128, *i as u128),
-                    RefProj::Subslice { offset, len } => {
-                        (4u128, ((*offset as u128) << 64) | (*len as u128))
-                    }
-                    RefProj::ByteOffset(d) => (6u128, *d as u128),
-                    RefProj::VecLen => (7u128, 0u128),
-                    RefProj::View(ty) => {
-                        // The recorded denomination is part
-                        // of the target's identity, as the
-                        // other steps are.
-                        let mut th: u128 = 0xcbf2_9ce4_8422_2325;
-                        for b in format!("{ty:?}").bytes() {
-                            th ^= u128::from(b);
-                            th = th.wrapping_mul(0x100_0000_01b3);
-                        }
-                        (8u128, th)
-                    }
-                };
-                mix(&mut h, tag);
-                mix(&mut h, n);
-            }
-        }
-        Value::Ref(RefTarget::Value(_, projection)) => {
-            mix(&mut h, 0x5eed_5eed_5eed_5eed);
-            for step in projection {
-                let (tag, n) = match step {
-                    RefProj::Field(i) => (1u128, *i as u128),
-                    RefProj::UnionField { idx, table } => {
-                        (5u128, ((*table as u128) << 64) | (*idx as u128))
-                    }
-                    RefProj::Index(i) => (2u128, *i as u128),
-                    RefProj::Downcast(i) => (3u128, *i as u128),
-                    RefProj::Subslice { offset, len } => {
-                        (4u128, ((*offset as u128) << 64) | (*len as u128))
-                    }
-                    RefProj::ByteOffset(d) => (6u128, *d as u128),
-                    RefProj::VecLen => (7u128, 0u128),
-                    RefProj::View(ty) => {
-                        // The recorded denomination is part
-                        // of the target's identity, as the
-                        // other steps are.
-                        let mut th: u128 = 0xcbf2_9ce4_8422_2325;
-                        for b in format!("{ty:?}").bytes() {
-                            th ^= u128::from(b);
-                            th = th.wrapping_mul(0x100_0000_01b3);
-                        }
-                        (8u128, th)
-                    }
-                };
-                mix(&mut h, tag);
-                mix(&mut h, n);
-            }
-        }
-        Value::Ref(RefTarget::Static { name, projection }) => {
-            mix(&mut h, 0x57a7_1c5_7a7_1c5);
-            for b in name.bytes() {
-                mix(&mut h, b as u128);
-            }
-            for step in projection {
-                let (tag, n) = match step {
-                    RefProj::Field(i) => (1u128, *i as u128),
-                    RefProj::UnionField { idx, table } => {
-                        (5u128, ((*table as u128) << 64) | (*idx as u128))
-                    }
-                    RefProj::Index(i) => (2u128, *i as u128),
-                    RefProj::Downcast(i) => (3u128, *i as u128),
-                    RefProj::Subslice { offset, len } => {
-                        (4u128, ((*offset as u128) << 64) | (*len as u128))
-                    }
-                    RefProj::ByteOffset(d) => (6u128, *d as u128),
-                    RefProj::VecLen => (7u128, 0u128),
-                    RefProj::View(ty) => {
-                        // The recorded denomination is part
-                        // of the target's identity, as the
-                        // other steps are.
-                        let mut th: u128 = 0xcbf2_9ce4_8422_2325;
-                        for b in format!("{ty:?}").bytes() {
-                            th ^= u128::from(b);
-                            th = th.wrapping_mul(0x100_0000_01b3);
-                        }
-                        (8u128, th)
-                    }
-                };
-                mix(&mut h, tag);
-                mix(&mut h, n);
-            }
-        }
-        Value::Ref(RefTarget::Alloc { id, projection }) => {
-            // An allocation's address identity is its id: every
-            // copy of the box that owns it, and every pointer
-            // extracted from any of them, yields this same
-            // address, while distinct allocations differ.
-            mix(&mut h, 0xa110_ca7e_a110_ca7e);
-            mix(&mut h, *id as u128);
-            for step in projection {
-                let (tag, n) = match step {
-                    RefProj::Field(i) => (1u128, *i as u128),
-                    RefProj::UnionField { idx, table } => {
-                        (5u128, ((*table as u128) << 64) | (*idx as u128))
-                    }
-                    RefProj::Index(i) => (2u128, *i as u128),
-                    RefProj::Downcast(i) => (3u128, *i as u128),
-                    RefProj::Subslice { offset, len } => {
-                        (4u128, ((*offset as u128) << 64) | (*len as u128))
-                    }
-                    RefProj::ByteOffset(d) => (6u128, *d as u128),
-                    RefProj::VecLen => (7u128, 0u128),
-                    RefProj::View(ty) => {
-                        // The recorded denomination is part
-                        // of the target's identity, as the
-                        // other steps are.
-                        let mut th: u128 = 0xcbf2_9ce4_8422_2325;
-                        for b in format!("{ty:?}").bytes() {
-                            th ^= u128::from(b);
-                            th = th.wrapping_mul(0x100_0000_01b3);
-                        }
-                        (8u128, th)
-                    }
-                };
-                mix(&mut h, tag);
-                mix(&mut h, n);
-            }
-        }
-        Value::FatRef { base, .. } => {
-            return synthetic_addr(base);
-        }
-        Value::FnPtr(name) => {
-            for b in name.bytes() {
-                mix(&mut h, b as u128);
-            }
-        }
-        _ => {}
-    }
-    const BASE: u128 = 0x1000_0000_0000;
-    BASE + (h % (1 << 40)) * 65536
-}
 
 #[cfg(test)]
 mod binop_denom_tests {

@@ -314,7 +314,7 @@ fn render_gdb_mode(
         ),
         Value::DynRef {
             concrete, traits, ..
-        } => render_dyn_ref_gdb(value, concrete, traits, desc),
+        } => render_dyn_ref_gdb(interp, value, concrete, traits, desc),
         Value::Ref(_) | Value::FnPtr(_) => {
             // A raw pointer to a dynamically sized ADT prints
             // the pointee struct itself (see
@@ -329,7 +329,7 @@ fn render_gdb_mode(
                     }
                 }
             }
-            let addr = crate::interp::synthetic_address(value)?;
+            let addr = interp.pointer_address(&[], value, None)?;
             // A pointer to the unit type prints with its type
             // in cast form (`(*mut ()) 0x...`): the unit type
             // has no value form for the address to stand for.
@@ -461,7 +461,7 @@ fn render_fat_ref_gdb(
             _ => {}
         }
     }
-    let addr = crate::interp::synthetic_address(value)?;
+    let addr = interp.pointer_address(&[], value, None)?;
     if str_place_desc(desc) {
         return match fat_base_text(base) {
             Some(text) => Some(format!("\"{}\"", escape_str(&text))),
@@ -637,7 +637,7 @@ fn render_dst_pointee_gdb(
     if matches!(Desc::from_tag(&shape_fields[last].ty), Desc::Unknown) {
         return None;
     }
-    let addr = crate::interp::synthetic_address(value)?;
+    let addr = interp.pointer_address(&[], value, None)?;
     let name = dwarf_type_name(pointee_tag);
     let named = shape_fields.iter().all(|f| f.name.is_some());
     let mut parts = Vec::with_capacity(shape_fields.len());
@@ -883,29 +883,32 @@ fn render_box_gdb(
 /// prints as: the field's own address when it is a pointer
 /// form; a bare string value denotes its data through the
 /// address of a reference to it.
-fn str_field_address(field: &Value) -> Option<u128> {
-    crate::interp::synthetic_address(field).or_else(|| {
-        crate::interp::synthetic_address(&Value::Ref(
-            crate::value::RefTarget::value(field.clone()),
-        ))
+fn str_field_address(interp: &Interpreter, field: &Value) -> Option<u64> {
+    interp.pointer_address(&[], field, None).or_else(|| {
+        interp.pointer_address(
+            &[],
+            &Value::Ref(crate::value::RefTarget::value(field.clone())),
+            None,
+        )
     })
 }
 
 /// Render a trait-object fat pointer in gdb's form: the
 /// pointer type's name, then the `pointer` and `vtable`
-/// fields. The vtable word is the model's own identity for
-/// the (concrete type, trait bounds) pair, in the same
-/// synthetic address space as every other printed address.
+/// fields. The vtable word is the vtable's address in the
+/// const region, in the same address space as every other
+/// printed address.
 /// A descriptor that recovers no type name (a bare `&dyn`
 /// whose pointee descriptor was not recovered) keeps the
 /// bare-address form.
 fn render_dyn_ref_gdb(
+    interp: &Interpreter,
     value: &Value,
     concrete: &str,
     traits: &[String],
     desc: Option<&Desc>,
 ) -> Option<String> {
-    let addr = crate::interp::synthetic_address(value)?;
+    let addr = interp.pointer_address(&[], value, None)?;
     let name = match desc {
         Some(Desc::Adt(tag)) => Some(dwarf_type_name(tag)),
         Some(_) => desc_type_name(desc?),
@@ -913,7 +916,30 @@ fn render_dyn_ref_gdb(
     };
     match name {
         Some(name) => {
-            let vtable = crate::interp::vtable_word(concrete, traits);
+            let (drop_glue, type_id, vtable_methods) = match value {
+                Value::DynRef {
+                    drop_glue,
+                    type_id,
+                    vtable_methods,
+                    ..
+                } => (
+                    drop_glue.as_deref().cloned(),
+                    *type_id,
+                    vtable_methods.clone(),
+                ),
+                _ => (None, None, Vec::new()),
+            };
+            let vtable = interp.vtable_address_for_pair(
+                concrete,
+                traits,
+                crate::interp::VtableTemplate {
+                    concrete: concrete.to_string(),
+                    traits: traits.to_vec(),
+                    glue: drop_glue,
+                    type_id,
+                    vtable_methods,
+                },
+            );
             Some(format!(
                 "{name} {{pointer: 0x{addr:x}, vtable: 0x{vtable:x}}}"
             ))
@@ -1162,12 +1188,16 @@ fn tag_niche(ty: &str) -> Option<(u64, usize)> {
 /// Serialize a value as the little-endian bytes of its type
 /// (see [`tag_layout`]): the storage a union field of that type
 /// occupies. A thin pointer serializes as its address word; a
-/// fat pointer as its data word and its length or vtable word
-/// (the data word in the interpreter-free reading,
-/// [`crate::interp::data_word`]). Types with no byte form here
+/// fat pointer as its data word (the base's address) and its
+/// length or vtable word (the vtable's address). Types with no
+/// byte form here
 /// (ADT fields, strings) make the whole reinterpretation fail,
 /// and the union keeps the unrenderable form.
-fn value_to_union_bytes(value: &Value, ty: &str) -> Option<Vec<u8>> {
+fn value_to_union_bytes(
+    interp: &Interpreter,
+    value: &Value,
+    ty: &str,
+) -> Option<Vec<u8>> {
     let ty = ty.trim();
     match ty {
         "bool" => match value {
@@ -1218,7 +1248,7 @@ fn value_to_union_bytes(value: &Value, ty: &str) -> Option<Vec<u8>> {
             let (offsets, size, _) = tuple_field_layout(&parts)?;
             let mut out = vec![0u8; size];
             for (i, (item, part)) in items.iter().zip(parts.iter()).enumerate() {
-                let bytes = value_to_union_bytes(item, part)?;
+                let bytes = value_to_union_bytes(interp, item, part)?;
                 out[offsets[i]..offsets[i] + bytes.len()].copy_from_slice(&bytes);
             }
             Some(out)
@@ -1233,7 +1263,7 @@ fn value_to_union_bytes(value: &Value, ty: &str) -> Option<Vec<u8>> {
             let stride = align_up(esize, ealign);
             let mut out = Vec::new();
             for item in items {
-                let bytes = value_to_union_bytes(item, elem)?;
+                let bytes = value_to_union_bytes(interp, item, elem)?;
                 out.extend_from_slice(&bytes);
                 out.resize(out.len() + (stride - bytes.len()), 0);
             }
@@ -1241,15 +1271,17 @@ fn value_to_union_bytes(value: &Value, ty: &str) -> Option<Vec<u8>> {
         }
         _ if thin_pointer_tag(ty) => match value {
             Value::Ref(_) | Value::FnPtr(_) => {
-                let addr = crate::interp::synthetic_address(value)?;
-                Some((addr as u64).to_le_bytes().to_vec())
+                let addr = interp.pointer_address(&[], value, None)?;
+                Some(addr.to_le_bytes().to_vec())
             }
             _ => None,
         },
         _ if fat_pointer_kind(ty).is_some() => match value {
             Value::FatRef { base, len } => {
-                let mut out =
-                    (crate::interp::data_word(base) as u64).to_le_bytes().to_vec();
+                let mut out = interp
+                    .pointer_address(&[], base, None)?
+                    .to_le_bytes()
+                    .to_vec();
                 out.extend_from_slice(&(*len as u64).to_le_bytes());
                 Some(out)
             }
@@ -1257,13 +1289,26 @@ fn value_to_union_bytes(value: &Value, ty: &str) -> Option<Vec<u8>> {
                 base,
                 concrete,
                 traits,
-                ..
+                drop_glue,
+                type_id,
+                vtable_methods,
             } => {
-                let mut out =
-                    (crate::interp::data_word(base) as u64).to_le_bytes().to_vec();
-                out.extend_from_slice(
-                    &(crate::interp::vtable_word(concrete, traits) as u64).to_le_bytes(),
+                let mut out = interp
+                    .pointer_address(&[], base, None)?
+                    .to_le_bytes()
+                    .to_vec();
+                let word = interp.vtable_address_for_pair(
+                    concrete,
+                    traits,
+                    crate::interp::VtableTemplate {
+                        concrete: concrete.clone(),
+                        traits: traits.clone(),
+                        glue: drop_glue.as_deref().cloned(),
+                        type_id: *type_id,
+                        vtable_methods: vtable_methods.clone(),
+                    },
                 );
+                out.extend_from_slice(&word.to_le_bytes());
                 Some(out)
             }
             _ => None,
@@ -1355,12 +1400,13 @@ fn value_from_union_bytes(bytes: &[u8], ty: &str) -> Option<Value> {
 /// describe does not hold the others back). `None` when the
 /// stored field itself has no byte form.
 fn union_storage_bytes(
+    interp: &Interpreter,
     shape_fields: &[sparagmos_mir::AdtDebugField],
     fields: &[Value],
     stored: usize,
 ) -> Option<Vec<u8>> {
     let stored_ty = &shape_fields.get(stored)?.ty;
-    let mut bytes = value_to_union_bytes(&fields[stored], stored_ty)?;
+    let mut bytes = value_to_union_bytes(interp, &fields[stored], stored_ty)?;
     let size = shape_fields
         .iter()
         .filter_map(|f| tag_layout(&f.ty).map(|(s, _)| s))
@@ -1401,6 +1447,7 @@ fn fat_value_from_words(bytes: &[u8], kind: FatPointerKind) -> Option<Value> {
 /// field from the same storage and reports the fields it
 /// cannot read inline.
 fn union_field_from(
+    interp: &Interpreter,
     shape_fields: &[sparagmos_mir::AdtDebugField],
     fields: &[Value],
     stored: usize,
@@ -1419,7 +1466,7 @@ fn union_field_from(
     {
         return Some(fields[stored].clone());
     }
-    let bytes = union_storage_bytes(shape_fields, fields, stored)?;
+    let bytes = union_storage_bytes(interp, shape_fields, fields, stored)?;
     if let Some(value) = value_from_union_bytes(&bytes, &requested.ty) {
         return Some(value);
     }
@@ -1435,6 +1482,7 @@ fn union_field_from(
 /// A field the storage cannot produce is `None`, not a
 /// failure of the whole.
 pub(super) fn union_field_values(
+    interp: &Interpreter,
     shape_fields: &[sparagmos_mir::AdtDebugField],
     fields: &[Value],
 ) -> Vec<Option<Value>> {
@@ -1442,7 +1490,7 @@ pub(super) fn union_field_values(
         return shape_fields.iter().map(|_| None).collect();
     };
     (0..shape_fields.len())
-        .map(|i| union_field_from(shape_fields, fields, stored, i))
+        .map(|i| union_field_from(interp, shape_fields, fields, stored, i))
         .collect()
 }
 
@@ -1481,6 +1529,7 @@ pub(super) fn union_field_from_bytes(
 /// other fields, so a sibling the storage cannot produce does
 /// not prevent reading a field it can.
 fn union_field_value(
+    interp: &Interpreter,
     shape_fields: &[sparagmos_mir::AdtDebugField],
     value: &Value,
     index: usize,
@@ -1494,7 +1543,7 @@ fn union_field_value(
         _ => return None,
     };
     let stored = fields.iter().rposition(|f| !matches!(f, Value::Uninit))?;
-    union_field_from(shape_fields, fields, stored, index)
+    union_field_from(interp, shape_fields, fields, stored, index)
 }
 
 /// The value of one field of the ADT value a descriptor
@@ -1522,7 +1571,7 @@ pub(super) fn union_projected_field(
         _ => 0,
     };
     let vshape = shape.variants.get(variant)?;
-    union_field_value(&vshape.fields, value, index)
+    union_field_value(interp, &vshape.fields, value, index)
 }
 
 /// lldb's expanded-children form of a `NonZero` value: the
@@ -1625,7 +1674,7 @@ fn render_adt_gdb(
         // A union value stores only the written field; every
         // declared field is read back from the same storage
         // (see `union_field_values`).
-        let values = union_field_values(&vshape.fields, fields);
+        let values = union_field_values(interp, &vshape.fields, fields);
         let parts = union_parts_gdb(interp, frames, vshape, depth, pretty, elements, |i| {
             values.get(i).cloned().flatten()
         })?;
@@ -1649,7 +1698,7 @@ fn render_adt_gdb(
             // of its own in the aggregate print: gdb shows
             // the field's data address.
             if matches!(descs[i], Desc::Str) {
-                if let Some(addr) = str_field_address(field) {
+                if let Some(addr) = str_field_address(interp, field) {
                     parts.push(format!("{name}: 0x{addr:x}"));
                     continue;
                 }
