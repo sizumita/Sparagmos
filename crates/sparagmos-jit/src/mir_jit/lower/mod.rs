@@ -16,6 +16,7 @@ use super::types::{JitError, MirFunctionInput};
 
 mod binops;
 mod calls;
+mod drops;
 mod operands;
 mod places;
 mod rvalues;
@@ -164,6 +165,12 @@ pub(super) struct FnLower<'a> {
     discriminants: &'a mir::AdtDiscriminants,
     layouts: &'a AdtLayouts,
     messages: &'a mut MsgTable,
+    /// The IR block index of the unwind cleanup block of the
+    /// call terminator currently being lowered, when it has one:
+    /// the panic-aware tail (see `lower/drops.rs`) diverts a
+    /// callee panic into it. Set by `lower_call` before any
+    /// dispatch, read by the builtin-call finishers.
+    call_cleanup: Option<u32>,
     /// Panic location strings (`file:line:col` of a panic site),
     /// interned like `messages`.
     locations: &'a mut MsgTable,
@@ -228,6 +235,7 @@ impl<'a> FnLower<'a> {
             body: &func.body,
             def_index,
             def_names,
+            call_cleanup: None,
             param_tys,
             discriminants,
             layouts,

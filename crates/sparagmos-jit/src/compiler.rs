@@ -188,10 +188,13 @@ impl From<std::io::Error> for CompileError {
 /// program (the owner is [`crate::program::CompiledProgram`]).
 #[derive(Debug, Clone)]
 pub struct ProgramCtx {
-    /// Address of the program's panic context: three `u64` words,
-    /// `[panicked: u64, message_index: u64, location_index: u64]`
-    /// (the location index is `u64::MAX` for a panic site with no
-    /// known source position).
+    /// Address of the program's panic context: four `u64` words,
+    /// `[panicked: u64, message_index: u64, location_index: u64,
+    /// unwinding: u64]` (the location index is `u64::MAX` for a
+    /// panic site with no known source position; `unwinding` is
+    /// set while a cleanup path runs, between a
+    /// [`Terminator::BranchPanic`] diversion and the closing
+    /// [`Instr::ResumeUnwind`]).
     pub flag_addr: usize,
     /// Address of `sparagmos_panic` (the runtime's panic entry point).
     pub panic_fn: usize,
@@ -1209,6 +1212,49 @@ impl<'a> Compiler<'a> {
                 let target = self.e.position();
                 self.e.buf.patch_rel32(at, target);
             }
+            Instr::PanicMark { msg, loc } => {
+                let ctx = self
+                    .ctx
+                    .ok_or(CompileError::ProgramOnly("PanicMark"))?;
+                let (ptr, len) = ctx
+                    .messages
+                    .get(*msg as usize)
+                    .copied()
+                    .ok_or(CompileError::BadMessageIndex(*msg))?;
+                if *loc != crate::ir::NO_LOCATION
+                    && ctx.locations.get(*loc as usize).is_none()
+                {
+                    return Err(CompileError::BadLocationIndex(*loc));
+                }
+                // Record the panic exactly as `Instr::Panic` does,
+                // but fall through: the following instructions are
+                // this function's cleanup path for the panic site.
+                self.e.mov_ri64(Reg::Rdi, ptr as i64);
+                self.e.mov_ri64(Reg::Rsi, len as i64);
+                self.e.mov_ri64(Reg::Rax, ctx.panic_fn as i64);
+                self.e.call_r(Reg::Rax);
+                self.e.mov_ri64(Reg::Rax, ctx.flag_addr as i64);
+                self.e.mov_ri64(Reg::Rcx, 1);
+                self.e.mov_store(Reg::Rax, 0, Reg::Rcx);
+                self.e.mov_ri64(Reg::Rcx, *msg as i64);
+                self.e.mov_store(Reg::Rax, 8, Reg::Rcx);
+                self.e.mov_ri64(Reg::Rcx, *loc as i64);
+                self.e.mov_store(Reg::Rax, 16, Reg::Rcx);
+            }
+            Instr::ResumeUnwind => {
+                let ctx = self
+                    .ctx
+                    .ok_or(CompileError::ProgramOnly("ResumeUnwind"))?;
+                // The frame's cleanup has run: raise the panic flag
+                // again (the `BranchPanic` that entered the cleanup
+                // cleared it) and clear the unwinding marker, so the
+                // caller propagates the panic into its own cleanup.
+                self.e.mov_ri64(Reg::Rax, ctx.flag_addr as i64);
+                self.e.mov_ri64(Reg::Rcx, 1);
+                self.e.mov_store(Reg::Rax, 0, Reg::Rcx);
+                self.e.mov_ri64(Reg::Rcx, 0);
+                self.e.mov_store(Reg::Rax, 24, Reg::Rcx);
+            }
             Instr::PanicIndexOob { len, index, loc } => {
                 let fmt_fn = self
                     .ctx
@@ -1348,6 +1394,30 @@ impl<'a> Compiler<'a> {
                 self.fixups.push((at, then_blk));
                 let at2 = self.e.jmp_rel32();
                 self.fixups.push((at2, else_blk));
+            }
+            Terminator::BranchPanic { panic_blk, ok_blk } => {
+                for b in [panic_blk, ok_blk] {
+                    if (b as usize) >= self.func.blocks.len() {
+                        return Err(CompileError::UnknownBlock(b));
+                    }
+                }
+                let ctx = self
+                    .ctx
+                    .ok_or(CompileError::ProgramOnly("BranchPanic"))?;
+                self.e.mov_ri64(Reg::Rax, ctx.flag_addr as i64);
+                self.e.mov_load(Reg::Rcx, Reg::Rax, 0);
+                self.e.test_rr(Reg::Rcx, Reg::Rcx);
+                let at = self.e.jcc_rel32(Cond::Equal);
+                self.fixups.push((at, ok_blk));
+                // Panicking: clear the flag (so the cleanup's own
+                // calls run normally) and set the unwinding marker,
+                // then enter the cleanup block.
+                self.e.mov_ri64(Reg::Rcx, 0);
+                self.e.mov_store(Reg::Rax, 0, Reg::Rcx);
+                self.e.mov_ri64(Reg::Rcx, 1);
+                self.e.mov_store(Reg::Rax, 24, Reg::Rcx);
+                let at2 = self.e.jmp_rel32();
+                self.fixups.push((at2, panic_blk));
             }
             Terminator::Unreachable => {
                 self.e.int3();
