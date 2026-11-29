@@ -2266,6 +2266,128 @@ impl<'a> Interpreter<'a> {
         self.construct_from_bytes(&access, &bytes).map(Ok)
     }
 
+    /// The re-basing of a shaped store whose position crosses
+    /// into a `Vec` field of the base value (see the call in
+    /// [`Self::byte_view_shaped_store`]): the longest prefix
+    /// of `projection` whose stepped declared type is a Vec,
+    /// the remaining steps (an absorbed element position:
+    /// index, byte-offset and denomination steps only), the
+    /// vector's stored value, the array type that prices its
+    /// element list, and the root base and type the composed
+    /// vector is stored back into. The element type is priced
+    /// from the recorded instance tag of the field step that
+    /// enters the vector (`std::vec::Vec<u32, ..>` names its
+    /// element), and the stored elements must agree with it
+    /// as a scalar form (see [`Self::vec_place_array_ty`]).
+    /// `None` when no prefix enters a Vec, the remaining
+    /// steps are not an element position, or the records do
+    /// not price the list: the store keeps the ordinary path.
+    fn nested_vec_rebase(
+        &self,
+        base: &Value,
+        base_ty: &Ty,
+        projection: &[RefProj],
+    ) -> Option<(Vec<RefProj>, Vec<RefProj>, Value, Ty, Value, Ty)> {
+        if projection.len() < 2 {
+            return None;
+        }
+        for k in 1..projection.len() {
+            let head = &projection[..k];
+            let rest = &projection[k..];
+            if !rest.iter().all(|step| matches!(
+                step,
+                RefProj::Index(_) | RefProj::ByteOffset(_) | RefProj::View(_)
+            )) {
+                continue;
+            }
+            let Some(vec_ty) = step_ty_across(
+                Some(self.program()),
+                Some(base_ty.clone()),
+                head,
+            ) else {
+                continue;
+            };
+            if !is_vec_adt_ty(&vec_ty) {
+                continue;
+            }
+            // The instance tag of the field step that enters
+            // the vector, walked with the variant a downcast
+            // step records: it names the element type.
+            let mut parent_ty = Some(base_ty.clone());
+            let mut variant = 0usize;
+            let mut elem_tag: Option<String> = None;
+            for (i, step) in head.iter().enumerate() {
+                match step {
+                    RefProj::Downcast(v) => variant = *v as usize,
+                    RefProj::Field(f) => {
+                        if i + 1 == head.len() {
+                            let Ty::Adt(name) = parent_ty.as_ref()?
+                            else {
+                                return None;
+                            };
+                            let key = self
+                                .adt_instance_key(name)
+                                .unwrap_or_else(|| name.clone());
+                            elem_tag = self
+                                .adt_field_tag(&key, variant, *f)
+                                .and_then(|tag| vec_elem_tag(&tag));
+                        }
+                        variant = 0;
+                        parent_ty = step_ty_across(
+                            Some(self.program()),
+                            parent_ty,
+                            std::slice::from_ref(step),
+                        );
+                    }
+                    RefProj::UnionField { .. } => {
+                        if i + 1 == head.len() {
+                            return None;
+                        }
+                        variant = 0;
+                        parent_ty = step_ty_across(
+                            Some(self.program()),
+                            parent_ty,
+                            std::slice::from_ref(step),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            let elem_tag = elem_tag?;
+            let elem_ty = self.ty_of_field_tag(&elem_tag)?;
+            let (elem_size, _) = self.layout_of(&elem_tag)?;
+            let vec_value =
+                project_value(base.clone(), head, "<nested-vec>", "<nested-vec>")
+                    .ok()?;
+            let array_ty = self.vec_place_array_ty(
+                Some(u64::try_from(elem_size).ok()?),
+                &vec_value,
+                &vec_ty,
+            )?;
+            if array_ty
+                != Ty::Array(
+                    Box::new(elem_ty),
+                    match &vec_value {
+                        Value::SparseVec { elems, .. } => elems.len() as u64,
+                        Value::Enum { fields, .. } => fields.len() as u64,
+                        _ => return None,
+                    },
+                )
+            {
+                return None;
+            }
+            return Some((
+                head.to_vec(),
+                rest.to_vec(),
+                vec_value,
+                array_ty,
+                base.clone(),
+                base_ty.clone(),
+            ));
+        }
+        None
+    }
+
     /// A shaped whole-pointee store through a byte-displaced
     /// target (see [`Self::shaped_store`]): the value's bytes
     /// are spliced into a clone of the base value through the
@@ -2285,8 +2407,41 @@ impl<'a> Interpreter<'a> {
         if width == 0 || width > 16 {
             return None;
         }
-        let (projection, mut base, base_ty, func, place_desc) =
+        let (projection, mut base, mut base_ty, func, place_desc) =
             self.byte_view_base(frames, target)?;
+        // A shaped store over a Vec held inside the base value
+        // (Issue #501, the nested form): the position's
+        // projection crosses a field step into a `Vec` field
+        // and then denotes an absorbed element position inside
+        // that vector's element list, exactly the root-Vec
+        // shape one field deeper. The root pricing below only
+        // denominates a base that *is* the vector, so the
+        // store fell to the whole-element assignment and a
+        // narrower (or wider, or differently-kinded) pointee
+        // replaced the denoted element whole. When a prefix
+        // of the projection steps into a Vec whose element
+        // list the field's recorded instance tag prices as an
+        // array, the store is re-based at that vector: the
+        // splice runs over the vector's value under the array
+        // type, and the composed vector is stored back into
+        // the root base at the prefix before the write-back
+        // below stores the root whole.
+        let mut nested_vec: Option<(Vec<RefProj>, Value, Ty)> = None;
+        let nested_projection: Vec<RefProj>;
+        let projection: &[RefProj] = if is_vec_adt_ty(&base_ty) {
+            projection
+        } else {
+            match self.nested_vec_rebase(&base, &base_ty, projection) {
+                Some((head, rest, vec_value, array_ty, root_base, root_ty)) => {
+                    nested_projection = rest;
+                    nested_vec = Some((head, root_base, root_ty));
+                    base = vec_value;
+                    base_ty = array_ty;
+                    &nested_projection
+                }
+                None => projection,
+            }
+        };
         // A shaped store over a Vec place whose position the
         // offset evaluation absorbed into an element index
         // (Issue #501): the place's declared ADT type does not
@@ -2467,6 +2622,24 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        let base = match nested_vec {
+            Some((head, mut root_base, root_ty)) => {
+                match assign_projected(
+                    &mut root_base,
+                    &head,
+                    base,
+                    &func,
+                    &place_desc,
+                    false,
+                    Some(self.program()),
+                    Some(root_ty),
+                ) {
+                    Ok(()) => root_base,
+                    Err(_) => return None,
+                }
+            }
+            None => base,
+        };
         let base_target = match target {
             Resolved::Place {
                 frame_pos, local, ..
@@ -6838,4 +7011,35 @@ pub(crate) fn refcell_sub_target(cell: &RefTarget, path: &[RefProj]) -> RefTarge
         // rather than panicking in the model.
         other => other.clone(),
     }
+}
+
+/// The element type tag a recorded `Vec` instance tag names
+/// (`std::vec::Vec<u32, std::alloc::Global>` names `u32`):
+/// the first generic argument, split at the first comma the
+/// argument list's own nesting does not contain. `None` for
+/// a tag that is not a Vec instance spelling.
+fn vec_elem_tag(tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    let rest = tag
+        .strip_prefix("std::vec::Vec<")
+        .or_else(|| tag.strip_prefix("alloc::vec::Vec<"))?;
+    if !rest.ends_with('>') {
+        return None;
+    }
+    let mut depth = 0i32;
+    for (i, c) in rest.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ',' if depth == 0 => {
+                let elem = rest[..i].trim();
+                if elem.is_empty() {
+                    return None;
+                }
+                return Some(elem.to_string());
+            }
+            _ => {}
+        }
+    }
+    None
 }
