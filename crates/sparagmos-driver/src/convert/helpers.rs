@@ -293,6 +293,32 @@ pub(crate) fn prov_target_key(prov: &Prov, depth: usize) -> Option<ProvTargetKey
     }
 }
 
+/// Whether two allocations hold identical contents: the same
+/// bytes (uninitialised bytes included), the same alignment,
+/// and provenance entries naming the same targets at the same
+/// offsets. This is the identity an optimising build's
+/// constant merging requires of the globals it merges (see
+/// `Converter::merged_static`).
+pub(crate) fn alloc_contents_equal(a: &Allocation, b: &Allocation) -> bool {
+    if a.bytes != b.bytes || a.align != b.align {
+        return false;
+    }
+    if a.provenance.ptrs.len() != b.provenance.ptrs.len() {
+        return false;
+    }
+    a.provenance
+        .ptrs
+        .iter()
+        .zip(b.provenance.ptrs.iter())
+        .all(|((oa, pa), (ob, pb))| {
+            oa == ob
+                && matches!(
+                    (prov_target_key(pa, 0), prov_target_key(pb, 0)),
+                    (Some(ka), Some(kb)) if ka == kb
+                )
+        })
+}
+
 /// Read an unsigned integer of `size` bytes at `offset` in `alloc`.
 /// The provenance recorded for the pointer slot at
 /// `offset` in `alloc`, if any. rustc_public builds

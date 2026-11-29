@@ -283,8 +283,8 @@ impl Converter {
                     }
                 }
             }
-            TyKind::RigidTy(RigidTy::Ref(_, inner, _)) => {
-                self.ref_const(&inner, alloc)
+            TyKind::RigidTy(RigidTy::Ref(_, inner, mutability)) => {
+                self.ref_const(&inner, alloc, matches!(mutability, mir::Mutability::Not))
             }
             TyKind::RigidTy(RigidTy::Tuple(elems)) if elems.is_empty() => {
                 sm::ConstValue::ZeroSized
@@ -485,6 +485,7 @@ impl Converter {
         &mut self,
         inner: &rustc_public::ty::Ty,
         alloc: &Allocation,
+        shared: bool,
     ) -> sm::ConstValue {
         // The pointee kind, asked once: a type passing through
         // a coroutine-closure type cannot be asked at all (see
@@ -635,7 +636,7 @@ impl Converter {
             // inner type, guided by the type's layout. Anything the
             // decoder cannot materialise keeps the exact `ByRef`
             // identity and stays unsupported downstream.
-            if let Some(v) = self.decode_ref(inner, alloc, 0, 0) {
+            if let Some(v) = self.decode_ref(inner, alloc, 0, 0, shared) {
                 return v;
             }
             return sm::ConstValue::ByRef {
@@ -961,11 +962,23 @@ impl Converter {
                 }
                 Some(sm::ConstValue::SliceVal(elems))
             }
-            TyKind::RigidTy(RigidTy::Ref(_, inner, _)) => {
-                self.decode_ref(&inner, alloc, offset, depth)
+            TyKind::RigidTy(RigidTy::Ref(_, inner, mutability)) => {
+                self.decode_ref(
+                    &inner,
+                    alloc,
+                    offset,
+                    depth,
+                    matches!(mutability, mir::Mutability::Not),
+                )
             }
-            TyKind::RigidTy(RigidTy::RawPtr(inner, _)) => {
-                self.decode_ref(&inner, alloc, offset, depth)
+            TyKind::RigidTy(RigidTy::RawPtr(inner, mutability)) => {
+                self.decode_ref(
+                    &inner,
+                    alloc,
+                    offset,
+                    depth,
+                    matches!(mutability, mir::Mutability::Not),
+                )
             }
             TyKind::RigidTy(RigidTy::Array(elem, len)) => {
                 let count = len.eval_target_usize().ok()?;

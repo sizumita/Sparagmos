@@ -3586,3 +3586,102 @@ fn run_mode_scalar_static_byte_pointer_identity() {
         "ok\n",
     );
 }
+
+// ----- const generic reference arguments and constant merging -------------
+// A const generic `&'static usize` argument is reified by the compiler
+// as a fresh allocation holding a copy of the pointee, so the
+// argument's reference denotes the copy, not the static the copy was
+// taken from. An optimising native build merges the copy's allocation
+// into the identical immutable static's storage (constant merging),
+// so under `-O` the argument compares equal to the static, while an
+// unoptimised build keeps the copy's own address. The guest program
+// below is tests/ui/statics/const_generics.rs, whose two revisions pin
+// exactly that split through `cfg!(opt)`.
+
+const CONST_GENERIC_REF_MERGE_SRC: &str = r#"
+#![feature(adt_const_params, unsized_const_params)]
+#![allow(incomplete_features)]
+static FOO: usize = 42;
+const BAR: &usize = &FOO;
+fn foo<const X: &'static usize>() {
+    assert_eq!(cfg!(opt), std::ptr::eq(X, &FOO));
+}
+fn main() { foo::<BAR>(); }
+"#;
+
+#[test]
+fn run_mode_const_generic_ref_arg_merges_into_static_at_opt() {
+    let dir = temp_dir("const-generic-ref-merge-opt");
+    let src = fixture(&dir, "const_generic_ref_merge.rs", CONST_GENERIC_REF_MERGE_SRC);
+    let out = run_driver_extra(
+        &src,
+        &["--rustc-arg", "-O", "--rustc-arg", "--cfg", "--rustc-arg", "opt"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "at -O the merged argument must compare equal to the static; stderr={stderr}"
+    );
+}
+
+#[test]
+fn run_mode_const_generic_ref_arg_stays_a_copy_at_noopt() {
+    let dir = temp_dir("const-generic-ref-merge-noopt");
+    let src = fixture(&dir, "const_generic_ref_merge.rs", CONST_GENERIC_REF_MERGE_SRC);
+    let out = run_driver_extra(&src, &["--rustc-arg", "-Copt-level=0"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "at opt-level 0 the argument must keep the copy's own address; stderr={stderr}"
+    );
+}
+
+#[test]
+fn run_mode_const_generic_ref_arg_merge_is_real_at_opt() {
+    // The same program at -O but without `--cfg opt`: the assertion
+    // now demands the copy NOT be the static, so it can only fail
+    // (guest panic) if the merge really made the two references
+    // equal -- a run that never merged would pass here and fail the
+    // `--cfg opt` run above instead.
+    let dir = temp_dir("const-generic-ref-merge-real");
+    let src = fixture(&dir, "const_generic_ref_merge.rs", CONST_GENERIC_REF_MERGE_SRC);
+    let out = run_driver_extra(&src, &["--rustc-arg", "-O"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "at -O without cfg(opt) the merged equality must trip the assertion; stderr={stderr}"
+    );
+}
+
+const CONST_GENERIC_REF_NO_MUTABLE_MERGE_SRC: &str = r#"
+#![feature(adt_const_params, unsized_const_params)]
+#![allow(incomplete_features)]
+static mut MUTABLE: usize = 42;
+const COPY: &usize = &42;
+fn foo<const X: &'static usize>() {
+    let m: &usize = unsafe { &*std::ptr::addr_of!(MUTABLE) };
+    assert!(!std::ptr::eq(X, m));
+    assert_eq!(*X, 42);
+}
+fn main() { foo::<COPY>(); }
+"#;
+
+#[test]
+fn run_mode_const_generic_ref_arg_never_merges_into_mutable_static() {
+    let dir = temp_dir("const-generic-ref-no-mutable-merge");
+    let src = fixture(
+        &dir,
+        "const_generic_ref_no_mutable_merge.rs",
+        CONST_GENERIC_REF_NO_MUTABLE_MERGE_SRC,
+    );
+    let out = run_driver_extra(&src, &["--rustc-arg", "-O"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "a constant must never merge into a mutable static's storage; stderr={stderr}"
+    );
+}

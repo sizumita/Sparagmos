@@ -23,6 +23,37 @@ pub(crate) fn static_is_foreign(def: &mir::mono::StaticDef) -> bool {
     tcx.is_foreign_item(internal)
 }
 
+/// Whether the static `def` can take part in the optimising
+/// build's constant merge (see `Converter::merged_static`):
+/// it has an initializer of its own (not a foreign item), and
+/// its storage is neither mutable nor thread-local. Mutable
+/// storage can change after startup, so a constant merged
+/// into it would observe writes the native build keeps
+/// separate; a thread-local's storage is per-thread, which no
+/// constant denotes. Asked of the compiler under the usual
+/// screen: a question that cannot be answered answers "not
+/// mergeable", keeping the constant at its own address.
+pub(crate) fn static_is_mergeable(def: &mir::mono::StaticDef) -> bool {
+    if static_is_foreign(def) {
+        return false;
+    }
+    screen_question(|| {
+        let tcx = compiler_tcx()?;
+        let internal = rustc_public::rustc_internal::internal(tcx, def.def_id());
+        if tcx.is_mutable_static(internal) {
+            return Some(false);
+        }
+        let flags = tcx.codegen_fn_attrs(internal).flags;
+        if flags.contains(
+            rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::THREAD_LOCAL,
+        ) {
+            return Some(false);
+        }
+        Some(true)
+    })
+    .unwrap_or(false)
+}
+
 /// The alignment the static item `def_id`'s own attributes
 /// demand (`#[rustc_align_static(N)]`, recorded by the compiler
 /// in the item's codegen attributes alongside its link section
