@@ -34,6 +34,13 @@
 //! (a metadata-only auxiliary build, or a demand from a local
 //! body for a non-trait-impl item under a non-public module
 //! that no public re-export exposes).
+//! The LLVM-intrinsic declaration verdict is pinned as
+//! well: a called `extern "llvm-intrinsic"` declaration
+//! whose link name is unknown to LLVM, belongs to a
+//! different target architecture, or carries a signature
+//! LLVM's declaration does not have is rejected by code
+//! generation, as is an auto-upgraded intrinsic whose
+//! deprecation lint the declaration denies.
 //! The target-cpu session validation is pinned as well:
 //! rustc rejects, as code generation starts, a target whose
 //! spec requires an explicit cpu when none is set, and a
@@ -2189,4 +2196,194 @@ fn undemanded_layout_failure_converts() {
         stderr.contains("queries overflow the depth limit"),
         "stderr={stderr}"
     );
+}
+
+#[test]
+fn llvm_intrinsic_unknown_rejected() {
+    // `intrinsic_fn` in rustc_codegen_llvm: a called
+    // llvm-intrinsic declaration whose name LLVM cannot
+    // look up and cannot auto-upgrade is a fatal
+    // "unknown LLVM intrinsic" (the shape of
+    // tests/ui/codegen/unknown-llvm-intrinsic.rs).
+    let case = Case::new("llvm-unknown");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.abcde\"]\n\
+             fn foo();\n\
+         }\n\
+         fn main() { unsafe { foo() } }\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(stderr.contains("unknown LLVM intrinsic `llvm.abcde`"), "stderr={stderr}");
+}
+
+#[test]
+fn llvm_intrinsic_signature_mismatch_rejected() {
+    // A non-overloaded intrinsic declared with a signature
+    // LLVM's declaration does not have is a fatal mismatch
+    // (the shape of
+    // tests/ui/codegen/incorrect-llvm-intrinsic-signature.rs:
+    // `llvm.assume` is `void (i1)`, declared here as
+    // `void ()`).
+    let case = Case::new("llvm-sig-mismatch");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.assume\"]\n\
+             fn foo();\n\
+         }\n\
+         fn main() { unsafe { foo() } }\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains(
+            "intrinsic signature mismatch for `llvm.assume`: \
+             expected signature `void (i1)`, found `void ()`"
+        ),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn llvm_intrinsic_assume_with_signature_converts() {
+    // The same intrinsic with its true signature converts.
+    let case = Case::new("llvm-assume-ok");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.assume\"]\n\
+             fn foo(a: bool);\n\
+         }\n\
+         fn main() { unsafe { foo(true) } }\n",
+    );
+    let (code, stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("converted:"), "stdout={stdout}");
+}
+
+#[test]
+fn llvm_intrinsic_wrong_arch_rejected() {
+    // A target-specific intrinsic for a different
+    // architecture than the session's is a fatal error
+    // (the shape of
+    // tests/ui/codegen/incorrect-arch-intrinsic.rs:
+    // `llvm.s390.sfpc` on an x86_64 session).
+    let case = Case::new("llvm-wrong-arch");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.s390.sfpc\"]\n\
+             fn foo(a: i32);\n\
+         }\n\
+         fn main() { unsafe { foo(0) } }\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("intrinsic `llvm.s390.sfpc` cannot be used with target arch"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn llvm_intrinsic_own_arch_converts() {
+    // A target-specific intrinsic for the session's own
+    // architecture is left alone: its existence and
+    // signature are LLVM's table's business, which the
+    // replay does not second-guess.
+    let case = Case::new("llvm-own-arch");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.x86.rdrand.32\"]\n\
+             fn foo() -> u32;\n\
+         }\n\
+         fn main() { unsafe { foo(); } }\n",
+    );
+    let (code, stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("converted:"), "stdout={stdout}");
+}
+
+#[test]
+fn llvm_intrinsic_deprecated_denied_rejected() {
+    // An auto-upgraded intrinsic whose deprecation lint
+    // the declaration denies is a compilation failure
+    // (the shape of
+    // tests/ui/codegen/deprecated-llvm-intrinsic.rs:
+    // `llvm.aarch64.neon.rbit.*` upgrades to
+    // `llvm.bitreverse.*`; the verdict's upgrade step
+    // precedes the architecture step exactly as in
+    // `intrinsic_fn`, where lookup of the removed name
+    // fails before any architecture check can run).
+    let case = Case::new("llvm-deprecated-denied");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[deny(deprecated_llvm_intrinsic)]\n\
+             #[link_name = \"llvm.aarch64.neon.rbit.v8i8\"]\n\
+             fn foo(a: i64) -> i64;\n\
+         }\n\
+         fn main() { unsafe { foo(0); } }\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains(
+            "using deprecated intrinsic `llvm.aarch64.neon.rbit.v8i8`, \
+             `llvm.bitreverse.v8i8` can be used instead"
+        ),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn llvm_intrinsic_deprecated_allowed_converts() {
+    // The same upgraded intrinsic without a deny is at
+    // most a warning lint in the reference compilation,
+    // so the conversion stands.
+    let case = Case::new("llvm-deprecated-allowed");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.aarch64.neon.rbit.v8i8\"]\n\
+             fn foo(a: i64) -> i64;\n\
+         }\n\
+         fn main() { unsafe { foo(0); } }\n",
+    );
+    let (code, stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("converted:"), "stdout={stdout}");
+}
+
+#[test]
+fn llvm_intrinsic_known_generic_converts() {
+    // Known generic intrinsics outside the fixed-signature
+    // table (overloaded ones included) convert: the
+    // replay validates only the shapes it can decide.
+    let case = Case::new("llvm-known-generic");
+    let src = case.write(
+        "case.rs",
+        "#![feature(link_llvm_intrinsics)]\n\
+         extern \"llvm-intrinsic\" {\n\
+             #[link_name = \"llvm.sqrt.f32\"]\n\
+             fn sqrtf(a: f32) -> f32;\n\
+             #[link_name = \"llvm.bitreverse.i32\"]\n\
+             fn brev(a: u32) -> u32;\n\
+         }\n\
+         fn main() { unsafe { sqrtf(2.0); brev(1); } }\n",
+    );
+    let (code, stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("converted:"), "stdout={stdout}");
 }
