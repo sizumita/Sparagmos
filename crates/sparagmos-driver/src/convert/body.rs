@@ -401,6 +401,33 @@ impl Converter {
     fn link_symbol_of(&self, inst: &Instance) -> Option<String> {
         let tcx = compiler_tcx()?;
         let internal = rustc_public::rustc_internal::internal(tcx, inst);
+        // An anonymous constant is not a linkable item: the
+        // compiler evaluates it where it is used and never
+        // emits a symbol for it, so there is no link symbol
+        // to record. Asking anyway is not merely useless --
+        // the legacy symbol mangler cannot name one at all:
+        // computing the constant's type walks its def path
+        // to the crate root and reports an internal compiler
+        // error (rustc_symbol_mangling::legacy, "finding
+        // type for ..., encountered def-id ... with no
+        // parent"). The containment below catches the
+        // mangler's panic and resets the session error
+        // count, but the report itself has already reached
+        // the compilation's stderr, where it reads as a
+        // crash of a compilation rustc accepts (the legacy
+        // revisions of tests/ui/symbol-names/const-generics.rs
+        // and issue-76365.rs, Issue #510). An instance whose
+        // own definition is an anonymous constant therefore
+        // gets no symbol without asking; instances that
+        // merely mention one in their arguments (a method of
+        // an impl over a constant argument, say) name
+        // normally and are unaffected.
+        if matches!(
+            tcx.def_kind(internal.def_id()),
+            rustc_hir::def::DefKind::AnonConst
+        ) {
+            return None;
+        }
         let (result, emitted) =
             with_instance_resolution_contained(|| tcx.symbol_name(internal).name.to_string());
         if emitted {
