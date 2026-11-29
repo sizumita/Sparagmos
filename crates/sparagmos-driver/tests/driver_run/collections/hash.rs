@@ -124,6 +124,100 @@ fn main() {
 }
 "#;
 
+const HASHSET_FLOOD_FILL_LARGE_SRC: &str = r#"
+use std::collections::HashSet;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct XYZ {
+    x: isize,
+    y: isize,
+    z: isize,
+}
+
+fn inside(x: isize, y: isize, z: isize) -> bool {
+    x * x + 2 * y * y + 3 * z * z <= 120
+}
+
+fn main() {
+    let mut connected = HashSet::new();
+    let mut todo = HashSet::new();
+    let origin = XYZ { x: 0, y: 0, z: 0 };
+    connected.insert(origin.clone());
+    todo.insert(origin);
+    while connected.len() < 150 {
+        let current = todo.iter().next().unwrap().clone();
+        todo.remove(&current);
+        let deltas = [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+        for d in deltas {
+            let next = XYZ {
+                x: current.x + d.0,
+                y: current.y + d.1,
+                z: current.z + d.2,
+            };
+            if inside(next.x, next.y, next.z) && !connected.contains(&next) {
+                connected.insert(next.clone());
+                todo.insert(next);
+            }
+        }
+    }
+    // Probe the grown table: every point's six neighbours are
+    // looked up again, so the run reads bucket storage of a
+    // several-hundred-bucket table thousands of times.
+    let mut found = 0usize;
+    let points: Vec<XYZ> = connected.iter().cloned().collect();
+    for p in &points {
+        let deltas = [
+            (1, 0, 0),
+            (-1, 0, 0),
+            (0, 1, 0),
+            (0, -1, 0),
+            (0, 0, 1),
+            (0, 0, -1),
+        ];
+        for d in deltas {
+            let next = XYZ {
+                x: p.x + d.0,
+                y: p.y + d.1,
+                z: p.z + d.2,
+            };
+            if connected.contains(&next) {
+                found += 1;
+            }
+        }
+    }
+    assert!(connected.len() >= 150);
+    assert!(found > 150);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_hashset_flood_fill_large_table() {
+    // The scaled shape of the long-running hash-table
+    // programs of issue #399: a flood fill that grows two
+    // `HashSet`s to several hundred buckets and then probes
+    // the grown table thousands of times. The byte view's
+    // read walks borrow the table's allocation instead of
+    // cloning it per byte composed, so the per-probe cost
+    // stays proportional to the bucket read, not to the
+    // table's whole size; the membership assertions in the
+    // guest guard that the borrowed walk reads the same
+    // bytes the owned one did.
+    let dir = temp_dir("hashset-flood-fill-large");
+    let src = fixture(&dir, "hashset_flood_fill_large.rs", HASHSET_FLOOD_FILL_LARGE_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
 #[test]
 fn run_mode_hashset_flood_fill() {
     // A flood fill over two growing `HashSet`s: insert /
