@@ -5021,11 +5021,37 @@ impl<'a> Interpreter<'a> {
             // for the field path, and the value held at the
             // path must actually be the element container, as
             // for the local case below.
-            let mut elem = body
-                .field_elem_sizes
-                .get(local)
-                .and_then(|sizes| sizes.get(&path))
-                .copied()?;
+            // The denomination records sit at the field path the
+            // conversion walked by type. A pointer derived
+            // through a wrapper's own accessor can carry one
+            // more leading step than that walk recorded: the
+            // `MaybeUninit` value step a `*mut MaybeUninit<[T; N]>`
+            // field hands its `as_mut_ptr` result, where the
+            // type walk recorded the sequence at the union field
+            // itself and its elements one wrapper deeper (the
+            // union field is the `MaybeUninit`, whose field 0 is
+            // the unit payload, so no record exists at the
+            // pointer's own path). The denomination then comes
+            // from the longest recorded proper prefix of the
+            // path, and the deeper-record descent below runs
+            // from that prefix; the rebuilt projection still
+            // keeps the pointer's full original prefix, exactly
+            // as the descent case does. The fallback only
+            // stands when the descent actually resolves the
+            // denomination (checked after it runs); unresolved,
+            // the position stays unjudged as before.
+            let sizes_map = body.field_elem_sizes.get(local);
+            let (mut elem, denom_path) = match sizes_map.and_then(|sizes| sizes.get(&path)) {
+                Some(size) => (*size, path.clone()),
+                None => {
+                    let sizes = sizes_map?;
+                    let prefix = (1..path.len())
+                        .rev()
+                        .find(|len| sizes.contains_key(&path[..*len]))?;
+                    (sizes[&path[..prefix]], path[..prefix].to_vec())
+                }
+            };
+            let direct_elem = elem;
             // A wrapper sequence field records the size of the
             // sequence it wraps, not of its elements: the field
             // at the path is a `MaybeUninit<[T; N]>` (the inline
@@ -5067,10 +5093,10 @@ impl<'a> Interpreter<'a> {
                     // one of these and leaves the direct
                     // denomination standing.
                     let descent = |recorded: &Vec<usize>| {
-                        recorded.len() > path.len()
-                            && recorded.len() <= path.len() + 2
-                            && recorded[..path.len()] == path[..]
-                            && (path.len() + 1..recorded.len()).all(|mid| {
+                        recorded.len() > denom_path.len()
+                            && recorded.len() <= denom_path.len() + 2
+                            && recorded[..denom_path.len()] == denom_path[..]
+                            && (denom_path.len() + 1..recorded.len()).all(|mid| {
                                 sizes
                                     .get(&recorded[..mid])
                                     .is_none_or(|mid_size| *mid_size == elem)
@@ -5118,6 +5144,20 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+            }
+            // The prefix fallback (see the denomination lookup
+            // above) only stands when the descent resolved the
+            // denomination away from the wrapped-whole size the
+            // prefix record carries, or the prefix record was
+            // already denominated in the offset's own unit. An
+            // unresolved fallback would judge the position with
+            // the whole size and block the value-shape absorption
+            // the caller tries next, so it stays unjudged.
+            if denom_path.len() != path.len()
+                && elem == direct_elem
+                && elem_size != Some(elem)
+            {
+                return None;
             }
             let cur = match cur {
                 Some(c) => c,
