@@ -2045,3 +2045,174 @@ pub(crate) fn register_trait_key_aliases(
         }
     }
 }
+
+/// Collect the bodies of the callees an asm `sym` operand
+/// names that no MIR demand collected.
+///
+/// An asm `call {sym}` step addresses its callee by the plain
+/// definition name the driver's `asm_call_sig` resolved (see
+/// `exec_asm_call`), but the demand scans that collect bodies
+/// only follow `Call` terminators and materialized `FnDef`
+/// constants: a `sym` operand is neither (Stable MIR carries
+/// it as a raw representation with no value operand). A plain
+/// or inherent naked callee still arrives through the item
+/// loop, but a trait default method does not: as an item it
+/// has no monomorphic instance (it is generic over `Self`),
+/// so the item loop defers it, and no demand ever names the
+/// concrete instance — the asm call then stops at "unknown
+/// function" (the `BitwiseNot::bitwise_not` shape of
+/// tests/ui/abi/custom.rs).
+///
+/// This pass runs after the alias registration: it scans the
+/// converted bodies for asm operands carrying a call
+/// signature whose name no collected body carries, resolves
+/// the named definition's instance — with empty arguments,
+/// or, for a trait method, with the `Self` type of each local
+/// impl of its trait in turn — and converts the first
+/// instance whose body converts, under the plain definition
+/// name the asm step addresses. A generic callee is addressed
+/// by its instance name instead: its arguments are read back
+/// out of the name and resolved by `asm_generic_instance`,
+/// and the body is registered under that instance name.
+/// Anything that does not resolve or convert is skipped
+/// silently: the callee keeps the explicit unknown-function
+/// error it has today.
+pub(crate) fn collect_asm_sym_bodies(
+    conv: &mut Converter,
+    report: &mut ConversionReport,
+    bodies: &mut Vec<(String, Body)>,
+    body_def_ids: &mut Vec<sparagmos_mir::DefId>,
+    body_def_names: &mut Vec<String>,
+) {
+    let mut present: sparagmos_mir::FastSet<String> =
+        bodies.iter().map(|(n, _)| n.clone()).collect();
+    let mut wanted: Vec<String> = Vec::new();
+    for (_, body) in bodies.iter() {
+        for block in &body.basic_blocks {
+            let Some(term) = &block.terminator else {
+                continue;
+            };
+            let sparagmos_mir::TerminatorKind::InlineAsm { operands, .. } =
+                &term.kind
+            else {
+                continue;
+            };
+            for op in operands {
+                if let Some(sig) = &op.call_sig {
+                    if !present.contains(&sig.name) && !wanted.contains(&sig.name) {
+                        wanted.push(sig.name.clone());
+                    }
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return;
+    }
+    let Some(tcx) = sparagmos_driver::convert::compiler_tcx() else {
+        return;
+    };
+    for name in wanted {
+        // Isolate each resolution exactly as the instance
+        // collection does, so this pass can never make a crate
+        // convert worse.
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A generic callee is addressed by its instance
+            // name (the key `asm_call_sig` resolved): resolve
+            // the instance from the arguments its name
+            // carries and collect that body.
+            if name.contains("::<") {
+                let defs: Vec<rustc_public::ty::FnDef> = rustc_public::local_crate()
+                    .fn_defs()
+                    .into_iter()
+                    .filter(|def| {
+                        sparagmos_driver::convert::asm_ref_matches_def(&def.name(), name.as_str())
+                    })
+                    .collect();
+                let [def] = defs.as_slice() else {
+                    return None;
+                };
+                let inst = sparagmos_driver::convert::asm_generic_instance(def, name.as_str())?;
+                return Some((def.clone(), inst));
+            }
+            let defs: Vec<rustc_public::ty::FnDef> = rustc_public::local_crate()
+                .fn_defs()
+                .into_iter()
+                .filter(|d| d.name() == name)
+                .collect();
+            if defs.len() != 1 {
+                return None;
+            }
+            let def = defs[0];
+            // Candidate argument lists: the empty list (a plain
+            // or inherent callee), then, for a trait method,
+            // one `Self` per local impl of its trait.
+            let mut arg_sets: Vec<rustc_public::ty::GenericArgs> =
+                vec![rustc_public::ty::GenericArgs(vec![])];
+            let internal =
+                rustc_public::rustc_internal::internal(tcx, def.def_id());
+            if let Some(parent) = tcx.opt_parent(internal) {
+                if matches!(tcx.def_kind(parent), rustc_hir::def::DefKind::Trait) {
+                    for local in tcx.iter_local_def_id() {
+                        let impl_id = local.to_def_id();
+                        if !matches!(
+                            tcx.def_kind(impl_id),
+                            rustc_hir::def::DefKind::Impl { .. }
+                        ) {
+                            continue;
+                        }
+                        // An inherent impl has no trait ref
+                        // to ask for (the query panics on it):
+                        // isolate each impl's query.
+                        let Ok(trait_ref) = std::panic::catch_unwind(
+                            std::panic::AssertUnwindSafe(|| {
+                                tcx.impl_trait_ref(impl_id).skip_binder()
+                            }),
+                        ) else {
+                            continue;
+                        };
+                        if trait_ref.def_id != parent {
+                            continue;
+                        }
+                        let self_ty: rustc_public::ty::Ty =
+                            rustc_public::rustc_internal::stable(trait_ref.self_ty());
+                        arg_sets.push(rustc_public::ty::GenericArgs(vec![
+                            rustc_public::ty::GenericArgKind::Type(self_ty),
+                        ]));
+                    }
+                }
+            }
+            for args in arg_sets {
+                let Some(inst) =
+                    sparagmos_driver::convert::resolve_instance_guarded(def, &args)
+                else {
+                    continue;
+                };
+                if matches!(
+                    inst.kind,
+                    rustc_public::mir::mono::InstanceKind::Virtual { .. }
+                ) {
+                    continue;
+                }
+                return Some((def, inst));
+            }
+            None
+        }));
+        let Ok(Some((def, inst))) = outcome else {
+            continue;
+        };
+        let body = fetch_query_normalize_aware(&name, false, || inst.body());
+        let def_id = conv.instance_def_id(def.def_id(), &inst);
+        convert_item(
+            conv,
+            report,
+            bodies,
+            body_def_ids,
+            body_def_names,
+            name.clone(),
+            def_id,
+            body,
+        );
+        present.insert(name);
+    }
+}

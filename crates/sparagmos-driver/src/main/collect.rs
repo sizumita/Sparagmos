@@ -1756,6 +1756,19 @@ fn collect() -> ControlFlow<()> {
         &alias_sources,
     );
 
+    // Bodies for the callees an asm sym operand names that
+    // no MIR demand collected (a trait default method is the
+    // shape: it is deferred as generic over Self, and an asm
+    // reference is neither a call target nor an FnDef
+    // constant of the referencing body).
+    collect_asm_sym_bodies(
+        &mut conv,
+        &mut report,
+        &mut bodies,
+        &mut body_def_ids,
+        &mut body_def_names,
+    );
+
     // Auxiliary crates (--aux): the main compilation links them as
     // dependencies, so their functions live in this same Stable MIR
     // session and share the converter's DefId assignment with the

@@ -470,6 +470,17 @@ impl Converter {
         if candidates.next().is_some() {
             return None;
         }
+        // A generic callee is named with its generic
+        // arguments: the instance those arguments resolve
+        // to carries the concrete signature, and the call
+        // step addresses the body by the instance's own
+        // name, the key the collection registers it under
+        // (see `collect_asm_sym_bodies`).
+        if name.contains("::<") {
+            if let Some(sig) = self.asm_mono_instance_sig(&def, name) {
+                return Some(sig);
+            }
+        }
         // Resolution can panic inside the compiler for shapes
         // it cannot monomorphize from empty arguments (generic
         // or predicate-carrying functions): such a function is
@@ -542,6 +553,69 @@ impl Converter {
         };
         Some(sm::AsmCallSig {
             name: def.name(),
+            abi,
+            params,
+            ret,
+        })
+    }
+
+    /// The call signature of the monomorphized instance an
+    /// asm `sym` operand names with generic arguments
+    /// (`type_generic::<u8>`, `const_generic::<42>`): the
+    /// instance is resolved from the arguments the name
+    /// carries (see `asm_generic_instance`). The returned
+    /// signature carries the instance's own name, the key
+    /// its body is collected under. `None` when the
+    /// arguments are outside the resolvable class, or when
+    /// the instance's signature is outside the scalar
+    /// class `asm_call_sig` admits.
+    fn asm_mono_instance_sig(
+        &mut self,
+        def: &rustc_public::ty::FnDef,
+        referenced: &str,
+    ) -> Option<sm::AsmCallSig> {
+        let inst = asm_generic_instance(def, referenced)?;
+        let sig = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            Some(guarded_ty_kind(&inst.ty())?.fn_sig()?.skip_binder())
+        }))
+        .ok()??;
+        if sig.c_variadic {
+            return None;
+        }
+        let abi = asm_abi_family(&sig.abi).or_else(|| {
+            if format!("{:?}", sig.abi).starts_with("Custom") {
+                Some(sm::AsmAbi::SysV64)
+            } else {
+                None
+            }
+        })?;
+        let (output, inputs) = sig.inputs_and_output.split_last()?;
+        let mut params = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            params.push(asm_scalar(input)?);
+        }
+        let (mut ints, mut floats) = (0usize, 0usize);
+        for param in &params {
+            match param {
+                sm::AsmScalar::Float { .. } => floats += 1,
+                _ => ints += 1,
+            }
+        }
+        let register_passed = match abi {
+            sm::AsmAbi::SysV64 => ints <= 6 && floats <= 8,
+            sm::AsmAbi::Win64 => params.len() <= 4,
+            sm::AsmAbi::Aapcs64 => ints <= 8 && floats <= 8,
+        };
+        if !register_passed {
+            return None;
+        }
+        let ret = match guarded_ty_kind(output)? {
+            TyKind::RigidTy(RigidTy::Tuple(ts)) if ts.is_empty() => None,
+            TyKind::RigidTy(RigidTy::Never) => None,
+            _ => Some(asm_scalar(output)?),
+        };
+        Some(sm::AsmCallSig {
+            name: inst.name(),
             abi,
             params,
             ret,
