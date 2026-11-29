@@ -1,6 +1,5 @@
 //! Panic / runtime-error representation shared by JIT and interpreter.
 use std::fmt;
-use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeError {
@@ -109,25 +108,36 @@ pub fn std_default_panic_report(message: &str, location: Option<&str>) -> String
     out
 }
 
-static LAST_PANIC: Mutex<Option<PanicRecord>> = Mutex::new(None);
+// The panic record is per-thread, not process-global: every writer
+// (the JIT host-panic functions, the FFI layer) runs synchronously on
+// the thread executing the guest code, and every reader checks the
+// record on that same thread once the call returns. A single global
+// record made parallel callers — including parallel tests — clear
+// and overwrite each other’s records (the record read back as None
+// or as another caller’s panic), so the record lives in thread-local
+// storage instead.
+std::thread_local! {
+    static LAST_PANIC: std::cell::RefCell<Option<PanicRecord>> =
+        const { std::cell::RefCell::new(None) };
+}
 pub fn record_panic(message: impl Into<String>, location: Option<String>) {
-    if let Ok(mut g) = LAST_PANIC.lock() {
-        *g = Some(PanicRecord {
+    LAST_PANIC.with(|g| {
+        *g.borrow_mut() = Some(PanicRecord {
             message: message.into(),
             location,
         });
-    }
+    });
 }
 pub fn last_panic() -> Option<PanicRecord> {
-    LAST_PANIC.lock().ok().and_then(|g| g.clone())
+    LAST_PANIC.with(|g| g.borrow().clone())
 }
 pub fn take_last_panic() -> Option<PanicRecord> {
-    LAST_PANIC.lock().ok().and_then(|mut g| g.take())
+    LAST_PANIC.with(|g| g.borrow_mut().take())
 }
 pub fn clear_last_panic() {
-    if let Ok(mut g) = LAST_PANIC.lock() {
-        *g = None;
-    }
+    LAST_PANIC.with(|g| {
+        *g.borrow_mut() = None;
+    });
 }
 /// Convert a RuntimeError into a recorded panic and return it (propagation helper).
 pub fn propagate<T>(r: RuntimeResult<T>) -> RuntimeResult<T> {
@@ -177,6 +187,24 @@ mod tests {
             Some("a.rs:1")
         );
         assert!(last_panic().is_none());
+    }
+    #[test]
+    fn panic_record_is_per_thread() {
+        // Regression test for the shared-record flake: another thread
+        // recording and clearing its own panic must not disturb this
+        // thread’s record.
+        clear_last_panic();
+        record_panic("mine", None);
+        let other = std::thread::spawn(|| {
+            assert!(last_panic().is_none());
+            record_panic("other", None);
+            assert_eq!(last_panic().unwrap().message, "other");
+            clear_last_panic();
+            assert!(last_panic().is_none());
+        });
+        other.join().unwrap();
+        assert_eq!(last_panic().unwrap().message, "mine");
+        clear_last_panic();
     }
     #[test]
     fn display_variants() {
