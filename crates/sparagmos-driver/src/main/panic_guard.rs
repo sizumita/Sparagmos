@@ -173,6 +173,30 @@ fn panic_report(reason: &str, exec_mode: bool, mode: Mode) -> (String, i32) {
             2,
         );
     }
+    // A panic whose site is inside the compiler itself
+    // (a `compiler/rustc_*` source file other than the
+    // Stable MIR bridge, `rustc_public`) is the embedded
+    // compiler's own internal failure: the same panic in
+    // the reference compiler is an internal compiler
+    // error, printed as one before the process dies. The
+    // driver's panic hook suppresses that printing (the
+    // captured message is reported here instead), so the
+    // crash report names the internal compiler error
+    // itself; without the naming, a caller judging the
+    // crash by the compiler's own evidence (an internal
+    // compiler error in the output) cannot tell this
+    // crash from a panic of the driver's own code, whose
+    // site is in the driver's sources or in `rustc_public`
+    // and which keeps the plain report below.
+    if escaped_panic_is_compiler_internal(reason) {
+        return (
+            format!(
+                "sparagmos-driver: Stable MIR conversion panicked: \
+                 internal compiler error: {reason}"
+            ),
+            101,
+        );
+    }
     // Any other panic that ends the compiler run is an
     // internal failure of the compiler itself (Issue #66):
     // convert mode reports it as a crash, not as a clean
@@ -183,6 +207,28 @@ fn panic_report(reason: &str, exec_mode: bool, mode: Mode) -> (String, i32) {
         format!("sparagmos-driver: Stable MIR conversion panicked: {reason}"),
         101,
     )
+}
+
+/// Whether a panic that escaped the compiler run panicked
+/// inside the compiler itself: its recorded site (the
+/// `(panicked at ...)` suffix [`panic_reason`] appends) is
+/// a `compiler/rustc_*` source file of the pinned
+/// toolchain other than `rustc_public`, the Stable MIR
+/// bridge whose unimplemented conversions are the
+/// driver's own known gaps, not the compiler's bugs.
+/// This is the site half of the classification
+/// `convert::captured_panic_is_compiler_bug` makes for
+/// non-string (bug-marker) payloads; the escaped panics
+/// reported here carry string payloads, which that
+/// classification does not cover.
+pub(crate) fn escaped_panic_is_compiler_internal(reason: &str) -> bool {
+    let Some((_, location)) = reason.split_once(" (panicked at ") else {
+        return false;
+    };
+    let Some(compiler) = location.split("/compiler/").nth(1) else {
+        return false;
+    };
+    compiler.starts_with("rustc_") && !compiler.starts_with("rustc_public/")
 }
 
 /// Report a compiler run that ended in
@@ -734,5 +780,42 @@ mod tests {
         let (line, code) = panic_report(flush, true, Mode::Run);
         assert_eq!(code, 2);
         assert!(line.contains("compilation failed:"), "line={line}");
+    }
+
+    /// An escaped panic whose site is inside the compiler
+    /// itself is reported as the internal compiler error it
+    /// is in the reference compiler (the naming a crash
+    /// verdict reads as the crash evidence), while a panic
+    /// from the Stable MIR bridge or from the driver's own
+    /// sources keeps the plain conversion-panic report: it
+    /// is a gap of this driver, not a reproduced compiler
+    /// crash. Run mode is unaffected either way.
+    #[test]
+    fn panic_report_names_compiler_internal_panics_as_ice() {
+        let internal = "assertion failed: !obligations.has_infer() \
+            (panicked at /rustc-dev/0ef1bc386/compiler/rustc_hir_analysis/\
+            src/impl_wf_check/min_specialization.rs:388:9)";
+        assert!(escaped_panic_is_compiler_internal(internal));
+        let (line, code) = panic_report(internal, false, Mode::Convert);
+        assert_eq!(code, 101);
+        assert!(line.contains("internal compiler error"), "line={line}");
+        assert!(
+            line.contains("sparagmos-driver: Stable MIR conversion panicked:"),
+            "line={line}"
+        );
+        let (line, code) = panic_report(internal, true, Mode::Run);
+        assert_eq!(code, 2);
+        assert!(!line.contains("internal compiler error"), "line={line}");
+
+        let bridge = "not implemented (panicked at /rustc-dev/0ef1bc386/\
+            compiler/rustc_public/src/unstable/convert/stable/ty.rs:577:39)";
+        assert!(!escaped_panic_is_compiler_internal(bridge));
+        let (line, code) = panic_report(bridge, false, Mode::Convert);
+        assert_eq!(code, 101);
+        assert!(!line.contains("internal compiler error"), "line={line}");
+
+        let own = "boom (panicked at crates/sparagmos-driver/src/main.rs:1:1)";
+        assert!(!escaped_panic_is_compiler_internal(own));
+        assert!(!escaped_panic_is_compiler_internal("boom"));
     }
 }
