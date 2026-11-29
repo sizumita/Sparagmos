@@ -50,6 +50,24 @@ impl ConversionCallbacks {
 impl rustc_driver::Callbacks for ConversionCallbacks {
     fn config(&mut self, config: &mut rustc_interface::interface::Config) {
         config.opts.trimmed_def_paths = true;
+        // A doctest presentation (see DOC_TEST_INPUT in main.rs):
+        // the compiler's input becomes the doctest source named
+        // as the original file at the caller's line offset, the
+        // presentation rustdoc's own doctest compilations carry
+        // (rustc_driver_impl::make_input builds the same input
+        // from the UNSTABLE_RUSTDOC_TEST_PATH / _LINE environment
+        // variables when rustdoc feeds a doctest through stdin).
+        if let Some((path, line, source)) =
+            DOC_TEST_INPUT.lock().unwrap().clone()
+        {
+            config.input = rustc_session::config::Input::Str {
+                name: rustc_span::FileName::doc_test_source_code(
+                    std::path::PathBuf::from(path),
+                    line,
+                ),
+                input: source,
+            };
+        }
     }
 
     fn after_analysis<'tcx>(

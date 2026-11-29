@@ -1802,6 +1802,348 @@ pub fn render_report(
     out
 }
 
+/// The text form of one coverage run's outcome — its captured
+/// table and the physical counts its execution produced — that
+/// the `coverage-run` mode writes under `--coverage-counts-out`
+/// and the `coverage-merge` mode reads back: the unit a verdict
+/// spanning several compilations is assembled from (the
+/// coverage-run-rustdoc suite, whose report merges the test
+/// binary's counters with every doctest binary's). Strings are
+/// JSON-escaped; every other value is a plain token.
+const COUNTS_DUMP_HEADER: &str = "sparagmos-coverage-counts 1";
+
+fn escape_dump_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unescape_dump_string(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => out.push('"'),
+            Some('\\') => out.push('\\'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                let value = u32::from_str_radix(&hex, 16)
+                    .map_err(|_| "bad \\u escape in counts dump".to_string())?;
+                out.push(
+                    char::from_u32(value)
+                        .ok_or("bad \\u escape in counts dump")?,
+                );
+            }
+            _ => return Err("bad escape in counts dump".to_string()),
+        }
+    }
+    Ok(out)
+}
+
+fn dump_term(term: sm::CovTerm) -> String {
+    match term {
+        sm::CovTerm::Zero => "z".to_string(),
+        sm::CovTerm::Counter(id) => format!("c{id}"),
+        sm::CovTerm::Expression(id) => format!("e{id}"),
+    }
+}
+
+fn parse_dump_term(token: &str) -> Result<sm::CovTerm, String> {
+    match token {
+        "z" => Ok(sm::CovTerm::Zero),
+        _ if token.starts_with('c') => token[1..]
+            .parse()
+            .map(sm::CovTerm::Counter)
+            .map_err(|_| format!("bad counter term {token:?}")),
+        _ if token.starts_with('e') => token[1..]
+            .parse()
+            .map(sm::CovTerm::Expression)
+            .map_err(|_| format!("bad expression term {token:?}")),
+        _ => Err(format!("bad counter term {token:?}")),
+    }
+}
+
+fn dump_opt_term(term: Option<sm::CovTerm>) -> String {
+    term.map(dump_term).unwrap_or_else(|| "-".to_string())
+}
+
+fn parse_dump_opt_term(
+    token: &str,
+) -> Result<Option<sm::CovTerm>, String> {
+    if token == "-" {
+        Ok(None)
+    } else {
+        parse_dump_term(token).map(Some)
+    }
+}
+
+/// Serialise a coverage table and its execution counts (see
+/// [`COUNTS_DUMP_HEADER`]).
+pub fn write_counts_dump(
+    table: &sm::CoverageMapping,
+    counts: &[Vec<u64>],
+) -> String {
+    let mut out = String::new();
+    out.push_str(COUNTS_DUMP_HEADER);
+    out.push('\n');
+    for path in &table.files {
+        out.push_str(&format!("file \"{}\"\n", escape_dump_string(path)));
+    }
+    for (index, function) in table.functions.iter().enumerate() {
+        out.push_str(&format!(
+            "function \"{}\"\n",
+            escape_dump_string(&function.symbol)
+        ));
+        out.push_str(&format!(
+            "name \"{}\"\n",
+            escape_dump_string(&function.name)
+        ));
+        out.push_str(&format!(
+            "flags {} {} {} {}\n",
+            function.is_used as u8,
+            function.binary_only as u8,
+            function.split_home_copy as u8,
+            function.num_counters,
+        ));
+        for name in &function.body_names {
+            out.push_str(&format!(
+                "body \"{}\"\n",
+                escape_dump_string(name)
+            ));
+        }
+        let values = counts.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        out.push_str("counts");
+        for value in values {
+            out.push_str(&format!(" {value}"));
+        }
+        out.push('\n');
+        for expr in &function.expressions {
+            out.push_str(&format!(
+                "expr {} {} {}\n",
+                dump_term(expr.lhs),
+                expr.subtract as u8,
+                dump_term(expr.rhs),
+            ));
+        }
+        for (bcb, term) in function.term_for_bcb.iter().enumerate() {
+            out.push_str(&format!("term {bcb} {}\n", dump_opt_term(*term)));
+        }
+        for (bcb, counter) in function.counter_for_bcb.iter().enumerate() {
+            out.push_str(&format!(
+                "counter {bcb} {}\n",
+                counter.map(|id| id.to_string()).unwrap_or_else(|| "-".into())
+            ));
+        }
+        for mapping in &function.mappings {
+            let kind = match mapping.kind {
+                sm::CovMappingKind::Code { bcb } => format!("code {bcb}"),
+                sm::CovMappingKind::Branch {
+                    true_bcb,
+                    false_bcb,
+                } => format!("branch {true_bcb} {false_bcb}"),
+            };
+            out.push_str(&format!(
+                "mapping {kind} {} {} {} {} {}\n",
+                mapping.file,
+                mapping.start_line,
+                mapping.start_col,
+                mapping.end_line,
+                mapping.end_col,
+            ));
+        }
+        out.push_str("end-function\n");
+    }
+    out
+}
+
+/// Parse a counts dump written by [`write_counts_dump`].
+pub fn read_counts_dump(
+    text: &str,
+) -> Result<(sm::CoverageMapping, Vec<Vec<u64>>), String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(COUNTS_DUMP_HEADER) {
+        return Err("not a sparagmos coverage counts dump".to_string());
+    }
+    let mut table = sm::CoverageMapping::default();
+    let mut counts: Vec<Vec<u64>> = Vec::new();
+    let mut current: Option<sm::CovFunction> = None;
+    let mut current_counts: Vec<u64> = Vec::new();
+    let mut num_counters = 0u32;
+    for line in lines {
+        let mut parts = line.splitn(2, ' ');
+        let tag = parts.next().unwrap_or("");
+        let rest = parts.next().unwrap_or("");
+        let unquote = |s: &str| -> Result<String, String> {
+            let inner = s
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .ok_or_else(|| format!("bad quoted string {s:?}"))?;
+            unescape_dump_string(inner)
+        };
+        match tag {
+            "file" => table.files.push(unquote(rest)?),
+            "function" => {
+                current = Some(sm::CovFunction {
+                    symbol: unquote(rest)?,
+                    name: String::new(),
+                    is_used: false,
+                    binary_only: false,
+                    split_home_copy: false,
+                    body_names: Vec::new(),
+                    expressions: Vec::new(),
+                    mappings: Vec::new(),
+                    term_for_bcb: Vec::new(),
+                    counter_for_bcb: Vec::new(),
+                    num_counters: 0,
+                });
+                current_counts = Vec::new();
+            }
+            "name" => {
+                current.as_mut().ok_or("name outside function")?.name =
+                    unquote(rest)?;
+            }
+            "flags" => {
+                let f = current.as_mut().ok_or("flags outside function")?;
+                let fields: Vec<&str> = rest.split(' ').collect();
+                if fields.len() != 4 {
+                    return Err(format!("bad flags line {line:?}"));
+                }
+                f.is_used = fields[0] == "1";
+                f.binary_only = fields[1] == "1";
+                f.split_home_copy = fields[2] == "1";
+                num_counters = fields[3]
+                    .parse()
+                    .map_err(|_| format!("bad flags line {line:?}"))?;
+                f.num_counters = num_counters;
+            }
+            "body" => {
+                current
+                    .as_mut()
+                    .ok_or("body outside function")?
+                    .body_names
+                    .push(unquote(rest)?);
+            }
+            "counts" => {
+                current_counts = rest
+                    .split(' ')
+                    .filter(|t| !t.is_empty())
+                    .map(|t| {
+                        t.parse()
+                            .map_err(|_| format!("bad counts line {line:?}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+            }
+            "expr" => {
+                let f = current.as_mut().ok_or("expr outside function")?;
+                let fields: Vec<&str> = rest.split(' ').collect();
+                if fields.len() != 3 {
+                    return Err(format!("bad expr line {line:?}"));
+                }
+                f.expressions.push(sm::CovExpression {
+                    lhs: parse_dump_term(fields[0])?,
+                    subtract: fields[1] == "1",
+                    rhs: parse_dump_term(fields[2])?,
+                });
+            }
+            "term" | "counter" => {
+                let f = current.as_mut().ok_or("term outside function")?;
+                let fields: Vec<&str> = rest.split(' ').collect();
+                if fields.len() != 2 {
+                    return Err(format!("bad {tag} line {line:?}"));
+                }
+                let bcb: usize = fields[0]
+                    .parse()
+                    .map_err(|_| format!("bad {tag} line {line:?}"))?;
+                if tag == "term" {
+                    if f.term_for_bcb.len() <= bcb {
+                        f.term_for_bcb.resize(bcb + 1, None);
+                    }
+                    f.term_for_bcb[bcb] = parse_dump_opt_term(fields[1])?;
+                } else {
+                    if f.counter_for_bcb.len() <= bcb {
+                        f.counter_for_bcb.resize(bcb + 1, None);
+                    }
+                    f.counter_for_bcb[bcb] = if fields[1] == "-" {
+                        None
+                    } else {
+                        Some(fields[1].parse().map_err(|_| {
+                            format!("bad counter line {line:?}")
+                        })?)
+                    };
+                }
+            }
+            "mapping" => {
+                let f = current.as_mut().ok_or("mapping outside function")?;
+                let fields: Vec<&str> = rest.split(' ').collect();
+                let (kind, nums) = match fields.first() {
+                    Some(&"code") if fields.len() == 7 => (
+                        sm::CovMappingKind::Code {
+                            bcb: fields[1].parse().map_err(|_| {
+                                format!("bad mapping line {line:?}")
+                            })?,
+                        },
+                        &fields[2..],
+                    ),
+                    Some(&"branch") if fields.len() == 8 => (
+                        sm::CovMappingKind::Branch {
+                            true_bcb: fields[1].parse().map_err(|_| {
+                                format!("bad mapping line {line:?}")
+                            })?,
+                            false_bcb: fields[2].parse().map_err(|_| {
+                                format!("bad mapping line {line:?}")
+                            })?,
+                        },
+                        &fields[3..],
+                    ),
+                    _ => return Err(format!("bad mapping line {line:?}")),
+                };
+                let parse_num = |t: &str| {
+                    t.parse()
+                        .map_err(|_| format!("bad mapping line {line:?}"))
+                };
+                f.mappings.push(sm::CovMapping {
+                    kind,
+                    file: parse_num(nums[0])?,
+                    start_line: parse_num(nums[1])?,
+                    start_col: parse_num(nums[2])?,
+                    end_line: parse_num(nums[3])?,
+                    end_col: parse_num(nums[4])?,
+                });
+            }
+            "end-function" => {
+                let f = current.take().ok_or("end-function outside function")?;
+                table.functions.push(f);
+                counts.push(std::mem::take(&mut current_counts));
+            }
+            "" => {}
+            _ => return Err(format!("unknown counts dump line {line:?}")),
+        }
+    }
+    if current.is_some() {
+        return Err("counts dump ends inside a function".to_string());
+    }
+    Ok((table, counts))
+}
+
 /// Attribute every converted body's coverage statements to the
 /// instance they were inlined from, filling
 /// `Body::coverage_owners`.
@@ -1944,6 +2286,50 @@ mod tests {
             counter_for_bcb: vec![Some(0)],
             num_counters: 1,
         }
+    }
+
+    #[test]
+    fn counts_dump_roundtrips_a_table_and_its_counts() {
+        let mut f = function(
+            "sym \"quoted\"",
+            "test::f",
+            vec![
+                code_mapping(0, 1, 1, 1, 25),
+                sm::CovMapping {
+                    kind: sm::CovMappingKind::Branch {
+                        true_bcb: 1,
+                        false_bcb: 2,
+                    },
+                    file: 1,
+                    start_line: 2,
+                    start_col: 3,
+                    end_line: 2,
+                    end_col: 20,
+                },
+            ],
+        );
+        f.body_names = vec!["test::f".to_string()];
+        f.expressions = vec![sm::CovExpression {
+            lhs: sm::CovTerm::Counter(0),
+            subtract: true,
+            rhs: sm::CovTerm::Counter(1),
+        }];
+        f.term_for_bcb = vec![
+            Some(sm::CovTerm::Counter(0)),
+            None,
+            Some(sm::CovTerm::Expression(0)),
+        ];
+        f.counter_for_bcb = vec![Some(0), Some(1), None];
+        f.num_counters = 2;
+        let table = sm::CoverageMapping {
+            files: vec!["/work dir".to_string(), "/work dir/f.rs".to_string()],
+            functions: vec![f],
+        };
+        let counts = vec![vec![3, 4]];
+        let text = write_counts_dump(&table, &counts);
+        let (back, back_counts) = read_counts_dump(&text).unwrap();
+        assert_eq!(back, table);
+        assert_eq!(back_counts, counts);
     }
 
     #[test]

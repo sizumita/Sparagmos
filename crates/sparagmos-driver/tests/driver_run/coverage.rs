@@ -186,6 +186,126 @@ fn coverage_run_aux_crate_home_used_generic_has_no_unexecuted_subview() {
     );
 }
 
+const DOCAUX_SRC: &str = r#"
+pub fn from_doctest(x: usize) -> usize {
+    x + 1
+}
+"#;
+
+const DOCTEST_ORIGINAL_SRC: &str = r#"//! ```
+//! extern crate docaux;
+//! docaux::from_doctest(1);
+//! ```
+fn main() {}
+"#;
+
+/// The synthesized doctest compilation of the fixture above,
+/// in the shape the subset runner builds from the pinned
+/// rustdoc's extraction: the hoisted `extern crate` in the
+/// crate level, and a wrapper main holding the uniquely named
+/// inner function.
+const DOCTEST_SYNTH_SRC: &str = r#"#![allow(unused)]
+extern crate docaux;
+fn main() { #[allow(non_snake_case)] fn _doctest_main_doctest_src_rs_1_0() {
+docaux::from_doctest(1);
+} _doctest_main_doctest_src_rs_1_0() }
+"#;
+
+fn run_coverage_dump(
+    src: &Path,
+    aux: &[(&str, &Path)],
+    dump: &Path,
+    driver_flags: &[String],
+) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparagmos-driver"));
+    cmd.arg("coverage-run").arg(src).arg("--edition").arg("2021");
+    cmd.arg("--guest-process-host");
+    for (name, path) in aux {
+        cmd.arg("--aux").arg(format!("{}={}", name, path.display()));
+    }
+    for a in ["-C", "instrument-coverage"] {
+        cmd.arg("--rustc-arg").arg(a);
+    }
+    cmd.arg("--coverage-counts-out").arg(dump);
+    for flag in driver_flags {
+        cmd.arg(flag);
+    }
+    cmd.output().expect("failed to run sparagmos-driver")
+}
+
+/// The coverage-run-rustdoc assembly (issue #514): the test
+/// compilation and a doctest compilation each produce a
+/// counts dump, the doctest presented as a doctest source of
+/// the original file so its regions land on the doc comment's
+/// lines, and `coverage-merge` renders the merged report --
+/// the aux function called only from the doctest counts once
+/// in the merged report, on its own line and on the doctest's
+/// call line in the original file.
+#[test]
+fn coverage_merge_combines_a_doctest_compilation() {
+    let dir = temp_dir("coverage-merge-doctest");
+    let aux = fixture(&dir, "docaux.rs", DOCAUX_SRC);
+    let original = fixture(&dir, "doctest_src.rs", DOCTEST_ORIGINAL_SRC);
+    let synth = fixture(&dir, "rust_out.rs", DOCTEST_SYNTH_SRC);
+
+    let main_dump = dir.join("main.counts");
+    let out = run_coverage_dump(&original, &[("docaux", &aux)],
+                                &main_dump, &[]);
+    assert!(
+        out.status.success(),
+        "main coverage-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(main_dump.exists(), "main counts dump written");
+
+    // The doctest's code line (input line 4) must land on the
+    // original file's line 3 (the call inside the doc comment):
+    // the doctest line offset is 3 - 4 = -1.
+    let doctest_dump = dir.join("doctest.counts");
+    let out = run_coverage_dump(
+        &synth,
+        &[("docaux", &aux)],
+        &doctest_dump,
+        &[
+            "--doc-test-path".to_string(),
+            original.display().to_string(),
+            "--doc-test-line".to_string(),
+            "-1".to_string(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "doctest coverage-run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(doctest_dump.exists(), "doctest counts dump written");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sparagmos-driver"));
+    cmd.arg("coverage-merge")
+        .arg("--coverage-counts-in")
+        .arg(&main_dump)
+        .arg("--coverage-counts-in")
+        .arg(&doctest_dump);
+    let out = cmd.output().expect("failed to run sparagmos-driver");
+    assert!(
+        out.status.success(),
+        "coverage-merge failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        line_count(&report, "pub fn from_doctest(x: usize) -> usize {")
+            .as_deref(),
+        Some("1"),
+        "the aux function counts its doctest execution:\n{report}"
+    );
+    assert_eq!(
+        line_count(&report, "docaux::from_doctest(1);").as_deref(),
+        Some("1"),
+        "the doctest's call line in the original file counts:\n{report}"
+    );
+}
+
 const WRITE_MACRO_FMT_SRC: &str = r#"
 struct DebugTest;
 
