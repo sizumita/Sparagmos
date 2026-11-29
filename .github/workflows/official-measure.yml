@@ -136,8 +136,8 @@ jobs:
       # change to the sparse-checkout set widened below must bump
       # the key in every job, or the measure jobs keep restoring
       # the old tree.
-      - name: Cache rust source tree and survey
-        uses: actions/cache@v4
+      - name: Restore rust source tree and survey
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -175,6 +175,15 @@ jobs:
             src/librustdoc/html/static/css src/tools/jsondocck \
             src/tools/jsondoclint src/tools/rustdoc
           ls -la "$SURVEY_JSON"
+
+      - name: Save rust source tree and survey
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUST_SURVEY_DIR }}
+            ${{ env.SURVEY_JSON }}
+          key: rust-survey-1.100.0-v4
 
       - name: Upload survey
         uses: actions/upload-artifact@v4
@@ -237,6 +246,7 @@ jobs:
       - name: Cache cargo registry and driver target
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/sparagmos-driver -> target
           # The sparagmos-* path crates are most of the build; keep
@@ -288,6 +298,7 @@ jobs:
       - name: Cache cargo registry and driver target
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/sparagmos-driver -> target
           cache-workspace-crates: true
@@ -328,6 +339,7 @@ jobs:
       - name: Cache cargo registry and driver target
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/sparagmos-driver -> target
           cache-workspace-crates: true
@@ -368,6 +380,7 @@ jobs:
       - name: Cache cargo registry and driver target
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/sparagmos-driver -> target
           cache-workspace-crates: true
@@ -408,6 +421,7 @@ jobs:
       - name: Cache cargo registry and driver target
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/sparagmos-driver -> target
           cache-workspace-crates: true
@@ -457,6 +471,7 @@ jobs:
       - name: Cache cargo registry and driver target
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             crates/sparagmos-driver -> target
           cache-workspace-crates: true
@@ -643,8 +658,8 @@ jobs:
         id: sysroot
         run: echo "path=$(rustup run 1.100.0 rustc --print sysroot)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache tier-3 std sysroots
-        uses: actions/cache@v4
+      - name: Restore tier-3 std sysroots
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-kmc-solid_asp3
@@ -768,8 +783,131 @@ jobs:
       - name: Build tier-3 std from source
         run: python3 scripts/build-tier3-std.py
 
+      - name: Save tier-3 std sysroots
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-kmc-solid_asp3
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-nintendo-switch-freestanding
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-linux-pauthtest
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-teeos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-none-softfloat
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none-softfloat
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/amdgcn-amd-amdhsa
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64_32-apple-watchos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-tvos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv4t-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv5te-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-rtems-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7k-apple-watchos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7s-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/avr-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfeb-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfel-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/csky-unknown-linux-gnuabiv2
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-qurt
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i386-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-pc-nto-qnx700
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-win7-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-win7-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/m68k-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/m68k-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-mti-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-unknown-linux-uclibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64-openwrt-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64-unknown-linux-muslabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64el-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64el-unknown-linux-muslabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-mti-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-sony-psp
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-sony-psx
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-linux-uclibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-netbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa32r6-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa32r6el-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa64r6-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa64r6el-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/msp430-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc-unknown-linux-gnuspe
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc64-ibm-aix
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc64-sony-ps3
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32e-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32em-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32emc-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32gc-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32gc-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32im-risc0-zkvm-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32ima-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imac-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imac-unknown-xous-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imafc-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imc-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imfc-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64gc-unknown-fuchsia
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64gc-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64gc-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64im-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64imac-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/s390x-unknown-none-softfloat
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/sparc-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/sparc-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/sparc64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv4t-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv5te-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv6-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv7a-pc-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv7a-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv7a-vex-v5
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/wasm64-unknown-unknown
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-apple-tvos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-apple-watchos-sim
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-lynx-lynxos178
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-pc-cygwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-hermit
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-linux-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-uwp-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-win7-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-win7-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64h-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s2-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s3-none-elf
+          key: tier3-std-1.100.0-v6
+
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -1013,8 +1151,8 @@ jobs:
         id: sysroot
         run: echo "path=$(rustup run 1.100.0 rustc --print sysroot)" >> "$GITHUB_OUTPUT"
 
-      - name: Cache tier-3 std sysroots
-        uses: actions/cache@v4
+      - name: Restore tier-3 std sysroots
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-kmc-solid_asp3
@@ -1138,8 +1276,131 @@ jobs:
       - name: Build tier-3 std from source
         run: python3 scripts/build-tier3-std.py
 
+      - name: Save tier-3 std sysroots
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-kmc-solid_asp3
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-nintendo-switch-freestanding
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-linux-pauthtest
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-teeos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-none-softfloat
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none-softfloat
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/amdgcn-amd-amdhsa
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64_32-apple-watchos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-tvos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv4t-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv5te-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-rtems-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7k-apple-watchos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7s-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/avr-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfeb-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfel-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/csky-unknown-linux-gnuabiv2
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-qurt
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i386-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-pc-nto-qnx700
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-win7-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-win7-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/m68k-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/m68k-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-mti-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips-unknown-linux-uclibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64-openwrt-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64-unknown-linux-muslabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64el-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mips64el-unknown-linux-muslabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-mti-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-sony-psp
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-sony-psx
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-linux-uclibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-netbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsel-unknown-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa32r6-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa32r6el-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa64r6-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/mipsisa64r6el-unknown-linux-gnuabi64
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/msp430-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc-unknown-linux-gnuspe
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc64-ibm-aix
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/powerpc64-sony-ps3
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32e-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32em-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32emc-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32gc-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32gc-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32im-risc0-zkvm-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32ima-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imac-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imac-unknown-xous-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imafc-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imc-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv32imfc-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64gc-unknown-fuchsia
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64gc-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64gc-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64im-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/riscv64imac-unknown-nuttx-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/s390x-unknown-none-softfloat
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/sparc-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/sparc-unknown-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/sparc64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv4t-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv5te-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv6-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv7a-pc-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv7a-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/thumbv7a-vex-v5
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/wasm64-unknown-unknown
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-apple-tvos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-apple-watchos-sim
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-lynx-lynxos178
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-pc-cygwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-hermit
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-linux-none
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-uwp-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-win7-windows-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64-win7-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64h-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s2-none-elf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s3-none-elf
+          key: tier3-std-1.100.0-v6
+
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -1382,7 +1643,7 @@ jobs:
             x86_64-unknown-uefi
 
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -1410,6 +1671,15 @@ jobs:
             src/rustdoc-json-types src/etc \
             src/librustdoc/html/static/css src/tools/jsondocck \
             src/tools/jsondoclint src/tools/rustdoc
+
+      - name: Save rust source tree
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUST_SURVEY_DIR }}
+            ${{ env.SURVEY_JSON }}
+          key: rust-survey-1.100.0-v4
 
       - name: Download host-class surveys
         uses: actions/download-artifact@v4
@@ -1627,7 +1897,7 @@ jobs:
             x86_64-unknown-uefi
 
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -1655,6 +1925,15 @@ jobs:
             src/rustdoc-json-types src/etc \
             src/librustdoc/html/static/css src/tools/jsondocck \
             src/tools/jsondoclint src/tools/rustdoc
+
+      - name: Save rust source tree
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUST_SURVEY_DIR }}
+            ${{ env.SURVEY_JSON }}
+          key: rust-survey-1.100.0-v4
 
       - name: Download host-class surveys
         uses: actions/download-artifact@v4
@@ -1872,7 +2151,7 @@ jobs:
             x86_64-unknown-uefi
 
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -1900,6 +2179,15 @@ jobs:
             src/rustdoc-json-types src/etc \
             src/librustdoc/html/static/css src/tools/jsondocck \
             src/tools/jsondoclint src/tools/rustdoc
+
+      - name: Save rust source tree
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUST_SURVEY_DIR }}
+            ${{ env.SURVEY_JSON }}
+          key: rust-survey-1.100.0-v4
 
       - name: Download host-class surveys
         uses: actions/download-artifact@v4
@@ -2117,7 +2405,7 @@ jobs:
             x86_64-unknown-uefi
 
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -2145,6 +2433,15 @@ jobs:
             src/rustdoc-json-types src/etc \
             src/librustdoc/html/static/css src/tools/jsondocck \
             src/tools/jsondoclint src/tools/rustdoc
+
+      - name: Save rust source tree
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUST_SURVEY_DIR }}
+            ${{ env.SURVEY_JSON }}
+          key: rust-survey-1.100.0-v4
 
       - name: Download host-class surveys
         uses: actions/download-artifact@v4
@@ -2370,7 +2667,7 @@ jobs:
           printf '%s\n' "$version" | grep -q '^host: x86_64-pc-windows-gnu$'
 
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
@@ -2398,6 +2695,15 @@ jobs:
             src/rustdoc-json-types src/etc \
             src/librustdoc/html/static/css src/tools/jsondocck \
             src/tools/jsondoclint src/tools/rustdoc
+
+      - name: Save rust source tree
+        if: always() && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ env.RUST_SURVEY_DIR }}
+            ${{ env.SURVEY_JSON }}
+          key: rust-survey-1.100.0-v4
 
       - name: Download host-class surveys
         uses: actions/download-artifact@v4
@@ -2464,7 +2770,7 @@ jobs:
           components: rustc-dev
 
       - name: Restore rust source tree
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: |
             ${{ env.RUST_SURVEY_DIR }}
