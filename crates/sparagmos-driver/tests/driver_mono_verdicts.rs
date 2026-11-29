@@ -648,6 +648,73 @@ fn unbounded_instantiation_recursion_is_a_recursion_limit_failure() {
 }
 
 #[test]
+fn async_block_instantiation_recursion_is_a_recursion_limit_failure() {
+    // The post-mono-higher-ranked-hang shape of
+    // tests/ui/async-await/async-closures/
+    // post-mono-higher-ranked-hang-2.rs (issue #509):
+    // `recur`'s async block calls `recur` again with a
+    // fresh async closure, so every instantiation of
+    // `recur` demands a deeper one through the nested
+    // coroutine body. rustc's collector reports the
+    // instantiation recursion limit; the walk reaches
+    // the chain only by following the async block's
+    // aggregate into the nested coroutine instance (no
+    // mentioned item names it), and must report the
+    // same failure (exit 1).
+    let case = Case::new("async-block-recursion");
+    let src = case.write(
+        "case.rs",
+        "use std::future::Future;\n\
+         use std::ops::AsyncFn;\n\
+         use std::pin::Pin;\n\
+         fn recur<'l>(closure: &'l impl AsyncFn()) -> Pin<Box<dyn Future<Output = ()> + 'l>> {\n\
+             Box::pin(async move {\n\
+                 let _ = closure();\n\
+                 let _ = recur(&async || {\n\
+                     let _ = closure();\n\
+                 });\n\
+             })\n\
+         }\n\
+         fn main() {\n\
+             let closure = async || {};\n\
+             let _ = recur(&closure);\n\
+         }\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], false);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("reached the recursion limit while instantiating"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn finite_async_block_chain_converts() {
+    // The neighbouring acceptance: the same shape with
+    // no recursion through the async block. Following
+    // the nested coroutine edge must not invent a
+    // recursion-limit verdict for a finite chain.
+    let case = Case::new("async-block-finite");
+    let src = case.write(
+        "case.rs",
+        "use std::future::Future;\n\
+         use std::ops::AsyncFn;\n\
+         use std::pin::Pin;\n\
+         fn once<'l>(closure: &'l impl AsyncFn()) -> Pin<Box<dyn Future<Output = ()> + 'l>> {\n\
+             Box::pin(async move {\n\
+                 let _ = closure();\n\
+             })\n\
+         }\n\
+         fn main() {\n\
+             let closure = async || {};\n\
+             let _ = once(&closure);\n\
+         }\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], false);
+    assert_eq!(code, 0, "stderr={stderr}");
+}
+
+#[test]
 fn simd_select_mismatched_lengths_rejected() {
     // The derived PartialEq body over the repr(simd) mask
     // type must never be fetched (the MIR validator bans
