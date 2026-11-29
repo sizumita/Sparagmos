@@ -8235,19 +8235,32 @@ STAGE3_SUPPORT_TIMEOUT = 1800
 # cargo's RUSTC_WRAPPER, converting every compilation unit
 # and delegating it to the real rustc for real artifacts.
 # The remaining cargo-suite records stay out of stage-3
-# scope (see fill_result_procedure).
-# tests/run-make-cargo/panic-strategies is the next member
-# once its recipe runs: the recipe's first statement builds
-# a run_make_support TempDir, and a call to
-# std::env::temp_dir from inside the support library's
-# converted bodies stops as an unknown function today
-# (a direct call from the recipe itself is served by the
-# EnvTempDir builtin); the timing question behind it --
-# three build-std conversions of std inside the 600s
-# stage-3 budget -- is still open behind that stop.
+# scope (see fill_result_procedure):
+# - tests/build-std/configurations: the Tier-1 x profile
+#   matrix's conversion cost is outside the stage-3 budget.
+# - tests/run-make-cargo/panic-immediate-abort-codegen: its
+#   llvm_filecheck step reads $LLVM_FILECHECK, which the
+#   stage-3 recipe environment does not provision (the
+#   pinned toolchain ships no FileCheck binary), so the
+#   native oracle itself cannot pass.
+# - tests/run-make-cargo/rustc-crates-on-stable: its native
+#   oracle builds the rustc workspace out of the source
+#   root, which the sparse survey tree the harness judges
+#   against does not contain.
+# - the two rustdoc-scrape-examples records: their subject
+#   is rustdoc running through cargo, which waits on the
+#   stage-4 rustdoc execution chain.
+# - apple-slow-tls, sanitizer-cfi-build-std-clang and
+#   thumb-none-cortex-m are judging-host environment
+#   classes (a darwin host, a clang CFI toolchain, and a
+#   network git clone inside the recipe); applicability
+#   screens the first two before this set is consulted.
 STAGE3_CARGO_SHIM_RECORDS = {
     "tests/run-make-cargo/same-crate-name-and-macro-name",
     "tests/run-make-cargo/panic-strategies",
+    "tests/run-make-cargo/panic-immediate-abort-works",
+    "tests/run-make-cargo/compiler-builtins",
+    "tests/run-make-cargo/amdgpu-lto",
 }
 
 
