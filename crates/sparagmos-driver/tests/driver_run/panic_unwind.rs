@@ -4437,3 +4437,126 @@ fn run_mode_invalid_enum_construction_reports_core_message() {
         "panic report must carry core's formatted message: {stderr}"
     );
 }
+
+const HOOK_LITERAL_PANIC_SRC: &str = r#"
+fn main() {
+    std::panic::set_hook(Box::new(|_| { panic!("hook boom"); }));
+    panic!("orig");
+}
+"#;
+
+/// A panic raised by the hook itself aborts the run (134).
+/// In edition 2021 a literal `panic!` reaches `panic_fmt`
+/// with an `Arguments::from_str` -- a static-str panic --
+/// so its message prints on the processing-panic line,
+/// exactly as natively.
+#[test]
+fn hook_panics_with_literal_prints_its_message() {
+    let dir = temp_dir("hook-literal-panic");
+    let src = fixture(&dir, "hook_literal_panic.rs", HOOK_LITERAL_PANIC_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(134),
+        "a panic inside the hook must abort; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("\nhook boom\nthread panicked while processing panic. aborting.\n"),
+        "a static-str panic's message prints on the processing-panic line: {stderr}"
+    );
+}
+
+const HOOK_PANIC_ANY_SRC: &str = r#"
+fn main() {
+    std::panic::set_hook(Box::new(|_| { std::panic::panic_any("any boom"); }));
+    panic!("orig");
+}
+"#;
+
+/// A `panic_any` payload -- even a `&str` one -- is a
+/// `begin_panic` payload, whose wrapper answers `as_str()`
+/// with `None`: the processing-panic line prints an empty
+/// message for it.
+#[test]
+fn hook_panics_with_panic_any_prints_no_message() {
+    let dir = temp_dir("hook-panic-any");
+    let src = fixture(&dir, "hook_panic_any.rs", HOOK_PANIC_ANY_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(134),
+        "a panic inside the hook must abort; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("\n\nthread panicked while processing panic. aborting.\n"),
+        "the processing-panic sequence prints with an empty message: {stderr}"
+    );
+    assert!(
+        !stderr.contains("any boom"),
+        "a panic_any payload's message does not print on the processing-panic line: {stderr}"
+    );
+}
+
+const HOOK_TODO_PANIC_SRC: &str = r#"
+fn main() {
+    std::panic::set_hook(Box::new(|_| { todo!(); }));
+    panic!("orig");
+}
+"#;
+
+/// A static-str panic raised by the hook (a direct
+/// `core::panicking::panic`, as `todo!()` expands to) prints
+/// its message on the processing-panic line before the abort.
+#[test]
+fn hook_panics_with_todo_prints_its_message() {
+    let dir = temp_dir("hook-todo-panic");
+    let src = fixture(&dir, "hook_todo_panic.rs", HOOK_TODO_PANIC_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(134),
+        "a panic inside the hook must abort; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("\nnot yet implemented\nthread panicked while processing panic. aborting.\n"),
+        "a static-str panic's message prints on the processing-panic line: {stderr}"
+    );
+}
+
+const HOOK_EXPECT_PANIC_SRC: &str = r#"
+fn main() {
+    std::panic::set_hook(Box::new(|_| {
+        let x: Option<i32> = None;
+        x.expect("expect msg");
+    }));
+    panic!("orig");
+}
+"#;
+
+/// `expect_failed` reaches its message through
+/// `panic_display`'s formatted arguments, so a hook-side
+/// `expect` panic also prints an empty message on the
+/// processing-panic line.
+#[test]
+fn hook_panics_with_expect_prints_no_message() {
+    let dir = temp_dir("hook-expect-panic");
+    let src = fixture(&dir, "hook_expect_panic.rs", HOOK_EXPECT_PANIC_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(134),
+        "a panic inside the hook must abort; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("\n\nthread panicked while processing panic. aborting.\n"),
+        "the processing-panic sequence prints with an empty message: {stderr}"
+    );
+    assert!(
+        !stderr.contains("expect msg"),
+        "an expect panic's message does not print on the processing-panic line: {stderr}"
+    );
+}

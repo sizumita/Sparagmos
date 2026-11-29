@@ -83,10 +83,21 @@ impl<'a> Interpreter<'a> {
             // a formatted or `panic_any` payload prints an
             // empty message — then the abort line.
             if !self.hook_abort.get() {
-                let msg = match payload {
-                    Some(p) if p.ty == "&str" => message,
-                    _ => "",
+                // The message prints only when the second panic
+                // is a static-str panic (the raise whose
+                // `fmt::Arguments` came from
+                // `Arguments::from_str`, whose payload wrapper
+                // -- std's `StaticStrPayload` -- answers
+                // `as_str()` for it): a `begin_panic` payload
+                // (a literal `panic!`, a `panic_any`, of
+                // whatever type) and a formatted payload print
+                // an empty message here.
+                let msg = if self.last_panic_static_str.get() {
+                    message
+                } else {
+                    ""
                 };
+                self.last_panic_static_str.set(false);
                 let mut out = String::new();
                 if let Some((file, line, col)) = self.panic_location_in(frames) {
                     out.push_str(&format!("panicked at {file}:{line}:{col}:\n{msg}\n"));
@@ -121,6 +132,7 @@ impl<'a> Interpreter<'a> {
         let origin = self.last_panic_origin.borrow_mut().take();
         let no_backtrace = self.last_panic_no_backtrace.get();
         self.last_panic_no_backtrace.set(false);
+        self.last_panic_static_str.set(false);
         let hook = self.panic_hook.borrow().clone();
         let is_custom = hook.as_ref().is_some_and(|h| !is_default_hook(h));
         if !is_custom {
@@ -448,6 +460,20 @@ impl<'a> Interpreter<'a> {
     /// backtrace (see [`Interpreter::last_panic_no_backtrace`]).
     pub(crate) fn note_panic_no_backtrace(&self, no_backtrace: bool) {
         self.last_panic_no_backtrace.set(no_backtrace);
+    }
+
+    /// Record whether the panic being raised is a static-str
+    /// panic (see [`Interpreter::last_panic_static_str`]): its
+    /// `fmt::Arguments` came from `Arguments::from_str` (a
+    /// direct `core::panicking::panic` / `panic_nounwind`, a
+    /// const-folded `panic_fmt`), so std wraps the payload in
+    /// the `StaticStrPayload` whose `as_str()` answers the
+    /// message. Entry points record it alongside the origin;
+    /// a raise that records neither (a `begin_panic` payload,
+    /// a formatted payload, a modelled operation's
+    /// `panic_display`) starts clean, as the fire consumes it.
+    pub(crate) fn note_panic_static_str(&self, static_str: bool) {
+        self.last_panic_static_str.set(static_str);
     }
 
     /// Record that `std::panic::always_abort` has run.
