@@ -335,6 +335,56 @@ fn convert_mode_compiler_internal_panic_reports_internal_compiler_error() {
     );
 }
 
+/// The rustc test suite's crashes record for issue #120254:
+/// a self-referential trait alias drives the compiler's
+/// trait solver into an index-out-of-bounds panic inside
+/// the `ena` snapshot stack it is built on. The reference
+/// compiler dies with that exact panic (same site, same
+/// message), and the driver reproduces it identically --
+/// but the site is a registry path, not a `compiler/`
+/// path, so the crash report must still name it as the
+/// internal compiler error it is, or a crash verdict that
+/// requires the ICE evidence cannot credit the reproduced
+/// crash (issue #512).
+const ENA_SOLVER_PANIC_FIXTURE: &str = r#"
+trait Dbg {}
+
+struct Foo<I, E> {
+    input: I,
+    errors: E,
+}
+
+trait Bar: Offset<<Self as Bar>::Checkpoint> {
+    type Checkpoint;
+}
+
+impl<I: Bar, E: Dbg> Bar for Foo<I, E> {
+    type Checkpoint = I::Checkpoint;
+}
+
+trait Offset<Start = Self> {}
+
+impl<I: Bar, E: Dbg> Offset<<Foo<I, E> as Bar>::Checkpoint> for Foo<I, E> {}
+
+impl<I: Bar, E> Foo<I, E> {
+    fn record_err(self, _: <Self as Bar>::Checkpoint) -> () {}
+}
+"#;
+
+#[test]
+fn convert_mode_ena_solver_panic_reports_internal_compiler_error() {
+    let (code, stderr) = convert_fixture("enasolver", ENA_SOLVER_PANIC_FIXTURE, &[]);
+    assert_eq!(code, Some(101), "stderr={stderr}");
+    assert!(
+        stderr.contains("snapshot_vec.rs:199"),
+        "the panic site is ena's snapshot stack:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("internal compiler error"),
+        "the compiler-internal panic is named as an ICE:\n{stderr}"
+    );
+}
+
 const CONST_EVAL_FIXTURE: &str = r#"
 const FOO: i32 = 1 / 0;
 fn main() { println!("{}", FOO); }
