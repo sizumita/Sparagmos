@@ -960,7 +960,7 @@ fn driver_main_inner() {
                 i += 1;
                 compiler_stdout = Some(argv.get(i).cloned().unwrap_or_else(|| {
                     eprintln!("--compiler-stdout needs a path");
-                    std::process::exit(2);
+                    exit_process(2);
                 }));
             }
             "--guest-stderr-file" => {
@@ -1087,7 +1087,7 @@ fn driver_main_inner() {
                 i += 1;
                 let dir = argv.get(i).cloned().unwrap_or_else(|| {
                     eprintln!("--aux-native-lib needs a directory path");
-                    std::process::exit(2);
+                    exit_process(2);
                 });
                 aux_native_lib_dirs.push(std::path::PathBuf::from(dir));
             }
@@ -1095,7 +1095,7 @@ fn driver_main_inner() {
                 i += 1;
                 let name = argv.get(i).cloned().unwrap_or_else(|| {
                     eprintln!("--aux-env-scrub needs a variable name");
-                    std::process::exit(2);
+                    exit_process(2);
                 });
                 aux_env_scrub.push(name);
             }
@@ -1684,7 +1684,7 @@ fn driver_main_inner() {
                         .as_bytes(),
                 );
                 let _ = out.flush();
-                std::process::exit(0);
+                exit_process(0);
             }
             if mode == Mode::Run || mode == Mode::RunJit
                 || mode == Mode::CoverageRun
