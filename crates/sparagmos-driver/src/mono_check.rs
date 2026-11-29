@@ -270,6 +270,30 @@
 //!   rustc 1.100.0: a dump-carrying source exits 0 under
 //!   `--emit=metadata` and 1 under `--emit=link`.)
 //!
+//! - The dep-graph assertion verdict of the incremental
+//!   session finish (`rustc_incremental::assert_dep_graph`,
+//!   run from `save_dep_graph` at `TyCtxt::finish` whenever
+//!   the session enables incremental compilation): under
+//!   `-Z query-dep-graph` with the `rustc_attrs` feature
+//!   enabled, the pass reports an error for every
+//!   `#[rustc_then_this_would_need]` annotation in the
+//!   crate -- "OK" when a dep-graph path from a
+//!   `#[rustc_if_this_changed]` source exists, "no path"
+//!   when it does not, and a missing-source error when no
+//!   source annotation exists at all -- so a crate carrying
+//!   such an annotation never compiles. compiletest
+//!   supplies the incremental premise for every UI test
+//!   declaring `//@ incremental` (the dep-graph tests of
+//!   Issue #509), in check compilations as well as builds,
+//!   so this verdict is session-finish state, not a
+//!   codegen-level one: it decides in check mode too (see
+//!   `dep_graph_finding`). The runner does not forward
+//!   compiletest's generated `-C incremental` argument for
+//!   UI tests, so the driver's own session never reaches
+//!   the pass; the replay substitutes for that premise
+//!   over the same evidence the pass walks (the parsed
+//!   annotations themselves).
+//!
 //! - Check mode: when the compilation being judged is a
 //!   compiletest check compilation (`--emit=metadata` — a
 //!   `check-pass` / `check-fail` test, or an incremental
@@ -287,9 +311,13 @@
 //!   build (Issue #509). In check mode the driver computes
 //!   the session-level ones and reports them as notes, and
 //!   the verdict rests on the metadata-visible findings:
-//!   the materialization-lint finding above and the
+//!   the materialization-lint finding above, the
 //!   generic-export verdict (which does fire under
-//!   `--emit=metadata`). See `set_check_mode`.
+//!   `--emit=metadata`) and the dep-graph assertion
+//!   verdict above (which fires at the session finish of
+//!   the incremental compilation compiletest runs for
+//!   its dep-graph tests, check compilations included).
+//!   See `set_check_mode`.
 //!
 //! Anything not provable from the converted bodies is left alone:
 //! the checks only report a failure when the invalid shape is
@@ -2267,7 +2295,8 @@ fn fully_monomorphized<'tcx>() -> rustc_middle::ty::TypingEnv<'tcx> {
 /// either, and the target-cpu session validation
 /// (`target_cpu_finding`), which needs no walk either.
 /// The dump verdict (`dump_symbol_finding`) needs no walk
-/// either. The packed-stack verdict
+/// either, and neither does the dep-graph assertion
+/// verdict (`dep_graph_finding`). The packed-stack verdict
 /// (`packed_stack_finding`) runs over the walk's item set,
 /// like the duplicate-symbol verdict.
 pub fn check_required_consts() -> Option<String> {
@@ -2298,6 +2327,15 @@ pub fn check_required_consts() -> Option<String> {
         // duplicate-symbol verdict runs over the export
         // roots alone — the collected-instance set is the
         // walk's.
+        // The dep-graph assertion verdict decides here
+        // too: the pass runs at the session finish of the
+        // incremental compilation compiletest supplies
+        // for its `//@ incremental` UI tests, check
+        // compilations included, so it is not one of the
+        // codegen-level verdicts diverted to notes below.
+        if let Some(finding) = dep_graph_finding(tcx) {
+            return Some(finding);
+        }
         if let Some(finding) = generic_export_finding(tcx) {
             return Some(finding);
         }
@@ -2370,6 +2408,7 @@ pub fn check_required_consts() -> Option<String> {
         .or_else(|| native_static_lib_finding(tcx))
         .or_else(|| rmeta_rlib_finding(tcx))
         .or_else(|| dump_symbol_finding(tcx))
+        .or_else(|| dep_graph_finding(tcx))
         .or_else(|| packed_stack_finding(tcx, &walk.visited))
 }
 
@@ -3195,6 +3234,78 @@ fn dump_symbol_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
                     dump.1
                 ));
             }
+        }
+    }
+    None
+}
+
+/// The dep-graph assertion verdict, mirroring
+/// `rustc_incremental::assert_dep_graph`, the pass
+/// `save_dep_graph` runs at `TyCtxt::finish` whenever the
+/// session enables incremental compilation: gated on
+/// `-Z query-dep-graph` and the `rustc_attrs` feature, it
+/// walks the crate's annotations and, in `check_paths`,
+/// reports an error for every
+/// `#[rustc_then_this_would_need]` target -- one per
+/// (source, target) pair, "OK" when the dep graph holds a
+/// path from the source and "no path" when it does not,
+/// or a missing-source error per target when the crate
+/// carries no `#[rustc_if_this_changed]` source at all.
+/// A crate with at least one target annotation therefore
+/// never compiles under the pass, whatever the graph
+/// holds; a crate with none is untouched (sources alone
+/// report nothing). compiletest supplies the incremental
+/// premise for every UI test declaring `//@ incremental`
+/// -- the dep-graph tests this verdict covers -- in check
+/// compilations as well as builds, so the verdict is
+/// session-finish state and decides in check mode too;
+/// the runner does not forward compiletest's generated
+/// `-C incremental` argument for UI tests, so the
+/// driver's session (incremental disabled) never reaches
+/// the pass and the replay substitutes for that premise.
+/// The evidence is the annotation itself on a local
+/// item -- the same evidence the pass walks -- so the
+/// replay fires for precisely the compilations rustc
+/// rejects this way, and stays silent without the
+/// `-Z query-dep-graph` flag (the pass returns before
+/// walking), without the feature (the annotations cannot
+/// be parsed then, and the pass returns), or with no
+/// target annotation anywhere.
+fn dep_graph_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
+    if !tcx.sess.opts.unstable_opts.query_dep_graph || !tcx.features().rustc_attrs() {
+        return None;
+    }
+    for local_def_id in tcx.iter_local_def_id() {
+        let def_id = local_def_id.to_def_id();
+        // The attribute probe reads the item's HIR node;
+        // a definition created while lowering another item
+        // has no HIR node of its own, and asking for its
+        // attributes panics inside the compiler. Such a
+        // definition cannot carry a dep-graph annotation
+        // -- they are written on items -- so the probe
+        // runs under the resolution containment and a
+        // contained failure simply takes no part in the
+        // check (the discipline `dump_symbol_finding`
+        // follows for its probes, for the same reason).
+        let (probe, _emitted) = crate::convert::with_instance_resolution_contained(|| {
+            rustc_attr_ir::find_attr!(tcx, def_id, RustcThenThisWouldNeed(..))
+        });
+        let carries = match probe {
+            Ok(carries) => carries,
+            Err(_payload) => {
+                let _ = crate::convert::take_captured_panic();
+                continue;
+            }
+        };
+        if carries {
+            return Some(format!(
+                "`{}` carries a `#[rustc_then_this_would_need]` \
+                 annotation, so the dep-graph assertion pass \
+                 reports an error for it when the session \
+                 finishes (rustc's dep-graph assertions reject \
+                 the compilation under `-Z query-dep-graph`)",
+                tcx.def_path_str(def_id)
+            ));
         }
     }
     None
