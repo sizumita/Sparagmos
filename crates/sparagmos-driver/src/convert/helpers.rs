@@ -1024,9 +1024,21 @@ pub(crate) fn asm_scalar(ty: &rustc_public::ty::Ty) -> Option<sm::AsmScalar> {
 /// crate-relative path, or its full name. Matching only the
 /// last segment would let an unrelated local function stand in
 /// for an external target the operand actually names.
-pub(crate) fn asm_ref_matches_def(def_name: &str, referenced: &str) -> bool {
+pub fn asm_ref_matches_def(def_name: &str, referenced: &str) -> bool {
     if asm_ref_matches_path(def_name, referenced) {
         return true;
+    }
+    // A generic callee is named with its generic arguments
+    // (a `type_generic::<u8>` or `const_generic::<42>`
+    // reference): the definition's own name carries none,
+    // so the match is also tried with the argument list
+    // stripped.
+    if referenced.ends_with('>') {
+        if let Some(idx) = referenced.find("::<") {
+            if asm_ref_matches_path(def_name, &referenced[..idx]) {
+                return true;
+            }
+        }
     }
     // A `sym` operand naming a trait method spells the
     // qualified path of the impl it resolves to
@@ -1626,4 +1638,221 @@ mod tests {
         assert_eq!(asm_const_literal("In { reg: RegClass(X86(reg)) }"), None);
         assert_eq!(asm_const_literal("Const { value: const 5_f32 }"), None);
     }
+}
+
+/// Resolve the monomorphized instance an asm `sym` operand
+/// names with generic arguments (`type_generic::<u8>`,
+/// `const_generic::<42>`). Stable MIR gives the operand
+/// only as raw text — the constant's own type, which would
+/// carry the arguments, is not exposed — so the arguments
+/// are read back out of the text: a type argument is a
+/// primitive type name or the path of a local ADT without
+/// non-lifetime parameters of its own, and a const argument
+/// is an integer or boolean literal. Anything else (a
+/// nested generic argument, a projection, an expression)
+/// is outside this class and resolves to `None`, leaving
+/// the operand unsupported exactly as before. The instance
+/// is resolved on the compiler's internal side, where a
+/// const argument can be built from its literal bits.
+pub fn asm_generic_instance(
+    def: &rustc_public::ty::FnDef,
+    referenced: &str,
+) -> Option<rustc_public::mir::mono::Instance> {
+    use rustc_middle::ty::GenericArgKind as InternalArg;
+    let tcx = compiler_tcx()?;
+    let args_text = referenced
+        .strip_suffix('>')?
+        .split_once("::<")?
+        .1;
+    let tokens = split_generic_arg_tokens(args_text)?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let internal_def =
+            rustc_public::rustc_internal::internal(tcx, def.def_id());
+        let generics = tcx.generics_of(internal_def);
+        if generics.parent_count > 0 {
+            return None;
+        }
+        let mut args: Vec<rustc_middle::ty::GenericArg<'_>> = Vec::new();
+        let mut tokens = tokens.iter();
+        for param in &generics.own_params {
+            match param.kind {
+                rustc_middle::ty::GenericParamDefKind::Lifetime => {
+                    args.push(tcx.lifetimes.re_erased.into());
+                }
+                rustc_middle::ty::GenericParamDefKind::Type { .. } => {
+                    let token = tokens.next()?;
+                    args.push(asm_arg_internal_ty(tcx, token)?.into());
+                }
+                rustc_middle::ty::GenericParamDefKind::Const { .. } => {
+                    let token = tokens.next()?;
+                    let bits: u128 = if token == "true" {
+                        1
+                    } else if token == "false" {
+                        0
+                    } else {
+                        parse_int_literal(token)?
+                    };
+                    let ty = tcx.type_of(param.def_id).skip_binder();
+                    let typing_env =
+                        rustc_middle::ty::TypingEnv::fully_monomorphized();
+                    let size = tcx
+                        .layout_of(typing_env.as_query_input(ty))
+                        .ok()?
+                        .size;
+                    let scalar = rustc_middle::ty::ScalarInt::try_from_uint(
+                        bits, size,
+                    )?;
+                    let valtree = rustc_middle::ty::ValTree::from_scalar_int(
+                        tcx, scalar,
+                    );
+                    let konst = rustc_middle::ty::Const::new(
+                        tcx,
+                        rustc_middle::ty::ConstKind::Value(
+                            rustc_middle::ty::Value { ty, valtree },
+                        ),
+                    );
+                    args.push(konst.into());
+                }
+            }
+        }
+        if tokens.next().is_some() {
+            return None;
+        }
+        let internal_args = tcx.mk_args(&args);
+        let instance = rustc_middle::ty::Instance::try_resolve(
+            tcx,
+            rustc_middle::ty::TypingEnv::fully_monomorphized(),
+            internal_def,
+            internal_args,
+        )
+        .ok()??;
+        Some(rustc_public::rustc_internal::stable(instance))
+    }))
+    .ok()?
+}
+
+/// Split a generic argument list's text at top-level
+/// commas (commas nested in `<...>`, `(...)` or `[...]` do
+/// not split). `None` on unbalanced brackets.
+fn split_generic_arg_tokens(text: &str) -> Option<Vec<String>> {
+    let mut tokens = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => {
+                tokens.push(text[start..idx].trim().to_string());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+        if depth < 0 {
+            return None;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        tokens.push(tail.to_string());
+    }
+    Some(tokens)
+}
+
+/// The internal type a generic type argument's text names:
+/// a primitive type, or a local ADT whose own parameters
+/// are lifetimes only (so the bare path is already a
+/// complete type). Anything else is outside the class.
+fn asm_arg_internal_ty<'tcx>(
+    tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    token: &str,
+) -> Option<rustc_middle::ty::Ty<'tcx>> {
+    let types = &tcx.types;
+    let primitive = match token {
+        "bool" => Some(types.bool),
+        "char" => Some(types.char),
+        "str" => Some(types.str_),
+        "i8" => Some(types.i8),
+        "i16" => Some(types.i16),
+        "i32" => Some(types.i32),
+        "i64" => Some(types.i64),
+        "i128" => Some(types.i128),
+        "isize" => Some(types.isize),
+        "u8" => Some(types.u8),
+        "u16" => Some(types.u16),
+        "u32" => Some(types.u32),
+        "u64" => Some(types.u64),
+        "u128" => Some(types.u128),
+        "usize" => Some(types.usize),
+        "f16" => Some(types.f16),
+        "f32" => Some(types.f32),
+        "f64" => Some(types.f64),
+        "f128" => Some(types.f128),
+        "()" => Some(types.unit),
+        _ => None,
+    };
+    if let Some(ty) = primitive {
+        return Some(ty);
+    }
+    if token.contains("::<") || token.contains(' ') {
+        return None;
+    }
+    let segment = token.rsplit("::").next()?;
+    let mut found = None;
+    for local in tcx.iter_local_def_id() {
+        let def_id = local.to_def_id();
+        if !matches!(tcx.def_kind(def_id), rustc_hir::def::DefKind::Struct
+            | rustc_hir::def::DefKind::Enum
+            | rustc_hir::def::DefKind::Union)
+        {
+            continue;
+        }
+        if tcx.item_name(def_id).as_str() != segment {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(def_id);
+    }
+    let adt_id = found?;
+    let generics = tcx.generics_of(adt_id);
+    if generics
+        .own_params
+        .iter()
+        .any(|p| !matches!(p.kind, rustc_middle::ty::GenericParamDefKind::Lifetime))
+    {
+        return None;
+    }
+    Some(rustc_middle::ty::Ty::new_adt(
+        tcx,
+        tcx.adt_def(adt_id),
+        rustc_middle::ty::GenericArgs::empty(),
+    ))
+}
+
+/// The value of an integer literal token, with an optional
+/// `-` sign and an optional integer-type suffix (`42`,
+/// `42u64`, `-1i32`). `None` for anything else.
+fn parse_int_literal(token: &str) -> Option<u128> {
+    let token = token.trim();
+    let (negative, digits) = match token.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, token),
+    };
+    let digits = [
+        "u128", "i128", "u64", "i64", "u32", "i32", "u16", "i16", "u8", "i8",
+        "usize", "isize",
+    ]
+    .iter()
+    .find_map(|suffix| digits.strip_suffix(suffix))
+    .unwrap_or(digits);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: u128 = digits.parse().ok()?;
+    Some(if negative { value.wrapping_neg() } else { value })
 }
