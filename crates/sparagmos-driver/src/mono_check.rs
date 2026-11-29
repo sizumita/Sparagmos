@@ -2308,6 +2308,7 @@ pub fn check_required_consts() -> Option<String> {
             panic_runtime_finding(tcx),
             lto_prefer_dynamic_finding(tcx),
             target_cpu_finding(tcx),
+            query_depth_limit_finding(tcx),
             native_static_lib_finding(tcx),
             rmeta_rlib_finding(tcx),
             dump_symbol_finding(tcx),
@@ -2365,6 +2366,7 @@ pub fn check_required_consts() -> Option<String> {
         .or_else(|| panic_runtime_finding(tcx))
         .or_else(|| lto_prefer_dynamic_finding(tcx))
         .or_else(|| target_cpu_finding(tcx))
+        .or_else(|| query_depth_limit_finding(tcx))
         .or_else(|| native_static_lib_finding(tcx))
         .or_else(|| rmeta_rlib_finding(tcx))
         .or_else(|| dump_symbol_finding(tcx))
@@ -2876,6 +2878,73 @@ fn lto_prefer_dynamic_finding(
 /// rejection shape exits 0 under `--emit=metadata` and 1
 /// under `--emit=link`, and each neighbouring acceptance
 /// -- an explicit supported cpu -- exits 0 under both.)
+/// The query-depth verdict for a session recursion limit too
+/// small to pose the shallowest layout query, replayed over
+/// the session state and one probe query.
+///
+/// A crate whose `#![recursion_limit]` is 0 compiles cleanly
+/// through every query conversion poses for its own bodies:
+/// the layout queries conversion makes along the way are
+/// speculative, so their "queries overflow the depth limit!"
+/// failures are discounted at the query (see
+/// `convert::guarded_layout`) and no collected demand in
+/// `mono_check` replays them -- a bare `fn main() {}` demands
+/// no layout through a required constant or a collected
+/// instance's ABI. The reference compilation is not so
+/// lucky: code generation computes the layout of `isize`,
+/// a query that raises the query depth by 2 from the top
+/// level, and a session recursion limit below that depth
+/// rejects the crate outright (tests/ui/recursion/
+/// recursion_limit/zero-overflow, `//@ build-fail`; the
+/// failure is a link-emit verdict -- under
+/// `--emit=metadata` the same crate is accepted, so in a
+/// check compilation this finding is diverted to a note
+/// like the other codegen-level verdicts).
+///
+/// The replay is the probe itself, gated on the limit: when
+/// the session's recursion limit admits a depth of 2 the
+/// shallowest layout query cannot overflow and nothing is
+/// posed. Below that, the layout query for `isize` is posed
+/// under the fully monomorphized environment; the verdict
+/// is its observed failure -- an `Err`, a panic, or a growth
+/// of the session's error count -- never the limit value
+/// alone, so a session in which the query nevertheless
+/// succeeds (its result already cached, say) is not
+/// condemned. The probe's diagnostics are discounted the
+/// same way the speculative queries' are: the finding
+/// carries the verdict, and the session's error count is
+/// restored.
+fn query_depth_limit_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
+    if tcx.recursion_limit().value_within_limit(2) {
+        return None;
+    }
+    let dcx = tcx.dcx();
+    let before = dcx.err_count();
+    let typing_env = fully_monomorphized();
+    let probed = std::panic::catch_unwind(
+        std::panic::AssertUnwindSafe(|| {
+            tcx.layout_of(typing_env.as_query_input(tcx.types.isize))
+        }),
+    );
+    let failed = match probed {
+        Ok(Ok(_)) => dcx.err_count() > before,
+        _ => true,
+    };
+    if dcx.err_count() > before {
+        dcx.reset_err_count();
+    }
+    if !failed {
+        return None;
+    }
+    Some(
+        "queries overflow the depth limit! (computing the \
+         layout of `isize` raises the query depth by 2, past \
+         this crate's recursion limit; rustc reports the \
+         failure when code generation poses the query)"
+            .to_string(),
+    )
+}
+
 fn target_cpu_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
     let target_cpu = &tcx.sess.opts.cg.target_cpu;
     if tcx.sess.target.need_explicit_cpu && target_cpu.is_none() {
