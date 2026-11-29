@@ -215,7 +215,9 @@ fn panic_report(reason: &str, exec_mode: bool, mode: Mode) -> (String, i32) {
 /// a `compiler/rustc_*` source file of the pinned
 /// toolchain other than `rustc_public`, the Stable MIR
 /// bridge whose unimplemented conversions are the
-/// driver's own known gaps, not the compiler's bugs.
+/// driver's own known gaps, not the compiler's bugs -- or
+/// the one witnessed site in the compiler's trait-solver
+/// dependency `ena` (see the body).
 /// This is the site half of the classification
 /// `convert::captured_panic_is_compiler_bug` makes for
 /// non-string (bug-marker) payloads; the escaped panics
@@ -225,10 +227,23 @@ pub(crate) fn escaped_panic_is_compiler_internal(reason: &str) -> bool {
     let Some((_, location)) = reason.split_once(" (panicked at ") else {
         return false;
     };
-    let Some(compiler) = location.split("/compiler/").nth(1) else {
-        return false;
-    };
-    compiler.starts_with("rustc_") && !compiler.starts_with("rustc_public/")
+    if let Some(compiler) = location.split("/compiler/").nth(1) {
+        return compiler.starts_with("rustc_") && !compiler.starts_with("rustc_public/");
+    }
+    // One compiler site lives outside the compiler tree: the
+    // trait solver's snapshot stack is the `ena` crate, a
+    // registry dependency the compiler's type machinery
+    // (rustc_type_ir / rustc_middle folding) drives directly.
+    // A panic at ena's snapshot_vec site during a compilation
+    // is the compiler's own internal failure, reached through
+    // its solver -- the reference compiler dies with the same
+    // panic, at the same file, line and message, on the input
+    // that witnesses it (the crashes-suite record for rustc
+    // issue #120254: an index-out-of-bounds in
+    // snapshot_vec.rs:199 while folding a self-referential
+    // trait alias). The driver's own crates do not use ena,
+    // so a panic there cannot be one of the driver's own.
+    location.contains("/ena-") && location.contains("/src/snapshot_vec.rs:199:")
 }
 
 /// Report a compiler run that ended in
@@ -817,5 +832,32 @@ mod tests {
         let own = "boom (panicked at crates/sparagmos-driver/src/main.rs:1:1)";
         assert!(!escaped_panic_is_compiler_internal(own));
         assert!(!escaped_panic_is_compiler_internal("boom"));
+    }
+
+    /// The crashes-suite witness for rustc issue #120254:
+    /// the compilation panics inside the `ena` snapshot
+    /// stack the compiler's trait solver drives (the
+    /// reference compiler panics at the identical site, with
+    /// the identical message, on this input). The site is a
+    /// registry path, not a `compiler/rustc_*` path, but the
+    /// panic is the compiler's own internal failure, so the
+    /// crash report names it as an internal compiler error;
+    /// a different ena site keeps the plain report.
+    #[test]
+    fn panic_report_names_ena_solver_panic_as_ice() {
+        let ena = "index out of bounds: the len is 2 but the index is 2 \
+            (panicked at /cargo/registry/25cdd57fae9f0462/ena-0.14.4/\
+            src/snapshot_vec.rs:199:10)";
+        assert!(escaped_panic_is_compiler_internal(ena));
+        let (line, code) = panic_report(ena, false, Mode::Convert);
+        assert_eq!(code, 101);
+        assert!(line.contains("internal compiler error"), "line={line}");
+        let (line, code) = panic_report(ena, true, Mode::Run);
+        assert_eq!(code, 2);
+        assert!(!line.contains("internal compiler error"), "line={line}");
+
+        let other = "boom (panicked at /cargo/registry/25cdd57fae9f0462/\
+            ena-0.14.4/src/snapshot_vec.rs:88:10)";
+        assert!(!escaped_panic_is_compiler_internal(other));
     }
 }
