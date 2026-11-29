@@ -63,8 +63,8 @@ pub mod value;
 
 pub use error::{InterpError, InterpResult};
 pub use interp::{
-    interpret, InterpConfig, Interpreter, ProcessChildOutcome, ProcessHost,
-    SigpipeInit,
+    census_snapshot, interpret, print_census_report_if_enabled, CensusSnapshot, InterpConfig,
+    Interpreter, MemoryModel, ProcessChildOutcome, ProcessHost, SigpipeInit,
     ProcessHostError, ProcessHostOps, ProcessSpawnRequest, ProcessSpawned,
     StdoutSink,
     ProcessStdio,
