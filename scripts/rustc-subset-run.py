@@ -7893,6 +7893,127 @@ def incremental_sequential_sessions(test_path, text):
     return False
 
 
+# The lints the check-mode pair allows sequence-wide for a
+# sequential incremental record (see check_mode_lint_args): the
+# two lints the runtime-MIR KnownPanicsLint pass evaluates.
+_KNOWN_PANICS_LINTS = ("unconditional_panic", "arithmetic_overflow")
+
+# The diagnostic first lines of those lints, for expected errors
+# that name the failure by its message rather than by lint name
+# (a snapshot NOTE line names the lint itself and is covered by
+# _KNOWN_PANICS_LINTS).
+_KNOWN_PANICS_PHRASES = {
+    "unconditional panic": "unconditional_panic",
+    "arithmetic operation will overflow": "arithmetic_overflow",
+}
+
+
+def _known_panics_lint(message):
+    """The KnownPanics lint a diagnostic message names, or None."""
+    low = message.lower()
+    for lint in _KNOWN_PANICS_LINTS:
+        if lint in low:
+            return lint
+    for phrase, lint in _KNOWN_PANICS_PHRASES.items():
+        if phrase in low:
+            return lint
+    return None
+
+
+def _failure_rev_known_panics_lint(test_path, header, rev):
+    """The KnownPanics lint when revision `rev`'s expected failure
+    is described solely by that lint, else None.
+
+    The expected errors are read from the revision's own
+    descriptions, in compiletest's order of authority: its //~
+    ERROR annotations, then its .stderr snapshot's error lines,
+    then its error-pattern directives. The shape is established
+    only when at least one expected error is described and every
+    described error names a KnownPanics lint: a failure revision
+    that also expects any other error is still rejected under the
+    sequence-wide -A pair, so its verdict is unaffected.
+    """
+    try:
+        annotations = stage4_load_annotations(test_path, rev)
+    except Exception:
+        annotations = []
+    errors = [a["msg"] for a in annotations if a["kind"] == "ERROR"]
+    if not errors:
+        snap_errors = []
+        candidates = [test_path.parent / f"{test_path.stem}.{rev}.stderr"]
+        candidates += sorted(test_path.parent.glob(
+            f"{test_path.stem}.{rev}.*.stderr"))
+        seen = set()
+        for cand in candidates:
+            if cand in seen or not cand.exists():
+                continue
+            seen.add(cand)
+            for line in cand.read_text(errors="ignore").splitlines():
+                if line.startswith("error") and \
+                        "aborting due to" not in line:
+                    snap_errors.append(line)
+        errors = snap_errors
+    if not errors:
+        view = header.view(rev)
+        errors = (view.values("error-pattern")
+                  + view.values("regex-error-pattern"))
+    if not errors:
+        return None
+    lints = {_known_panics_lint(msg) for msg in errors}
+    if None in lints or len(lints) != 1:
+        return None
+    return lints.pop()
+
+
+def incremental_seq_lint_blocker(test_path, text):
+    """Why a sequential incremental record stays out of stage-2
+    scope because of the sequence-wide lint pair, or None.
+
+    A sequential record runs with one lint level set for the
+    whole sequence -- the check-mode pair whenever any revision
+    expects success -- because the level set is part of the
+    session configuration the sequence chains on (see the
+    seq_lint_args comment in fill_result_stage2; issue #470). If
+    a failure-expecting revision's expected rejection is exactly
+    one of the pair's lints, the pair suppresses the very error
+    the reference build rejects with, conversion succeeds, and
+    the runner would report a false "expected failure but
+    conversion succeeded" fail. No uniformity-preserving way to
+    keep the two lints at their default levels for the failure
+    sessions is known, so such a sequence is not attempted.
+    Detection is limited to the statically describable shape
+    (_failure_rev_known_panics_lint); the pinned 1.100.0
+    population contains no such record (the only mixed
+    success/failure sequences -- clean.rs,
+    struct_change_field_name.rs, unchecked_clean.rs -- expect
+    dep-graph assertions and a field resolution error), so this
+    guards a future re-pin, it does not change a current verdict.
+    """
+    header = Header(text)
+    revs = header.revisions()
+    if not revs:
+        return None
+    expectations = {r: compile_expectation("incremental",
+                                           header.view(r))
+                    for r in revs}
+    if "success" not in expectations.values():
+        return None
+    for rev in revs:
+        if expectations[rev] != "failure":
+            continue
+        lint = _failure_rev_known_panics_lint(test_path, header, rev)
+        if lint is not None:
+            return (f"revision {rev} expects failure only from the "
+                    f"{lint} lint, which the sequence-wide check-mode "
+                    f"lint pair (-A {lint}) would suppress: the "
+                    "sequence's sessions must share one lint level "
+                    "set for the dep graph to chain, so the expected "
+                    "rejection cannot materialize under conversion",
+                    "out of stage-2 scope (incremental sequential "
+                    "lint levels)")
+    return None
+
+
 def fill_result_stage2(rec, rust_dir, driver_bin, out, jit=False):
     """Stage-2 counterpart of fill_result for compile-check records.
 
@@ -7928,6 +8049,11 @@ def fill_result_stage2(rec, rust_dir, driver_bin, out, jit=False):
             out["reason"], out["bucket"] = blocker
             return
         sequential = incremental_sequential_sessions(path, text)
+        if sequential:
+            lint_blocker = incremental_seq_lint_blocker(path, text)
+            if lint_blocker:
+                out["reason"], out["bucket"] = lint_blocker
+                return
     header = Header(text)
     # Auxiliary crates, as in stage 1: the test's aux directives are
     # resolved transitively and the crates handed to the driver with
@@ -7986,7 +8112,10 @@ def fill_result_stage2(rec, rust_dir, driver_bin, out, jit=False):
     # record therefore uses one level set for the whole sequence:
     # the pair when any revision expects success, none when none
     # does. (The pair's own rationale is unchanged: the lints it
-    # allows never fire in the reference's check-mode compiles.)
+    # allows never fire in the reference's check-mode compiles.
+    # The one shape the pair can falsify -- a failure revision
+    # whose expected rejection is exactly one of those lints --
+    # is classified out by incremental_seq_lint_blocker above.)
     seq_lint_args = None
     if sequential:
         if any(compile_expectation(rec["suite"],

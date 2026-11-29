@@ -2645,6 +2645,82 @@ class ProcessStage2Tests(unittest.TestCase):
             self.assertIn("unconditional_panic", args)
             self.assertIn("arithmetic_overflow", args)
 
+    def test_incremental_seq_lint_only_failure_not_attempted(self):
+        # Issue #470: a sequential record whose failure revision
+        # expects rejection only from a lint the sequence-wide
+        # pair allows would be falsified by the pair (conversion
+        # succeeds where the reference rejects), so the record is
+        # not attempted instead of reported as a false fail.
+        rec = self.write_test(
+            "//@ revisions: rpass1 bfail2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"bfail2\")]\n"
+            "pub fn f() {}\n"
+            "//[bfail2]~^ ERROR unconditional panic\n"
+            "fn main() {}\n",
+            suite="incremental")
+        res = run.process_test(rec, self.rust_dir, Path("/fake/driver"),
+                               stage2=True)
+        self.assertEqual(res["status"], "not-attempted")
+        self.assertIn("lint", res["bucket"])
+        self.assertIn("bfail2", res["reason"])
+        self.assertIn("unconditional_panic", res["reason"])
+
+    def test_incremental_seq_lint_phrase_failure_not_attempted(self):
+        # The expected error may name the lint by its diagnostic
+        # message rather than by lint name.
+        rec = self.write_test(
+            "//@ revisions: rpass1 bfail2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"bfail2\")]\n"
+            "pub fn f() {}\n"
+            "//[bfail2]~^ ERROR this arithmetic operation will overflow\n"
+            "fn main() {}\n",
+            suite="incremental")
+        res = run.process_test(rec, self.rust_dir, Path("/fake/driver"),
+                               stage2=True)
+        self.assertEqual(res["status"], "not-attempted")
+        self.assertIn("arithmetic_overflow", res["reason"])
+
+    def test_incremental_seq_lint_snapshot_failure_not_attempted(self):
+        # With no //~ annotations, the revision's .stderr snapshot
+        # describes the expected errors.
+        rec = self.write_test(
+            "//@ revisions: rpass1 bfail2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"bfail2\")]\n"
+            "pub fn f() {}\nfn main() {}\n",
+            suite="incremental")
+        snap = self.rust_dir / "tests" / "ui" / "t.bfail2.stderr"
+        snap.write_text(
+            "error: unconditional panic\n"
+            "  --> t.rs:1:1\n"
+            "error: aborting due to 1 previous error\n")
+        res = run.process_test(rec, self.rust_dir, Path("/fake/driver"),
+                               stage2=True)
+        self.assertEqual(res["status"], "not-attempted")
+        self.assertIn("unconditional_panic", res["reason"])
+
+    def test_incremental_seq_mixed_lint_failure_is_judged(self):
+        # A failure revision that also expects a non-lint error is
+        # still rejected under the pair, so the sequence is judged
+        # exactly as in test_incremental_sequence_shares_lint_levels.
+        rec = self.write_test(
+            "//@ revisions: rpass1 bfail2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"bfail2\")]\n"
+            "pub fn f() {}\n"
+            "//[bfail2]~^ ERROR unconditional panic\n"
+            "//[bfail2]~| ERROR mismatched types\n"
+            "fn main() {}\n",
+            suite="incremental")
+        failed = conv(exit_code=1, compilation_failed=True,
+                      converted=None,
+                      stderr="error[E0308]: mismatched types\n")
+        res, _calls = self.run_incremental_stubbed(
+            rec, {"rpass1": conv(), "bfail2": failed})
+        self.assertEqual(res["status"], "pass")
+
     def test_incremental_commented_out_assertion_is_judged(self):
         # A commented-out annotation is not an assertion rustc
         # ever sees: it neither blocks the record (not even a
