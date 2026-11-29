@@ -11,6 +11,12 @@
 //! entry for). The transmute path now derives a union's
 //! shape from its field types and the ADT's total size, and
 //! a pointer constant carries the thin-pointer shape.
+//! A fat pointer is a leaf of the same crossing: its two
+//! words are the whole bit pattern the union's storage
+//! holds, so a slice / `str` / `dyn` pointer transmuted into
+//! a union (and back out) reinterprets through the fat leaf,
+//! and a string constant -- what a `&str` local becomes at
+//! higher opt levels -- carries the length-fat shape.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -275,4 +281,103 @@ fn main() {
 "#;
     run_ok("ptr-nonnull-opt", src, true, "nonnull=true\nback=true\n");
     run_ok("ptr-nonnull", src, false, "nonnull=true\nback=true\n");
+}
+
+/// A fat (slice) pointer transmuted into a union whose
+/// other field is the two words: the length word reads back
+/// through the array field, and the reverse crossing
+/// rebuilds the fat pointer with its metadata.
+#[test]
+fn fat_slice_ptr_into_union_and_back() {
+    let src = r#"use std::mem::transmute;
+#[derive(Clone, Copy)]
+union U { p: *const [u8], w: [usize; 2] }
+fn main() {
+    let arr = [10u8, 20, 30, 40];
+    let fat: *const [u8] = &arr as *const [u8];
+    let u: U = unsafe { transmute(fat) };
+    let w = unsafe { u.w };
+    println!("len={} addr_ok={}", w[1], w[0] == (&arr as *const [u8] as *const u8 as usize));
+    let back: *const [u8] = unsafe { transmute(u) };
+    println!("back_len={}", back.len());
+}
+"#;
+    run_ok("fat-slice-opt", src, true, "len=4 addr_ok=true\nback_len=4\n");
+    run_ok("fat-slice", src, false, "len=4 addr_ok=true\nback_len=4\n");
+}
+
+/// Storage written through one fat field, read back through
+/// the second fat field of the same union.
+#[test]
+fn fat_ptr_into_union_read_through_fat_field() {
+    let src = r#"use std::mem::transmute;
+#[derive(Clone, Copy)]
+union U { p: *const [u8], q: *const [u8] }
+fn main() {
+    let arr = [1u8, 2, 3];
+    let u: U = unsafe { transmute(&arr as *const [u8]) };
+    let q = unsafe { u.q };
+    println!("len={} first={}", q.len(), unsafe { (*q)[0] });
+}
+"#;
+    run_ok("fat-field-opt", src, true, "len=3 first=1\n");
+    run_ok("fat-field", src, false, "len=3 first=1\n");
+}
+
+/// A `&str` transmuted into a union, as a place operand and
+/// as the string constant itself (the form the local takes
+/// at higher opt levels): the length word reads back
+/// through the array field and the reverse crossing
+/// rebuilds the string.
+#[test]
+fn str_into_union_and_back() {
+    let place = r#"use std::mem::transmute;
+#[derive(Clone, Copy)]
+union U { s: &'static str, w: [usize; 2] }
+fn main() {
+    let s: &str = "hello";
+    let u: U = unsafe { transmute(s) };
+    let w = unsafe { u.w };
+    println!("len={}", w[1]);
+    let back: &str = unsafe { transmute(u) };
+    println!("{}", back);
+}
+"#;
+    run_ok("str-place-opt", place, true, "len=5\nhello\n");
+    run_ok("str-place", place, false, "len=5\nhello\n");
+    let constant = r#"use std::mem::transmute;
+#[derive(Clone, Copy)]
+union U { s: &'static str, w: [usize; 2] }
+fn main() {
+    let u: U = unsafe { transmute("hello") };
+    let w = unsafe { u.w };
+    println!("len={}", w[1]);
+    let back: &str = unsafe { transmute(u) };
+    println!("{}", back);
+}
+"#;
+    run_ok("str-const-opt", constant, true, "len=5\nhello\n");
+    run_ok("str-const", constant, false, "len=5\nhello\n");
+}
+
+/// A `dyn` pointer transmuted into a union and back out:
+/// the vtable word rides along in the union's storage, so
+/// the rebuilt pointer still dispatches.
+#[test]
+fn dyn_ptr_into_union_and_back() {
+    let src = r#"use std::mem::transmute;
+trait T { fn v(&self) -> u32; }
+impl T for u32 { fn v(&self) -> u32 { *self } }
+#[derive(Clone, Copy)]
+union U { p: *const dyn T, w: [usize; 2] }
+fn main() {
+    let x = 77u32;
+    let fat: *const dyn T = &x as *const u32 as *const dyn T;
+    let u: U = unsafe { transmute(fat) };
+    let back: *const dyn T = unsafe { transmute(u) };
+    println!("{}", unsafe { (*back).v() });
+}
+"#;
+    run_ok("dyn-union-opt", src, true, "77\n");
+    run_ok("dyn-union", src, false, "77\n");
 }
