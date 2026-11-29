@@ -4904,3 +4904,164 @@ fn run_mode_byte_displaced_ptr_access_into_union_maybeuninit_field() {
         "ok 10 20\n",
     );
 }
+
+
+const STRUCT_FIELD_VEC_ABSORBED_U16_WRITE_SRC: &str = r#"
+struct S { v: Vec<u32> }
+fn main() { unsafe {
+    let mut s = S { v: vec![0xFFFF_FFFF; 2] };
+    ((s.v.as_mut_ptr() as *mut u8).add(4) as *mut u16).write(9);
+    assert_eq!(s.v[0], 0xFFFF_FFFF);
+    assert_eq!(s.v[1], 0xFFFF_0009);
+    println!("ok");
+} }
+"#;
+
+#[test]
+fn run_mode_struct_field_vec_absorbed_u16_write_preserves_element_tail() {
+    // Issue #501, the nested-Vec form: a `u16` store at byte
+    // offset 4 of a `Vec<u32>` held in a struct field (element
+    // index 1 after absorption) replaced the whole denoted
+    // `u32` element with the widened value, destroying the
+    // element's upper two bytes. The Vec-place pricing of the
+    // shaped store only denominated a base that *is* the
+    // vector, so a vector one field deeper kept the
+    // whole-element assignment. The store now re-bases at the
+    // field's vector -- priced as the array of its elements
+    // from the field's recorded instance tag -- and splices
+    // the pointee's declared width at the element's byte
+    // position, composing the vector back into the struct.
+    run_ok(
+        "struct-field-vec-absorbed-u16-write",
+        STRUCT_FIELD_VEC_ABSORBED_U16_WRITE_SRC,
+        "ok\n",
+    );
+}
+
+const STRUCT_FIELD_VEC_ABSORBED_U64_WRITE_SRC: &str = r#"
+struct S { v: Vec<u32> }
+fn main() { unsafe {
+    let mut s = S { v: vec![0xFFFF_FFFF; 4] };
+    ((s.v.as_mut_ptr() as *mut u8).add(4) as *mut u64).write(9);
+    assert_eq!(s.v, vec![0xFFFF_FFFF, 9, 0, 0xFFFF_FFFF]);
+    println!("ok");
+} }
+"#;
+
+#[test]
+fn run_mode_struct_field_vec_absorbed_u64_write_spans_elements() {
+    // Issue #501, the nested-Vec wider-pointee form: a `u64`
+    // store at byte offset 4 of a struct field's `Vec<u32>`
+    // storage was judged a whole-element store of the `u32`
+    // element, truncating the pointee's upper four bytes --
+    // element 2 kept its old value instead of taking the
+    // store's zero upper half.
+    run_ok(
+        "struct-field-vec-absorbed-u64-write",
+        STRUCT_FIELD_VEC_ABSORBED_U64_WRITE_SRC,
+        "ok\n",
+    );
+}
+
+const STRUCT_FIELD_VEC_U8_ABSORBED_U32_WRITE_SRC: &str = r#"
+struct S { v: Vec<u8> }
+fn main() { unsafe {
+    let mut s = S { v: vec![0xFF; 8] };
+    ((s.v.as_mut_ptr()).add(1) as *mut u32).write(9);
+    assert_eq!(s.v, vec![0xFF, 9, 0, 0, 0, 0xFF, 0xFF, 0xFF]);
+    println!("ok");
+} }
+"#;
+
+#[test]
+fn run_mode_struct_field_vec_u8_absorbed_u32_write_spans_elements() {
+    // Issue #501, the nested-Vec byte-element form: a `u32`
+    // store at byte offset 1 of a struct field's `Vec<u8>`
+    // storage stored only the value's low byte into the
+    // denoted element, leaving the pointee's remaining three
+    // bytes stale, where the same store over a root Vec place
+    // already spliced the declared width across elements.
+    run_ok(
+        "struct-field-vec-u8-absorbed-u32-write",
+        STRUCT_FIELD_VEC_U8_ABSORBED_U32_WRITE_SRC,
+        "ok\n",
+    );
+}
+
+const STRUCT_FIELD_VEC_BYTE_DISPLACED_UNALIGNED_WRITE_SRC: &str = r#"
+struct S { v: Vec<u32> }
+fn main() { unsafe {
+    let mut s = S { v: vec![0xFFFF_FFFF; 2] };
+    ((s.v.as_mut_ptr() as *mut u8).add(1) as *mut u32).write_unaligned(0);
+    assert_eq!(s.v[0], 0x0000_00FF);
+    assert_eq!(s.v[1], 0xFFFF_FF00);
+    println!("ok");
+} }
+"#;
+
+#[test]
+fn run_mode_struct_field_vec_byte_displaced_unaligned_write_lands() {
+    // Issue #501, the nested-Vec byte-displaced form: the
+    // displacement stays a byte offset (one byte into the
+    // first element), and the unaligned whole-pointee write
+    // splices its four bytes across the two elements of the
+    // struct field's vector at the true byte position.
+    run_ok(
+        "struct-field-vec-byte-displaced-unaligned-write",
+        STRUCT_FIELD_VEC_BYTE_DISPLACED_UNALIGNED_WRITE_SRC,
+        "ok\n",
+    );
+}
+
+const DEEPLY_NESTED_VEC_ABSORBED_U16_WRITE_SRC: &str = r#"
+struct Inner { v: Vec<u32> }
+struct Outer { inner: Inner }
+fn main() { unsafe {
+    let mut s = Outer { inner: Inner { v: vec![0xFFFF_FFFF; 2] } };
+    ((s.inner.v.as_mut_ptr() as *mut u8).add(4) as *mut u16).write(9);
+    assert_eq!(s.inner.v[0], 0xFFFF_FFFF);
+    assert_eq!(s.inner.v[1], 0xFFFF_0009);
+    println!("ok");
+} }
+"#;
+
+#[test]
+fn run_mode_deeply_nested_vec_absorbed_u16_write_preserves_tail() {
+    // Issue #501, the two-field form: the vector sits two
+    // field steps deep, and the re-basing prefix is the whole
+    // field chain that enters it, priced from the inner
+    // field's recorded instance tag.
+    run_ok(
+        "deeply-nested-vec-absorbed-u16-write",
+        DEEPLY_NESTED_VEC_ABSORBED_U16_WRITE_SRC,
+        "ok\n",
+    );
+}
+
+const ENUM_VARIANT_VEC_ABSORBED_U16_WRITE_SRC: &str = r#"
+enum E { V(Vec<u32>), N }
+struct S { e: E }
+fn main() { unsafe {
+    let mut s = S { e: E::V(vec![0xFFFF_FFFF; 2]) };
+    let E::V(v) = &mut s.e else { panic!() };
+    ((v.as_mut_ptr() as *mut u8).add(4) as *mut u16).write(9);
+    let E::V(v) = &s.e else { panic!() };
+    assert_eq!(v[0], 0xFFFF_FFFF);
+    assert_eq!(v[1], 0xFFFF_0009);
+    println!("ok");
+} }
+"#;
+
+#[test]
+fn run_mode_enum_variant_vec_absorbed_u16_write_preserves_tail() {
+    // Issue #501, the enum-variant form: the vector is the
+    // payload of an enum variant field (a downcast step
+    // precedes the field step that enters it), and the
+    // narrower pointee still splices only its own two bytes
+    // into the denoted element.
+    run_ok(
+        "enum-variant-vec-absorbed-u16-write",
+        ENUM_VARIANT_VEC_ABSORBED_U16_WRITE_SRC,
+        "ok\n",
+    );
+}
