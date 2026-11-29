@@ -5044,6 +5044,55 @@ class GuestArgForwardingTests(unittest.TestCase):
                          ("RUST_BACKTRACE",))
 
 
+class NativeRunBootstrapEnvTests(unittest.TestCase):
+    """native_side runs the test binary with RUSTC_BOOTSTRAP=1.
+
+    The compilations and the Sparagmos driver process both carry
+    the bootstrap marker, and compiletest under bootstrap leaves
+    it in the test binary's environment too. A test program that
+    is itself a compiler driver (the ui-fulldeps family) compiles
+    an input crate at run time and needs the marker then: without
+    it the embedded compilation is refused and the native run
+    exits 1/101, which the oracle check reports as a native mode
+    mismatch (issue #1140). The view's exec-env pairs are applied
+    after the marker, so they still win.
+    """
+
+    def _run_env(self, run_env_extra=None):
+        calls = []
+        orig = run.run_cmd
+
+        def stub(argv, *, timeout, cwd=None, env_extra=None,
+                 env_remove=(), mem_limit_mb=None):
+            calls.append((list(argv), env_extra))
+            return {"exit_code": 0, "stdout": "", "stderr": "",
+                    "timeout": False}
+
+        run.run_cmd = stub
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                result, err = run.native_side(
+                    Path("t.rs"), "2021", td,
+                    run_env_extra=run_env_extra)
+        finally:
+            run.run_cmd = orig
+        self.assertIsNone(err)
+        self.assertEqual(result["exit_code"], 0)
+        run_calls = [(a, e) for a, e in calls
+                     if a and a[0].endswith("prog")]
+        self.assertEqual(len(run_calls), 1)
+        return run_calls[0][1]
+
+    def test_run_env_carries_bootstrap_marker(self):
+        env = self._run_env({"EXAMPLE_ENV": "1"})
+        self.assertEqual(env["RUSTC_BOOTSTRAP"], "1")
+        self.assertEqual(env["EXAMPLE_ENV"], "1")
+
+    def test_exec_env_overrides_bootstrap_marker(self):
+        env = self._run_env({"RUSTC_BOOTSTRAP": "0"})
+        self.assertEqual(env["RUSTC_BOOTSTRAP"], "0")
+
+
 class AttemptEditionTests(unittest.TestCase):
     """attempt_edition: the one edition selection every attempt
     path uses, ranges collapsed before they can reach rustc."""

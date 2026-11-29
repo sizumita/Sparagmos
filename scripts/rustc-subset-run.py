@@ -3344,7 +3344,22 @@ def native_side(path, edition, workdir, extra_flags=(), aux_specs=(),
     if extra_flags and not binpath.exists():
         return None, ("native compile produced no binary (the "
                       "compile-flags change what is emitted)")
-    run_env = {}
+    run_env = dict(BOOTSTRAP_ENV)
+    # The run inherits the bootstrap marker the compilations get
+    # (BOOTSTRAP_ENV) and the driver process runs with too
+    # (sparagmos_side): compiletest under bootstrap leaves
+    # RUSTC_BOOTSTRAP=1 in the test binary's environment, and a
+    # test program that is itself a compiler driver -- the
+    # ui-fulldeps family, whose librustc_driver / rustc_public
+    # programs compile an input crate at run time (the generated
+    # inputs carry #![feature] gates; obtain-borrowck pushes
+    # -Zpolonius) -- needs it at run time. Without it the embedded
+    # compilation is refused (E0554 / a nightly-only -Z option)
+    # and the native run exits 1/101 before any guest behaviour
+    # is exercised, which the oracle check then reports as a
+    # native mode mismatch (issue #1140). The view's exec-env
+    # pairs are applied after this, so a test can still override
+    # the value, and its unset-exec-env names still remove it.
     # The run's library path is compiletest's: the sysroot lib
     # dir (librustc_driver for ui-fulldeps binaries), the target
     # lib dir holding the shared std libraries a prefer-dynamic
