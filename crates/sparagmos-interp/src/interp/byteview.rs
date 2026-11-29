@@ -1724,6 +1724,42 @@ impl<'a> Interpreter<'a> {
         frames: &[Frame],
         target: &'t Resolved,
     ) -> Option<(&'t Vec<RefProj>, Value, Ty, String, String)> {
+        self.with_byte_view_base(
+            frames,
+            target,
+            |projection, base, base_ty, func, place_desc| {
+                Some((
+                    projection,
+                    base.clone(),
+                    base_ty.clone(),
+                    func.to_string(),
+                    place_desc.to_string(),
+                ))
+            },
+        )
+    }
+
+    /// [`Self::byte_view_base`] with the base value borrowed
+    /// from its store for the duration of the walk `f`
+    /// performs, instead of cloned out of it. The byte view's
+    /// read walks run on every byte-priced access, and an
+    /// owned base clones the whole aggregate or allocation
+    /// each time -- a shaped load over a large allocation (a
+    /// hash table's bucket array) then pays the table's whole
+    /// size per byte it composes, which is the superlinear
+    /// per-step cost the long-running hash-table programs met
+    /// (issue #399). The borrowed walk sees exactly the value
+    /// the owned read produced: the stores are only ever read
+    /// while the borrow is held (the walks are pure
+    /// inspections of the base value and the program's layout
+    /// tables), exactly as the borrowed root walk of
+    /// `pointer_crossed_target` relies on.
+    pub(crate) fn with_byte_view_base<'t, R>(
+        &self,
+        frames: &[Frame],
+        target: &'t Resolved,
+        f: impl FnOnce(&'t Vec<RefProj>, &Value, &Ty, &str, &str) -> Option<R>,
+    ) -> Option<R> {
         match target {
             Resolved::Place {
                 frame_pos,
@@ -1731,7 +1767,7 @@ impl<'a> Interpreter<'a> {
                 projection,
             } => {
                 let frame = frames.get(*frame_pos)?;
-                let base = frame.locals.get(*local)?.clone();
+                let base = frame.locals.get(*local)?;
                 let body = self.program().functions.get(&frame.func)?;
                 let declared_ty = body.local_tys.get(*local)?.clone();
                 // A byte-displaced access over a Vec place
@@ -1748,35 +1784,36 @@ impl<'a> Interpreter<'a> {
                 {
                     self.vec_place_array_ty(
                         body.local_elem_sizes.get(*local).copied().flatten(),
-                        &base,
+                        base,
                         &declared_ty,
                     )
                     .unwrap_or(declared_ty)
                 } else {
                     declared_ty
                 };
-                Some((
+                f(
                     projection,
                     base,
-                    base_ty,
-                    frame.func.clone(),
-                    describe_resolved(*local, projection),
-                ))
+                    &base_ty,
+                    &frame.func,
+                    &describe_resolved(*local, projection),
+                )
             }
             Resolved::Static { name, projection } => {
-                let base = self.static_base(name).ok()?;
+                let static_store = self.statics.borrow();
+                let base = static_store.get(name)?;
                 let base_ty = self.program().static_tys.get(name)?.clone();
                 let func = frames
                     .last()
                     .map(|f| f.func.clone())
                     .unwrap_or_else(|| "<static>".to_string());
-                Some((
+                f(
                     projection,
                     base,
-                    base_ty,
-                    func,
-                    format!("static {name}"),
-                ))
+                    &base_ty,
+                    &func,
+                    &format!("static {name}"),
+                )
             }
             Resolved::Alloc { id, projection } => {
                 // A raw element block's record, when one
@@ -1791,6 +1828,13 @@ impl<'a> Interpreter<'a> {
                 // layout and stored elements corroborate (see
                 // `elem_block_byte_view_ty`); a block they do
                 // not price keeps the element paths.
+                let alloc_store = self.allocs.borrow();
+                let base = alloc_store.get(id)?;
+                let func = frames
+                    .last()
+                    .map(|f| f.func.clone())
+                    .unwrap_or_else(|| "<allocation>".to_string());
+                let place_desc = format!("allocation #{id}");
                 if self.is_elem_block(*id) {
                     if !projection
                         .iter()
@@ -1798,33 +1842,11 @@ impl<'a> Interpreter<'a> {
                     {
                         return None;
                     }
-                    let base = self.alloc_base(*id).ok()?;
-                    let base_ty = self.elem_block_byte_view_ty(*id, &base)?;
-                    let func = frames
-                        .last()
-                        .map(|f| f.func.clone())
-                        .unwrap_or_else(|| "<allocation>".to_string());
-                    return Some((
-                        projection,
-                        base,
-                        base_ty,
-                        func,
-                        format!("allocation #{id}"),
-                    ));
+                    let base_ty = self.elem_block_byte_view_ty(*id, base)?;
+                    return f(projection, base, &base_ty, &func, &place_desc);
                 }
-                let base = self.alloc_base(*id).ok()?;
                 let base_ty = self.alloc_ty(*id)?;
-                let func = frames
-                    .last()
-                    .map(|f| f.func.clone())
-                    .unwrap_or_else(|| "<allocation>".to_string());
-                Some((
-                    projection,
-                    base,
-                    base_ty,
-                    func,
-                    format!("allocation #{id}"),
-                ))
+                f(projection, base, &base_ty, &func, &place_desc)
             }
             _ => None,
         }
@@ -1898,8 +1920,10 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         shape: &ScalarShape,
     ) -> Option<InterpResult<Value>> {
-        let (projection, base, base_ty, func, place_desc) =
-            self.byte_view_base(frames, target)?;
+        self.with_byte_view_base(
+            frames,
+            target,
+            |projection, base, base_ty, func, place_desc| {
         // The walk prices field steps only: any other step
         // puts the load inside the union's span rather than
         // at its base, a position the field reading does
@@ -1910,13 +1934,13 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
-        let value = project_value(base, projection, &func, &place_desc).ok()?;
+        let value = project_value_ref(base, projection, func, place_desc).ok()?;
         // A union already in its byte form carries its span
         // directly; no type walk is needed to name it.
-        if let Value::UnionBytes { bytes } = &value {
-            return Some(self.union_bytes_decode(bytes, shape, &func, &place_desc));
+        if let Value::UnionBytes { bytes } = &*value {
+            return Some(self.union_bytes_decode(bytes, shape, func, place_desc));
         }
-        let (_, pos_ty, _) = self.projection_storage_offset(&base_ty, projection)?;
+        let (_, pos_ty, _) = self.projection_storage_offset(base_ty, projection)?;
         let Ty::Adt(name) = pos_ty? else {
             return None;
         };
@@ -1927,7 +1951,9 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let image = self.union_storage_image(&value, &key)?;
-        Some(self.union_bytes_decode(&image, shape, &func, &place_desc))
+        Some(self.union_bytes_decode(&image, shape, func, place_desc))
+            },
+        )
     }
 
     /// Compose a shaped scalar load at a target's structural
@@ -2450,8 +2476,10 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let (projection, base, base_ty, func, place_desc) =
-            self.byte_view_base(frames, target)?;
+        self.with_byte_view_base(
+            frames,
+            target,
+            |projection, base, base_ty, func, place_desc| {
         // A sequence access over a target that denotes the
         // sequence's base itself (no byte displacement and no
         // element step in its projection): the caller's index
@@ -2465,7 +2493,7 @@ impl<'a> Interpreter<'a> {
                 .iter()
                 .any(|s| matches!(s, RefProj::ByteOffset(_) | RefProj::Index(_)))
         {
-            let layout = self.byte_layout_of_ty(&base_ty)?;
+            let layout = self.byte_layout_of_ty(base_ty)?;
             if matches!(layout, ByteLayout::Scalar(_)) {
                 return None;
             }
@@ -2477,17 +2505,17 @@ impl<'a> Interpreter<'a> {
                 }));
             }
             let pos = usize::try_from(extra).ok()?;
-            return match self.storage_byte(&base, &layout, pos)? {
+            return match self.storage_byte(base, &layout, pos)? {
                 Ok(StorageByte::Byte(byte)) => {
                     Some(Ok(Value::Uint(u128::from(byte))))
                 }
                 Ok(StorageByte::Padding) => Some(Ok(Value::Uninit)),
                 Err(verdict) => {
-                    Some(Err(self.byte_view_error(verdict, &func, &place_desc, true)))
+                    Some(Err(self.byte_view_error(verdict, func, place_desc, true)))
                 }
             };
         }
-        let pos = match self.byte_view_position(&base_ty, projection, extra)? {
+        let pos = match self.byte_view_position(base_ty, projection, extra)? {
             Ok(p) => p,
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
@@ -2497,11 +2525,11 @@ impl<'a> Interpreter<'a> {
                 }))
             }
         };
-        let layout = self.byte_layout_of_ty(&base_ty)?;
+        let layout = self.byte_layout_of_ty(base_ty)?;
         if seq && matches!(layout, ByteLayout::Scalar(_)) {
             return None;
         }
-        match self.storage_byte(&base, &layout, pos)? {
+        match self.storage_byte(base, &layout, pos)? {
             Ok(StorageByte::Byte(byte)) => {
                 Some(Ok(Value::Uint(u128::from(byte))))
             }
@@ -2517,23 +2545,25 @@ impl<'a> Interpreter<'a> {
                 // reached is the indeterminate byte of the
                 // stack there, as a padding byte is above.
                 // Any other target keeps the verdict.
-                match self.past_end_byte(frames, target, &base_ty, p) {
+                match self.past_end_byte(frames, target, base_ty, p) {
                     Some(Some(byte)) => {
                         Some(Ok(Value::Uint(u128::from(byte))))
                     }
                     Some(None) => Some(Ok(Value::Uninit)),
                     None => Some(Err(self.byte_view_error(
                         ByteVerdict::Outside(p),
-                        &func,
-                        &place_desc,
+                        func,
+                        place_desc,
                         true,
                     ))),
                 }
             }
             Err(verdict) => {
-                Some(Err(self.byte_view_error(verdict, &func, &place_desc, true)))
+                Some(Err(self.byte_view_error(verdict, func, place_desc, true)))
             }
         }
+            },
+        )
     }
 
     /// A whole-value store of an aggregate (array) value
