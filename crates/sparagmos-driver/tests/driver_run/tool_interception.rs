@@ -758,6 +758,54 @@ fn main() {
     println!("after");
 }"#;
 
+const CURRENT_EXE_GUEST_SRC: &str = r#"use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+    std::fs::write(
+        "p.rs",
+        "fn main() { println!(\"{}\", std::env::current_exe().unwrap().display()); }\n",
+    )
+    .unwrap();
+    let out = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("--out-dir")
+        .arg(".")
+        .arg("p.rs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(dir.join("p")).output().unwrap();
+    assert!(out.status.success(), "run failed");
+    println!("exe: {}", String::from_utf8(out.stdout).unwrap().trim());
+}"#;
+
+#[test]
+fn run_mode_tool_interception_built_binary_current_exe() {
+    let dir = temp_dir("tool-artifact-current-exe");
+    let src = fixture(&dir, "current_exe_guest.rs", CURRENT_EXE_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(&src, &["--tool-program", driver, "--guest-arg", driver]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    // The built program's `current_exe()` is its own
+    // registered artifact path, not the driver subprocess's
+    // executable that interprets it.
+    assert_eq!(
+        stdout,
+        format!("exe: {}\n", dir.join("p").display()),
+        "stderr={stderr}"
+    );
+}
+
 #[test]
 fn run_mode_tool_interception_status_relays_inherited_streams() {
     let dir = temp_dir("tool-status-relay");

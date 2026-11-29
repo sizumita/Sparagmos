@@ -21,6 +21,11 @@ pub(crate) struct DriverProcessHost {
     pub(crate) rustc_args: Vec<String>,
     pub(crate) aux_specs: Vec<String>,
     pub(crate) aux_lib_specs: Vec<String>,
+    /// The `current_exe()` path this run was given (see
+    /// `--guest-exe-path`), replayed to a self-child: the
+    /// child is the same program, so its executable
+    /// identity is the same.
+    pub(crate) guest_exe_path: Option<String>,
     pub(crate) children: std::sync::Mutex<
         sparagmos_mir::FastMap<u64, HostChild>,
     >,
@@ -510,6 +515,9 @@ impl DriverProcessHost {
                 .unwrap_or(&request.program);
             cmd.arg("--guest-program-name")
                 .arg(String::from_utf8_lossy(program_name).into_owned());
+            if let Some(path) = &self.guest_exe_path {
+                cmd.arg("--guest-exe-path").arg(path);
+            }
             // The nested run's own argv carries the guest
             // arguments as raw host strings, so an argument
             // that is not valid UTF-8 reaches the child run
