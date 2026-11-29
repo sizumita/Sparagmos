@@ -6745,10 +6745,20 @@ def minicore_cache_dir():
     return Path.home() / ".cache" / "sparagmos-minicore"
 
 
+# Archive magics an rlib can carry. The common one is the SysV/GNU
+# `!<arch>` header; a powerpc64-ibm-aix rlib is instead an AIX
+# archive, whose big-format header is `<bigaf>` (the small-format
+# spelling is `<aiaff>`). Checking only the first spelling made
+# every successful AIX minicore build look like a failure with no
+# output: rustc exits 0 and writes a valid rlib, but the runner
+# discarded it as "no rlib produced".
+_RLIB_MAGICS = (b"!<arch>\n", b"<bigaf>\n", b"<aiaff>\n")
+
+
 def _is_rlib(path):
     try:
         with open(path, "rb") as f:
-            return f.read(8) == b"!<arch>\n"
+            return f.read(8) in _RLIB_MAGICS
     except OSError:
         return False
 

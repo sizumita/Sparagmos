@@ -1573,6 +1573,39 @@ class MinicoreTests(unittest.TestCase):
         self.assertIsNone(rlib)
         self.assertIn("not found", err)
 
+    def test_is_rlib_accepts_aix_archive_magics(self):
+        # A powerpc64-ibm-aix rlib is an AIX big-format archive,
+        # not a SysV/GNU one: its first eight bytes are `<bigaf>\n`
+        # (small format: `<aiaff>\n`). Both must count as an rlib,
+        # alongside the usual `!<arch>\n`, and non-archives must not.
+        for magic in (b"!<arch>\n", b"<bigaf>\n", b"<aiaff>\n"):
+            path = self.tmp / "libx.rlib"
+            path.write_bytes(magic + b"payload")
+            self.assertTrue(run._is_rlib(path), magic)
+        path = self.tmp / "libx.rlib"
+        path.write_bytes(b"not an archive at all")
+        self.assertFalse(run._is_rlib(path))
+
+    def test_minicore_build_accepts_aix_archive_output(self):
+        # Stub rustc to succeed the way it does for
+        # --target powerpc64-ibm-aix: exit 0, no stderr, and an
+        # AIX-format rlib at the -o path. The build must be taken
+        # as a success (and cached), not reported as a failed
+        # build with "<no output>".
+        def fake_run_cmd(argv, **kw):
+            out = Path(argv[argv.index("-o") + 1])
+            out.write_bytes(b"<bigaf>\n" + b"fake aix rlib")
+            return {"exit_code": 0, "stdout": "", "stderr": "",
+                    "timeout": False}
+
+        orig = run.run_cmd
+        run.run_cmd = fake_run_cmd
+        self.addCleanup(setattr, run, "run_cmd", orig)
+        rlib, err = run.minicore_rlib(
+            self.tmp, "2015", ["--target", "powerpc64-ibm-aix"], [])
+        self.assertIsNone(err)
+        self.assertTrue(run._is_rlib(rlib))
+
     def test_test_args_shape(self):
         orig = run.minicore_rlib
         run.minicore_rlib = lambda *a: (Path("/fake/libminicore.rlib"),
