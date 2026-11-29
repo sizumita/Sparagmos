@@ -5453,6 +5453,7 @@ mod panic_report_tests {
         interp.note_panic_stamp(location_stamp("guest.rs", 3, 7));
         interp.note_panic_origin(PanicOrigin::PanicFn);
         interp.note_panic_no_backtrace(false);
+        interp.note_panic_static_str(true);
     }
 
     /// The default report for an uncaught panic: the head with
@@ -5554,6 +5555,40 @@ mod panic_report_tests {
         assert_eq!(
             interp.error_output(),
             "panicked at guest.rs:3:7:\nhook boom\n\
+             thread panicked while processing panic. aborting.\n"
+        );
+        assert!(interp.hook_abort.get());
+    }
+
+    /// A panic raised while the hook runs whose payload is a
+    /// `begin_panic` payload (a literal `panic!`, a
+    /// `panic_any`) prints the processing-panic sequence with
+    /// an empty message: std's `Payload` wrapper answers
+    /// `as_str()` with `None` even for a `&str` payload --
+    /// only a static-str panic (a direct
+    /// `core::panicking::panic`, as in
+    /// [`panic_inside_hook_prints_processing_sequence`])
+    /// prints its message there.
+    #[test]
+    fn panic_inside_hook_with_begin_panic_payload_prints_no_message() {
+        let program = Program::new();
+        let mut interp = Interpreter::new(&program);
+        interp.set_in_panic_hook(true);
+        // The stamp and origin of a `&str` raise, but no
+        // static-str note: the raise was a `begin_panic`.
+        interp.note_panic_stamp(location_stamp("guest.rs", 3, 7));
+        interp.note_panic_origin(PanicOrigin::PanicFn);
+        interp.note_panic_no_backtrace(false);
+        let payload = Some(PanicPayload {
+            ty: "&str".to_string(),
+            value: Box::new(Value::Str("hook boom".to_string())),
+            type_id: None,
+        });
+        let mut frames = Vec::new();
+        interp.fire_panic_hook(&mut frames, 0, "hook boom", &payload);
+        assert_eq!(
+            interp.error_output(),
+            "panicked at guest.rs:3:7:\n\n\
              thread panicked while processing panic. aborting.\n"
         );
         assert!(interp.hook_abort.get());

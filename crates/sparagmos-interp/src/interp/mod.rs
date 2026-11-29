@@ -820,6 +820,10 @@ pub struct Interpreter<'a> {
     /// backtrace (`panic_nounwind_fmt`'s flag): recorded by the
     /// entry point alongside the location stamp.
     last_panic_no_backtrace: std::cell::Cell<bool>,
+    /// Whether the panic currently being raised is a static-str
+    /// panic (see [`Interpreter::note_panic_static_str`]):
+    /// recorded by the entry point alongside the origin.
+    last_panic_static_str: std::cell::Cell<bool>,
     /// The entry path of the panic currently being raised (see
     /// [`PanicOrigin`]).
     last_panic_origin: std::cell::RefCell<Option<PanicOrigin>>,
@@ -1913,6 +1917,7 @@ impl<'a> Interpreter<'a> {
             always_abort: std::cell::Cell::new(false),
             hook_abort: std::cell::Cell::new(false),
             last_panic_no_backtrace: std::cell::Cell::new(false),
+            last_panic_static_str: std::cell::Cell::new(false),
             last_panic_origin: std::cell::RefCell::new(None),
             thread_stack_base: std::cell::Cell::new(0),
             entry_frame_id: std::cell::Cell::new(None),

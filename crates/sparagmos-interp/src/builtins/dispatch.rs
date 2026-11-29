@@ -7489,14 +7489,23 @@ impl<'a> Interpreter<'a> {
                 // formatted one a `String`.
                 match &vals[0] {
                     Value::FmtArguments(FmtArguments::Plain(text)) => {
+                        self.note_panic_static_str(true);
                         Err(InterpError::panic_str_payload(text.clone()))
                     }
                     Value::FmtArguments(_) => {
+                        self.note_panic_static_str(false);
                         let args = self.coerce_arguments(frames, &vals[0], name)?;
                         let message = self.format_panic_message(frames, &args)?;
                         Err(InterpError::panic_string_payload(message))
                     }
                     _ => {
+                        // The plain-string entry is
+                        // `core::panicking::panic` itself (a
+                        // static-str panic), except
+                        // `expect_failed`, which reaches its
+                        // message through `panic_display`'s
+                        // formatted arguments.
+                        self.note_panic_static_str(!name.ends_with("expect_failed"));
                         let message = self.resolve_string(frames, &vals[0])?;
                         Err(InterpError::panic_str_payload(message))
                     }
@@ -7515,9 +7524,11 @@ impl<'a> Interpreter<'a> {
                 // observes exactly that split natively.
                 match self.coerce_arguments(frames, &vals[0], name)? {
                     FmtArguments::Plain(text) => {
+                        self.note_panic_static_str(true);
                         Err(InterpError::panic_str_payload(text))
                     }
                     args => {
+                        self.note_panic_static_str(false);
                         let message = self.format_panic_message(frames, &args)?;
                         Err(InterpError::panic_string_payload(message))
                     }
@@ -7656,9 +7667,11 @@ impl<'a> Interpreter<'a> {
                 self.note_panic_no_backtrace(force_no_backtrace);
                 match self.coerce_arguments(frames, &vals[0], name)? {
                     FmtArguments::Plain(text) => {
+                        self.note_panic_static_str(true);
                         Err(InterpError::panic_str_payload(text))
                     }
                     args => {
+                        self.note_panic_static_str(false);
                         let message = self.format_panic_message(frames, &args)?;
                         Err(InterpError::panic_string_payload(message))
                     }
@@ -7668,6 +7681,7 @@ impl<'a> Interpreter<'a> {
                 arity(0)?;
                 self.note_panic_origin(PanicOrigin::OptionUnwrap);
                 self.note_panic_no_backtrace(false);
+                self.note_panic_static_str(true);
                 Err(InterpError::panic_str_payload(
                     "called `Option::unwrap()` on a `None` value",
                 ))
@@ -7948,6 +7962,10 @@ impl<'a> Interpreter<'a> {
                     self.note_panic_origin(PanicOrigin::BeginPanic(ty.clone()));
                 }
                 self.note_panic_no_backtrace(false);
+                // A begin_panic / panic_any payload is never
+                // a static-str payload: std wraps it in the
+                // Payload whose as_str() answers None.
+                self.note_panic_static_str(false);
                 let value = vals.into_iter().next().expect("arity checked");
                 // The message the default hook reports for the
                 // payload: a string payload reports as itself,
@@ -10536,6 +10554,7 @@ impl<'a> Interpreter<'a> {
                         // `unwrap_failed`'s.
                         self.note_panic_origin(PanicOrigin::OptionUnwrap);
                         self.note_panic_no_backtrace(false);
+                        self.note_panic_static_str(true);
                         Err(InterpError::panic_str_payload(
                             "called `Option::unwrap()` on a `None` value",
                         ))
