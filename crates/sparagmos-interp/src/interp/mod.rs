@@ -598,6 +598,12 @@ pub struct Interpreter<'a> {
     /// coroutine frame that suspends and resumes — and any
     /// pointer into a frame priced after the frame popped —
     /// keeps its addresses, like the storage it models.
+    /// Retention is bounded (see `FRAME_INFO_LIMIT` in the
+    /// address model): bases of frames that have returned and
+    /// that no live or parked frame can still name are dropped,
+    /// since one entry per frame ever pushed otherwise makes a
+    /// long-running program's memory grow with its total call
+    /// count (issue #399).
     frame_info:
         std::cell::RefCell<sparagmos_mir::FastMap<u64, (String, u128)>>,
     /// Per-body stack slot layouts for the arithmetic address
