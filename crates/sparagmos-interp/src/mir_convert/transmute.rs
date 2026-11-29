@@ -2443,7 +2443,9 @@ let inner = match (&src, target) {
     /// The (leaf, storage) shape pair for a transmute
     /// between a scalar-or-pointer leaf type and a union:
     /// the leaf is the other side's scalar shape when it
-    /// is a leaf kind, and the storage shape is the
+    /// is a leaf kind (a fat pointer is a leaf too: its two
+    /// words are the whole bit pattern the union's storage
+    /// holds), and the storage shape is the
     /// union's read through the field whose shape is the
     /// leaf's (see `union_storage_shape`). `None` when the
     /// other side is not a leaf or no union field has its
@@ -2459,6 +2461,7 @@ let inner = match (&src, target) {
             leaf,
             ir::ScalarShape::Ptr
                 | ir::ScalarShape::FnPtr
+                | ir::ScalarShape::FatPtr(..)
                 | ir::ScalarShape::Int { .. }
                 | ir::ScalarShape::Float { .. }
                 | ir::ScalarShape::Bool
@@ -3952,6 +3955,16 @@ let inner = match (&src, target) {
             // reaches the transmute as such a constant).
             ir::Constant::NullPtr | ir::Constant::IntPtr(_) => {
                 (width == 64).then_some(S::Ptr)
+            }
+            // A string constant is a length-fat pointer value:
+            // at the fat width its shape is the length-carrying
+            // fat leaf, so a crossing into a union whose
+            // whole-storage shape is that leaf (a `&str` field
+            // spanning the union) reinterprets through it --
+            // at higher opt levels a `&str` local reaches the
+            // transmute as this constant.
+            ir::Constant::Str(_) => {
+                (width == 128).then_some(S::FatPtr(ir::FatMeta::Len))
             }
             ir::Constant::Bytes(b) => {
                 (width == 8 * b.len() as u32).then(|| {
