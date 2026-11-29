@@ -741,9 +741,10 @@ class JudgeTests(unittest.TestCase):
                          "guest crash not evidenced")
 
     def test_run_crash_other_crash_class_codes_fail(self):
-        # The driver produces 134 only for a guest crash, so
-        # any other crash-class code (a plain exit above 127,
-        # or a signal death that reached the judge) is not
+        # The driver produces 134 only for a guest abort and
+        # 139 only for a guest segfault, so any other
+        # crash-class code (a plain exit above 127, or a
+        # signal death that reached the judge) is not
         # evidenced as a guest crash either.
         h = header("//@ run-crash\n")
         native = {"exit_code": -6, "stdout": ""}
@@ -765,6 +766,56 @@ class JudgeTests(unittest.TestCase):
                    "sparagmos-driver run: guest crashed: abort\n"}
         self.assertEqual(run.judge("run-crash", h, native, got),
                          ("pass", ""))
+
+    def test_run_crash_segfault_both_sides_crash_passes(self):
+        # The driver maps a guest dereference of an unmapped
+        # address (the interpreter's Segfault outcome: a null
+        # or otherwise invalid pointer, the mir/null and
+        # mir/alignment run-crash families) to exit 139 with
+        # the segfault marker: that pair is guest-crash
+        # evidence exactly as 134 with the abort marker is.
+        h = header("//@ run-crash\n")
+        native = {"exit_code": -11, "stdout": ""}
+        got = {"exit_code": 139, "stdout": "",
+               "driver_stderr":
+                   "sparagmos-driver run: guest crashed: segfault\n"}
+        self.assertEqual(run.judge("run-crash", h, native, got),
+                         ("pass", ""))
+
+    def test_run_crash_segfault_marker_on_shared_stderr_passes(self):
+        h = header("//@ run-crash\n")
+        native = {"exit_code": -11, "stdout": ""}
+        got = {"exit_code": 139, "stdout": "",
+               "stderr":
+                   "sparagmos-driver run: guest crashed: segfault\n"}
+        self.assertEqual(run.judge("run-crash", h, native, got),
+                         ("pass", ""))
+
+    def test_run_crash_plain_exit_139_fails(self):
+        # A plain std::process::exit(139) is crash-class but
+        # carries no marker: not evidenced, as for 134.
+        h = header("//@ run-crash\n")
+        native = {"exit_code": -11, "stdout": ""}
+        got = {"exit_code": 139, "stdout": "", "stderr": "",
+               "driver_stderr": ""}
+        status, detail = run.judge("run-crash", h, native, got)
+        self.assertEqual(status, "fail")
+        self.assertIn("not evidenced", detail)
+
+    def test_run_crash_mismatched_crash_evidence_fails(self):
+        # The evidence is the pair: 134 with the segfault
+        # marker, or 139 with the abort marker, evidences
+        # neither crash kind.
+        h = header("//@ run-crash\n")
+        native = {"exit_code": -11, "stdout": ""}
+        for code, marker in (
+                (134, "sparagmos-driver run: guest crashed: segfault\n"),
+                (139, "sparagmos-driver run: guest crashed: abort\n")):
+            got = {"exit_code": code, "stdout": "",
+                   "driver_stderr": marker}
+            status, detail = run.judge("run-crash", h, native, got)
+            self.assertEqual(status, "fail")
+            self.assertIn("not evidenced", detail)
 
     def test_run_crash_guest_unwind_fails(self):
         # The guest panicked and unwound to the top (101): a

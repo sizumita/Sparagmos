@@ -357,19 +357,28 @@ on push and schedule runs, and on dispatch runs when the
   crash, the record is not judged and keeps the
   native-expectation bucket, as a native mismatch does for
   the other modes. To make the classes distinguishable,
-  the driver reports a guest crash -- a guest panic that may
-  not unwind (panic=abort, a nounwind assertion failure, a
-  second panic while a panic is in flight) -- with exit code
-  134 and a `guest crashed` marker line, while an unwinding
-  guest panic keeps exit 101 and a completed run keeps 0.
-  The verdict requires that evidence (exit 134 with the
-  marker on the driver's own stderr, which the runner
-  preserves next to the guest's captured stderr): a
-  crash-class exit code alone never passes, since a guest
-  can produce one without crashing (a plain
-  `std::process::exit(134)`), and the driver produces 134
-  only on the abort path, so any other crash-class code is
-  likewise judged as a crash that was not evidenced.
+  the driver reports a guest crash with the exit code of
+  the native death and a kind-specific `guest crashed`
+  marker line: a guest panic that may not unwind
+  (panic=abort, a nounwind assertion failure, a second
+  panic while a panic is in flight) aborts with exit code
+  134 and the marker `guest crashed: abort`, and a guest
+  dereference of an unmapped address (a null or otherwise
+  invalid pointer, the `mir/null`, `mir/alignment` and
+  null/misaligned precondition-check families) segfaults
+  with exit code 139 and the marker
+  `guest crashed: segfault`, while an unwinding guest
+  panic keeps exit 101 and a completed run keeps 0.
+  The verdict requires that evidence, paired (the matching
+  code with its own kind's marker on the driver's own
+  stderr, which the runner preserves next to the guest's
+  captured stderr): a crash-class exit code alone never
+  passes, since a guest can produce one without crashing
+  (a plain `std::process::exit(134)`), and the driver
+  produces 134 only on the abort path and 139 only on the
+  segfault path, so a mismatched pair and any other
+  crash-class code are likewise judged as a crash that
+  was not evidenced.
   A guest failure the interpreter cannot exhibit as a crash
   (a hook panic the interpreter unwinds where native code
   aborts, a conversion gap) fails under its own bucket; the
