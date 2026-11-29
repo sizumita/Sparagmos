@@ -518,6 +518,313 @@ fn rvalue_liveness(rv: &Rvalue, uses: &mut [u64], n: usize) {
 /// The locals a statement reads (`uses`) and the local it
 /// wholly writes (`defs`): a projected assignment reads its
 /// root (a partial write), an unprojected one defines it.
+/// Whether a place reads through one of the `carriers`:
+/// its root local is a carrier and its projection starts
+/// with a dereference, so the access observes the storage
+/// a carrier denotes rather than the carrier's own value.
+fn place_derefs_carrier(
+    place: &Place,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    carriers.contains(&place.local.0)
+        && matches!(
+            place.projection.first(),
+            Some(ProjectionElem::Deref)
+        )
+}
+
+fn operand_derefs_carrier(
+    op: &Operand,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            place_derefs_carrier(p, carriers)
+        }
+        Operand::Constant(_) => false,
+    }
+}
+
+/// Whether an rvalue reads through one of the `carriers`
+/// (see [`place_derefs_carrier`]); mirrors the operand
+/// walk of [`rvalue_liveness`].
+fn rvalue_derefs_carrier(
+    rv: &Rvalue,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::UnaryOp(_, op)
+        | Rvalue::Cast(op, _)
+        | Rvalue::Unsize(op, _)
+        | Rvalue::BoxDerefTransmute(op)
+        | Rvalue::DataPtr(op)
+        | Rvalue::Materialize(op, _)
+        | Rvalue::PtrToInt(op)
+        | Rvalue::FnPtrToPtr(op)
+        | Rvalue::PtrField(op, _)
+        | Rvalue::PtrFieldFirstElem(op, _)
+        | Rvalue::PtrCastUnits(op, _)
+        | Rvalue::PtrFirstElem(op)
+        | Rvalue::PtrArrayBase(op)
+        | Rvalue::PtrFieldBase(op, _)
+        | Rvalue::WrapArrayElems(op)
+        | Rvalue::UnwrapArrayElems(op)
+        | Rvalue::UnwrapSliceElems(op)
+        | Rvalue::WrapSliceElems(op)
+        | Rvalue::BytesToStr(op)
+        | Rvalue::IntToPtr(op)
+        | Rvalue::EnumToInt(op, ..)
+        | Rvalue::IntToEnum(op, ..)
+        | Rvalue::SliceEnumToInt(op, ..)
+        | Rvalue::SliceIntToEnum(op, ..)
+        | Rvalue::Reinterpret(op, ..)
+        | Rvalue::IntToPtrWrapped { operand: op, .. }
+        | Rvalue::ScalarToPtrWrapped { operand: op, .. }
+        | Rvalue::EnumToPtrWrapped { operand: op, .. }
+        | Rvalue::IntToEnumWrapped { operand: op, .. }
+        | Rvalue::Repeat(op, _) => {
+            operand_derefs_carrier(op, carriers)
+        }
+        Rvalue::BinaryOp(_, pair)
+        | Rvalue::CheckedBinaryOp(_, pair) => {
+            operand_derefs_carrier(&pair.0, carriers)
+                || operand_derefs_carrier(&pair.1, carriers)
+        }
+        Rvalue::AggregateTuple(ops)
+        | Rvalue::CoroutineAggregate(ops) => ops
+            .iter()
+            .any(|op| operand_derefs_carrier(op, carriers)),
+        Rvalue::AggregateAdt { operands, .. }
+        | Rvalue::ClosureAggregate { operands, .. } => operands
+            .iter()
+            .any(|op| operand_derefs_carrier(op, carriers)),
+        Rvalue::RawPtrAggregate { data, meta } => {
+            operand_derefs_carrier(data, carriers)
+                || meta
+                    .as_ref()
+                    .is_some_and(|m| operand_derefs_carrier(m, carriers))
+        }
+        Rvalue::PtrOffset(a, b, ..) => {
+            operand_derefs_carrier(a, carriers)
+                || operand_derefs_carrier(b, carriers)
+        }
+        // A reference formed through a dereference
+        // (`&*holder`, the raw-pointer formation) denotes
+        // the taken storage but does not read it: the
+        // formed reference is itself a denoting local, and
+        // a later read through it is what the scan catches.
+        Rvalue::Ref(_) | Rvalue::Reborrow(_) => false,
+        Rvalue::Len(p)
+        | Rvalue::Discriminant(p, ..)
+        | Rvalue::CopyForDeref(p)
+        | Rvalue::ShapedLoad(p, ..) => {
+            place_derefs_carrier(p, carriers)
+        }
+        Rvalue::ThreadLocalRef(_) | Rvalue::Unsupported(_) => false,
+    }
+}
+
+/// Whether a statement reads through one of the
+/// `carriers` (see [`place_derefs_carrier`]); mirrors
+/// [`statement_liveness`].
+fn statement_derefs_carrier(
+    kind: &StatementKind,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match kind {
+        StatementKind::Assign(place, rv) => {
+            place_derefs_carrier(place, carriers)
+                || rvalue_derefs_carrier(rv, carriers)
+        }
+        StatementKind::ShapedStore { place, value, .. } => {
+            place_derefs_carrier(place, carriers)
+                || operand_derefs_carrier(value, carriers)
+        }
+        StatementKind::SetDiscriminant { place, .. } => {
+            place_derefs_carrier(place, carriers)
+        }
+        StatementKind::Assume(op) => {
+            operand_derefs_carrier(op, carriers)
+        }
+        StatementKind::CopyNonOverlapping { src, dst, count } => {
+            operand_derefs_carrier(src, carriers)
+                || operand_derefs_carrier(dst, carriers)
+                || operand_derefs_carrier(count, carriers)
+        }
+        StatementKind::StorageLive(_)
+        | StatementKind::StorageDead(_)
+        | StatementKind::Nop
+        | StatementKind::Coverage(..)
+        | StatementKind::Unsupported(_) => false,
+    }
+}
+
+/// Whether a terminator reads through one of the
+/// `carriers` (see [`place_derefs_carrier`]); mirrors
+/// [`terminator_liveness`], which likewise does not model
+/// an asm block's register steps as place reads.
+fn terminator_derefs_carrier(
+    kind: &TerminatorKind,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match kind {
+        TerminatorKind::SwitchInt { discr, .. } => {
+            operand_derefs_carrier(discr, carriers)
+        }
+        TerminatorKind::Call {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|op| operand_derefs_carrier(op, carriers))
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::CallIndirect {
+            func,
+            args,
+            destination,
+            ..
+        } => {
+            operand_derefs_carrier(func, carriers)
+                || args
+                    .iter()
+                    .any(|op| operand_derefs_carrier(op, carriers))
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::CallTrait {
+            receiver,
+            args,
+            stamp,
+            destination,
+            ..
+        } => {
+            operand_derefs_carrier(receiver, carriers)
+                || operand_derefs_carrier(args, carriers)
+                || stamp.as_ref().is_some_and(|s| {
+                    operand_derefs_carrier(s, carriers)
+                })
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::CallBuiltin {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|op| operand_derefs_carrier(op, carriers))
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::Drop { place, .. } => {
+            place_derefs_carrier(place, carriers)
+        }
+        TerminatorKind::Assert { cond, .. } => {
+            operand_derefs_carrier(cond, carriers)
+        }
+        TerminatorKind::Goto { .. }
+        | TerminatorKind::Resume
+        | TerminatorKind::Abort
+        | TerminatorKind::Return
+        | TerminatorKind::Unreachable
+        | TerminatorKind::InlineAsm { .. }
+        | TerminatorKind::Unsupported(_) => false,
+    }
+}
+
+/// The locals whose values may denote `taken`'s storage:
+/// the direct holders of a reference to it (the locals
+/// whose `carry` set names it) and, transitively, every
+/// local a reference formed through one of those flows
+/// into -- a raw pointer formed as `&*holder` denotes the
+/// taken storage, not the holder's own, while the
+/// one-step `carry` graph records it as holding the
+/// holder.
+fn denoting_locals(
+    carry: &[sparagmos_mir::FastSet<usize>],
+    taken: usize,
+) -> sparagmos_mir::FastSet<usize> {
+    let mut denoting: sparagmos_mir::FastSet<usize> =
+        sparagmos_mir::FastSet::default();
+    loop {
+        let mut changed = false;
+        for (h, held) in carry.iter().enumerate() {
+            if h == taken || denoting.contains(&h) {
+                continue;
+            }
+            if held.contains(&taken)
+                || held.iter().any(|t| denoting.contains(t))
+            {
+                denoting.insert(h);
+                changed = true;
+            }
+        }
+        if !changed {
+            return denoting;
+        }
+    }
+}
+
+/// Whether any statement or terminator of `body` reads
+/// through one of the denoting locals of a taken storage.
+/// Such a read observes the taken storage itself, so the
+/// storage must stay distinct for as long as the denoting
+/// graph reaches: the block-end extension of the
+/// address-taken exposure in `compute_slot_layout` may
+/// only be narrowed to the denoting locals' live range
+/// when this is false.
+fn body_derefs_carrier(
+    body: &Body,
+    denoting: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    let carriers = denoting;
+    body.blocks.iter().any(|block| {
+        block
+            .statements
+            .iter()
+            .any(|stmt| statement_derefs_carrier(&stmt.kind, &carriers))
+            || terminator_derefs_carrier(&block.terminator, &carriers)
+    })
+}
+
+/// Whether an assignment's destination value denotes a
+/// source local's storage: the statement forms a reference
+/// to a place, extracts a pointer's address integer, or
+/// copies / casts a pointer value onward. Only for these
+/// does the destination coexist with the statement's
+/// sources at the defining boundary (see the note in
+/// `compute_slot_layout`); any other destination holds its
+/// sources' values, and its interval starts after the
+/// statement, so a source can die at the statement.
+fn def_denotes_storage(kind: &StatementKind, body: &Body) -> bool {
+    let StatementKind::Assign(_, rv) = kind else {
+        return false;
+    };
+    match rv {
+        Rvalue::Ref(_) | Rvalue::PtrToInt(_) => true,
+        Rvalue::Use(op)
+        | Rvalue::Cast(op, _)
+        | Rvalue::DataPtr(op)
+        | Rvalue::PtrField(op, _)
+        | Rvalue::PtrFieldFirstElem(op, _)
+        | Rvalue::PtrCastUnits(op, _)
+        | Rvalue::PtrFirstElem(op)
+        | Rvalue::PtrArrayBase(op)
+        | Rvalue::BoxDerefTransmute(op)
+        | Rvalue::Materialize(op, _)
+        | Rvalue::Unsize(op, _) => operand_is_pointer(op, body),
+        _ => false,
+    }
+}
+
+/// Whether a plain-place operand's declared type is a
+/// pointer type (a reference or raw pointer -- the two
+/// share one representation in this IR).
+fn operand_is_pointer(op: &Operand, body: &Body) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+            matches!(body.local_tys.get(p.local.0), Some(Ty::Ref(_)))
+        }
+        _ => false,
+    }
+}
+
 fn statement_liveness(
     kind: &StatementKind,
     uses: &mut [u64],
@@ -1508,8 +1815,26 @@ impl<'a> Interpreter<'a> {
                 for w in 0..words {
                     cur[w] = tu[w] | (cur[w] & !td[w]);
                 }
+                // A destination is also noted at its defining
+                // boundary: the destination's storage is
+                // written while the statement reads its
+                // sources, so the two coexist at that
+                // boundary. Without the note, a local's
+                // interval starts one boundary after the
+                // statement that creates it, and the
+                // temporaries of its own initializer -- whose
+                // ranges end at that statement -- read as
+                // disjoint from it: the address integer of
+                // `let a = &v as *const _ as usize` would
+                // share a slot with `v`, and `a`, live across
+                // the second scope, would then block the
+                // second `v` from that slot (the
+                // equal-pointers-unequal shape).
                 for l in 0..n {
-                    if cur[l / 64] >> (l % 64) & 1 == 1 && !managed[l] {
+                    if (cur[l / 64] >> (l % 64) & 1 == 1
+                        || td[l / 64] >> (l % 64) & 1 == 1)
+                        && !managed[l]
+                    {
                         live_points
                             .entry((l, bi))
                             .or_default()
@@ -1523,8 +1848,25 @@ impl<'a> Interpreter<'a> {
                     for w in 0..words {
                         cur[w] = su[w] | (cur[w] & !sd[w]);
                     }
+                    // The defining-boundary note (see the
+                    // terminator boundary above) applies to a
+                    // statement's destination only when its
+                    // value denotes a source local's storage:
+                    // a plain value copy's destination holds
+                    // the source's value, not its storage, and
+                    // noting it at the boundary would make it
+                    // interfere with the source it merely
+                    // copies -- the source's slot could then
+                    // be neither squatted in nor displaced
+                    // into by the source's successor (the
+                    // displaced-blocker shape).
+                    let note_def = def_denotes_storage(&stmt.kind, body);
                     for l in 0..n {
-                        if cur[l / 64] >> (l % 64) & 1 == 1 && !managed[l] {
+                        if (cur[l / 64] >> (l % 64) & 1 == 1
+                            || (note_def
+                                && sd[l / 64] >> (l % 64) & 1 == 1))
+                            && !managed[l]
+                        {
                             live_points.entry((l, bi)).or_default().push(si);
                         }
                     }
@@ -1768,9 +2110,55 @@ impl<'a> Interpreter<'a> {
                     }
                 } else {
                     let block_len = body.blocks[bi].statements.len();
+                    // The extension within the take block does
+                    // not always have to run to the block's
+                    // end: the storage only needs to stay
+                    // distinct while a holder can still
+                    // observe it. When every holder is an
+                    // unmanaged local whose exact live points
+                    // are known (a managed holder's range is a
+                    // hull, not points) and no holder ever
+                    // dereferences the taken storage, the
+                    // holders' last live point in this block
+                    // is the storage's real horizon -- past it
+                    // the reference survives only as an
+                    // integer or not at all, and extending
+                    // further would scatter a later
+                    // block-scoped local whose scope is
+                    // disjoint (the `&v as *const _ as usize`
+                    // scopes, whose holders die at the cast
+                    // mid-block and whose second scope must
+                    // be free to take the slot).
+                    let mut cap = block_len;
+                    {
+                        // The denoting locals of this storage:
+                        // its direct holders and everything a
+                        // reference formed through one of them
+                        // flows into. The cap may only use
+                        // their points when none of them is
+                        // managed (a managed range is a hull,
+                        // not points) and nothing ever
+                        // dereferences the storage through one
+                        // of them.
+                        let denoting = denoting_locals(&carry, taken);
+                        if !denoting.iter().any(|&h| managed[h])
+                            && !body_derefs_carrier(body, &denoting)
+                        {
+                            let last = base_points
+                                .iter()
+                                .filter(|((l, b), _)| {
+                                    *b == bi && denoting.contains(l)
+                                })
+                                .flat_map(|(_, pts)| pts.iter().copied())
+                                .max();
+                            if let Some(last) = last {
+                                cap = last.max(from);
+                            }
+                        }
+                    }
                     let pts =
                         live_points.entry((taken, bi)).or_default();
-                    for b in from..=block_len {
+                    for b in from..=cap {
                         if !pts.contains(&b) {
                             pts.push(b);
                         }
@@ -6249,6 +6637,173 @@ mod ptr_equality_tests {
             ),
             live_price,
             "live frame's price is unchanged by the eviction"
+        );
+    }
+
+    /// Two block-scoped locals in *different blocks* of one
+    /// body (the equal-pointers-unequal shape with a call or
+    /// a print between the scopes) share a slot: the second
+    /// scope's holder is defined and last used inside its
+    /// own block, so nothing about it is live in the first
+    /// scope's block -- a block-level liveness that counts a
+    /// use the same block's earlier definition satisfies as
+    /// live-in would propagate the holder to every
+    /// predecessor block and scatter the second local. A
+    /// local spanning both scopes shares with neither.
+    #[test]
+    fn scoped_locals_in_later_blocks_share_slots() {
+        let mut program = Program::new();
+        let goto = |t: usize| TerminatorKind::Goto {
+            target: BasicBlock(t),
+        };
+        let block0 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(7),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(7))),
+                ),
+                Statement::assign(
+                    Place::from_index(2),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(3),
+                    Rvalue::Ref(Place::from_index(2)),
+                ),
+                Statement::assign(
+                    Place::from_index(1),
+                    Rvalue::PtrToInt(Operand::Copy(Place::from_index(3))),
+                ),
+            ],
+            goto(1),
+        );
+        let block1 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(5),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(6),
+                    Rvalue::Ref(Place::from_index(5)),
+                ),
+                Statement::assign(
+                    Place::from_index(4),
+                    Rvalue::PtrToInt(Operand::Copy(Place::from_index(6))),
+                ),
+            ],
+            goto(2),
+        );
+        let block2 = BasicBlockData::new(
+            vec![Statement::assign(
+                Place::from_index(0),
+                Rvalue::Use(Operand::Copy(Place::from_index(7))),
+            )],
+            TerminatorKind::Return,
+        );
+        program.add_function(Body::new(
+            "probe::f",
+            0,
+            vec![
+                Ty::Uint(UintTy::Usize),
+                Ty::Uint(UintTy::Usize),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Uint(UintTy::Usize),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Int(IntTy::I32),
+            ],
+            vec![block0, block1, block2],
+        ));
+        let interp = Interpreter::new(&program);
+        let slots = slots_of(&interp, "probe::f");
+        assert_eq!(
+            slots[2], slots[5],
+            "disjoint block-scoped locals share a slot"
+        );
+        assert_ne!(slots[7], slots[2], "a spanning local does not");
+        assert_ne!(slots[7], slots[5], "a spanning local does not");
+        assert_ne!(
+            slots[1], slots[2],
+            "the address integer does not share with its pointee"
+        );
+    }
+
+    /// The strict-provenance shape: the first scope's
+    /// address reaches its integer through a *call* whose
+    /// destination is the integer local (`addr()`), and the
+    /// integer is live across the second scope. A scalar
+    /// call destination cannot hold the pointer, so it must
+    /// not absorb the argument's carry -- absorbing it
+    /// would keep the first local's storage alive for the
+    /// integer's whole range and scatter the second local,
+    /// though the two scopes are disjoint.
+    #[test]
+    fn scalar_call_result_does_not_carry_the_pointee() {
+        let mut program = Program::new();
+        let block0 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(2),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(3),
+                    Rvalue::Ref(Place::from_index(2)),
+                ),
+            ],
+            TerminatorKind::Call {
+                func: "probe::addr".to_string(),
+                args: vec![Operand::Copy(Place::from_index(3))],
+                destination: Place::from_index(1),
+                target: Some(BasicBlock(1)),
+            },
+        );
+        let block1 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(4),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(5),
+                    Rvalue::Ref(Place::from_index(4)),
+                ),
+                Statement::assign(
+                    Place::from_index(6),
+                    Rvalue::PtrToInt(Operand::Copy(Place::from_index(5))),
+                ),
+                Statement::assign(
+                    Place::from_index(0),
+                    Rvalue::Use(Operand::Copy(Place::from_index(1))),
+                ),
+            ],
+            TerminatorKind::Return,
+        );
+        program.add_function(Body::new(
+            "probe::f",
+            0,
+            vec![
+                Ty::Uint(UintTy::Usize),
+                Ty::Uint(UintTy::Usize),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Uint(UintTy::Usize),
+            ],
+            vec![block0, block1],
+        ));
+        let interp = Interpreter::new(&program);
+        let slots = slots_of(&interp, "probe::f");
+        assert_eq!(
+            slots[2], slots[4],
+            "disjoint scopes share a slot across a scalar call result"
+        );
+        assert_ne!(
+            slots[1], slots[2],
+            "the address integer does not share with its pointee"
         );
     }
 
