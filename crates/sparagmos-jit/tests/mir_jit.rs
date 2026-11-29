@@ -4702,3 +4702,223 @@ fn subslice_of_a_slice_argument() {
         Err("slice index starts at 3 but ends at 2"),
     );
 }
+
+// ----- drop glue and unwind cleanup (Issue #1137) ----------------------------
+//
+// The JIT used to run no destructors at all: a MIR `Drop` terminator
+// was a no-op and a guest panic propagated straight past every
+// cleanup block. These two programs pin the mechanism that replaced
+// that model: `Drop` runs the dropped type's `Drop::drop` body (found
+// by name in the program's definition table), and a call carrying an
+// unwind cleanup block enters that cleanup when the callee panics.
+
+fn cleanup_bb(
+    stmts: Vec<mir::StatementKind>,
+    term: mir::TerminatorKind,
+) -> mir::BasicBlockData {
+    mir::BasicBlockData {
+        statements: stmts.into_iter().map(mir::Statement::new).collect(),
+        terminator: Some(mir::Terminator::new(term)),
+        is_cleanup: true,
+    }
+}
+
+fn jit_only_program(
+    functions: Vec<MirFunctionInput>,
+    names: HashMap<mir::DefId, String>,
+) -> JitProgram {
+    let input = MirProgramInput {
+        functions,
+        names,
+        adt_discriminants: mir::AdtDiscriminants::default(),
+        source_files: Vec::new(),
+    };
+    JitProgram::compile(&input).expect("JIT compile failed")
+}
+
+fn fn_input(name: &str, def_idx: u32, body: mir::Body) -> MirFunctionInput {
+    MirFunctionInput {
+        name: name.to_string(),
+        def_id: Some(def(def_idx)),
+        body,
+    }
+}
+
+const DTOR_NAME: &str = "<test::Droppable as core::ops::Drop>::drop";
+
+fn droppable_agg(dest: u32, field: mir::Operand) -> mir::StatementKind {
+    assign(
+        pl(dest),
+        mir::Rvalue::Aggregate(
+            Box::new(mir::AggregateKind::Adt {
+                def: def(20),
+                variant_index: 0,
+                generic_args: vec![],
+                user_ty: None,
+                field_index: None,
+            }),
+            vec![field],
+        ),
+    )
+}
+
+#[test]
+fn drop_terminator_runs_the_destructor() {
+    // struct Droppable(u32); impl Drop for Droppable {
+    //     fn drop(&mut self) { self.0 = 99; } }
+    // fn main() -> u32 { let d = Droppable(5); drop-of-d; d.0 }
+    // (the read after the drop is the test's probe: the slot keeps
+    // whatever the destructor left in it).
+    let u32t = u(mir::UintTy::U32);
+    let drop_ty = mir::Ty::Adt(def(20), vec![]);
+    let dtor = fn_input(
+        DTOR_NAME,
+        11,
+        mir::Body::new(
+            locals(&[
+                mir::Ty::Tuple(vec![]),
+                mir::Ty::Ref(mir::Region::Erased, Box::new(drop_ty.clone()), mir::Mutability::Mut),
+            ]),
+            1,
+            vec![bb(
+                vec![assign(
+                    pl(1).deref().field(0, u32t.clone()),
+                    mir::Rvalue::Use(iconst(99, 4)),
+                )],
+                mir::TerminatorKind::Return,
+            )],
+        ),
+    );
+    let main = fn_input(
+        "test::main",
+        1,
+        mir::Body::new(
+            locals(&[u32t.clone(), drop_ty.clone()]),
+            0,
+            vec![
+                bb(
+                    vec![droppable_agg(1, iconst(5, 4))],
+                    mir::TerminatorKind::Drop {
+                        place: pl(1),
+                        target: mir::BasicBlock(1),
+                        unwind: mir::UnwindAction::Continue,
+                        replace: false,
+                    },
+                ),
+                bb(
+                    vec![assign(pl(0), mir::Rvalue::Use(cpf(1, 0, u32t.clone())))],
+                    mir::TerminatorKind::Return,
+                ),
+            ],
+        ),
+    );
+    let names: HashMap<mir::DefId, String> = [
+        (def(20), "test::Droppable".to_string()),
+        (def(11), DTOR_NAME.to_string()),
+        (def(1), "test::main".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let jit = jit_only_program(vec![dtor, main], names);
+    assert!(matches!(jit.call("test::main", &[]), Ok(99)), "the destructor must have overwritten the field");
+}
+
+#[test]
+fn panic_enters_cleanup_and_runs_its_drops() {
+    // struct Droppable(*mut u32); impl Drop for Droppable {
+    //     fn drop(&mut self) { unsafe { *self.0 = 99; } } }
+    // fn boom() { unreachable!() }
+    // fn main(p: *mut u32) -> u32 {
+    //     let d = Droppable(p);
+    //     boom();            // unwinds into main's cleanup
+    //     0                  // never reached
+    // } // cleanup: drop(d); resume
+    let u32t = u(mir::UintTy::U32);
+    let ptr_ty = mir::Ty::RawPtr(Box::new(u32t.clone()), mir::Mutability::Mut);
+    let drop_ty = mir::Ty::Adt(def(20), vec![]);
+    let dtor = fn_input(
+        DTOR_NAME,
+        11,
+        mir::Body::new(
+            locals(&[
+                mir::Ty::Tuple(vec![]),
+                mir::Ty::Ref(mir::Region::Erased, Box::new(drop_ty.clone()), mir::Mutability::Mut),
+            ]),
+            1,
+            vec![bb(
+                vec![assign(
+                    pl(1).deref().field(0, ptr_ty.clone()).deref(),
+                    mir::Rvalue::Use(iconst(99, 4)),
+                )],
+                mir::TerminatorKind::Return,
+            )],
+        ),
+    );
+    let boom = fn_input(
+        "test::boom",
+        21,
+        mir::Body::new(
+            locals(&[mir::Ty::Tuple(vec![])]),
+            0,
+            vec![bb(vec![], mir::TerminatorKind::Unreachable)],
+        ),
+    );
+    let main = fn_input(
+        "test::main",
+        1,
+        mir::Body::new(
+            locals(&[
+                u32t.clone(),
+                ptr_ty.clone(),
+                drop_ty.clone(),
+                mir::Ty::Tuple(vec![]),
+            ]),
+            1,
+            vec![
+                bb(
+                    vec![droppable_agg(2, mir::Operand::Move(pl(1)))],
+                    mir::TerminatorKind::Call {
+                        func: fndef(def(21)),
+                        args: vec![],
+                        destination: pl(3),
+                        target: Some(mir::BasicBlock(1)),
+                        unwind: mir::UnwindAction::Cleanup(mir::BasicBlock(2)),
+                        call_source: mir::CallSource::Normal,
+                    },
+                ),
+                bb(
+                    vec![assign(pl(0), mir::Rvalue::Use(iconst(0, 4)))],
+                    mir::TerminatorKind::Return,
+                ),
+                cleanup_bb(
+                    vec![],
+                    mir::TerminatorKind::Drop {
+                        place: pl(2),
+                        target: mir::BasicBlock(3),
+                        unwind: mir::UnwindAction::Continue,
+                        replace: false,
+                    },
+                ),
+                cleanup_bb(vec![], mir::TerminatorKind::Resume),
+            ],
+        ),
+    );
+    let names: HashMap<mir::DefId, String> = [
+        (def(20), "test::Droppable".to_string()),
+        (def(11), DTOR_NAME.to_string()),
+        (def(21), "test::boom".to_string()),
+        (def(1), "test::main".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    let jit = jit_only_program(vec![dtor, boom, main], names);
+    let mut sink: u32 = 0;
+    let result = jit.call("test::main", &[&mut sink as *mut u32 as i64]);
+    match result {
+        Err(JitCallError::Panic(rec)) => {
+            assert_eq!(rec.message, "entered unreachable code");
+        }
+        other => panic!("expected a guest panic, got {other:?}"),
+    }
+    assert_eq!(sink, 99, "the cleanup's drop must have run during unwinding");
+}

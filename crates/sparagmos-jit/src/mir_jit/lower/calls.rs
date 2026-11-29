@@ -97,14 +97,15 @@ impl<'a> FnLower<'a> {
                 args,
                 destination,
                 target,
+                unwind,
                 ..
-            } => self.lower_call(func, args, destination, *target),
+            } => self.lower_call(func, args, destination, *target, unwind.cleanup_block()),
             T::Assert {
                 cond,
                 expected,
                 msg,
                 target,
-                ..
+                unwind,
             } => {
                 // A bounds-check assert carries its message's
                 // operands: the panic text is the index panic
@@ -139,7 +140,31 @@ impl<'a> FnLower<'a> {
                     _ => {
                         let text = assert_message_text(msg);
                         let msg_idx = self.messages.intern(&text);
-                        self.panic_block(msg_idx)
+                        match unwind.cleanup_block() {
+                            Some(cleanup) => {
+                                // Record the panic, then divert
+                                // into this block's cleanup (the
+                                // `BranchPanic` clears the flag and
+                                // marks the unwind, exactly as for
+                                // a call site). The never-taken
+                                // normal successor is a sealed
+                                // trap block.
+                                let dead = self.new_block();
+                                self.seal_block(dead, vec![], IrTerminator::Unreachable);
+                                let loc = self.cur_loc;
+                                let id = self.new_block();
+                                self.seal_block(
+                                    id,
+                                    vec![Instr::PanicMark { msg: msg_idx, loc }],
+                                    IrTerminator::BranchPanic {
+                                        panic_blk: cleanup.index() as u32,
+                                        ok_blk: dead,
+                                    },
+                                );
+                                id
+                            }
+                            None => self.panic_block(msg_idx),
+                        }
                     }
                 };
                 let v = self.operand_value(cond, &mir::Ty::Bool)?;
@@ -155,31 +180,31 @@ impl<'a> FnLower<'a> {
                 });
                 Ok(())
             }
-            T::Drop { place, target, .. } => {
-                // Dropping a value in the JIT's model runs no code
-                // (the model has no destructors); the place must
-                // still resolve, in frame or in memory.
-                self.classify_place(place)?;
-                self.seal_terminator(IrTerminator::Jump(target.index() as u32));
-                Ok(())
-            }
+            T::Drop {
+                place,
+                target,
+                unwind,
+                ..
+            } => self.lower_drop(place, *target, unwind.cleanup_block()),
             T::FalseEdge { real_target, .. } | T::FalseUnwind { real_target, .. } => {
                 self.seal_terminator(IrTerminator::Jump(real_target.index() as u32));
                 Ok(())
             }
             T::Resume => {
-                // The JIT's panic model has no unwinding: a
-                // guest panic propagates through the program's
-                // panic flag and the `CheckPanic` after each
-                // call, so no call ever transfers control to its
-                // cleanup blocks, and a cleanup block's closing
-                // `Resume` is never reached. Seal it the way a
-                // MIR `Unreachable` is sealed — a jump into a
-                // panic block — so that reaching one would be a
-                // recorded guest panic, never a host trap.
-                let msg_idx = self.messages.intern("unwind resume reached");
-                let pblk = self.panic_block(msg_idx);
-                self.seal_terminator(IrTerminator::Jump(pblk));
+                // A cleanup block's closing `Resume`: the frame's
+                // cleanup has run, so raise the panic flag again
+                // (the `BranchPanic` that entered the cleanup
+                // cleared it) and return; the caller observes the
+                // flag and enters its own cleanup in turn. A
+                // `Resume` outside a cleanup is unreachable in
+                // well-formed MIR; returning with the flag raised
+                // keeps even that a recorded guest panic, never a
+                // host trap.
+                self.emit(Instr::ResumeUnwind);
+                self.seal_terminator(IrTerminator::Return {
+                    value: IrOperand::Const(0),
+                    second: None,
+                });
                 Ok(())
             }
             T::Terminate(_) => Err(self.err("Terminate terminator")),
@@ -399,7 +424,7 @@ impl<'a> FnLower<'a> {
         check_panic: bool,
     ) {
         if check_panic {
-            self.emit(Instr::CheckPanic);
+            self.begin_panic_aware_tail(self.call_cleanup);
         }
         if let PlaceLoc::Mem { .. } = dst_loc {
             self.store_mem_from(dst_loc, dst);
@@ -457,7 +482,7 @@ impl<'a> FnLower<'a> {
     /// the host function already wrote the result at the
     /// destination's address.
     fn finish_string_call(&mut self, target: Option<mir::BasicBlock>) {
-        self.emit(Instr::CheckPanic);
+        self.begin_panic_aware_tail(self.call_cleanup);
         match target {
             Some(t) => self.seal_terminator(IrTerminator::Jump(t.index() as u32)),
             None => self.seal_terminator(IrTerminator::Unreachable),
@@ -2737,7 +2762,14 @@ impl<'a> FnLower<'a> {
         args: &[mir::Operand],
         destination: &mir::Place,
         target: Option<mir::BasicBlock>,
+        cleanup: Option<mir::BasicBlock>,
     ) -> Result<(), JitError> {
+        // The call terminator's unwind cleanup block, if any: a
+        // callee panic enters it (see `begin_panic_aware_tail`)
+        // instead of propagating straight past this frame.
+        // Recorded before dispatch because the builtin finishers
+        // read it too.
+        self.call_cleanup = cleanup.map(|b| b.index() as u32);
         // Resolve the callee: only direct calls to functions of this
         // program (a FnDef constant naming a known DefId).
         let callee = match func {
@@ -2937,7 +2969,7 @@ impl<'a> FnLower<'a> {
             func: callee as u32,
             args: ir_args,
         });
-        self.emit(Instr::CheckPanic);
+        self.begin_panic_aware_tail(self.call_cleanup);
         if let PlaceLoc::Mem { .. } = &dst_loc {
             self.store_mem_from(&dst_loc, dst);
         }

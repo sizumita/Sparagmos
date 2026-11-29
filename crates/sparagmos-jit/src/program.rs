@@ -15,13 +15,18 @@
 //! the runtime's `sparagmos_panic` entry point (which records the
 //! panic in `sparagmos-runtime`, the shared contract), stores the
 //! message index in the program's own panic context, and returns from
-//! the panicking function immediately. Every generated call site is
-//! followed by [`crate::ir::Instr::CheckPanic`], which returns early
-//! in turn when the flag is set, so the panic unwinds the JIT call
-//! stack frame by frame until [`CompiledProgram::call`] observes the
-//! flag and reports a [`PanicRecord`]. There are no DWARF unwind
-//! tables; the flag is the whole mechanism, which is exactly as much
-//! as the interpreter's model (a guest panic aborts the run) needs.
+//! the panicking function immediately. A call site whose MIR
+//! terminator carries an unwind cleanup block is followed by
+//! [`crate::ir::Terminator::BranchPanic`] instead: it enters the
+//! caller's cleanup block with the flag cleared (and the context's
+//! unwinding marker set), the cleanup runs its drops, and its
+//! closing `Resume` raises the flag again so the next caller up
+//! enters its own cleanup in turn. Call sites without a cleanup
+//! block are followed by [`crate::ir::Instr::CheckPanic`], which
+//! returns early when the flag is set. Either way the panic unwinds
+//! the JIT call stack frame by frame until [`CompiledProgram::call`]
+//! observes the flag and reports a [`PanicRecord`]. There are no
+//! DWARF unwind tables; the flag and the marker are the mechanism.
 
 use std::cell::Cell;
 
@@ -43,6 +48,11 @@ struct PanicCtx {
     /// Index into the program's panic-location table, or
     /// `u64::MAX` when the panic site has no known position.
     location_index: Cell<u64>,
+    /// Set while a cleanup path runs: a `BranchPanic` diversion
+    /// cleared `panicked` (so the cleanup's own calls run normally)
+    /// and set this marker; the cleanup's closing `ResumeUnwind`
+    /// raises `panicked` again and clears the marker.
+    unwinding: Cell<u64>,
 }
 
 /// A two-word result as the generated code returns it: the first
@@ -376,6 +386,7 @@ impl CompiledProgram {
         self.panic_ctx.panicked.set(0);
         self.panic_ctx.message_index.set(0);
         self.panic_ctx.location_index.set(u64::MAX);
+        self.panic_ctx.unwinding.set(0);
         // The builtin layer starts each Rust-side entry with a
         // fresh store and empty output buffers, like the panic
         // context above. Safety: no generated code is running at
@@ -452,6 +463,7 @@ pub fn compile_program_with_builtins(
         panicked: Cell::new(0),
         message_index: Cell::new(0),
         location_index: Cell::new(u64::MAX),
+        unwinding: Cell::new(0),
     });
     let messages: Vec<Box<str>> = messages.into_iter().map(|s| s.into_boxed_str()).collect();
     let locations: Vec<Box<str>> = locations.into_iter().map(|s| s.into_boxed_str()).collect();

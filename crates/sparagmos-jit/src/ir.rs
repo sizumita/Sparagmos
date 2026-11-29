@@ -302,6 +302,23 @@ pub enum Instr {
     /// function immediately (propagating a guest panic raised by a
     /// callee). Otherwise a no-op. Program compiles only.
     CheckPanic,
+    /// Like [`Instr::Panic`], but execution *continues* with the
+    /// next instruction instead of returning: the panic is recorded
+    /// and the flag is set, and the following instructions are the
+    /// function's cleanup path for this panic site (entered through
+    /// the block's own control flow, not through a call). Program
+    /// compiles only, like [`Instr::Panic`].
+    PanicMark { msg: u32, loc: u32 },
+    /// Mark the end of one frame's unwinding: the cleanup path of
+    /// a panicking function has run, so the panic flag is set again
+    /// (it was cleared when the cleanup was entered; see
+    /// [`Terminator::BranchPanic`]) and the unwinding marker is
+    /// cleared. The caller observes the set flag after this
+    /// function returns and enters its own cleanup in turn.
+    /// Emitted by the MIR front end immediately before the
+    /// `Return` that seals a cleanup block's closing `Resume`.
+    /// Program compiles only.
+    ResumeUnwind,
     /// Guest panic with the index-out-of-bounds message, whose text
     /// depends on the runtime length and index: "index out of
     /// bounds: the len is {len} but the index is {index}". The message is formatted
@@ -453,6 +470,21 @@ pub enum Terminator {
         cond: Operand,
         then_blk: BlockId,
         else_blk: BlockId,
+    },
+    /// The panic-aware successor of a call (or of any operation
+    /// that can raise a guest panic) whose MIR terminator carries
+    /// an unwind cleanup block: if the program's panic flag is
+    /// set, clear it, set the panic context's unwinding marker,
+    /// and jump to `panic_blk` (the cleanup block); otherwise jump
+    /// to `ok_blk`. Inside the cleanup the flag is clear, so the
+    /// cleanup's own calls run normally; the cleanup's closing
+    /// `Resume` (lowered with [`Instr::ResumeUnwind`] before its
+    /// `Return`) sets the flag again so the caller enters its own
+    /// cleanup in turn. Program compiles only, like
+    /// [`Instr::Call`].
+    BranchPanic {
+        panic_blk: BlockId,
+        ok_blk: BlockId,
     },
     Unreachable,
 }

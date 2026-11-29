@@ -105,9 +105,15 @@
 //! block is a guest panic too, with the message `entered unreachable
 //! code` — the interpreter's model — lowered to a jump into a panic
 //! block like a failed `Assert`, never to a hardware trap.
-//! Cleanup blocks are never entered either — the panic model
-//! propagates through the panic flag, not through unwind edges —
-//! so their closing `Resume` is sealed the same way.
+//! Cleanup blocks *are* entered on the panic path: a call whose
+//! terminator carries an unwind cleanup block seals with the
+//! backend's `BranchPanic`, which enters the cleanup with the flag
+//! cleared (the cleanup's `Drop` terminators run the dropped
+//! values' glue, as on the normal path), and the cleanup's closing
+//! `Resume` raises the flag again so the next caller up enters its
+//! own cleanup in turn — the interpreter's unwinding model, frame
+//! by frame. Call sites without a cleanup block keep the plain
+//! flag propagation.
 //!
 //! The *plain* (unchecked) operators wrap, in both engines: the
 //! overflow panic belongs to the `Assert` rustc emits after a
