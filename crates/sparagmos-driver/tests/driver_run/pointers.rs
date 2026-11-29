@@ -4644,3 +4644,82 @@ fn run_mode_ptr_arith_over_dst_ref_elements() {
          sizes 16 16\n",
     );
 }
+
+const UNION_MAYBEUNINIT_FIELD_DISPLACED_SRC: &str = r#"
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+union SmallVecData {
+    inline: MaybeUninit<[u32; 2]>,
+    heap: (NonNull<u32>, usize),
+}
+struct SmallVec { data: SmallVecData, len: usize }
+impl SmallVec {
+    fn new() -> Self { SmallVec { data: SmallVecData { inline: MaybeUninit::uninit() }, len: 0 } }
+    fn inline_mut(&mut self) -> *mut u32 { unsafe { std::ptr::addr_of_mut!(self.data.inline).as_mut().unwrap().as_mut_ptr() as *mut u32 } }
+    fn inline_ref(&self) -> *const u32 { unsafe { std::ptr::addr_of!(self.data.inline).as_ref().unwrap().as_ptr() as *const u32 } }
+    fn push(&mut self, v: u32) { unsafe { self.inline_mut().add(self.len).write(v); } self.len += 1; }
+    fn get(&self, i: usize) -> u32 { unsafe { self.inline_ref().add(i).read() } }
+}
+fn main() {
+    let mut v = SmallVec::new();
+    v.push(10);
+    v.push(20);
+    println!("ok {} {}", v.get(0), v.get(1));
+}
+"#;
+
+#[test]
+fn run_mode_displaced_ptr_access_into_union_maybeuninit_field() {
+    // Issue #502, bare-field form: the union field is the
+    // `MaybeUninit<[T; N]>` itself, with no `ManuallyDrop`
+    // wrapper. The derived pointer carries the `MaybeUninit`
+    // value step its `as_mut_ptr` hands out, one leading step
+    // past the field path the conversion recorded the sequence
+    // under (the `MaybeUninit` field 0 is the unit payload, so
+    // no denomination record exists at the pointer's own
+    // path). The denomination must come from the recorded
+    // prefix at the union field, with the deeper-record
+    // descent running from that prefix, so the displaced
+    // write lands on element 1 and reads back instead of
+    // staying a byte displacement from a value boundary.
+    run_ok(
+        "union-maybeuninit-field-displaced",
+        UNION_MAYBEUNINIT_FIELD_DISPLACED_SRC,
+        "ok 10 20\n",
+    );
+}
+
+const UNION_MAYBEUNINIT_FIELD_BYTE_DISPLACED_SRC: &str = r#"
+use std::mem::MaybeUninit;
+use std::ptr::NonNull;
+union SmallVecData {
+    inline: MaybeUninit<[u32; 2]>,
+    heap: (NonNull<u32>, usize),
+}
+struct SmallVec { data: SmallVecData }
+impl SmallVec {
+    fn new() -> Self { SmallVec { data: SmallVecData { inline: MaybeUninit::uninit() } } }
+    fn inline_mut(&mut self) -> *mut u32 { unsafe { std::ptr::addr_of_mut!(self.data.inline).as_mut().unwrap().as_mut_ptr() as *mut u32 } }
+    fn inline_ref(&self) -> *const u32 { unsafe { std::ptr::addr_of!(self.data.inline).as_ref().unwrap().as_ptr() as *const u32 } }
+}
+fn main() { unsafe {
+    let mut v = SmallVec::new();
+    v.inline_mut().write(10);
+    (v.inline_mut() as *mut u8).add(4).cast::<u32>().write(20);
+    println!("ok {} {}", *v.inline_ref(), *v.inline_ref().add(1));
+} }
+"#;
+
+#[test]
+fn run_mode_byte_displaced_ptr_access_into_union_maybeuninit_field() {
+    // Issue #502, bare-field byte-priced form: as above, but
+    // the displaced write is priced in bytes over the union
+    // field that is the `MaybeUninit` itself. The sub-element
+    // denomination search must likewise run from the recorded
+    // prefix, and the write must land on element 1.
+    run_ok(
+        "union-maybeuninit-field-byte-displaced",
+        UNION_MAYBEUNINIT_FIELD_BYTE_DISPLACED_SRC,
+        "ok 10 20\n",
+    );
+}
