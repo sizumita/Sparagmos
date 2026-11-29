@@ -4813,6 +4813,114 @@ fn inline_asm_aarch64_bl_calls_through_w0() {
 }
 
 #[test]
+fn inline_asm_aarch64_bl_with_clobber_abi_clobbers_runs() {
+    // The shape of tests/ui/asm/aarch64/may_unwind.rs: a `bl`
+    // to a `sym` function under `clobber_abi("C")`, whose
+    // expansion appends a pure clobber operand (an `Out` with
+    // no place) for every caller-saved register — the general
+    // registers x0..=x17 / x30 and the vector registers
+    // v0..=v31 alike. The clobbers bind no slot, so the
+    // general/vector register-file aliasing gate must not
+    // reject the block over their names.
+    let callee = mir::Body::new(
+        decls(&[i32_ty()]),
+        0,
+        vec![block(
+            vec![assign(place(0), mir::Rvalue::Use(const_i32(111)))],
+            ret(),
+        )],
+    );
+    let sig = mir::AsmCallSig {
+        name: "test::f1".to_string(),
+        abi: mir::AsmAbi::SysV64,
+        params: vec![],
+        ret: Some(mir::AsmScalar::Int {
+            width: 32,
+            signed: true,
+        }),
+    };
+    let mut operands = vec![
+        asm_sym_op("f1", "test::f1", Some(sig)),
+        asm_op_named(mir::AsmOperandKind::Out, 32, None, Some(place(1)), "w0"),
+    ];
+    for name in ["x0", "x16", "x17", "x30", "v0", "v16", "v31", "p0"] {
+        operands.push(asm_op_named(mir::AsmOperandKind::Out, 0, None, None, name));
+    }
+    let body = mir::Body::new(
+        decls(&[i32_ty(), i32_ty()]),
+        0,
+        vec![
+            block(vec![], asm_prog_term("bl {0}", operands, Some(1))),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(1)))], ret()),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.add("test::f1", callee);
+    prog.add("main", body);
+    assert_eq!(
+        interpret_mir(&prog, "main", vec![]).expect("clobber_abi bl body runs"),
+        Value::Int(111)
+    );
+}
+
+#[test]
+fn inline_asm_aarch64_bound_gp_vector_alias_stays_outside() {
+    // The aliasing gate itself stays: a block that *binds* both
+    // x16 and v0 (register-file index 16 either way) to places
+    // stays outside the class — only the inert clobbers are
+    // exempt.
+    let callee = mir::Body::new(
+        decls(&[i32_ty()]),
+        0,
+        vec![block(
+            vec![assign(place(0), mir::Rvalue::Use(const_i32(111)))],
+            ret(),
+        )],
+    );
+    let sig = mir::AsmCallSig {
+        name: "test::f1".to_string(),
+        abi: mir::AsmAbi::SysV64,
+        params: vec![],
+        ret: Some(mir::AsmScalar::Int {
+            width: 32,
+            signed: true,
+        }),
+    };
+    let body = mir::Body::new(
+        decls(&[i32_ty(), i32_ty(), u64_ty(), u64_ty()]),
+        0,
+        vec![
+            block(
+                vec![],
+                asm_prog_term(
+                    "bl {0}",
+                    vec![
+                        asm_sym_op("f1", "test::f1", Some(sig)),
+                        asm_op_named(mir::AsmOperandKind::Out, 32, None, Some(place(1)), "w0"),
+                        asm_op_named(mir::AsmOperandKind::Out, 64, None, Some(place(2)), "x16"),
+                        asm_op_named(mir::AsmOperandKind::Out, 64, None, Some(place(3)), "v0"),
+                    ],
+                    Some(1),
+                ),
+            ),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(1)))], ret()),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.add("test::f1", callee);
+    prog.add("main", body);
+    let err = interpret_mir(&prog, "main", vec![])
+        .expect_err("bound gp/vector alias must stay unsupported");
+    assert!(
+        matches!(
+            err,
+            MirRunError::Interp(InterpError::UnsupportedTerminator { .. })
+        ),
+        "expected UnsupportedTerminator, got {err}"
+    );
+}
+
+#[test]
 fn inline_asm_aarch64_adrp_add_reads_the_static() {
     // static S1: u32 = 111. The block materializes &S1 with the
     // `adrp` / `add #:lo12:` pair into _1: *const u32; the body
