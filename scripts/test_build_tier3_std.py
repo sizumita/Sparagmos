@@ -416,16 +416,96 @@ class WorkflowCacheTest(unittest.TestCase):
                 "workflows" / name)
         return path.read_text()
 
+    def _cache_steps(self, text):
+        """Every actions/cache step in a workflow text, as
+        (kind, key, paths) triples: kind is "restore" or "save",
+        paths the step's `path: |` block lines in order. The
+        restore/save split gives each cache block one step of
+        each kind, so raw key/path line counts double against
+        the old combined-step shape; the invariants the tests
+        below pin are on the steps themselves."""
+        import re
+        steps = []
+        for chunk in re.split(r"(?m)^      - ", text):
+            m = re.search(r"uses: actions/cache/(restore|save)@v4",
+                          chunk)
+            if not m:
+                continue
+            key = re.search(r"(?m)^          key: (\S+)$", chunk)
+            paths = []
+            pm = re.search(r"(?m)^          path: \|$", chunk)
+            if pm:
+                for line in chunk[pm.end():].splitlines()[1:]:
+                    if (line.startswith("            ")
+                            and line.strip()):
+                        paths.append(line.strip())
+                    else:
+                        break
+            steps.append((m.group(1),
+                          key.group(1) if key else None,
+                          tuple(paths)))
+        return steps
+
+    def _job_blocks(self, text):
+        import re
+        lines = text.splitlines()
+        blocks = {}
+        current = None
+        for line in lines[lines.index("jobs:") + 1:]:
+            m = re.match(r"^  ([a-zA-Z0-9_-]+):$", line)
+            if m:
+                current = m.group(1)
+                blocks[current] = []
+            elif current is not None:
+                blocks[current].append(line)
+        return {jid: "\n".join(bl) for jid, bl in blocks.items()}
+
     def test_cache_paths_match_table(self):
         import re
         for name, blocks in self.WORKFLOWS.items():
             text = self._workflow(name)
-            triples = re.findall(
-                r"/lib/rustlib/(\S+)$", text, re.M)
+            steps = [s for s in self._cache_steps(text)
+                     if s[1] is not None
+                     and s[1].startswith("tier3-std-")]
+            # Each cache block is a restore step and a save step
+            # naming one and the same (path, key) pair, and that
+            # pair's path enumerates exactly the table's triples:
+            # a triple missing from the list is rebuilt on every
+            # run, and a stale path wastes cache on a triple the
+            # build no longer installs.
+            pairs = {(paths, key) for _, key, paths in steps}
+            self.assertEqual(len(pairs), 1, name)
+            paths = next(iter(pairs))[0]
+            triples = [re.search(r"/lib/rustlib/(\S+)$", p).group(1)
+                       for p in paths]
             self.assertEqual(set(triples), set(bts.TIER3_STD),
                              name)
-            self.assertEqual(len(triples),
-                             blocks * len(bts.TIER3_STD), name)
+            self.assertEqual(len(triples), len(bts.TIER3_STD),
+                             name)
+            for kind in ("restore", "save"):
+                self.assertEqual(
+                    sum(1 for s in steps if s[0] == kind), blocks,
+                    f"{name}: {kind} steps")
+
+    def test_cache_saves_match_restores(self):
+        # A save step must save exactly what a restore step in
+        # the same job restored: a (path, key) pair no restore
+        # names would write a cache entry nothing reads, and a
+        # pair diverged from its restore would split one cache
+        # into two.
+        from collections import Counter
+        for name in self.WORKFLOWS:
+            blocks = self._job_blocks(self._workflow(name))
+            for jid, block in blocks.items():
+                steps = self._cache_steps(block)
+                restores = Counter((k, p) for kind, k, p in steps
+                                   if kind == "restore")
+                saves = Counter((k, p) for kind, k, p in steps
+                                if kind == "save")
+                for pair, count in saves.items():
+                    self.assertLessEqual(
+                        count, restores[pair],
+                        f"{name}:{jid} save of {pair[0]}")
 
     def test_cache_keys_agree(self):
         import re

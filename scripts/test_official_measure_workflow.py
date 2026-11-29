@@ -17,6 +17,7 @@ half of that contract.
 import importlib.util
 import re
 import unittest
+from collections import Counter
 from pathlib import Path
 
 WORKFLOW = (Path(__file__).parent.parent / ".github" / "workflows"
@@ -59,6 +60,31 @@ def job_blocks():
     return {jid: "\n".join(bl) for jid, bl in blocks.items()}
 
 
+def cache_steps(block):
+    """Every actions/cache step in a job block, as (kind, key,
+    paths) triples: kind is "restore" or "save", paths the
+    step's `path: |` block lines in order."""
+    steps = []
+    for chunk in re.split(r"(?m)^      - ", block):
+        m = re.search(r"uses: actions/cache/(restore|save)@v4",
+                      chunk)
+        if not m:
+            continue
+        key = re.search(r"(?m)^          key: (\S+)$", chunk)
+        paths = []
+        pm = re.search(r"(?m)^          path: \|$", chunk)
+        if pm:
+            for line in chunk[pm.end():].splitlines()[1:]:
+                if line.startswith("            ") and line.strip():
+                    paths.append(line.strip())
+                else:
+                    break
+        steps.append((m.group(1),
+                      key.group(1) if key else None,
+                      tuple(paths)))
+    return steps
+
+
 def host_classes():
     return [c for c in tools.DEFAULT_PARTITION_CLASSES
             if c != "linux-x86_64"]
@@ -77,10 +103,31 @@ def toolchain_descriptor(cls):
 class SurveyCacheKeyTest(unittest.TestCase):
     def test_all_survey_cache_keys_are_one_value(self):
         keys = re.findall(r"key:\s*(rust-survey-\S+)", workflow_text())
-        # prepare (save) + measure, the five measure-host-<class>
-        # jobs, measure-jit, metric3 (restore).
-        self.assertEqual(len(keys), 9, keys)
         self.assertEqual(len(set(keys)), 1, keys)
+        # The restore/save split gives the jobs that populate
+        # the cache (prepare, the five measure-host-<class>
+        # jobs) a restore step and a save step each, on top of
+        # the restore-only jobs (measure, measure-jit, metric3),
+        # so the key's occurrence count is no longer the pin.
+        # What must hold: every survey step in the workflow
+        # names one and the same (path, key) pair, and every
+        # save step's pair is named by a restore step in the
+        # same job, or a job would save a tree the others
+        # never restore.
+        pairs = set()
+        for jid, block in job_blocks().items():
+            steps = [s for s in cache_steps(block)
+                     if s[1] is not None
+                     and s[1].startswith("rust-survey-")]
+            pairs.update((k, p) for _, k, p in steps)
+            restores = Counter((k, p) for kind, k, p in steps
+                               if kind == "restore")
+            saves = Counter((k, p) for kind, k, p in steps
+                            if kind == "save")
+            for pair, count in saves.items():
+                self.assertLessEqual(count, restores[pair],
+                                     f"{jid} {pair[0]}")
+        self.assertEqual(len(pairs), 1, pairs)
 
     def test_prepare_widens_checkout_for_stage3_oracles(self):
         # src/etc carries htmldocck.py, executed by run-make-support's
