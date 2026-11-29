@@ -1124,6 +1124,17 @@ pub struct Interpreter<'a> {
     /// contents, a materialised constant), where the same
     /// pointer denotes the value itself.
     elem_blocks: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
+    /// The element width (in bytes) that shaped and
+    /// element-typed accesses have denominated a raw element
+    /// block's elements in, per block (see
+    /// `record_elem_block_width`): the denomination a
+    /// byte-displaced access over the block prices its
+    /// elements by, when the block's own records corroborate
+    /// it. A block whose accesses denominated its elements
+    /// in two different widths records `None` (ambiguous) and
+    /// is never priced this way.
+    elem_block_widths:
+        std::cell::RefCell<sparagmos_mir::FastMap<u64, Option<u64>>>,
     /// Targets of thin pointers that have been exposed as
     /// integers (a `PtrToInt` rvalue, or a scalar transmute
     /// flattening through a pointer shape), keyed by the
@@ -1981,6 +1992,9 @@ impl<'a> Interpreter<'a> {
             win32_last_error: std::cell::Cell::new(0),
             win32_process_heap: std::cell::RefCell::new(None),
             elem_blocks: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
+            elem_block_widths: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
             exposed_targets: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),

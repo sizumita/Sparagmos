@@ -1405,3 +1405,47 @@ fn run_mode_elem_block_partial_struct_init_keeps_siblings() {
         "10 20\n30\n",
     );
 }
+
+const ELEM_BLOCK_BYTE_DISPLACED_SCALAR_SRC: &str = r#"
+fn main() {
+    let mut v: Vec<u32> = vec![0x11223344, 0x55667788];
+    unsafe {
+        let p = v.as_mut_ptr() as *mut u8;
+        // A u16 write at byte offset 2 lands in the upper half
+        // of element 0 only. The accesses are the unaligned
+        // forms: the plain dereferences of the offset-3 and
+        // offset-1 pointers are misaligned, which a
+        // debug-assertions build (the harness's conversion)
+        // rejects before the access itself is judged.
+        (p.add(2) as *mut u16).write_unaligned(0xAABB);
+        println!("{:08x} {:08x}", v[0], v[1]);
+        // A u16 write at byte offset 3 straddles elements 0
+        // and 1: its low byte is element 0's top byte, its
+        // high byte element 1's bottom byte.
+        (p.add(3) as *mut u16).write_unaligned(0xCCDD);
+        println!("{:08x} {:08x}", v[0], v[1]);
+        // A u16 read at byte offset 1 composes across the
+        // bytes of element 0.
+        println!("{:04x}", (p.add(1) as *const u16).read_unaligned());
+    }
+}
+"#;
+
+#[test]
+fn run_mode_elem_block_byte_displaced_scalar_write_splices_bytes() {
+    // Issue #501: a multi-byte scalar access displaced by a
+    // non-element-multiple byte offset over a raw element
+    // block (a Vec buffer) denotes byte positions inside and
+    // between elements, which no element path names. The
+    // element lane write composed the store from element
+    // positions and mis-spliced it; the byte view now prices
+    // the block as the array its allocation layout and stored
+    // elements corroborate and judges the displaced store and
+    // load at the true byte positions. Expected output is the
+    // native (little-endian) result of the same source.
+    run_ok(
+        "elemblock-byte-displaced-scalar",
+        ELEM_BLOCK_BYTE_DISPLACED_SCALAR_SRC,
+        "aabb3344 55667788\nddbb3344 556677cc\nbb33\n",
+    );
+}

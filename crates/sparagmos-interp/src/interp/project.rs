@@ -984,6 +984,17 @@ impl<'a> Interpreter<'a> {
         shape: &ScalarShape,
         ty: Option<&Ty>,
     ) -> InterpResult<Value> {
+        // The recording `shaped_store` keeps, on the read
+        // side (see there).
+        if let Resolved::Alloc { id, projection } = target {
+            if self.is_elem_block(*id)
+                && !projection
+                    .iter()
+                    .any(|s| matches!(s, RefProj::ByteOffset(_)))
+            {
+                self.record_elem_block_width(*id, u64::from(shape.bits() / 8));
+            }
+        }
         let elem_block = matches!(target, Resolved::Alloc { id, .. } if self.is_elem_block(*id));
         // A byte-displaced place/static target: the load's
         // bytes are the byte view's to compose (the resolved
@@ -1084,8 +1095,40 @@ impl<'a> Interpreter<'a> {
         shape: &ScalarShape,
         root_ty: Option<&Ty>,
     ) -> InterpResult<()> {
+        // An undisplaced shaped access over a raw element
+        // block denominates the block's elements in the
+        // shape's width: record it, so a later byte-displaced
+        // access over the block can price the elements it
+        // lands between (see `elem_block_byte_view_ty`).
+        if let Resolved::Alloc { id, projection } = target {
+            if self.is_elem_block(*id)
+                && !projection
+                    .iter()
+                    .any(|s| matches!(s, RefProj::ByteOffset(_)))
+            {
+                self.record_elem_block_width(*id, u64::from(shape.bits() / 8));
+            }
+        }
+        // A byte-displaced element-block target (Issue #501):
+        // the lane write below composes the store from the
+        // sequence's element positions, which denominate a
+        // byte displacement in elements -- a displacement that
+        // is not a whole number of elements denotes byte
+        // positions inside and between elements, which only
+        // the byte view below prices. The lane branch therefore
+        // stands aside for a displaced target, and the byte
+        // view (whose base an element block now prices, see
+        // `elem_block_byte_view_ty`) judges the store; a
+        // target it declines keeps the ordinary path's verdict.
+        let elem_displaced = matches!(target, Resolved::Alloc { id, projection }
+            if self.is_elem_block(*id)
+                && projection.iter().any(|step| matches!(
+                    step,
+                    RefProj::ByteOffset(d) if *d != 0
+                )));
         let elem_block = matches!(target, Resolved::Alloc { id, projection }
             if self.is_elem_block(*id)
+                && !elem_displaced
                 && !projection.iter().any(|step| matches!(
                     step,
                     RefProj::Field(_)

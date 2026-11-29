@@ -765,6 +765,19 @@ impl<'a> Interpreter<'a> {
                         let item = items.get(i)?;
                         self.storage_byte(item, elem, pos % elem_size)
                     }
+                    // An element list in its sparse or
+                    // aggregate form (a Vec place's storage,
+                    // priced as an array by `byte_view_base`):
+                    // its items are the sequence's elements
+                    // exactly as a tuple's are.
+                    Value::SparseVec { elems, .. } => {
+                        let item = elems.get(i)?;
+                        self.storage_byte(item, elem, pos % elem_size)
+                    }
+                    Value::Enum { fields, .. } => {
+                        let item = fields.get(i)?;
+                        self.storage_byte(item, elem, pos % elem_size)
+                    }
                     Value::Bytes(bytes)
                         if *elem_size == 1
                             && matches!(
@@ -1002,6 +1015,18 @@ impl<'a> Interpreter<'a> {
                 match slot {
                     Value::Tuple(items) => {
                         let item = items.get_mut(i)?;
+                        self.splice_storage_byte(item, elem, pos % elem_size, byte)
+                    }
+                    // The write side of the element-list forms
+                    // `storage_byte` reads (see there): the
+                    // splice lands in the element the position
+                    // names, and the list keeps its own form.
+                    Value::SparseVec { elems, .. } => {
+                        let item = elems.get_mut(i)?;
+                        self.splice_storage_byte(item, elem, pos % elem_size, byte)
+                    }
+                    Value::Enum { fields, .. } => {
+                        let item = fields.get_mut(i)?;
                         self.splice_storage_byte(item, elem, pos % elem_size, byte)
                     }
                     Value::Bytes(bytes)
@@ -1517,11 +1542,178 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The scalar element type a list of stored elements
+    /// corroborates at byte width `width`: every written
+    /// element must be a scalar that fits the width, and all
+    /// of them must agree on one form; an unwritten element
+    /// is the zero storage the splice convention assumes and
+    /// corroborates nothing. `None` when no written element
+    /// remains or the elements do not agree.
+    fn scalar_elem_ty(items: &[Value], width: u64) -> Option<Ty> {
+        let mut elem_ty: Option<Ty> = None;
+        for item in items {
+            let form = match item {
+                Value::Uninit => continue,
+                Value::Uint(u) => {
+                    if width < 16 && *u > (1u128 << (8 * width)) - 1 {
+                        return None;
+                    }
+                    Ty::Uint(match width {
+                        1 => UintTy::U8,
+                        2 => UintTy::U16,
+                        4 => UintTy::U32,
+                        8 => UintTy::U64,
+                        _ => UintTy::U128,
+                    })
+                }
+                Value::Int(i) => {
+                    if width < 16 {
+                        let bound = 1i128 << (8 * width - 1);
+                        if *i < -bound || *i >= bound {
+                            return None;
+                        }
+                    }
+                    Ty::Int(match width {
+                        1 => IntTy::I8,
+                        2 => IntTy::I16,
+                        4 => IntTy::I32,
+                        8 => IntTy::I64,
+                        _ => IntTy::I128,
+                    })
+                }
+                Value::Float(f) => match width {
+                    4 => {
+                        if !f.is_nan() && (*f as f32) as f64 != *f {
+                            return None;
+                        }
+                        Ty::Float(FloatTy::F32)
+                    }
+                    8 => Ty::Float(FloatTy::F64),
+                    _ => return None,
+                },
+                Value::Float128(_) => {
+                    if width != 16 {
+                        return None;
+                    }
+                    Ty::Float(FloatTy::F128)
+                }
+                Value::Bool(_) => {
+                    if width != 1 {
+                        return None;
+                    }
+                    Ty::Bool
+                }
+                _ => return None,
+            };
+            match &elem_ty {
+                None => elem_ty = Some(form),
+                Some(prev) if *prev == form => {}
+                Some(_) => return None,
+            }
+        }
+        elem_ty
+    }
+
+    /// The array type that denominates a Vec place's flat
+    /// storage for the byte view (see the `Place` arm of
+    /// [`Self::byte_view_base`]): the value model holds a
+    /// vector as its element list -- a sparse element list,
+    /// or the aggregate whose fields are the elements of a
+    /// `Vec`-typed local -- so the place's flat storage is
+    /// that list's span, priced as an array when the records
+    /// that denominate it agree: the element size conversion
+    /// recorded for the local (see
+    /// `ir::Body::local_elem_sizes`) and the stored elements'
+    /// own scalar form at that width (see
+    /// [`Self::scalar_elem_ty`]). A list they do not price
+    /// (no recorded width, a width outside the scalar
+    /// widths, an element that is not a scalar of the
+    /// width's form, an empty list) leaves the place to its
+    /// declared type.
+    fn vec_place_array_ty(
+        &self,
+        local_elem_size: Option<u64>,
+        base: &Value,
+        declared_ty: &Ty,
+    ) -> Option<Ty> {
+        let items: &[Value] = match base {
+            Value::SparseVec { elems, .. } => elems,
+            Value::Enum { fields, .. } if is_vec_adt_ty(declared_ty) => fields,
+            _ => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let width = local_elem_size?;
+        if !matches!(width, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        let elem_ty = Self::scalar_elem_ty(items, width)?;
+        Some(Ty::Array(Box::new(elem_ty), items.len() as u64))
+    }
+
+    /// The array type that denominates a raw element block's
+    /// flat storage for the byte view (see the `Alloc` arm of
+    /// [`Self::byte_view_base`]): the block's elements are the
+    /// stored tuple's items, and their width is priced only
+    /// when the records that denominate it agree -- the width
+    /// undisplaced shaped and element-typed accesses recorded
+    /// for the block (see `record_elem_block_width`), and the
+    /// width the allocation's recorded layout size divides
+    /// into over the stored element count. Either record
+    /// alone prices the block when the other is absent; both
+    /// present and disagreeing, a width outside the scalar
+    /// widths, a span the layout's size does not cover, or a
+    /// stored element that does not fit the width (or is not
+    /// a scalar of one consistent form) leaves the block
+    /// unpriced, and its accesses keep the element paths. An
+    /// unwritten slot among the elements is the zero storage
+    /// the splice convention already assumes.
+    fn elem_block_byte_view_ty(&self, id: u64, base: &Value) -> Option<Ty> {
+        let Value::Tuple(items) = base else {
+            return None;
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let count = items.len() as u64;
+        let layout = self.alloc_layout(id);
+        let layout_width = layout.and_then(|(size, _)| {
+            if size == 0 || size % count != 0 {
+                None
+            } else {
+                Some(size / count)
+            }
+        });
+        let width = match (self.elem_block_width(id), layout_width) {
+            (Some(recorded), Some(from_layout)) => {
+                if recorded != from_layout {
+                    return None;
+                }
+                recorded
+            }
+            (Some(recorded), None) => recorded,
+            (None, Some(from_layout)) => from_layout,
+            (None, None) => return None,
+        };
+        if !matches!(width, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        if let Some((size, _)) = layout {
+            if width * count > size {
+                return None;
+            }
+        }
+        let elem_ty = Self::scalar_elem_ty(items, width)?;
+        Some(Ty::Array(Box::new(elem_ty), count))
+    }
+
     /// The base value, declared base type, and error context
     /// of a place/static/allocation target, for the byte view
     /// (see [`Self::byte_view_read`]). `None` for targets the
-    /// view does not judge (a constant aggregate, a raw
-    /// element block) and for a base whose declared type is
+    /// view does not judge (a constant aggregate, or a raw
+    /// element block at an undisplaced position) and for a
+    /// base whose declared type is
     /// not recorded: a place's is in its home body's table, a
     /// static's in the program's, and an allocation's in the
     /// record its creation point left (see the `alloc_tys`
@@ -1541,7 +1733,28 @@ impl<'a> Interpreter<'a> {
                 let frame = frames.get(*frame_pos)?;
                 let base = frame.locals.get(*local)?.clone();
                 let body = self.program().functions.get(&frame.func)?;
-                let base_ty = body.local_tys.get(*local)?.clone();
+                let declared_ty = body.local_tys.get(*local)?.clone();
+                // A byte-displaced access over a Vec place
+                // (Issue #501): the local's stored value is
+                // the vector's element list, a storage its
+                // declared ADT type does not denominate in
+                // bytes, so the view prices the place as the
+                // array of its stored elements (see
+                // `vec_place_array_ty`); a place they do not
+                // price keeps the declared type.
+                let base_ty = if projection
+                    .iter()
+                    .any(|s| matches!(s, RefProj::ByteOffset(_)))
+                {
+                    self.vec_place_array_ty(
+                        body.local_elem_sizes.get(*local).copied().flatten(),
+                        &base,
+                        &declared_ty,
+                    )
+                    .unwrap_or(declared_ty)
+                } else {
+                    declared_ty
+                };
                 Some((
                     projection,
                     base,
@@ -1570,8 +1783,34 @@ impl<'a> Interpreter<'a> {
                 // exists, is its element type, which does not
                 // denominate the block's whole storage; the
                 // block's positions keep the element paths.
+                // A byte-displaced position is the exception
+                // (Issue #501): the displacement denominates
+                // in bytes over the block's flat storage, a
+                // position no element path names, so the view
+                // prices the block as the array its allocation
+                // layout and stored elements corroborate (see
+                // `elem_block_byte_view_ty`); a block they do
+                // not price keeps the element paths.
                 if self.is_elem_block(*id) {
-                    return None;
+                    if !projection
+                        .iter()
+                        .any(|s| matches!(s, RefProj::ByteOffset(_)))
+                    {
+                        return None;
+                    }
+                    let base = self.alloc_base(*id).ok()?;
+                    let base_ty = self.elem_block_byte_view_ty(*id, &base)?;
+                    let func = frames
+                        .last()
+                        .map(|f| f.func.clone())
+                        .unwrap_or_else(|| "<allocation>".to_string());
+                    return Some((
+                        projection,
+                        base,
+                        base_ty,
+                        func,
+                        format!("allocation #{id}"),
+                    ));
                 }
                 let base = self.alloc_base(*id).ok()?;
                 let base_ty = self.alloc_ty(*id)?;

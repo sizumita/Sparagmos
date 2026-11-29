@@ -4516,6 +4516,15 @@ impl<'a> Interpreter<'a> {
         index: usize,
         elem: Option<&Ty>,
     ) -> InterpResult<Value> {
+        // The recording `shaped_store` keeps, for a bulk
+        // access that knows its element type (see there).
+        if let (Resolved::Alloc { id, .. }, Some(ty)) = (target, elem) {
+            if self.is_elem_block(*id) {
+                if let Some(size) = self.ty_size(ty) {
+                    self.record_elem_block_width(*id, size);
+                }
+            }
+        }
         match self.seq_element_target(frames, target, index, elem)? {
             Some(target) => self.read_resolved(frames, &target),
             None => {
@@ -4576,6 +4585,15 @@ impl<'a> Interpreter<'a> {
         value: Value,
         elem: Option<&Ty>,
     ) -> InterpResult<()> {
+        // The recording `read_seq_at_with_elem` keeps, on
+        // the write side (see there).
+        if let (Resolved::Alloc { id, .. }, Some(ty)) = (target, elem) {
+            if self.is_elem_block(*id) {
+                if let Some(size) = self.ty_size(ty) {
+                    self.record_elem_block_width(*id, size);
+                }
+            }
+        }
         match self.seq_element_target(frames, target, index, elem)? {
             Some(target) => self.write_resolved(frames, &target, value),
             None => {
@@ -4716,9 +4734,7 @@ fn truncate_to_declared_array(
                 let displaced = projection
                     .iter()
                     .any(|s| matches!(s, RefProj::ByteOffset(d) if *d != 0));
-                let elem_block = matches!(&target, Resolved::Alloc { id, .. }
-                    if self.is_elem_block(*id));
-                if displaced && !elem_block {
+                if displaced {
                     if let Some(view) =
                         self.byte_view_displaced_load(frames, &target, ty)
                     {
