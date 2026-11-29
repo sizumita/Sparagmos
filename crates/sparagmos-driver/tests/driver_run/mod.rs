@@ -50,6 +50,7 @@ mod strings;
 mod summary_mode;
 mod sort;
 mod sync;
+mod tail_calls;
 mod tool_interception;
 mod simd_displaced;
 mod simd_shuffle_const_generic;

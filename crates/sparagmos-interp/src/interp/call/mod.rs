@@ -808,6 +808,33 @@ impl<'a> Interpreter<'a> {
             None,
             destination,
             target,
+            false,
+        )
+    }
+
+    /// [`Interpreter::start_call`] for a call in the rewritten
+    /// tail-call shape (see `Interpreter::tail_call_shape`): when
+    /// the guards in `start_call_stamped` allow it, the callee's
+    /// frame replaces the caller's instead of stacking on top of
+    /// it, so a tail-recursive chain runs in constant frame depth
+    /// and stack charge, as a native `become` does.
+    pub(crate) fn start_tail_call(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        func: &str,
+        arg_values: Vec<Value>,
+        destination: &Place,
+        target: Option<BasicBlock>,
+    ) -> InterpResult<()> {
+        self.start_call_stamped(
+            frames,
+            func,
+            arg_values,
+            None,
+            None,
+            destination,
+            target,
+            true,
         )
     }
 
@@ -889,6 +916,7 @@ impl<'a> Interpreter<'a> {
         fixed_stamp: Option<Value>,
         destination: &Place,
         target: Option<BasicBlock>,
+        tail_call: bool,
     ) -> InterpResult<()> {
         // A `#[track_caller]` callee (marked at conversion) may
         // arrive with one extra argument: the caller-location
@@ -1012,6 +1040,7 @@ impl<'a> Interpreter<'a> {
                         fixed,
                         destination,
                         target,
+                        tail_call,
                     );
                 }
                 Err(e) => return Err(e),
@@ -1021,7 +1050,47 @@ impl<'a> Interpreter<'a> {
                 None => return Err(self.missing_body_error(func)),
             },
         };
-        if frames.len() >= self.config.max_call_depth {
+        // A tail call whose guards hold replaces the caller's
+        // frame: the callee frame inherits the caller's return
+        // continuation, and the caller's stack charge and depth
+        // slot are released before the callee's are taken. The
+        // replacement is restricted to a self-call (the callee
+        // is the very body the caller is executing): the shape
+        // alone does not distinguish a rewritten `become` from
+        // an ordinary call in return position, and replacing a
+        // frame for the latter would change what the frame
+        // stack itself observes (coverage attribution by caller
+        // crate, panic backtraces). A self-recursive `become`
+        // chain is the shape that needs the replacement to run
+        // at all. The replacement is also refused (and the call
+        // stacks normally) when the caller frame carries state
+        // a replacement would strand: a return with no
+        // continuation (the entry frame), a cleanup in flight,
+        // a call_once environment drop owed to its own caller,
+        // an asm entry's register state, a drop continuation
+        // naming it, or an argument value that still refers to
+        // one of its locals (a reference into the dying frame
+        // would dangle).
+        let mut tail_inherited: Option<(Option<Place>, Option<BasicBlock>)> = None;
+        if tail_call {
+            let cur = frames.last().expect("frame");
+            let replaceable = self.serving_name(func) == cur.func
+                && cur.return_dest.is_some()
+                && !cur.in_cleanup
+                && cur.unwind_payload.is_none()
+                && cur.call_once_env_drop.is_none()
+                && cur.incoming_asm.is_none()
+                && !self
+                    .drop_continuations
+                    .iter()
+                    .any(|c| c.callee_frame == cur.id)
+                && !arg_values.iter().any(|v| value_refers_to_frame(v, cur.id));
+            if replaceable {
+                let old = frames.pop().expect("frame");
+                tail_inherited = Some((old.return_dest, old.return_block));
+            }
+        }
+        if frames.len() >= self.config.max_call_depth && tail_inherited.is_none() {
             return Err(InterpError::CallDepthExceeded {
                 limit: self.config.max_call_depth,
             });
@@ -1082,6 +1151,10 @@ impl<'a> Interpreter<'a> {
         let frame_id = self.fresh_frame_id();
         let frame_func = self.serving_name(func);
         self.register_frame_base(&frames, frame_id, frame_func);
+        let (return_dest, return_block) = match tail_inherited {
+            Some((dest, block)) => (dest, block),
+            None => (Some(destination.clone()), target),
+        };
         frames.push(Frame {
             id: frame_id,
             func: frame_func.to_string(),
@@ -1089,8 +1162,8 @@ impl<'a> Interpreter<'a> {
             stack_bytes,
             block: 0,
             stmt: 0,
-            return_dest: Some(destination.clone()),
-            return_block: target,
+            return_dest,
+            return_block,
             unwind_payload: None,
             in_cleanup: false,
             call_once_env_drop: None,
@@ -1927,4 +2000,59 @@ pub(crate) fn unwrap_callable_wrapper(v: Value) -> (Value, bool) {
         unwrapped = true;
     }
     (value, unwrapped)
+}
+
+/// Whether a value refers, anywhere inside it, to a place in
+/// the frame `frame_id`: a reference (or a fat/dyn pointer built
+/// on one, a value snapshot holding one, an aggregate field, a
+/// closure capture, a coroutine field, a formatting argument's
+/// target, ...) that names the frame. Used by the tail-call
+/// replacement guard in `start_call_stamped`: an argument that
+/// refers into the frame being replaced would dangle.
+fn value_refers_to_frame(value: &Value, frame_id: u64) -> bool {
+    match value {
+        Value::Ref(target) => ref_target_refers_to_frame(target, frame_id),
+        Value::Tuple(items) | Value::SparseVec { elems: items, .. } => {
+            items.iter().any(|v| value_refers_to_frame(v, frame_id))
+        }
+        Value::Enum { fields, .. } => {
+            fields.iter().any(|v| value_refers_to_frame(v, frame_id))
+        }
+        Value::ErasedBlock { relocs, .. } => {
+            relocs.iter().any(|(_, v)| value_refers_to_frame(v, frame_id))
+        }
+        Value::FatRef { base, .. } | Value::DynRef { base, .. } => {
+            value_refers_to_frame(base, frame_id)
+        }
+        Value::FmtArg { target, .. } => value_refers_to_frame(target, frame_id),
+        Value::Closure { env, .. } => {
+            env.iter().any(|v| value_refers_to_frame(v, frame_id))
+        }
+        Value::Coroutine {
+            fields, saved, ..
+        } => {
+            fields.iter().any(|v| value_refers_to_frame(v, frame_id))
+                || saved
+                    .iter()
+                    .flatten()
+                    .any(|v| value_refers_to_frame(v, frame_id))
+        }
+        Value::Repeated {
+            elem, overrides, ..
+        } => {
+            value_refers_to_frame(elem, frame_id)
+                || overrides
+                    .iter()
+                    .any(|(_, v)| value_refers_to_frame(v, frame_id))
+        }
+        _ => false,
+    }
+}
+
+fn ref_target_refers_to_frame(target: &RefTarget, frame_id: u64) -> bool {
+    match target {
+        RefTarget::Place { frame, .. } => *frame == frame_id,
+        RefTarget::Value(snapshot, _) => value_refers_to_frame(snapshot, frame_id),
+        _ => false,
+    }
 }

@@ -992,6 +992,8 @@ impl<'a> Interpreter<'a> {
                             destination,
                             *target,
                         )
+                    } else if Self::tail_call_shape(body, destination, *target) {
+                        self.start_tail_call(frames, func, arg_values, destination, *target)
                     } else {
                         self.start_call(frames, func, arg_values, destination, *target)
                     };
@@ -1764,6 +1766,7 @@ impl<'a> Interpreter<'a> {
                                 shim_stamp,
                                 &destination,
                                 *target,
+                                false,
                             )?;
                             if let Some(drop) = shim_drop {
                                 if let Some(frame) = frames.last_mut() {
@@ -1803,6 +1806,7 @@ impl<'a> Interpreter<'a> {
                                     shim_stamp,
                                     &destination,
                                     *target,
+                                    false,
                                 )?;
                             }
                         }
@@ -1827,6 +1831,7 @@ impl<'a> Interpreter<'a> {
                                             shim_stamp,
                                             &destination,
                                             *target,
+                                            false,
                                         )?;
                                     }
                                     _ => {
@@ -2495,6 +2500,29 @@ impl<'a> Interpreter<'a> {
     /// frame stack reaches the stop depth. `Ok(Some(value))` ends
     /// the run; `Ok(None)` means execution continues in the caller
     /// (or in a resumed drop-glue session).
+    /// Whether a `Call` terminator has the shape the driver's
+    /// tail-call rewrite produces for a `become` (see the
+    /// driver's convert::tail_call module): the call writes the
+    /// function's own return place and continues into a fresh
+    /// block that does nothing but return. For a self-call the
+    /// interpreter executes that shape by replacing the current
+    /// frame (see `Interpreter::start_tail_call`), which is the
+    /// `become` semantics a deep tail-recursive chain needs:
+    /// the body's own drop schedule has already run by the time
+    /// this terminator executes, and the callee's return value
+    /// becomes this frame's.
+    fn tail_call_shape(body: &Body, destination: &Place, target: Option<BasicBlock>) -> bool {
+        if destination.local != Local::RETURN || !destination.projection.is_empty() {
+            return false;
+        }
+        let Some(target) = target else { return false };
+        let Some(block) = body.blocks.get(target.0) else {
+            return false;
+        };
+        block.statements.is_empty()
+            && matches!(block.terminator, TerminatorKind::Return)
+    }
+
     fn exec_return(
         &mut self,
         frames: &mut Vec<Frame>,
