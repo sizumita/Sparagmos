@@ -273,6 +273,23 @@ const HEAP_BASE: u128 = 1 << 62;
 /// buffer addresses interleave with neither.
 pub(crate) const BUFFER_BASE: u128 = (1 << 60) + (1 << 59);
 
+/// Retention bound for the arithmetic model's frame bases
+/// (see the `frame_info` field on the interpreter): one entry
+/// per frame ever pushed made a long-running program's memory
+/// and per-step cost grow with its total call count (issue
+/// #399: a hash-table flood fill passed 4 GiB of retained
+/// bases), so bases of frames that have returned are dropped
+/// once the table passes this many entries.
+const FRAME_INFO_LIMIT: usize = 16_384;
+
+/// How far below the newest frame id the frame-base retention
+/// window reaches (see [`Interpreter::evict_frame_bases`]):
+/// bases of frames pushed within this many registrations of
+/// the newest one are kept even when nothing live references
+/// them, so a caller pricing a pointer into a callee that has
+/// just returned still sees the arithmetic price.
+const FRAME_INFO_RECENT: u64 = 4_096;
+
 /// The address a zero-sized root denotes: no storage backs
 /// it, so — exactly as codegen prices such a pointer — the
 /// address is the type's alignment, the canonical dangling
@@ -1045,6 +1062,60 @@ impl<'a> Interpreter<'a> {
             None => STACK_TOP - extent,
         };
         info.insert(id, (func.to_string(), base));
+        if info.len() > FRAME_INFO_LIMIT {
+            self.evict_frame_bases(&mut info, frames, id);
+        }
+    }
+
+    /// Drop retained frame bases (see the `frame_info` field)
+    /// down to half the retention limit, oldest first. A base
+    /// is only ever dropped for a frame that has returned, is
+    /// outside the recent window below `newest`, and is not
+    /// referenced by any parked thread segment: the executing
+    /// stack in `frames`, every parked segment's own frames and
+    /// the frames below them they reference all keep theirs, so
+    /// a place priced while its frame can still be named keeps
+    /// its arithmetic price. Pricing a pointer into a frame
+    /// whose base was dropped falls back to the synthetic-hash
+    /// price, the model's standing answer where it cannot
+    /// derive an arithmetic one. If the thread table is
+    /// momentarily borrowed, eviction is deferred to a later
+    /// registration rather than risk dropping a parked frame's
+    /// base.
+    fn evict_frame_bases(
+        &self,
+        info: &mut sparagmos_mir::FastMap<u64, (String, u128)>,
+        frames: &[Frame],
+        newest: u64,
+    ) {
+        let mut protected: sparagmos_mir::FastSet<u64> =
+            frames.iter().map(|f| f.id).collect();
+        protected.insert(newest);
+        match self.threads.try_borrow() {
+            Ok(threads) => {
+                for slot in threads.values() {
+                    if let Some(parked) = &slot.parked {
+                        protected.extend(parked.frames.iter().map(|f| f.id));
+                        protected.extend(parked.below.iter().copied());
+                    }
+                }
+            }
+            Err(_) => return,
+        }
+        let floor = newest.saturating_sub(FRAME_INFO_RECENT);
+        let target = FRAME_INFO_LIMIT / 2;
+        let mut evictable: Vec<u64> = info
+            .keys()
+            .copied()
+            .filter(|i| *i < floor && !protected.contains(i))
+            .collect();
+        evictable.sort_unstable();
+        for id in evictable {
+            if info.len() <= target {
+                break;
+            }
+            info.remove(&id);
+        }
     }
 
     /// The alignment of a type, mirroring [`Self::ty_size`].
@@ -6041,6 +6112,68 @@ mod ptr_equality_tests {
         assert_ne!(
             slots[5], slots[6],
             "the second address holder keeps its own slot"
+        );
+    }
+
+    /// Retained frame bases are bounded (issue #399): a long
+    /// run of frames that have already returned drops the
+    /// oldest bases, while the executing frame and the newest
+    /// registrations keep theirs — and the live frame's places
+    /// still price arithmetically afterwards.
+    #[test]
+    fn frame_bases_are_bounded_and_live_frames_keep_theirs() {
+        let mut program = Program::new();
+        program.add_function(Body::new(
+            "probe::f",
+            0,
+            vec![Ty::Unit, Ty::Uint(UintTy::U64)],
+            vec![],
+        ));
+        let interp = Interpreter::new(&program);
+        let frames = vec![probe_frame(
+            "probe::f",
+            vec![Value::Unit, Value::Uint(3)],
+        )];
+        interp.register_frame_base(&frames, 7, "probe::f");
+        let live_price = place_price(
+            &interp,
+            &frames,
+            1,
+            vec![],
+            Some(&Ty::Uint(UintTy::U64)),
+        );
+        assert!(live_price.is_some(), "live frame prices arithmetically");
+        let total = (FRAME_INFO_LIMIT * 2) as u64;
+        for id in 100..100 + total {
+            interp.register_frame_base(&frames, id, "probe::f");
+        }
+        {
+            let info = interp.frame_info.borrow();
+            assert!(
+                info.len() <= FRAME_INFO_LIMIT,
+                "retained {} frame bases",
+                info.len()
+            );
+            assert!(info.contains_key(&7), "live frame keeps its base");
+            assert!(
+                info.contains_key(&(99 + total)),
+                "newest frame keeps its base"
+            );
+            assert!(
+                !info.contains_key(&100),
+                "oldest returned frame's base is dropped"
+            );
+        }
+        assert_eq!(
+            place_price(
+                &interp,
+                &frames,
+                1,
+                vec![],
+                Some(&Ty::Uint(UintTy::U64)),
+            ),
+            live_price,
+            "live frame's price is unchanged by the eviction"
         );
     }
 
