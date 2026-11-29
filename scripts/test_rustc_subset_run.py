@@ -6161,13 +6161,12 @@ class Stage3ProcedureTests(unittest.TestCase):
             self.assertIn("cargo", out["reason"])
             self.assertEqual(calls, [])
 
-    def make_shim_rec(self):
+    def make_shim_rec(self, name="same-crate-name-and-macro-name"):
         self.test_dir = (self.rust_dir / "tests" / "run-make-cargo"
-                         / "same-crate-name-and-macro-name")
+                         / name)
         self.test_dir.mkdir(parents=True)
         self.rec = {"suite": "run-make-cargo",
-                    "path": "tests/run-make-cargo/"
-                            "same-crate-name-and-macro-name",
+                    "path": "tests/run-make-cargo/" + name,
                     "nature": "procedure", "single_file": False,
                     "ffi": False, "env_excluded": False}
         self.write_recipe()
@@ -6224,6 +6223,38 @@ class Stage3ProcedureTests(unittest.TestCase):
         self.assertIn("RUSTC_WRAPPER", guest_kw["env_extra"])
         self.assertIn("SPARAGMOS_CARGO_SHIM_VERDICTS",
                       guest_kw["env_extra"])
+
+    def test_cargo_shim_membership_is_the_seated_set(self):
+        self.assertEqual(run.STAGE3_CARGO_SHIM_RECORDS, {
+            "tests/run-make-cargo/same-crate-name-and-macro-name",
+            "tests/run-make-cargo/panic-strategies",
+            "tests/run-make-cargo/panic-immediate-abort-works",
+            "tests/run-make-cargo/compiler-builtins",
+            "tests/run-make-cargo/amdgpu-lto",
+        })
+
+    def test_new_cargo_shim_records_pass_when_every_unit_converts(self):
+        ok = {"exit_code": 0, "stdout": "", "stderr": "",
+              "timeout": False}
+        for name in ("panic-immediate-abort-works",
+                     "compiler-builtins", "amdgpu-lto"):
+            self.make_shim_rec(name)
+            out, calls = self.run_shim_procedure(
+                ok, "converted\tcore\tcore.rs\n")
+            self.assertEqual(out["status"], "pass", name)
+            guest_argv, guest_kw = calls[-1]
+            self.assertIn("--guest-process-host", guest_argv)
+
+    def test_unseated_cargo_records_stay_out_of_scope(self):
+        for name in ("panic-immediate-abort-codegen",
+                     "rustc-crates-on-stable",
+                     "rustdoc-scrape-examples-paths"):
+            self.make_shim_rec(name)
+            out, calls = self.run_procedure(None, None, None)
+            self.assertEqual(out["status"], "not-attempted", name)
+            self.assertEqual(out["bucket"],
+                             "out of stage-3 scope (cargo)", name)
+            self.assertEqual(calls, [], name)
 
     def test_cargo_shim_record_fails_when_a_unit_does_not_convert(self):
         self.make_shim_rec()
