@@ -134,9 +134,9 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The callable a value denotes as a signal or exit
-    /// handler: a function value itself, or an integer an
-    /// earlier cast exposed a function value at (see the
-    /// `exposed_fn_ptrs` field). `None` for anything else.
+    /// handler: a function value itself, or an integer that
+    /// is a function's code address (see the `fn_by_addr`
+    /// side table). `None` for anything else.
     pub(crate) fn exposed_callable(&self, value: &Value) -> Option<Value> {
         let bits: u64 = match value {
             Value::FnPtr(_) => return Some(value.clone()),
@@ -144,7 +144,10 @@ impl<'a> Interpreter<'a> {
             Value::Uint(bits) => *bits as u64,
             _ => return None,
         };
-        self.exposed_fn_ptrs.borrow().get(&bits).cloned()
+        self.fn_by_addr
+            .borrow()
+            .get(&bits)
+            .map(|name| Value::FnPtr(name.clone()))
     }
 
     /// Record an `atexit` registration: the handler

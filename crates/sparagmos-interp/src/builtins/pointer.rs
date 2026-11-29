@@ -87,12 +87,25 @@ fn value_fingerprint(value: &Value) -> u64 {
                     walk(h, field);
                 }
             }
-            Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. } => {
+            Value::Ref(target) => {
                 mix(h, 11);
-                if let Some(addr) = crate::interp::synthetic_address(value) {
-                    mix(h, addr as u64);
-                    mix(h, (addr >> 64) as u64);
+                for b in format!("{target:?}").as_bytes() {
+                    mix(h, *b as u64);
                 }
+            }
+            Value::FatRef { base, len } => {
+                mix(h, 11);
+                mix(h, *len as u64);
+                walk(h, base);
+            }
+            Value::DynRef {
+                base, concrete, ..
+            } => {
+                mix(h, 11);
+                for b in concrete.as_bytes() {
+                    mix(h, *b as u64);
+                }
+                walk(h, base);
             }
             Value::FnPtr(name) => {
                 mix(h, 12);

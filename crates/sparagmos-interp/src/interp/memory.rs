@@ -1520,7 +1520,7 @@ impl<'a> Interpreter<'a> {
         let storage_less = match value {
             Value::Ref(RefTarget::Null) => true,
             Value::Ref(RefTarget::Address(addr)) => {
-                self.address_owner(*addr).is_none()
+                !self.address_has_storage(*addr)
             }
             _ => false,
         };
@@ -1561,8 +1561,8 @@ impl<'a> Interpreter<'a> {
 
     /// The resolution of a dereference of a pointer whose
     /// address denotes a function: a function pointer exposed
-    /// as an integer (a `PtrToInt` rvalue records the identity
-    /// in `exposed_fn_ptrs`) and rebuilt as a data pointer --
+    /// as an integer (its code slot, in the `fn_by_addr` side
+    /// table) and rebuilt as a data pointer --
     /// the `foo as usize as *const u8` shape code-inspection
     /// code uses to read a function's machine code. The
     /// pointee is the function's code image: a deterministic
@@ -1586,18 +1586,21 @@ impl<'a> Interpreter<'a> {
         let Value::Ref(RefTarget::Address(addr)) = value else {
             return None;
         };
-        // A function's synthetic address is its slot base
-        // (see `synthetic_address`): the slot an address
-        // falls in names the function, and the in-slot
-        // displacement is the offset into its code image.
-        let base = addr & !0xFFFFu64;
+        // A function's code address is its slot base in the
+        // code range (see `init_address_space`): the slot an
+        // address falls in names the function, and the
+        // in-slot displacement is the offset into its code
+        // image.
+        let (base, name) = self
+            .fn_by_addr
+            .borrow()
+            .range(..=*addr)
+            .next_back()
+            .map(|(b, n)| (*b, n.clone()))?;
         let offset = (addr - base) as usize;
-        let target = self.exposed_fn_ptrs.borrow().get(&base)?.clone();
-        let name = match &target {
-            Value::FnPtr(name) => name.clone(),
-            Value::Closure { def, env } if env.is_empty() => def.clone(),
-            _ => return None,
-        };
+        if offset >= self.fn_slot_stride() as usize {
+            return None;
+        }
         let seed = self.code_seed(&name)?;
         let value = match pointee_ty? {
             Ty::Bool => Value::Bool(code_byte(seed, offset) != 0),
@@ -1754,17 +1757,17 @@ impl<'a> Interpreter<'a> {
                 Err(InterpError::Segfault { address: 0 })
             }
             Value::Ref(RefTarget::Address(addr)) => {
-                // A registered synthetic address denotes its
-                // allocation in the store (see `address_owners`):
-                // dereferencing it reaches the stored value,
-                // exactly as dereferencing the allocation pointer
-                // the address was minted from would. An
-                // unregistered address denotes nothing readable.
-                match self.address_owner(*addr) {
-                    Some(id) => Ok(Resolved::Alloc {
-                        id,
-                        projection: Vec::new(),
-                    }),
+                // An address denoting storage in the guest
+                // address space resolves to that storage (see
+                // `resolve_address`): dereferencing it reaches
+                // the stored value, exactly as dereferencing
+                // the pointer the address was formed from
+                // would. An address denoting no storage is a
+                // raw number: dereferencing it is the null
+                // fault at address 0, and a shape error
+                // anywhere else.
+                match self.resolve_address(frames, *addr) {
+                    Some(resolved) => Ok(resolved),
                     None if *addr == 0 => {
                         // Address 0 is the null address (see
                         // `RefTarget::Address`): dereferencing it
@@ -1800,13 +1803,24 @@ impl<'a> Interpreter<'a> {
                 Value::Tuple(_) | Value::SparseVec { .. } => {
                     Ok(Resolved::Value(value.clone(), Vec::new()))
                 }
-                // An address-only base has no pointee to reach: the
-                // fat pointer is self-contained (a dangling slice
-                // constant, a `from_raw_parts` result), and
-                // dereferencing it yields the slice value itself —
-                // the same treatment as the aggregate-base case.
-                Value::Ref(RefTarget::Address(_)) => {
-                    Ok(Resolved::Value(value.clone(), Vec::new()))
+                // An address-only base denoting no storage has
+                // no pointee to reach: the fat pointer is
+                // self-contained (a dangling slice constant, a
+                // `from_raw_parts` result over unowned memory),
+                // and dereferencing it yields the slice value
+                // itself — the same treatment as the aggregate-
+                // base case. An address denoting storage in the
+                // guest address space reaches that storage, as
+                // the bare address arm above does: a fat pointer
+                // reconstructed from its words (a union field
+                // read, a transmute round trip) carries an
+                // address base, and its pointee is the storage
+                // the address names.
+                Value::Ref(RefTarget::Address(addr)) => {
+                    match self.resolve_address(frames, *addr) {
+                        Some(resolved) => Ok(resolved),
+                        None => Ok(Resolved::Value(value.clone(), Vec::new())),
+                    }
                 }
                 _ => self.deref_value(frames, base),
             },
@@ -2424,7 +2438,7 @@ impl<'a> Interpreter<'a> {
                     let storage_less = match &*base {
                         Value::Ref(RefTarget::Null) => true,
                         Value::Ref(RefTarget::Address(addr)) => {
-                            self.address_owner(*addr).is_none()
+                            !self.address_has_storage(*addr)
                         }
                         _ => false,
                     };
@@ -3841,6 +3855,35 @@ impl<'a> Interpreter<'a> {
         value: Value,
         root_ty: Option<&Ty>,
     ) -> InterpResult<()> {
+        // A typed write at an allocation's root is a write
+        // of the allocation's whole storage value: the first
+        // such write records the allocation's root type, the
+        // layout oracle the address walks consult for
+        // allocations created by the allocator shim (which
+        // knows only the allocation's size and alignment).
+        // First writer wins: an allocation's storage type is
+        // fixed by what first fills it, and later root writes
+        // are views of the same storage.
+        if let Resolved::Alloc {
+            id,
+            projection,
+        } = target
+        {
+            if projection.is_empty()
+                && self.alloc_ty(*id).is_none()
+            {
+                if let Some(ty) = root_ty {
+                    if !matches!(ty, Ty::Unit) {
+                        self.record_alloc_ty(*id, ty.clone());
+                    }
+                }
+            }
+        }
+        // Mirror the write into the guest memory (migration
+        // increment M1-2, see `mirror_write`): the byte image
+        // lands at the target's address while the value
+        // stores remain the resolution path.
+        self.mirror_write(frames, target, &value);
         // A write crossing a union field boundary composes
         // with the held field's bytes (see
         // `union_crossing_write`); every other write takes the
@@ -5567,5 +5610,93 @@ mod bytes_storage_read_tests {
             result2.is_err(),
             "negative displacement must error: {result2:?}"
         );
+    }
+}
+
+
+impl<'a> Interpreter<'a> {
+    /// Mirror a write into the guest memory (migration
+    /// increment M1-2): the written value's byte image lands
+    /// at the target's address through the codec, so the
+    /// memory substrate agrees with the value stores while
+    /// the stores remain the resolution path. Best effort by
+    /// construction: a shape the codec cannot encode, an
+    /// address the model cannot derive, or a position whose
+    /// declared type cannot be walked leaves the memory
+    /// unwritten, and nothing in this increment reads it
+    /// back — the mirror exists so the substrate is already
+    /// populated when M1-3 moves resolution onto it.
+    pub(crate) fn mirror_write(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        value: &Value,
+    ) {
+        let Some((addr, ty)) = self.mirror_position(frames, target) else {
+            return;
+        };
+        self.mirror_value_at(addr, &ty, value);
+    }
+
+    /// The (address, declared type) a resolved write target
+    /// denotes, for mirroring: the root's address plus the
+    /// projection's byte displacement, and the type the
+    /// projection walk reaches from the root's declared type.
+    fn mirror_position(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> Option<(u64, Ty)> {
+        let (root_addr, root_ty, projection): (u64, Ty, &[RefProj]) =
+            match target {
+                Resolved::Place {
+                    frame_pos,
+                    local,
+                    projection,
+                } => {
+                    let frame = frames.get(*frame_pos)?;
+                    let (func, base) = self
+                        .frame_info
+                        .borrow()
+                        .get(&frame.id)
+                        .map(|(f, b)| (f.clone(), *b))?;
+                    let layout = self.slot_layout(&func)?;
+                    let slot = layout.slots.get(*local).copied()??;
+                    let root_ty = self
+                        .program()
+                        .get(&func)?
+                        .local_ty(crate::ir::Local(*local))
+                        .cloned()?;
+                    (base.checked_add(slot)?, root_ty, projection)
+                }
+                Resolved::Static { name, projection } => (
+                    self.static_address(name),
+                    self.program().static_tys.get(name).cloned()?,
+                    projection,
+                ),
+                Resolved::Alloc { id, projection } => (
+                    self.alloc_address(*id)?,
+                    self.alloc_ty(*id)?,
+                    projection,
+                ),
+                Resolved::Value(..) => return None,
+            };
+        let offset = self.projection_offset(Some(&root_ty), projection, None)?;
+        let addr = displaced(root_addr, offset)?;
+        let ty = step_ty_across(Some(self.program()), Some(root_ty), projection)?;
+        Some((addr, ty))
+    }
+
+    /// Store a value's byte image at an address through the
+    /// codec (see `mirror_write`): shapes over the mirror's
+    /// size bound are skipped, and a codec error leaves the
+    /// memory unwritten.
+    pub(crate) fn mirror_value_at(&self, addr: u64, ty: &Ty, value: &Value) {
+        if self.ty_size_full(ty).is_none_or(|size| size > 4096) {
+            return;
+        }
+        let codec = crate::interp::codec::Codec::new(self.program());
+        let mut mem = self.memory.borrow_mut();
+        let _ = codec.store(&mut mem, addr, ty, value);
     }
 }

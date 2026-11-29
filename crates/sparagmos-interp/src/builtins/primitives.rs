@@ -4,7 +4,7 @@
 
 use crate::error::{InterpError, InterpResult};
 use crate::interp::{
-    eval_binary, eval_unary, synthetic_address, Frame, Interpreter,
+    eval_binary, eval_unary, Frame, Interpreter,
 };
 use crate::ir::{BinOp, Ty, UnOp};
 use crate::value::Value;
@@ -34,7 +34,9 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         let ty = primitive_self_ty(name)?;
         let (result, overflowed) =
-            eval_binary(op, lhs, rhs, Some(&ty), true, &synthetic_address)?;
+            eval_binary(op, lhs, rhs, Some(&ty), true, &|v| {
+                self.pointer_address(frames, v, None).map(u128::from)
+            })?;
         if overflowed && self.overflow_checks_at(frames) {
             return Err(InterpError::panic_str_payload(
                 primitive_overflow_message(op),

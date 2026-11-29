@@ -213,7 +213,9 @@ fn format_printf(
             }
             'p' => {
                 let ev = printf_arg(&values, &mut arg_index)?;
-                let addr = crate::interp::synthetic_address(&ev.value)
+                let addr = interp
+                    .pointer_address(&[], &ev.value, None)
+                    .map(u128::from)
                     .or_else(|| printf_int_bits(ev).map(|(bits, _)| bits));
                 match addr {
                     Some(addr) => format!("0x{addr:x}"),

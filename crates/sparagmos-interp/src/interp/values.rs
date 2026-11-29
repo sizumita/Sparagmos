@@ -719,20 +719,18 @@ impl<'a> Interpreter<'a> {
         // `[*const (); 2]` storage as a `u64`, and the deref
         // read yields the stored pointer word itself) -- or the
         // symmetric signed form. The integer the place holds is
-        // the pointer's address, the same price a
+        // the pointer's address, the same address a
         // pointer-to-integer cast exposes (see the `PtrToInt`
-        // rvalue), masked / wrapped at the declared width, and
-        // the exposure is recorded so a cast back recovers the
-        // target. A pointer with no derivable address keeps the
-        // type mismatch below.
+        // rvalue), masked / wrapped at the declared width; a
+        // cast back recovers the target from the address
+        // itself, the integer being the address. A pointer
+        // with no derivable address keeps the type mismatch
+        // below.
         if matches!(ty, Some(Ty::Uint(_)) | Some(Ty::Int(_)))
             && matches!(value, Value::Ref(_) | Value::FatRef { .. })
         {
-            if let Some(addr) = self
-                .arithmetic_price(&value, None, None)
-                .or_else(|| synthetic_address(&value))
-            {
-                self.note_exposed_target(addr as u64, &value);
+            if let Some(addr) = self.pointer_address(&[], &value, None) {
+                let addr = u128::from(addr);
                 return Ok(match ty {
                     Some(Ty::Uint(ut)) => Value::Uint(addr & ut.max()),
                     Some(Ty::Int(it)) => {
@@ -912,10 +910,10 @@ impl<'a> Interpreter<'a> {
             // one is recorded and an address-only pointer
             // otherwise.
             (Some(Ty::Ref(_)), Value::Int(v)) => {
-                Ok(self.materialized_ptr(*v as u64))
+                Ok(self.ptr_from_address(&[], *v as u64))
             }
             (Some(Ty::Ref(_)), Value::Uint(v)) => {
-                Ok(self.materialized_ptr(*v as u64))
+                Ok(self.ptr_from_address(&[], *v as u64))
             }
             (Some(Ty::Str), Value::Str(_)) => Ok(value),
             (Some(Ty::Array(_, n)), Value::Tuple(items)) if items.len() as u64 == *n => Ok(value),
@@ -1001,17 +999,19 @@ impl<'a> Interpreter<'a> {
 }
 
 impl<'a> Interpreter<'a> {
-    /// The bit pattern of `value` read through `shape`
-    /// (little-endian: earlier array elements and lower fields
-    /// occupy the lower bits).
     /// The data word a fat pointer flattens to: the base's
-    /// arithmetic address where the address model derives
-    /// one — so a flattened fat pointer's data word is the
-    /// address the pointer compares and exposes as — else
-    /// the synthetic-hash word.
+    /// address — so a flattened fat pointer's data word is
+    /// the address the pointer compares and exposes as. A
+    /// base with no derivable address interns in the const
+    /// region (a byte string's storage has no other address
+    /// in this model, and equal contents pool to one constant
+    /// natively, so the contents are the identity).
     fn fat_data_word(&self, base: &Value) -> u128 {
-        self.arithmetic_price(base, None, None)
-            .unwrap_or_else(|| data_word(base))
+        let addr = self
+            .pointer_address(&[], base, None)
+            .or_else(|| self.intern_value_address(base))
+            .expect("fat pointer data word: guest address space exhausted");
+        u128::from(addr)
     }
 
     pub(crate) fn flatten_scalar(
@@ -1215,13 +1215,9 @@ impl<'a> Interpreter<'a> {
                 }
             }
             (ScalarShape::Ptr | ScalarShape::FnPtr, _) => match self
-                .arithmetic_price(value, None, None)
-                .or_else(|| synthetic_address(value))
+                .pointer_address(&[], value, None)
             {
-                Some(addr) => {
-                    self.note_exposed_target(addr as u64, value);
-                    Ok(addr & bit_mask(64))
-                }
+                Some(addr) => Ok(u128::from(addr) & bit_mask(64)),
                 None => Err(InterpError::type_mismatch(
                     "transmute",
                     "a pointer value",
@@ -1259,7 +1255,7 @@ impl<'a> Interpreter<'a> {
                         (self.fat_data_word(base), *len & bit_mask(64))
                     }
                     (crate::ir::FatMeta::Len, Value::Str(s)) => {
-                        (str_data_word(s), s.len() as u128)
+                        (self.fat_data_word(&Value::Str(s.clone())), s.len() as u128)
                     }
                     (
                         crate::ir::FatMeta::Vtable,
@@ -1267,12 +1263,23 @@ impl<'a> Interpreter<'a> {
                             base,
                             concrete,
                             traits,
-                            ..
+                            drop_glue,
+                            type_id,
+                            vtable_methods,
                         },
                     ) => {
-                        let word = vtable_word(concrete, traits);
-                        self.note_vtable_word(word, concrete.clone());
-                        (self.fat_data_word(base), word)
+                        let word = self.vtable_address_for_pair(
+                            concrete,
+                            traits,
+                            VtableTemplate {
+                                concrete: concrete.clone(),
+                                traits: traits.clone(),
+                                glue: drop_glue.as_deref().cloned(),
+                                type_id: *type_id,
+                                vtable_methods: vtable_methods.clone(),
+                            },
+                        );
+                        (self.fat_data_word(base), u128::from(word))
                     }
                     (
                         crate::ir::FatMeta::Len,
@@ -1310,11 +1317,10 @@ impl<'a> Interpreter<'a> {
                     }
                 };
                 let bits = (data & bit_mask(64)) | (meta_word << 64);
-                // The pattern alone does not denote the value
-                // (see the `fat_values` field): register it, so
-                // constructing the same pattern returns this
-                // very pointer.
-                self.fat_values.borrow_mut().insert(bits, value.clone());
+                // The pattern's words are the pointer's real
+                // addresses, so constructing the same pattern
+                // recovers the pointer from the words
+                // themselves (see `construct_scalar`).
                 Ok(bits)
             }
             (
@@ -1426,11 +1432,8 @@ impl<'a> Interpreter<'a> {
             | Value::DynRef { .. }
             | Value::FnPtr(_)
             | Value::Closure { .. } => {
-                let addr = self
-                    .arithmetic_price(value, None, None)
-                    .or_else(|| synthetic_address(value))?;
-                self.note_exposed_target(addr as u64, value);
-                addr
+                let addr = self.pointer_address(&[], value, None)?;
+                u128::from(addr)
             }
             Value::Bytes(b) => {
                 let mut out = 0u128;
@@ -1514,19 +1517,19 @@ impl<'a> Interpreter<'a> {
                 // a function value was exposed at: the callable
                 // reading belongs to function-pointer
                 // destinations (the `FnPtr` leaf below) only.
-                Ok(self.materialized_ptr(bits as u64))
+                Ok(self.ptr_from_address(&[], bits as u64))
             }
             ScalarShape::FnPtr => {
-                // An address a function pointer was exposed
-                // at reconstructs that function value (see
-                // the `exposed_fn_ptrs` field); any other
-                // pattern is an address-only pointer as usual.
+                // A pattern that is a function's code address
+                // reconstructs that function value (see
+                // `exposed_callable`); any other pattern is an
+                // address-only pointer as usual.
                 if let Some(v) =
-                    self.exposed_fn_ptrs.borrow().get(&(bits as u64))
+                    self.exposed_callable(&Value::Uint(u128::from(bits as u64)))
                 {
-                    return Ok(v.clone());
+                    return Ok(v);
                 }
-                Ok(self.materialized_ptr(bits as u64))
+                Ok(self.ptr_from_address(&[], bits as u64))
             }
             ScalarShape::Bool => Ok(Value::Bool(bits != 0)),
             ScalarShape::Char => match char::from_u32(bits as u32) {
@@ -1693,28 +1696,38 @@ impl<'a> Interpreter<'a> {
                 })
             }
             ScalarShape::FatPtr(meta) => {
-                // A pattern a flattened value registered
-                // reconstructs that very value (see the
-                // `fat_values` field); an unregistered pattern
-                // is fabricated from its words only where the
-                // words carry the value -- a length metadata
-                // does, a vtable identity does not.
-                if let Some(v) = self.fat_values.borrow().get(&bits) {
-                    return Ok(v.clone());
-                }
+                // The pattern's words are the pointer's real
+                // addresses (migration increment M1-2): the
+                // data word is the base's address, which
+                // `ptr_from_address` turns back into the
+                // pointer denoting that storage, and a vtable
+                // word is the vtable's const-region address,
+                // whose identity record the address-keyed side
+                // table holds (see `vtable_templates`).
                 match meta {
                     crate::ir::FatMeta::Len => Ok(Value::FatRef {
-                        base: Box::new(Value::Ref(RefTarget::Address(
-                            bits as u64,
-                        ))),
+                        base: Box::new(self.ptr_from_address(&[], bits as u64)),
                         len: bits >> 64,
                     }),
                     crate::ir::FatMeta::Vtable => {
-                        Err(InterpError::type_mismatch(
-                            "transmute to a dyn fat pointer",
-                            "a bit pattern a flattened dyn value registered",
-                            format!("bit pattern {bits:#x}"),
-                        ))
+                        let word = (bits >> 64) as u64;
+                        match self.vtable_template_at(word) {
+                            Some(t) => Ok(Value::DynRef {
+                                base: Box::new(
+                                    self.ptr_from_address(&[], bits as u64),
+                                ),
+                                concrete: t.concrete,
+                                traits: t.traits,
+                                drop_glue: t.glue.map(Box::new),
+                                type_id: t.type_id,
+                                vtable_methods: t.vtable_methods,
+                            }),
+                            None => Err(InterpError::type_mismatch(
+                                "transmute to a dyn fat pointer",
+                                "a vtable address a flattened dyn value registered",
+                                format!("bit pattern {bits:#x}"),
+                            )),
+                        }
                     }
                 }
             }
@@ -1766,6 +1779,14 @@ impl<'a> Interpreter<'a> {
         })
     }
 
+    /// The concrete type a vtable word names, if the word is
+    /// a vtable's address with an identity record in the side
+    /// table (see the `vtable_templates` field).
+    pub(crate) fn vtable_word_concrete(&self, word: u128) -> Option<String> {
+        self.vtable_template_at(word as u64)
+            .map(|t| t.concrete)
+    }
+
     /// The vtable identity a metadata value names, if any: a
     /// `DynMetadata` value is an aggregate whose vtable word is
     /// a leaf under one-field wrappers, and a bare vtable
@@ -1773,19 +1794,6 @@ impl<'a> Interpreter<'a> {
     /// driver recorded as a vtable identity counts -- the
     /// search descends aggregate fields, but an address is a
     /// vtable identity only when the table names it one.
-    /// Register the concrete type a vtable word names
-    /// (see the `vtable_words` field).
-    pub(crate) fn note_vtable_word(&self, word: u128, concrete: String) {
-        self.vtable_words.borrow_mut().insert(word, concrete);
-    }
-
-    /// The concrete type a vtable word names, if a `dyn`
-    /// value carrying it has been flattened (see the
-    /// `vtable_words` field).
-    pub(crate) fn vtable_word_concrete(&self, word: u128) -> Option<String> {
-        self.vtable_words.borrow().get(&word).cloned()
-    }
-
     pub(crate) fn vtable_id_in_metadata(&self, value: &Value) -> Option<u64> {
         match value {
             Value::Ref(RefTarget::Address(id)) => self
@@ -1972,46 +1980,10 @@ impl<'a> Interpreter<'a> {
 
     // ----- rvalues -----------------------------------------------------------
 
-    /// Record the target of a thin pointer value being exposed
-    /// as the integer `addr` (see the `exposed_targets` field).
-    /// Address-only and null pointers record nothing: their
-    /// integer form already denotes all they are.
-    pub(crate) fn note_exposed_target(&self, addr: u64, value: &Value) {
-        if let Value::Ref(target) = value {
-            if !matches!(target, RefTarget::Address(_) | RefTarget::Null) {
-                self.exposed_targets
-                    .borrow_mut()
-                    .insert(addr, target.clone());
-            }
-        }
-        // A function pointer's address denotes the function
-        // itself: record the identity so a pointer shape
-        // constructed from the address recovers the callable
-        // value (see the `exposed_fn_ptrs` field). A
-        // non-capturing closure value is a function pointer
-        // (it coerces to one) and records the same way.
-        if matches!(value, Value::FnPtr(_))
-            || matches!(value, Value::Closure { env, .. } if env.is_empty())
-        {
-            self.exposed_fn_ptrs
-                .borrow_mut()
-                .insert(addr, value.clone());
-        }
-    }
 
-    /// The pointer value materialised from the integer `addr`:
-    /// the target recorded when that address was exposed (see
-    /// [`Self::note_exposed_target`]), or an address-only
-    /// pointer for an address that was never exposed.
-    pub(crate) fn materialized_ptr(&self, addr: u64) -> Value {
-        if let Some(target) = self.exposed_targets.borrow().get(&addr) {
-            return Value::Ref(target.clone());
-        }
-        Value::Ref(RefTarget::Address(addr))
-    }
 
     /// The wrapper ADT value holding the pointer materialised
-    /// from `addr` (see [`Self::materialized_ptr`]) in its
+    /// from `addr` (see [`Self::ptr_from_address`]) in its
     /// payload field, with the unique values in its zero-sized
     /// fields: the result of the
     /// integer/enum-to-pointer-wrapper transmutes.
@@ -2023,7 +1995,7 @@ impl<'a> Interpreter<'a> {
         fill: &[(u32, Constant)],
     ) -> InterpResult<Value> {
         let mut fields = vec![Value::Uninit; field_count];
-        fields[payload_index as usize] = self.materialized_ptr(addr);
+        fields[payload_index as usize] = self.ptr_from_address(&[], addr);
         for (index, constant) in fill {
             fields[*index as usize] = self.eval_constant(constant)?;
         }
@@ -2244,5 +2216,202 @@ pub(crate) fn value_fits_ty(value: &Value, ty: &Ty) -> bool {
         (Value::Closure { .. }, Ty::Closure(..)) => true,
         (Value::Coroutine { .. }, Ty::Coroutine(_)) => true,
         _ => false,
+    }
+}
+
+
+/// A vtable's identity record, held in the address-keyed
+/// vtable side table (see the `vtable_templates` field on
+/// the interpreter): what a `dyn` value flattened to a
+/// metadata word must recover when the word — the vtable's
+/// real address in the const region — is all a later
+/// construction holds. Mirrors `ir::VTableIdentity`, keyed
+/// by address instead of by identity number, plus the
+/// records of (concrete, traits) pairs no conversion
+/// identity covers, registered when such a value flattens.
+#[derive(Clone)]
+pub(crate) struct VtableTemplate {
+    pub concrete: String,
+    pub traits: Vec<String>,
+    pub glue: Option<crate::ir::DropGlue>,
+    pub type_id: Option<(u64, u64)>,
+    pub vtable_methods: Vec<String>,
+}
+
+impl<'a> Interpreter<'a> {
+    /// The code-region address of a function value's target:
+    /// the slot `init_address_space` assigned, or — for a
+    /// function the program holds no converted body for (a
+    /// hook or callback value named only as data, whose
+    /// address a guest can still expose) — a fresh slot past
+    /// the assigned ones, memoised in the same side tables so
+    /// the address is stable for the run and `from_ptr`
+    /// recovers the name from it.
+    pub(crate) fn fn_address(&self, name: &str) -> u64 {
+        if let Some(a) = self.fn_addrs.borrow().get(name) {
+            return *a;
+        }
+        let stride = self.fn_slot_stride();
+        let idx = self.fn_addrs.borrow().len() as u64;
+        let addr = crate::interp::guestmem::CODE_BASE + idx * stride;
+        self.fn_addrs
+            .borrow_mut()
+            .insert(name.to_string(), addr);
+        self.fn_by_addr
+            .borrow_mut()
+            .insert(addr, name.to_string());
+        addr
+    }
+}
+
+
+impl<'a> Interpreter<'a> {
+    /// The const-region address of the vtable identity `id`,
+    /// assigning it (and registering its identity record in
+    /// the side table) on first demand. The block holds the
+    /// vtable's words: drop glue, size, align, then one word
+    /// per method — the layout the M1-5 const encoder fills;
+    /// this increment assigns the address and keeps the
+    /// record in the side table.
+    pub(crate) fn vtable_address_for(&self, id: u64) -> u64 {
+        if let Some(a) = self.vtable_addrs.borrow().get(&id) {
+            return *a;
+        }
+        let identity = self.program().vtable_identities.get(&id).cloned();
+        let words = match &identity {
+            Some(i) => 3 + i.vtable_methods.len(),
+            None => 3,
+        };
+        let addr = {
+            let mut mem = self.memory.borrow_mut();
+            mem.alloc_const((words as u64) * 8, 8)
+                .or_else(|| mem.alloc((words as u64) * 8, 8))
+                .expect("guest address space exhausted for a vtable")
+        };
+        self.vtable_addrs.borrow_mut().insert(id, addr);
+        self.vtable_ids.borrow_mut().insert(addr, id);
+        if let Some(i) = identity {
+            self.vtable_templates.borrow_mut().insert(
+                addr,
+                VtableTemplate {
+                    concrete: i.concrete,
+                    traits: i.traits,
+                    glue: i.glue,
+                    type_id: i.type_id,
+                    vtable_methods: i.vtable_methods,
+                },
+            );
+        }
+        addr
+    }
+
+    /// The const-region address of the vtable serving
+    /// (`concrete`, `traits`): the recorded identity's
+    /// address when the conversion recorded one for the pair
+    /// (its record is authoritative), else the address a
+    /// previous flattening of the same pair carved, else a
+    /// fresh block whose identity record is the flattening
+    /// value's own.
+    pub(crate) fn vtable_address_for_pair(
+        &self,
+        concrete: &str,
+        traits: &[String],
+        template: VtableTemplate,
+    ) -> u64 {
+        let found = self
+            .program()
+            .vtable_identities
+            .iter()
+            .find(|(_, i)| i.concrete == concrete && i.traits == traits)
+            .map(|(id, _)| *id);
+        if let Some(id) = found {
+            return self.vtable_address_for(id);
+        }
+        {
+            let templates = self.vtable_templates.borrow();
+            for (addr, t) in templates.iter() {
+                if t.concrete == concrete && t.traits == traits {
+                    return *addr;
+                }
+            }
+        }
+        let words = 3 + template.vtable_methods.len();
+        let addr = {
+            let mut mem = self.memory.borrow_mut();
+            mem.alloc_const((words as u64) * 8, 8)
+                .or_else(|| mem.alloc((words as u64) * 8, 8))
+                .expect("guest address space exhausted for a vtable")
+        };
+        self.vtable_templates
+            .borrow_mut()
+            .insert(addr, template);
+        addr
+    }
+
+    /// The identity record a vtable address names, if any.
+    pub(crate) fn vtable_template_at(&self, addr: u64) -> Option<VtableTemplate> {
+        self.vtable_templates.borrow().get(&addr).cloned()
+    }
+
+    /// The stride of the code-range slots
+    /// [`Self::init_address_space`] assigned: every
+    /// function's slot spans this many bytes, and a code
+    /// address's in-slot displacement is below it.
+    pub(crate) fn fn_slot_stride(&self) -> u64 {
+        if (self.program().functions.len() as u64).saturating_mul(0x1_0000)
+            <= crate::interp::guestmem::CODE_LEN
+        {
+            0x1_0000
+        } else {
+            0x1000
+        }
+    }
+
+    /// The pointer value an integer address denotes: the
+    /// pointer into the storage the address belongs to (see
+    /// `resolve_address` in `interp/memory.rs`), the model's
+    /// vtable-pointer form for a vtable's address, or an
+    /// address-only pointer for an address no storage owns.
+    /// Zero is such an address: it materialises as the
+    /// address-only pointer carrying the word 0, not as the
+    /// null pointer — the two forms are distinct in this
+    /// model (equality equates them), the null form comes
+    /// only from null constructions, and a zero word can
+    /// carry a meaning of its own (a zero-sized slice
+    /// iterator's end pointer stores its terminal index in
+    /// the word). The byte-model replacement for the
+    /// exposure registries: the integer IS the address, so
+    /// materialising a pointer from it needs no record of
+    /// its exposure — a pointer -> integer -> pointer round
+    /// trip recovers the pointer into the same storage
+    /// because the address never stopped denoting it.
+    pub(crate) fn ptr_from_address(&self, frames: &[Frame], addr: u64) -> Value {
+        if let Some(id) = self.vtable_ids.borrow().get(&addr).copied() {
+            return Value::Ref(RefTarget::Address(id));
+        }
+        match self.resolve_address(frames, addr) {
+            Some(Resolved::Place {
+                frame_pos,
+                local,
+                projection,
+            }) => match frames.get(frame_pos) {
+                Some(frame) => Value::Ref(RefTarget::Place {
+                    frame: frame.id,
+                    local,
+                    projection,
+                }),
+                None => Value::Ref(RefTarget::Address(addr)),
+            },
+            Some(Resolved::Static { name, projection }) => {
+                Value::Ref(RefTarget::Static { name, projection })
+            }
+            Some(Resolved::Alloc { id, projection }) => {
+                Value::Ref(RefTarget::Alloc { id, projection })
+            }
+            Some(Resolved::Value(v, projection)) => {
+                Value::Ref(RefTarget::Value(Box::new(v), projection))
+            }
+            None => Value::Ref(RefTarget::Address(addr)),
+        }
     }
 }

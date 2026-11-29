@@ -8,7 +8,7 @@ use crate::error::{InterpError, InterpResult};
 use crate::interp::{
     box_alloc_pointer, channel_handle_id, float_to_int, layered_wrapper_pointer,
     float_to_uint, rc_handle_id,
-    round_to_f16, synthetic_address,
+    round_to_f16,
     FmtBuilderKind, FmtBuilderState,
     Frame, Interpreter, PanicOrigin, Resolved,
 };
@@ -19,27 +19,34 @@ use super::*;
 
 /// A Win32 word (a handle, a heap pointer, an error code) in
 /// the form the guest's own declaration carries it: an integer
-/// word, or a pointer whose synthetic address is the word.
+/// word, or a pointer whose address is the word.
 /// The kernel32 declarations name these slots `usize`, but a
 /// declaration may equally spell the same slot with a pointer
 /// type, and both forms denote the same word.
-fn win32_word(value: &Value, name: &str) -> InterpResult<u128> {
+fn win32_word(
+    interp: &Interpreter,
+    value: &Value,
+    name: &str,
+) -> InterpResult<u128> {
     match value {
         Value::Uint(v) => Ok(*v),
         Value::Int(v) => Ok(*v as u128),
         Value::Ref(RefTarget::Null) => Ok(0),
-        other => synthetic_address(other).ok_or_else(|| {
-            InterpError::type_mismatch(
-                format!("builtin {name}"),
-                "integer or pointer word",
-                other.kind_name(),
-            )
-        }),
+        other => interp
+            .pointer_address(&[], other, None)
+            .map(u128::from)
+            .ok_or_else(|| {
+                InterpError::type_mismatch(
+                    format!("builtin {name}"),
+                    "integer or pointer word",
+                    other.kind_name(),
+                )
+            }),
     }
 }
 
 impl<'a> Interpreter<'a> {
-    /// The synthetic address naming this run's modelled
+    /// The address naming this run's modelled
     /// process heap (see the `win32_process_heap` field): the
     /// heap block is created on first use, and its address --
     /// the handle `GetProcessHeap` hands out and `HeapAlloc` /
@@ -59,11 +66,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         };
-        synthetic_address(&Value::Ref(RefTarget::Alloc {
-            id,
-            projection: Vec::new(),
-        }))
-        .unwrap_or(0)
+        self.alloc_address(id).map(u128::from).unwrap_or(0)
     }
 
     /// Execute one `CallBuiltin` terminator. `name` is canonical;
@@ -482,7 +485,7 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::Win32SetLastError => {
                 arity(1)?;
-                self.win32_last_error.set(win32_word(&vals[0], name)?);
+                self.win32_last_error.set(win32_word(self, &vals[0], name)?);
                 Ok(Value::Unit)
             }
             Builtin::Win32GetLastError => {
@@ -497,10 +500,10 @@ impl<'a> Interpreter<'a> {
                 arity(3)?;
                 // An unknown heap handle fails the way the
                 // real call does: the result is NULL.
-                if win32_word(&vals[0], name)? != self.win32_process_heap_address() {
+                if win32_word(self, &vals[0], name)? != self.win32_process_heap_address() {
                     return Ok(Value::Uint(0));
                 }
-                let flags = win32_word(&vals[1], name)?;
+                let flags = win32_word(self, &vals[1], name)?;
                 let size = alloc_size_arg(name, &vals[2])?;
                 if size > (1 << 28) {
                     return Ok(Value::Uint(0));
@@ -516,23 +519,17 @@ impl<'a> Interpreter<'a> {
                 let id = self.alloc_insert(content);
                 self.mark_elem_block(id);
                 self.record_alloc_layout(id, size as u64, 16);
-                let block = Value::Ref(RefTarget::Alloc {
-                    id,
-                    projection: Vec::new(),
-                });
-                let addr = synthetic_address(&block).ok_or_else(|| {
+                let addr = self.alloc_address(id).ok_or_else(|| {
                     unsupported(format!(
                         "call to {name}: the heap block has no address"
                     ))
                 })?;
                 // The declaration names the block by its
-                // address (an integer pointer type), so the
-                // address is registered as the block's owner:
-                // an integer-to-pointer cast of the returned
-                // word and `HeapFree` both find the block
-                // through it.
-                self.register_address_owner(addr as u64, id);
-                Ok(Value::Uint(addr))
+                // address (an integer pointer type): an
+                // integer-to-pointer cast of the returned word
+                // and `HeapFree` both find the block through
+                // the address itself (see `heap_alloc_at`).
+                Ok(Value::Uint(u128::from(addr)))
             }
             Builtin::Win32HeapFree => {
                 arity(3)?;
@@ -543,8 +540,8 @@ impl<'a> Interpreter<'a> {
                         self.free_alloc(*id);
                         true
                     }
-                    other => match win32_word(other, name) {
-                        Ok(addr) if addr != 0 => match self.take_address_owner(addr as u64) {
+                    other => match win32_word(self, other, name) {
+                        Ok(addr) if addr != 0 => match self.heap_alloc_at(addr as u64) {
                             Some(id) => {
                                 self.free_alloc(id);
                                 true
@@ -3804,14 +3801,15 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::IoReprNewCustom => {
                 arity(1)?;
-                // The owner's allocation, named by the synthetic
-                // address the packed word carries: register the
-                // reverse lookup, then pack `address + tag` as
-                // the representation word, in the same nesting
+                // The owner's allocation, named by the address
+                // the packed word carries: pack `address + tag`
+                // as the representation word, in the same nesting
                 // `io_error_value` builds below the `Error` level.
+                // The recovery reads the address itself (see
+                // `heap_alloc_at`); nothing is registered.
                 let Some(id) = io_owner_alloc_id(&vals[0]).or_else(|| {
                     io_pointer_address(&vals[0])
-                        .and_then(|addr| self.address_owner(addr))
+                        .and_then(|addr| self.heap_alloc_at(addr))
                 }) else {
                     return Err(InterpError::type_mismatch(
                         format!("builtin {name}"),
@@ -3819,22 +3817,13 @@ impl<'a> Interpreter<'a> {
                         vals[0].kind_name(),
                     ));
                 };
-                let owner_value = Value::Ref(RefTarget::Alloc {
-                    id,
-                    projection: Vec::new(),
-                });
-                let Some(address) = self
-                    .arithmetic_price(&owner_value, None, Some(frames))
-                    .or_else(|| synthetic_address(&owner_value))
-                else {
+                let Some(address) = self.alloc_address(id) else {
                     return Err(InterpError::type_mismatch(
                         format!("builtin {name}"),
-                        "an allocation with a synthetic address",
+                        "an allocation with an address",
                         vals[0].kind_name(),
                     ));
                 };
-                let address = address as u64;
-                self.register_address_owner(address, id);
                 Ok(io_repr_value(address | 0b01))
             }
             Builtin::TimeCheckedAdd(system) => {
@@ -11383,34 +11372,36 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::FnPtrAddr => {
                 arity(1)?;
-                // The synthetic address every other exposure
-                // of the same function value agrees on (the
+                // The code address every other exposure of
+                // the same function value agrees on (the
                 // `FnPtrToPtr` cast, a pointer-to-integer
-                // transmute); recording it lets a later
-                // `from_ptr` recover the callable.
-                let addr = synthetic_address(&vals[0]).ok_or_else(|| {
-                    InterpError::type_mismatch(
-                        "FnPtr::addr",
-                        "a function pointer value",
-                        vals[0].kind_name(),
-                    )
-                })?;
-                self.note_exposed_target(addr as u64, &vals[0]);
-                Ok(Value::Uint(addr))
+                // transmute); a later `from_ptr` recovers the
+                // callable from the address itself.
+                let addr = self
+                    .pointer_address(frames, &vals[0], None)
+                    .ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "FnPtr::addr",
+                            "a function pointer value",
+                            vals[0].kind_name(),
+                        )
+                    })?;
+                Ok(Value::Uint(u128::from(addr)))
             }
             Builtin::FnPtrAsPtr => {
                 arity(1)?;
                 // The address-only reference the `FnPtrToPtr`
                 // cast produces for the same value.
-                let addr = synthetic_address(&vals[0]).ok_or_else(|| {
-                    InterpError::type_mismatch(
-                        "FnPtr::as_ptr",
-                        "a function pointer value",
-                        vals[0].kind_name(),
-                    )
-                })?;
-                self.note_exposed_target(addr as u64, &vals[0]);
-                Ok(Value::Ref(RefTarget::Address(addr as u64)))
+                let addr = self
+                    .pointer_address(frames, &vals[0], None)
+                    .ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "FnPtr::as_ptr",
+                            "a function pointer value",
+                            vals[0].kind_name(),
+                        )
+                    })?;
+                Ok(Value::Ref(RefTarget::Address(addr)))
             }
             Builtin::FnPtrFromPtr => {
                 arity(1)?;
@@ -11430,14 +11421,16 @@ impl<'a> Interpreter<'a> {
                         _ => break,
                     }
                 }
-                let addr = synthetic_address(cursor).ok_or_else(|| {
-                    InterpError::type_mismatch(
-                        "FnPtr::from_ptr",
-                        "a code pointer value",
-                        vals[0].kind_name(),
-                    )
-                })?;
-                self.exposed_callable(&Value::Uint(addr)).ok_or_else(|| {
+                let addr = self
+                    .pointer_address(frames, cursor, None)
+                    .ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "FnPtr::from_ptr",
+                            "a code pointer value",
+                            vals[0].kind_name(),
+                        )
+                    })?;
+                self.exposed_callable(&Value::Uint(u128::from(addr))).ok_or_else(|| {
                     InterpError::type_mismatch(
                         "FnPtr::from_ptr",
                         "a pointer obtained from FnPtr::as_ptr",

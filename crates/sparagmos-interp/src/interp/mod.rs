@@ -46,14 +46,11 @@ mod byteview;
 mod call;
 mod cast;
 mod census;
-// The byte-model substrate (issue #1162): constructed and
-// exercised by its unit tests in this increment; its call
-// sites land with the M1-2+ migrations.
-#[allow(dead_code)]
+// The byte-model substrate (issue #1162): the codec is the
+// one Value <-> bytes path of the address model.
 mod codec;
 mod drop_glue;
 mod exec;
-#[allow(dead_code)]
 mod guestmem;
 mod host;
 mod materialize;
@@ -642,10 +639,11 @@ pub struct Interpreter<'a> {
     /// the guest deallocator with the pointee's layout, which the
     /// box value itself does not carry.
     box_layouts: std::cell::RefCell<sparagmos_mir::FastMap<u64, (u128, u128)>>,
-    /// Stack frames of the arithmetic address model (see
-    /// [`Self::arithmetic_price`]): the frame's function name
-    /// (the body its places resolve against) and the synthetic
-    /// stack address its slot area starts at, recorded when
+    /// Stack frames of the address model: the frame's
+    /// function name (the body its places resolve against)
+    /// and the real stack address its slot area starts at,
+    /// carved from the current thread's guest stack region
+    /// when
     /// the frame is pushed ([`Self::register_frame_base`]). A
     /// frame keeps the first base it was assigned, so a
     /// coroutine frame that suspends and resumes — and any
@@ -658,57 +656,96 @@ pub struct Interpreter<'a> {
     /// long-running program's memory grow with its total call
     /// count (issue #399).
     frame_info:
-        std::cell::RefCell<sparagmos_mir::FastMap<u64, (String, u128)>>,
-    /// Per-body stack slot layouts for the arithmetic address
-    /// model, by function name (see [`SlotLayout`]): `None`
-    /// for a body whose layout cannot be computed — its
-    /// places keep synthetic-hash pricing.
+        std::cell::RefCell<sparagmos_mir::FastMap<u64, (String, u64)>>,
+    /// Per-body stack slot layouts for the address model,
+    /// by function name (see [`SlotLayout`]): `None` for a
+    /// body whose layout cannot be computed — its places
+    /// have no stack address.
     body_slots: std::cell::RefCell<
         sparagmos_mir::FastMap<String, Option<std::rc::Rc<SlotLayout>>>,
     >,
-    /// Synthetic addresses of static storages, assigned from
-    /// the statics region in first-pricing order.
-    static_prices: std::cell::RefCell<sparagmos_mir::FastMap<String, u128>>,
-    static_cursor: std::cell::Cell<u128>,
-    /// Synthetic addresses of allocation-store allocations,
-    /// assigned from the heap region in allocation-id order:
-    /// `heap_prices` memoises by id, and `heap_cursor` — the
-    /// next unpriced id and its address — advances as layouts
-    /// become known.
-    heap_prices: std::cell::RefCell<sparagmos_mir::FastMap<u64, u128>>,
-    heap_cursor: std::cell::Cell<(u64, u128)>,
-    /// Synthetic addresses of the data buffers of `Vec`
-    /// values held in frame locals, assigned from the buffer
-    /// region in first-pricing order (see
-    /// `Interpreter::buffer_price`): `buffer_prices` memoises
-    /// by (frame, local) of the holding local, and
-    /// `buffer_cursor` is the region's next free address.
-    buffer_prices:
-        std::cell::RefCell<sparagmos_mir::FastMap<(u64, usize), u128>>,
-    buffer_cursor: std::cell::Cell<u128>,
+    /// The guest memory substrate (migration increments
+    /// M1-1/M1-2, see [`crate::guestmem::GuestMemory`]): one
+    /// reserved address space whose host virtual addresses
+    /// ARE the guest addresses. Every storage root — frame
+    /// slots, statics, heap allocations, `Vec` buffers,
+    /// interned constants — owns a range in it, and the codec
+    /// mirrors writes between the value stores and this
+    /// memory while the stores remain the resolution path.
+    memory: std::cell::RefCell<crate::interp::guestmem::GuestMemory>,
+    /// Real addresses of static storages, carved from the
+    /// statics region at load (see
+    /// [`Self::init_address_space`]) or on first demand for a
+    /// name the load pass did not cover (a TLS key).
+    static_addrs: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
+    /// Address ranges of static storages, by base address:
+    /// (name, size). The reverse of `static_addrs`, consulted
+    /// when an address alone must resolve back to its static.
+    static_ranges:
+        std::cell::RefCell<std::collections::BTreeMap<u64, (String, u64)>>,
+    /// Real addresses of allocation-store allocations,
+    /// carved from the heap region on first demand (see
+    /// [`Self::alloc_address`]).
+    alloc_addrs: std::cell::RefCell<sparagmos_mir::FastMap<u64, u64>>,
+    /// Address ranges of live heap allocations, by base
+    /// address: (allocation id, carved size, alignment). The
+    /// reverse of `alloc_addrs`; an entry is removed when its
+    /// allocation is freed, so a live entry always denotes a
+    /// live allocation.
+    heap_ranges:
+        std::cell::RefCell<std::collections::BTreeMap<u64, (u64, u64, u64)>>,
+    /// Real addresses of the data buffers of `Vec` values
+    /// held in frame locals, carved from the heap region in
+    /// first-pricing order, keyed by (frame, local) of the
+    /// holding local (see [`Self::buffer_address`]).
+    buffer_addrs:
+        std::cell::RefCell<sparagmos_mir::FastMap<(u64, usize), u64>>,
+    /// Interned constant values' addresses in the const
+    /// region, keyed by the value's debug rendering: the
+    /// content key a bare value root (a `RefTarget::Value`
+    /// target, a string's bytes, a capturing closure) is
+    /// addressed by. `const_values` keeps the value itself
+    /// for resolution; `const_ranges` is the reverse map.
+    const_addrs: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
+    const_values: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
+    const_ranges:
+        std::cell::RefCell<std::collections::BTreeMap<u64, (String, u64)>>,
+    /// Code addresses of the program's functions: every body
+    /// owns a slot in the (unmapped) code range, assigned at
+    /// load in name order (see [`Self::init_address_space`]).
+    /// `fn_by_addr` is the reverse map the code-range deref
+    /// and the exposed-callable recovery consult — one of
+    /// the two address-keyed side tables the byte model
+    /// sanctions (design section 2).
+    fn_addrs: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
+    fn_by_addr: std::cell::RefCell<std::collections::BTreeMap<u64, String>>,
+    /// Vtable addresses in the const region, by the vtable
+    /// identity number the conversion assigned, and the
+    /// reverse map. The identity record itself lives in
+    /// `vtable_templates`, keyed by address: the second
+    /// sanctioned address-keyed side table.
+    vtable_addrs: std::cell::RefCell<sparagmos_mir::FastMap<u64, u64>>,
+    vtable_ids: std::cell::RefCell<sparagmos_mir::FastMap<u64, u64>>,
+    vtable_templates: std::cell::RefCell<
+        sparagmos_mir::FastMap<u64, crate::interp::values::VtableTemplate>,
+    >,
+    /// Guest stack regions carved for each thread, by thread
+    /// id: the region base addresses, in carve order. Frame
+    /// bases descend from the newest region's top (see
+    /// [`Self::register_frame_base`]).
+    stack_regions: std::cell::RefCell<sparagmos_mir::FastMap<u64, Vec<u64>>>,
+    /// Live frame extents in the stack regions, by frame
+    /// base address: (frame id, extent). Consulted when an
+    /// address alone must resolve back to its frame; entries
+    /// leave with the frame-info eviction.
+    stack_ranges:
+        std::cell::RefCell<std::collections::BTreeMap<u64, (u64, u64)>>,
     /// Allocation layouts recorded by the raw allocator
     /// builtins (`__rust_alloc` and the libc family): (size,
     /// align) by allocation id. Typed creations are covered
     /// by `alloc_tys` / `box_layouts` instead.
     alloc_layouts:
         std::cell::RefCell<sparagmos_mir::FastMap<u64, (u64, u64)>>,
-    /// Fat pointer values flattened through a fat pointer
-    /// shape, by their 128-bit pattern: the pattern's words do
-    /// not denote the value on their own (the data word is a
-    /// synthetic address and a `dyn` metadata word is a vtable
-    /// identity, not a number), so construction looks the
-    /// pattern up here first and returns the very value that
-    /// flattened to it. Only a pattern no value registered is
-    /// fabricated from its words, and only where the words
-    /// carry the value (a length metadata).
-    fat_values: std::cell::RefCell<sparagmos_mir::FastMap<u128, Value>>,
-    /// The concrete type each vtable word in circulation
-    /// names, registered when a `dyn` value is flattened to
-    /// its bit pattern (the word is all a transmuted
-    /// metadata half carries afterwards): the reverse of
-    /// `vtable_word`, which the `vtable_size` /
-    /// `vtable_align` intrinsics consult.
-    vtable_words: std::cell::RefCell<sparagmos_mir::FastMap<u128, String>>,
     /// Whether the lazy stdout buffer allocation has been
     /// modelled (see `note_stdout_use`): std's stdout handle
     /// allocates its line buffer through the global allocator on
@@ -1142,19 +1179,6 @@ pub struct Interpreter<'a> {
     /// recorded allocation as empty. Entries are removed when
     /// the allocation is freed.
     glue_dropped_allocs: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
-    /// The reverse registry for synthetic addresses that denote
-    /// an allocation in the store: a synthetic address (see
-    /// [`synthetic_address`]) -> the allocation id it denotes.
-    /// Synthetic addresses are one-way hashes of their target, so
-    /// a value the guest can only name by address (the payload of
-    /// an `io::Error`'s packed `Custom` representation: the error
-    /// word stores `address + tag`, and every later access names
-    /// the payload through that integer) needs this map to find
-    /// its way back to the stored value. Entries are added when
-    /// such an address is minted and removed when the owning
-    /// value's drop glue has run, so a live entry always denotes
-    /// a live allocation.
-    address_owners: std::cell::RefCell<sparagmos_mir::FastMap<u64, u64>>,
     /// The last-error code of the modelled Win32 `kernel32`
     /// pair (`SetLastError` / `GetLastError`, see
     /// `Builtin::Win32SetLastError`): one word per run. The
@@ -1167,7 +1191,7 @@ pub struct Interpreter<'a> {
     /// `HeapAlloc` / `HeapFree`, see
     /// `Builtin::Win32GetProcessHeap`), created on first
     /// use. The handle the guest passes back is the block's
-    /// synthetic address.
+    /// address.
     pub(crate) win32_process_heap: std::cell::RefCell<Option<u64>>,
     /// Allocations created by the raw allocator builtins
     /// (`__rust_alloc` and friends): their content is an
@@ -1188,38 +1212,6 @@ pub struct Interpreter<'a> {
     /// is never priced this way.
     elem_block_widths:
         std::cell::RefCell<sparagmos_mir::FastMap<u64, Option<u64>>>,
-    /// Targets of thin pointers that have been exposed as
-    /// integers (a `PtrToInt` rvalue, or a scalar transmute
-    /// flattening through a pointer shape), keyed by the
-    /// synthetic address the exposure produced. Materialising a
-    /// pointer from an integer (an `IntToPtr` rvalue, the
-    /// wrapped forms, scalar construction through a pointer
-    /// shape) restores the recorded target for an address this
-    /// table holds, so a pointer -> integer -> pointer round
-    /// trip recovers the original target -- a rebuilt `Box`
-    /// dereferences to its pointee again -- instead of an
-    /// address-only pointer that denotes no readable place. An
-    /// address the table does not hold materialises as
-    /// [`RefTarget::Address`], as before. Only thin pointers
-    /// ([`Value::Ref`]) are recorded: a fat pointer's metadata
-    /// has no integer form to round-trip through. Entries are
-    /// never removed; allocation ids are never reused, so a
-    /// stale entry can never alias a later allocation.
-    exposed_targets: std::cell::RefCell<sparagmos_mir::FastMap<u64, RefTarget>>,
-    /// The function-pointer values whose synthetic address
-    /// has been exposed as an integer (see
-    /// [`Self::note_exposed_target`]): a function pointer's
-    /// integer form denotes the function itself, not a place,
-    /// so constructing a function-pointer shape from that
-    /// address
-    /// recovers the callable value -- the same round-trip
-    /// contract `exposed_targets` gives data pointers --
-    /// instead of an address-only data reference sitting in
-    /// a function-pointer place. Only function identities
-    /// (a `Value::FnPtr`, or a non-capturing closure value,
-    /// which coerces to a function pointer) are recorded.
-    exposed_fn_ptrs:
-        std::cell::RefCell<sparagmos_mir::FastMap<u64, Value>>,
     /// Seeds of the functions' code images, keyed by body
     /// name (see [`Interpreter::fn_code_deref`]): the hash of
     /// a body's canonical form, from which the deterministic
@@ -1891,7 +1883,7 @@ impl<'a> Interpreter<'a> {
                 .collect(),
             None => sparagmos_mir::FastMap::default(),
         };
-        Interpreter {
+        let interp = Interpreter {
             program,
             config,
             steps: 0,
@@ -1954,15 +1946,36 @@ impl<'a> Interpreter<'a> {
             box_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             frame_info: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             body_slots: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            static_prices: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            static_cursor: std::cell::Cell::new(STATICS_BASE),
-            heap_prices: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            heap_cursor: std::cell::Cell::new((0, 0)),
-            buffer_prices: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            buffer_cursor: std::cell::Cell::new(BUFFER_BASE),
+            memory: std::cell::RefCell::new(
+                crate::interp::guestmem::GuestMemory::new()
+                    .expect("guest memory reservation"),
+            ),
+            static_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            static_ranges: std::cell::RefCell::new(
+                std::collections::BTreeMap::new(),
+            ),
+            alloc_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            heap_ranges: std::cell::RefCell::new(
+                std::collections::BTreeMap::new(),
+            ),
+            buffer_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            const_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            const_values: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            const_ranges: std::cell::RefCell::new(
+                std::collections::BTreeMap::new(),
+            ),
+            fn_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            fn_by_addr: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            vtable_ids: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            vtable_templates: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
+            stack_regions: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            stack_ranges: std::cell::RefCell::new(
+                std::collections::BTreeMap::new(),
+            ),
             alloc_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            fat_values: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            vtable_words: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             stdout_buffer_modelled: std::cell::Cell::new(false),
             pre_exec_pid: std::cell::Cell::new(None),
             forked_child: std::cell::Cell::new(false),
@@ -2048,17 +2061,10 @@ impl<'a> Interpreter<'a> {
                 sparagmos_mir::FastSet::default(),
             ),
             consumed_iter_final: std::cell::RefCell::new(None),
-            address_owners: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             win32_last_error: std::cell::Cell::new(0),
             win32_process_heap: std::cell::RefCell::new(None),
             elem_blocks: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
             elem_block_widths: std::cell::RefCell::new(
-                sparagmos_mir::FastMap::default(),
-            ),
-            exposed_targets: std::cell::RefCell::new(
-                sparagmos_mir::FastMap::default(),
-            ),
-            exposed_fn_ptrs: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),
             code_seeds: std::cell::RefCell::new(
@@ -2070,7 +2076,9 @@ impl<'a> Interpreter<'a> {
             adt_instance_keys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             mat_origins: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             debug_ctl: None,
-        }
+        };
+        interp.init_address_space();
+        interp
     }
 
     /// The pre-decoded body cache (see [`crate::decode`]).
