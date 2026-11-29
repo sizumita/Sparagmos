@@ -65,6 +65,8 @@ name: Auto Merge
 on:
   pull_request_target:
     types: [opened, reopened, closed]
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
