@@ -664,13 +664,31 @@ jobs:
           path: |
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-kmc-solid_asp3
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-nintendo-switch-freestanding
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-oe-linux-gnu
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-hermit
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-illumos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-l4re-uclibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-linux-gnu_ilp32
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-linux-pauthtest
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-netbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nto-qnx700
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nto-qnx710
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nto-qnx710_iosock
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nuttx
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-openbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-qnx
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-redox
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-teeos
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-trusty
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-wrs-vxworks
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-hermit
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-gnu_ilp32
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-netbsd
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-none-softfloat
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none-softfloat
@@ -679,29 +697,51 @@ jobs:
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-darwin
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-ios
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-tvos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armeb-unknown-linux-gnueabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv4t-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv4t-unknown-linux-gnueabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv5te-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv5te-unknown-linux-uclibceabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-unknown-freebsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-unknown-netbsd-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6k-nintendo-3ds
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-oe-linux-gnueabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-rtems-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-sony-vita-newlibeabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-freebsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-linux-uclibceabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-linux-uclibceabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-netbsd-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-wrs-vxworks-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-nuttx-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-nuttx-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7k-apple-watchos
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7s-apple-ios
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/avr-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfeb-unknown-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfel-unknown-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/csky-unknown-linux-gnuabiv2
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/csky-unknown-linux-gnuabiv2hf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-linux-musl
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-none-elf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-qurt
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i386-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i586-unknown-netbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i586-unknown-redox
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-oe-linux-gnu
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-pc-nto-qnx700
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-haiku
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-hurd-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-netbsd
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-gnu
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-msvc
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-win7-windows-gnu
@@ -778,7 +818,7 @@ jobs:
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64h-apple-darwin
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s2-none-elf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s3-none-elf
-          key: tier3-std-1.100.0-v6
+          key: tier3-std-1.100.0-v7
 
       - name: Build tier-3 std from source
         run: python3 scripts/build-tier3-std.py
@@ -1157,13 +1197,31 @@ jobs:
           path: |
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-kmc-solid_asp3
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-nintendo-switch-freestanding
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-oe-linux-gnu
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-hermit
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-illumos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-l4re-uclibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-linux-gnu_ilp32
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-linux-pauthtest
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-managarm-mlibc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-netbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nto-qnx700
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nto-qnx710
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nto-qnx710_iosock
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-nuttx
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-openbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-qnx
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-redox
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-teeos
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-unknown-trusty
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-uwp-windows-msvc
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64-wrs-vxworks
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-hermit
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-gnu_ilp32
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-linux-musl
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-netbsd
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64_be-unknown-none-softfloat
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/aarch64v8r-unknown-none-softfloat
@@ -1172,29 +1230,51 @@ jobs:
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-darwin
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-ios
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/arm64e-apple-tvos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armeb-unknown-linux-gnueabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armebv7r-none-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv4t-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv4t-unknown-linux-gnueabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv5te-none-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv5te-unknown-linux-uclibceabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-none-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-unknown-freebsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6-unknown-netbsd-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv6k-nintendo-3ds
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-oe-linux-gnueabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-rtems-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-sony-vita-newlibeabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-freebsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-linux-uclibceabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-linux-uclibceabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-netbsd-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-unknown-trusty
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7-wrs-vxworks-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabi
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-kmc-solid_asp3-eabihf
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-nuttx-eabi
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7a-nuttx-eabihf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7k-apple-watchos
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/armv7s-apple-ios
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/avr-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfeb-unknown-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/bpfel-unknown-none
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/csky-unknown-linux-gnuabiv2
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/csky-unknown-linux-gnuabiv2hf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-linux-musl
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-none-elf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/hexagon-unknown-qurt
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i386-apple-ios
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i586-unknown-netbsd
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i586-unknown-redox
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-apple-darwin
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-oe-linux-gnu
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-pc-nto-qnx700
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-haiku
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-helenos
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-hurd-gnu
+            ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-unknown-netbsd
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-gnu
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-uwp-windows-msvc
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/i686-win7-windows-gnu
@@ -1271,7 +1351,7 @@ jobs:
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/x86_64h-apple-darwin
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s2-none-elf
             ${{ steps.sysroot.outputs.path }}/lib/rustlib/xtensa-esp32s3-none-elf
-          key: tier3-std-1.100.0-v6
+          key: tier3-std-1.100.0-v7
 
       - name: Build tier-3 std from source
         run: python3 scripts/build-tier3-std.py
