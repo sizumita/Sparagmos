@@ -855,6 +855,84 @@ fn const_contains_alias(c: &TyConst) -> bool {
     }
 }
 
+/// Whether a constant is or contains an unevaluated
+/// const expression (see `match_impl_const`): a binding
+/// disagreement between such a constant and another
+/// constant cannot be settled without evaluating it,
+/// which the screen never does.
+fn const_contains_unevaluated(c: &TyConst) -> bool {
+    match c.kind() {
+        TyConstKind::Unevaluated(..) => true,
+        _ => false,
+    }
+}
+
+/// Whether a type contains an unevaluated const
+/// expression in any of its generic arguments or nested
+/// shapes, the way `ty_contains_alias` finds a projection
+/// nested in a compound shape.
+fn ty_contains_unevaluated_const(ty: &Ty) -> bool {
+    match guarded_ty_kind(ty) {
+        Some(TyKind::RigidTy(rigid)) => match rigid {
+            RigidTy::Adt(_, args)
+            | RigidTy::FnDef(_, args)
+            | RigidTy::Closure(_, args)
+            | RigidTy::Coroutine(_, args)
+            | RigidTy::CoroutineClosure(_, args)
+            | RigidTy::CoroutineWitness(_, args) => {
+                args.0.iter().any(generic_arg_contains_unevaluated_const)
+            }
+            RigidTy::Ref(_, inner, _)
+            | RigidTy::RawPtr(inner, _)
+            | RigidTy::Slice(inner)
+            | RigidTy::Pat(inner, _) => ty_contains_unevaluated_const(&inner),
+            RigidTy::Array(elem, len) => {
+                ty_contains_unevaluated_const(&elem) || const_contains_unevaluated(&len)
+            }
+            RigidTy::Tuple(ts) => ts.iter().any(ty_contains_unevaluated_const),
+            RigidTy::FnPtr(sig) => sig
+                .skip_binder()
+                .inputs_and_output
+                .iter()
+                .any(ty_contains_unevaluated_const),
+            RigidTy::Dynamic(preds, _) => preds.iter().any(|pred| match &pred.value {
+                ExistentialPredicate::Trait(tref) => tref
+                    .generic_args
+                    .0
+                    .iter()
+                    .any(generic_arg_contains_unevaluated_const),
+                ExistentialPredicate::Projection(p) => {
+                    p.generic_args
+                        .0
+                        .iter()
+                        .any(generic_arg_contains_unevaluated_const)
+                        || match &p.term {
+                            TermKind::Type(t) => ty_contains_unevaluated_const(t),
+                            TermKind::Const(c) => const_contains_unevaluated(c),
+                        }
+                }
+                ExistentialPredicate::AutoTrait(_) => false,
+            }),
+            _ => false,
+        },
+        Some(TyKind::Alias(_, alias)) => {
+            alias.args.0.iter().any(generic_arg_contains_unevaluated_const)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a generic argument is or contains an
+/// unevaluated const expression (see
+/// `const_contains_unevaluated`).
+fn generic_arg_contains_unevaluated_const(arg: &GenericArgKind) -> bool {
+    match arg {
+        GenericArgKind::Type(t) => ty_contains_unevaluated_const(t),
+        GenericArgKind::Const(c) => const_contains_unevaluated(c),
+        GenericArgKind::Lifetime(_) => false,
+    }
+}
+
 /// Whether an implementation with the trait-reference
 /// self type `impl_self` applies to the resolved self
 /// type `target`, recording the implementation's generic
@@ -1393,6 +1471,27 @@ fn bind_impl_arg(
             let unresolved_projection =
                 |a: &GenericArgKind| generic_arg_contains_alias(a);
             if unresolved_projection(prev) || unresolved_projection(&arg) {
+                note_resolution_inconclusive();
+            }
+            // A disagreement one side of which is or
+            // contains an unevaluated const expression is
+            // just as unsettled: an implementation const
+            // parameter bound through its self type to
+            // `{ M + 0 }` and compared against the trait
+            // argument`s evaluated `3` disagrees in
+            // spelling, but telling the expression from
+            // the value takes evaluating it, which the
+            // screen never does (see `match_impl_const`,
+            // whose direct comparisons are inconclusive
+            // for the same reason). Neither side contains
+            // a type alias here, so the projection check
+            // above never fires for this shape. Record the
+            // resolution as inconclusive instead of
+            // treating the disagreement as proof that the
+            // projection cannot normalize.
+            if generic_arg_contains_unevaluated_const(prev)
+                || generic_arg_contains_unevaluated_const(&arg)
+            {
                 note_resolution_inconclusive();
             }
             false

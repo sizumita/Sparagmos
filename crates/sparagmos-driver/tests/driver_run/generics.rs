@@ -945,6 +945,63 @@ fn run_mode_dyn_bound_projection_unevaluated_const_impl_runs() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
 }
 
+const DYN_BOUND_PROJECTION_UNEVALUATED_CONST_BINDING_SRC: &str = r#"
+#![feature(generic_const_exprs)]
+#![allow(incomplete_features)]
+trait Trait {
+    type Assoc;
+}
+trait Carrier<const N: usize> {
+    type Item: Trait + ?Sized;
+}
+struct Wrap<const N: usize>(std::marker::PhantomData<[(); N]>);
+impl<const N: usize> Carrier<N> for Wrap<N> {
+    type Item = dyn Trait<Assoc = u32>;
+}
+struct Holder<const M: usize>
+where
+    Wrap<{ M + 0 }>: Carrier<M>,
+{
+    field: <<Wrap<{ M + 0 }> as Carrier<M>>::Item as Trait>::Assoc,
+}
+fn main() {
+    let h = Holder::<3> { field: 42 };
+    println!("{}", h.field);
+}
+"#;
+
+#[test]
+fn run_mode_dyn_bound_projection_unevaluated_const_binding_runs() {
+    // The implementation const parameter `N` appears in
+    // both the implementation`s self type (`Wrap<N>`) and
+    // its trait argument (`Carrier<N>`). Matching it
+    // against `Wrap<{ M + 0 }>: Carrier<M>` at `M = 3`
+    // binds `N` to the unevaluated `{ M + 0 }` through the
+    // self type, then compares that binding against the
+    // trait argument`s evaluated `3`. Neither side
+    // contains a type alias, so the disagreement used to
+    // be treated as conclusive and the screen rejected
+    // `main`. Telling the unevaluated expression from the
+    // value takes evaluating it, which the screen never
+    // does, so the disagreement is inconclusive and the
+    // implementation stays a candidate -- natively the
+    // program prints 42.
+    let dir = temp_dir("dyn-bound-projection-unevaluated-const-binding");
+    let src = fixture(
+        &dir,
+        "dyn_bound_projection_unevaluated_const_binding.rs",
+        DYN_BOUND_PROJECTION_UNEVALUATED_CONST_BINDING_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the unevaluated-const-binding projection program runs; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "42\n");
+}
+
 const DYN_BOUND_PROJECTION_LIFETIME_ARG_SRC: &str = r#"
 trait Trait {
     type Assoc;
