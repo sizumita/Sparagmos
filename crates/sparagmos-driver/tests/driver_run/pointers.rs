@@ -4600,6 +4600,187 @@ fn run_mode_wrapped_maybeuninit_byte_add_write_lands() {
     assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
 }
 
+const VEC_PLACE_ABSORBED_U32_WRITE_SRC: &str = r#"
+fn main() {
+    let mut v: Vec<u8> = vec![0xFF; 8];
+    unsafe {
+        ((v.as_mut_ptr()).add(1) as *mut u32).write(9);
+    }
+    assert_eq!(v, vec![0xFF, 9, 0, 0, 0, 0xFF, 0xFF, 0xFF]);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_vec_place_absorbed_u32_write_spans_elements() {
+    // Issue #501, the absorbed-index form over a Vec place:
+    // a byte-denominated `u32` store at byte offset 1 of a
+    // `Vec<u8>`'s storage had its displacement absorbed into
+    // element index 1, so the shaped store declined the byte
+    // view (the place's ADT type prices no byte positions)
+    // and the projected assignment stored the value into the
+    // single denoted element -- only the low byte landed and
+    // the pointee's remaining three bytes stayed stale. The
+    // byte view now prices a Vec place's element list as an
+    // array for shaped stores, and a shape whose width or
+    // scalar kind differs from the denoted element's splices
+    // its declared width at the element's byte position.
+    let dir = temp_dir("vec-place-absorbed-u32-write");
+    let src = fixture(
+        &dir,
+        "vec_place_absorbed_u32_write.rs",
+        VEC_PLACE_ABSORBED_U32_WRITE_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the absorbed byte-denominated write must splice the pointee's declared width; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
+const VEC_PLACE_ABSORBED_U64_WRITE_SRC: &str = r#"
+fn main() {
+    let mut v: Vec<u32> = vec![0xFFFF_FFFF; 4];
+    unsafe {
+        ((v.as_mut_ptr() as *mut u8).add(4) as *mut u64).write(9);
+    }
+    assert_eq!(v, vec![0xFFFF_FFFF, 9, 0, 0xFFFF_FFFF]);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_vec_place_absorbed_u64_write_spans_elements() {
+    // Issue #501, the wider-pointee form: a `u64` store at
+    // byte offset 4 of a `Vec<u32>`'s storage (element index
+    // 1 after absorption) was judged a whole-element store
+    // of the `u32` element, truncating the pointee's upper
+    // four bytes -- element 2 kept its old value instead of
+    // taking the store's zero upper half.
+    let dir = temp_dir("vec-place-absorbed-u64-write");
+    let src = fixture(
+        &dir,
+        "vec_place_absorbed_u64_write.rs",
+        VEC_PLACE_ABSORBED_U64_WRITE_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the wider pointee's full width must land across both elements; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
+const VEC_PLACE_ABSORBED_U16_WRITE_SRC: &str = r#"
+fn main() {
+    let mut v: Vec<u32> = vec![0xFFFF_FFFF; 2];
+    unsafe {
+        ((v.as_mut_ptr() as *mut u8).add(4) as *mut u16).write(9);
+    }
+    assert_eq!(v, vec![0xFFFF_FFFF, 0xFFFF_0009]);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_vec_place_absorbed_u16_write_preserves_element_tail() {
+    // Issue #501, the narrower-pointee form: a `u16` store
+    // at byte offset 4 of a `Vec<u32>`'s storage replaced
+    // the whole denoted `u32` element with the widened
+    // value, destroying the element's upper two bytes,
+    // which the two-byte store does not denote.
+    let dir = temp_dir("vec-place-absorbed-u16-write");
+    let src = fixture(
+        &dir,
+        "vec_place_absorbed_u16_write.rs",
+        VEC_PLACE_ABSORBED_U16_WRITE_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the narrower pointee must splice only its own two bytes; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
+const VEC_PLACE_ABSORBED_U32_INTO_U64_SRC: &str = r#"
+fn main() {
+    let mut v: Vec<u64> = vec![0xFFFF_FFFF_FFFF_FFFF; 2];
+    unsafe {
+        ((v.as_mut_ptr() as *mut u8).add(8) as *mut u32).write(0x1234_5678);
+    }
+    assert_eq!(v, vec![0xFFFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_1234_5678]);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_vec_place_absorbed_u32_write_preserves_element_head() {
+    // Issue #501, the narrower-pointee form over a wider
+    // element: a `u32` store at byte offset 8 of a
+    // `Vec<u64>`'s storage replaced the whole denoted `u64`
+    // element, zeroing the upper half the four-byte store
+    // does not denote.
+    let dir = temp_dir("vec-place-absorbed-u32-into-u64");
+    let src = fixture(
+        &dir,
+        "vec_place_absorbed_u32_into_u64.rs",
+        VEC_PLACE_ABSORBED_U32_INTO_U64_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the narrower pointee must leave the element's upper half standing; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
+const ARRAY_ABSORBED_F32_WRITE_SRC: &str = r#"
+fn main() {
+    let mut a = [0u32; 2];
+    unsafe {
+        ((a.as_mut_ptr() as *mut u8).add(4) as *mut f32).write(1.5f32);
+    }
+    assert_eq!(a[0], 0);
+    assert_eq!(a[1], 0x3FC0_0000);
+    println!("ok");
+}
+"#;
+
+#[test]
+fn run_mode_array_absorbed_f32_write_lands_as_bytes() {
+    // Issue #501, the kind-mismatch form at equal width: an
+    // `f32` store at byte offset 4 of a `[u32; 2]` place
+    // (element index 1 after absorption) was judged the
+    // denoted element's whole-value store and rejected as a
+    // type mismatch (expected Uint(U32), found float),
+    // instead of splicing the pointee's four bytes into the
+    // element's storage.
+    let dir = temp_dir("array-absorbed-f32-write");
+    let src = fixture(
+        &dir,
+        "array_absorbed_f32_write.rs",
+        ARRAY_ABSORBED_F32_WRITE_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the float pointee's bytes must land in the element's storage; stderr={stderr}"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "ok\n");
+}
+
 const DST_REF_PTR_ARITH_SRC: &str = r#"
 use std::ffi::OsStr;
 use std::path::Path;

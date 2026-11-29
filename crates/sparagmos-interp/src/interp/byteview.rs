@@ -2261,6 +2261,35 @@ impl<'a> Interpreter<'a> {
         }
         let (projection, mut base, base_ty, func, place_desc) =
             self.byte_view_base(frames, target)?;
+        // A shaped store over a Vec place whose position the
+        // offset evaluation absorbed into an element index
+        // (Issue #501): the place's declared ADT type does not
+        // denominate its element list's storage in bytes, so
+        // -- as `byte_view_base` already does for a
+        // byte-displaced position -- the view prices the
+        // place as the array of its stored elements; a list
+        // they do not price keeps the declared type, and the
+        // store keeps the ordinary path.
+        let base_ty = if matches!(target, Resolved::Place { .. })
+            && is_vec_adt_ty(&base_ty)
+        {
+            let priced = match target {
+                Resolved::Place {
+                    frame_pos, local, ..
+                } => frames.get(*frame_pos).and_then(|frame| {
+                    let body = self.program().functions.get(&frame.func)?;
+                    self.vec_place_array_ty(
+                        body.local_elem_sizes.get(*local).copied().flatten(),
+                        &base,
+                        &base_ty,
+                    )
+                }),
+                _ => None,
+            };
+            priced.unwrap_or(base_ty)
+        } else {
+            base_ty
+        };
         let pos = if projection
             .iter()
             .any(|s| matches!(s, RefProj::ByteOffset(_)))
@@ -2312,12 +2341,37 @@ impl<'a> Interpreter<'a> {
             // exists for a shape narrower than the position
             // it lands in, whose whole-value store would
             // replace more than the shape denotes.
-            if let Some(t) = &pos_ty {
-                if self
-                    .ty_size(t)
-                    .is_some_and(|s| s as usize == width)
-                {
-                    return None;
+            // The denoted position's own scalar denomination,
+            // when the type walk names one: a store whose
+            // shape is a different scalar kind is not the
+            // position's whole-value store even at the same
+            // width -- judged by the position's type, the
+            // value is rejected or re-denominated instead of
+            // landing as the pointee's bytes (Issue #501).
+            // The exact-cover declines below therefore stand
+            // only when the denomination agrees with the
+            // shape (or names no scalar at all, the newtype
+            // case the whole-value store denominates).
+            let kind_mismatch = pos_ty
+                .as_ref()
+                .and_then(scalar_shape_of_ty)
+                .is_some_and(|ps| ps != *shape)
+                && matches!(
+                    position_value,
+                    Value::Int(_)
+                        | Value::Uint(_)
+                        | Value::Float(_)
+                        | Value::Float128(_)
+                        | Value::Bool(_)
+                );
+            if !kind_mismatch {
+                if let Some(t) = &pos_ty {
+                    if self
+                        .ty_size(t)
+                        .is_some_and(|s| s as usize == width)
+                    {
+                        return None;
+                    }
                 }
             }
             // The type evidence above ends where the walk's
@@ -2333,10 +2387,22 @@ impl<'a> Interpreter<'a> {
             // `MaybeUninit` place's readers perform cannot
             // denominate (they carry no union table), where the
             // plain store keeps the value's own form.
-            if pos_size.is_some_and(|s| s == width) {
+            if !kind_mismatch && pos_size.is_some_and(|s| s == width) {
                 return None;
             }
-            if !wider_scalar && !aggregate {
+            // A shape wider than the denoted position, where
+            // the position is an element of a sequence the
+            // byte layout prices: the store's remaining bytes
+            // land in the following elements, which the
+            // splice below composes -- the whole-value store
+            // would truncate the shape to the denoted element
+            // (Issue #501).
+            let spans = pos_size.is_some_and(|s| width > s)
+                && matches!(
+                    self.byte_layout_of_ty(&base_ty),
+                    Some(ByteLayout::Seq(..))
+                );
+            if !wider_scalar && !aggregate && !kind_mismatch && !spans {
                 return None;
             }
             off
