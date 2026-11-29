@@ -518,6 +518,48 @@ fn rvalue_liveness(rv: &Rvalue, uses: &mut [u64], n: usize) {
 /// The locals a statement reads (`uses`) and the local it
 /// wholly writes (`defs`): a projected assignment reads its
 /// root (a partial write), an unprojected one defines it.
+/// Whether an assignment's destination value denotes a
+/// source local's storage: the statement forms a reference
+/// to a place, extracts a pointer's address integer, or
+/// copies / casts a pointer value onward. Only for these
+/// does the destination coexist with the statement's
+/// sources at the defining boundary (see the note in
+/// `compute_slot_layout`); any other destination holds its
+/// sources' values, and its interval starts after the
+/// statement, so a source can die at the statement.
+fn def_denotes_storage(kind: &StatementKind, body: &Body) -> bool {
+    let StatementKind::Assign(_, rv) = kind else {
+        return false;
+    };
+    match rv {
+        Rvalue::Ref(_) | Rvalue::PtrToInt(_) => true,
+        Rvalue::Use(op)
+        | Rvalue::Cast(op, _)
+        | Rvalue::DataPtr(op)
+        | Rvalue::PtrField(op, _)
+        | Rvalue::PtrFieldFirstElem(op, _)
+        | Rvalue::PtrCastUnits(op, _)
+        | Rvalue::PtrFirstElem(op)
+        | Rvalue::PtrArrayBase(op)
+        | Rvalue::BoxDerefTransmute(op)
+        | Rvalue::Materialize(op, _)
+        | Rvalue::Unsize(op, _) => operand_is_pointer(op, body),
+        _ => false,
+    }
+}
+
+/// Whether a plain-place operand's declared type is a
+/// pointer type (a reference or raw pointer -- the two
+/// share one representation in this IR).
+fn operand_is_pointer(op: &Operand, body: &Body) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => {
+            matches!(body.local_tys.get(p.local.0), Some(Ty::Ref(_)))
+        }
+        _ => false,
+    }
+}
+
 fn statement_liveness(
     kind: &StatementKind,
     uses: &mut [u64],
@@ -1541,9 +1583,23 @@ impl<'a> Interpreter<'a> {
                     for w in 0..words {
                         cur[w] = su[w] | (cur[w] & !sd[w]);
                     }
+                    // The defining-boundary note (see the
+                    // terminator boundary above) applies to a
+                    // statement's destination only when its
+                    // value denotes a source local's storage:
+                    // a plain value copy's destination holds
+                    // the source's value, not its storage, and
+                    // noting it at the boundary would make it
+                    // interfere with the source it merely
+                    // copies -- the source's slot could then
+                    // be neither squatted in nor displaced
+                    // into by the source's successor (the
+                    // displaced-blocker shape).
+                    let note_def = def_denotes_storage(&stmt.kind, body);
                     for l in 0..n {
                         if (cur[l / 64] >> (l % 64) & 1 == 1
-                            || sd[l / 64] >> (l % 64) & 1 == 1)
+                            || (note_def
+                                && sd[l / 64] >> (l % 64) & 1 == 1))
                             && !managed[l]
                         {
                             live_points.entry((l, bi)).or_default().push(si);
