@@ -591,3 +591,166 @@ fn main() {
 "#;
     run_ok("execve-missing", aux, main, "execve-enoent-ok\n");
 }
+
+/// The aux crate wrapping `fork` / `waitpid` for the
+/// fork cases below, in the shape of the execve cases.
+const FORK_AUX: &str = r#"
+#![feature(rustc_private)]
+extern crate libc;
+
+pub fn fork() -> i32 {
+    unsafe { libc::fork() }
+}
+
+pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32 {
+    unsafe { libc::waitpid(pid, status, options) }
+}
+
+pub fn errno() -> i32 {
+    unsafe { *libc::__errno_location() }
+}
+"#;
+
+/// `fork` duplicates the guest: the child copy runs on
+/// from the call with the answer 0 and its own process
+/// id, the parent copy answers the child's id, and
+/// `waitpid` reports the child's exit as the raw status
+/// word (the `process-panic-after-fork` shape, reduced).
+#[test]
+fn libc_fork_child_exit_status() {
+    let main = r#"
+extern crate libcaux;
+use std::os::unix::process::ExitStatusExt;
+
+fn main() {
+    let child = libcaux::fork();
+    assert!(child >= 0);
+    if child == 0 {
+        println!("from child");
+        std::process::exit(42);
+    }
+    let mut status: i32 = 0;
+    let got = libcaux::waitpid(child, &mut status, 0);
+    assert_eq!(got, child);
+    let status = std::process::ExitStatus::from_raw(status);
+    assert_eq!(status.code(), Some(42));
+    println!("child exited 42");
+}
+"#;
+    run_ok_args(
+        "fork-exit",
+        FORK_AUX,
+        main,
+        &["--guest-process-host"],
+        "from child\nchild exited 42\n",
+    );
+}
+
+/// A forked child whose guest aborts dies by the
+/// signal: the parent copy's `waitpid` reports a
+/// SIGABRT death, not an exit code.
+#[test]
+fn libc_fork_child_abort_is_signal_death() {
+    let main = r#"
+#![feature(panic_always_abort)]
+extern crate libcaux;
+use std::os::unix::process::ExitStatusExt;
+
+fn main() {
+    let child = libcaux::fork();
+    assert!(child >= 0);
+    if child == 0 {
+        std::panic::always_abort();
+        panic!("child dies");
+    }
+    let mut status: i32 = 0;
+    let got = libcaux::waitpid(child, &mut status, 0);
+    assert_eq!(got, child);
+    let status = std::process::ExitStatus::from_raw(status);
+    assert_eq!(status.signal(), Some(6));
+    println!("child sigabrt ok");
+}
+"#;
+    run_ok_args(
+        "fork-abort",
+        FORK_AUX,
+        main,
+        &["--guest-process-host"],
+        "child sigabrt ok\n",
+    );
+}
+
+/// A forked child the guest itself raises a signal on
+/// dies by that signal: the allocator-trap shape of
+/// `process-panic-after-fork`, reduced to the raise.
+#[test]
+fn libc_fork_child_raise_is_signal_death() {
+    let aux = r#"
+#![feature(rustc_private)]
+extern crate libc;
+
+pub fn fork() -> i32 {
+    unsafe { libc::fork() }
+}
+
+pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32 {
+    unsafe { libc::waitpid(pid, status, options) }
+}
+
+pub fn raise(sig: i32) -> i32 {
+    unsafe { libc::raise(sig) }
+}
+"#;
+    let main = r#"
+extern crate libcaux;
+use std::os::unix::process::ExitStatusExt;
+
+fn main() {
+    let child = libcaux::fork();
+    assert!(child >= 0);
+    if child == 0 {
+        libcaux::raise(10);
+        std::process::exit(0);
+    }
+    let mut status: i32 = 0;
+    let got = libcaux::waitpid(child, &mut status, 0);
+    assert_eq!(got, child);
+    let status = std::process::ExitStatus::from_raw(status);
+    assert_eq!(status.signal(), Some(10));
+    println!("child sigusr1 ok");
+}
+"#;
+    run_ok_args(
+        "fork-raise",
+        aux,
+        main,
+        &["--guest-process-host"],
+        "child sigusr1 ok\n",
+    );
+}
+
+/// `waitpid` on a process the guest did not fork is
+/// the call's normal failure: -1 with `ECHILD` in the
+/// errno cell -- a wait never reaps a child of the
+/// process host.
+#[test]
+fn libc_waitpid_non_child_is_echild() {
+    let main = r#"
+extern crate libcaux;
+use std::ptr;
+
+fn main() {
+    let rc = libcaux::waitpid(999_999, ptr::null_mut(), 0);
+    assert_eq!(rc, -1);
+    assert_eq!(libcaux::errno(), 10, "ECHILD must be recorded");
+    println!("waitpid-echild-ok");
+}
+"#;
+    run_ok_args(
+        "waitpid-echild",
+        FORK_AUX,
+        main,
+        &["--guest-process-host"],
+        "waitpid-echild-ok\n",
+    );
+}

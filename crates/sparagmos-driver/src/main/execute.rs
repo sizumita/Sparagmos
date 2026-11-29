@@ -235,6 +235,30 @@ pub(crate) fn execute(
         }
     }
 
+    if run.forked_child {
+        // This process is the child copy of a guest
+        // `libc::fork` (see `CapturedRun::forked_child`):
+        // its death is the forked child's, and the guest's
+        // streams are already flushed above, so a crash
+        // outcome dies by its signal here instead of
+        // exiting with the crash code a parent run
+        // reconstructs a spawned child's death from. The
+        // parent copy's `waitpid` then reports the native
+        // status word. Normal ends (a return, a
+        // `process::exit`, an unwound panic's 101) keep
+        // the exit codes computed below -- they are the
+        // child's own codes natively too.
+        match &run.result {
+            Err(sparagmos_interp::MirRunError::Interp(
+                sparagmos_interp::InterpError::Abort { message },
+            )) => die_as_forked_child(abort_signal(message)),
+            Err(sparagmos_interp::MirRunError::Interp(
+                sparagmos_interp::InterpError::Segfault { .. },
+            )) => die_as_forked_child(libc::SIGSEGV),
+            _ => {}
+        }
+    }
+
     let exit_code = match run.result {
         Ok(sparagmos_interp::Value::Unit) => 0,
         Ok(ref value) if entry_returns_exit_code(c, entry_index) => {
@@ -378,6 +402,32 @@ pub(crate) fn execute(
         let _ = out.flush();
     }
     exit_code
+}
+
+/// The signal a forked child's abort outcome dies by:
+/// a guest the interpreter terminated by a signal names
+/// it in the outcome (the default signal disposition's
+/// message); every other abort -- a double panic, a
+/// panic under `panic_always_abort`, an explicit abort
+/// -- is the SIGABRT an aborting process dies on.
+fn abort_signal(message: &str) -> libc::c_int {
+    message
+        .strip_prefix("guest terminated by signal ")
+        .and_then(|rest| rest.trim().parse::<libc::c_int>().ok())
+        .unwrap_or(libc::SIGABRT)
+}
+
+/// End this process by `signal`, as the forked child of
+/// a guest `libc::fork` dies natively: raise the signal
+/// on this process and let its default disposition kill
+/// it. If the raise returns -- this process holds the
+/// signal blocked or ignored -- `abort` still ends it,
+/// itself a SIGABRT death.
+fn die_as_forked_child(signal: libc::c_int) -> ! {
+    unsafe {
+        libc::raise(signal);
+    }
+    std::process::abort()
 }
 
 /// The `debug` entry point: run a debugger session over the

@@ -754,6 +754,8 @@ pub(crate) fn libc_sys_lookup(canonical: &str) -> Option<Builtin> {
         "libc::pipe" | "libc::unix::pipe" => Builtin::LibcPipe,
         "libc::fcntl" | "libc::unix::fcntl" => Builtin::LibcFcntl,
         "libc::execve" | "libc::unix::execve" => Builtin::LibcExecve,
+        "libc::fork" | "libc::unix::fork" => Builtin::LibcFork,
+        "libc::waitpid" | "libc::unix::waitpid" => Builtin::LibcWaitpid,
         _ => return None,
     })
 }

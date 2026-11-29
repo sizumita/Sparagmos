@@ -94,6 +94,14 @@ pub struct CapturedRun {
     /// table). Counters of a record whose body was never entered
     /// stay zero, as they do natively.
     pub coverage_counts: Vec<Vec<u64>>,
+    /// Whether the run executed as the child copy of a
+    /// guest `libc::fork`: the process running it is a
+    /// real forked copy of the driver, so when the run
+    /// ends the caller applies the child's own death --
+    /// a crash outcome dies by its signal -- instead of
+    /// the standing exit codes a parent run reconstructs
+    /// a child's death from.
+    pub forked_child: bool,
 }
 
 /// Like [`interpret_mir`], but also returns the captured guest stdout.
@@ -187,6 +195,7 @@ fn interpret_mir_captured_impl(
                     stdout: String::new(),
                     stderr: String::new(),
                     coverage_counts: Vec::new(),
+                    forked_child: false,
                 };
             }
             let mut interp = Interpreter::with_config(&ir_program, config);
@@ -339,6 +348,7 @@ fn interpret_mir_captured_impl(
                 stdout: interp.output().to_string(),
                 stderr: interp.error_output().to_string(),
                 coverage_counts: interp.coverage_counts(),
+                forked_child: interp.forked_child(),
             }
         }
         Err(e) => CapturedRun {
@@ -346,6 +356,7 @@ fn interpret_mir_captured_impl(
             stdout: String::new(),
             stderr: String::new(),
             coverage_counts: Vec::new(),
+            forked_child: false,
         },
     }
 }

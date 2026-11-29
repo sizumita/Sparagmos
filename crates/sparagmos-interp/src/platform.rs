@@ -277,6 +277,63 @@ pub(crate) fn host_prctl(
     None
 }
 
+/// The host C library's `fork`, backing the libc
+/// builtin of the same name: the guest runs in-process,
+/// so the host call duplicates this process --
+/// interpreter state included -- exactly as it
+/// duplicates a native program's memory. The parent
+/// copy answers the child's process id, the child copy
+/// answers 0. Hosts without the call (Windows) report
+/// `None` and the caller names the operation
+/// unsupported.
+#[cfg(unix)]
+pub(crate) fn host_fork() -> Option<std::ffi::c_int> {
+    extern "C" {
+        #[link_name = "fork"]
+        fn fork() -> std::ffi::c_int;
+    }
+    Some(unsafe { fork() })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn host_fork() -> Option<std::ffi::c_int> {
+    None
+}
+
+/// The host C library's `waitpid`, backing the libc
+/// builtin of the same name: wait on a child this
+/// process really forked (see [`host_fork`]) and report
+/// its raw status word, the encoding the guest's
+/// `ExitStatus::from_raw` reads. Hosts without the call
+/// report `None` and the caller names the operation
+/// unsupported.
+#[cfg(unix)]
+pub(crate) fn host_waitpid(
+    pid: std::ffi::c_int,
+    status: &mut std::ffi::c_int,
+    options: std::ffi::c_int,
+) -> Option<std::ffi::c_int> {
+    extern "C" {
+        #[link_name = "waitpid"]
+        fn waitpid(
+            pid: std::ffi::c_int,
+            status: *mut std::ffi::c_int,
+            options: std::ffi::c_int,
+        ) -> std::ffi::c_int;
+    }
+    Some(unsafe { waitpid(pid, status, options) })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn host_waitpid(
+    pid: std::ffi::c_int,
+    status: &mut std::ffi::c_int,
+    options: std::ffi::c_int,
+) -> Option<std::ffi::c_int> {
+    let _ = (pid, status, options);
+    None
+}
+
 /// The host C library's `clearenv`, backing the libc
 /// builtin of the same name: a glibc/BSD libc extension
 /// with no macOS or Windows equivalent, so hosts without
