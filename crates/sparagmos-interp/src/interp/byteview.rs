@@ -1517,11 +1517,129 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The array type that denominates a raw element block's
+    /// flat storage for the byte view (see the `Alloc` arm of
+    /// [`Self::byte_view_base`]): the block's elements are the
+    /// stored tuple's items, and their width is priced only
+    /// when the records that denominate it agree -- the width
+    /// undisplaced shaped and element-typed accesses recorded
+    /// for the block (see `record_elem_block_width`), and the
+    /// width the allocation's recorded layout size divides
+    /// into over the stored element count. Either record
+    /// alone prices the block when the other is absent; both
+    /// present and disagreeing, a width outside the scalar
+    /// widths, a span the layout's size does not cover, or a
+    /// stored element that does not fit the width (or is not
+    /// a scalar of one consistent form) leaves the block
+    /// unpriced, and its accesses keep the element paths. An
+    /// unwritten slot among the elements is the zero storage
+    /// the splice convention already assumes.
+    fn elem_block_byte_view_ty(&self, id: u64, base: &Value) -> Option<Ty> {
+        let Value::Tuple(items) = base else {
+            return None;
+        };
+        if items.is_empty() {
+            return None;
+        }
+        let count = items.len() as u64;
+        let layout = self.alloc_layout(id);
+        let layout_width = layout.and_then(|(size, _)| {
+            if size == 0 || size % count != 0 {
+                None
+            } else {
+                Some(size / count)
+            }
+        });
+        let width = match (self.elem_block_width(id), layout_width) {
+            (Some(recorded), Some(from_layout)) => {
+                if recorded != from_layout {
+                    return None;
+                }
+                recorded
+            }
+            (Some(recorded), None) => recorded,
+            (None, Some(from_layout)) => from_layout,
+            (None, None) => return None,
+        };
+        if !matches!(width, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        if let Some((size, _)) = layout {
+            if width * count > size {
+                return None;
+            }
+        }
+        let mut elem_ty: Option<Ty> = None;
+        for item in items {
+            let form = match item {
+                Value::Uninit => continue,
+                Value::Uint(u) => {
+                    if width < 16 && *u > (1u128 << (8 * width)) - 1 {
+                        return None;
+                    }
+                    Ty::Uint(match width {
+                        1 => UintTy::U8,
+                        2 => UintTy::U16,
+                        4 => UintTy::U32,
+                        8 => UintTy::U64,
+                        _ => UintTy::U128,
+                    })
+                }
+                Value::Int(i) => {
+                    if width < 16 {
+                        let bound = 1i128 << (8 * width - 1);
+                        if *i < -bound || *i >= bound {
+                            return None;
+                        }
+                    }
+                    Ty::Int(match width {
+                        1 => IntTy::I8,
+                        2 => IntTy::I16,
+                        4 => IntTy::I32,
+                        8 => IntTy::I64,
+                        _ => IntTy::I128,
+                    })
+                }
+                Value::Float(f) => match width {
+                    4 => {
+                        if !f.is_nan() && (*f as f32) as f64 != *f {
+                            return None;
+                        }
+                        Ty::Float(FloatTy::F32)
+                    }
+                    8 => Ty::Float(FloatTy::F64),
+                    _ => return None,
+                },
+                Value::Float128(_) => {
+                    if width != 16 {
+                        return None;
+                    }
+                    Ty::Float(FloatTy::F128)
+                }
+                Value::Bool(_) => {
+                    if width != 1 {
+                        return None;
+                    }
+                    Ty::Bool
+                }
+                _ => return None,
+            };
+            match &elem_ty {
+                None => elem_ty = Some(form),
+                Some(prev) if *prev == form => {}
+                Some(_) => return None,
+            }
+        }
+        let elem_ty = elem_ty?;
+        Some(Ty::Array(Box::new(elem_ty), count))
+    }
+
     /// The base value, declared base type, and error context
     /// of a place/static/allocation target, for the byte view
     /// (see [`Self::byte_view_read`]). `None` for targets the
-    /// view does not judge (a constant aggregate, a raw
-    /// element block) and for a base whose declared type is
+    /// view does not judge (a constant aggregate, or a raw
+    /// element block at an undisplaced position) and for a
+    /// base whose declared type is
     /// not recorded: a place's is in its home body's table, a
     /// static's in the program's, and an allocation's in the
     /// record its creation point left (see the `alloc_tys`
@@ -1570,8 +1688,34 @@ impl<'a> Interpreter<'a> {
                 // exists, is its element type, which does not
                 // denominate the block's whole storage; the
                 // block's positions keep the element paths.
+                // A byte-displaced position is the exception
+                // (Issue #501): the displacement denominates
+                // in bytes over the block's flat storage, a
+                // position no element path names, so the view
+                // prices the block as the array its allocation
+                // layout and stored elements corroborate (see
+                // `elem_block_byte_view_ty`); a block they do
+                // not price keeps the element paths.
                 if self.is_elem_block(*id) {
-                    return None;
+                    if !projection
+                        .iter()
+                        .any(|s| matches!(s, RefProj::ByteOffset(_)))
+                    {
+                        return None;
+                    }
+                    let base = self.alloc_base(*id).ok()?;
+                    let base_ty = self.elem_block_byte_view_ty(*id, &base)?;
+                    let func = frames
+                        .last()
+                        .map(|f| f.func.clone())
+                        .unwrap_or_else(|| "<allocation>".to_string());
+                    return Some((
+                        projection,
+                        base,
+                        base_ty,
+                        func,
+                        format!("allocation #{id}"),
+                    ));
                 }
                 let base = self.alloc_base(*id).ok()?;
                 let base_ty = self.alloc_ty(*id)?;

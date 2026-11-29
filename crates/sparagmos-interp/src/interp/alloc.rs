@@ -494,10 +494,39 @@ impl<'a> Interpreter<'a> {
         self.elem_blocks.borrow().contains(&id)
     }
 
+    /// Record the width (in bytes) an access denominated
+    /// element block `id`'s elements in (see the
+    /// `elem_block_widths` field): the first denomination
+    /// stands, a second that agrees confirms it, and one
+    /// that disagrees marks the block ambiguous, after which
+    /// no denomination is ever taken from the record.
+    pub(crate) fn record_elem_block_width(&self, id: u64, width: u64) {
+        if width == 0 {
+            return;
+        }
+        let mut widths = self.elem_block_widths.borrow_mut();
+        match widths.get(&id) {
+            None => {
+                widths.insert(id, Some(width));
+            }
+            Some(Some(prev)) if *prev != width => {
+                widths.insert(id, None);
+            }
+            _ => {}
+        }
+    }
+
+    /// The unambiguous element width recorded for element
+    /// block `id`, if any access denominated one.
+    pub(crate) fn elem_block_width(&self, id: u64) -> Option<u64> {
+        self.elem_block_widths.borrow().get(&id).copied().flatten()
+    }
+
     pub(crate) fn free_alloc(&self, id: u64) {
         self.allocs.borrow_mut().remove(&id);
         self.glue_dropped_allocs.borrow_mut().remove(&id);
         self.elem_blocks.borrow_mut().remove(&id);
+        self.elem_block_widths.borrow_mut().remove(&id);
         self.alloc_tys.borrow_mut().remove(&id);
     }
 

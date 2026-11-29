@@ -2211,7 +2211,7 @@ impl<'a> Interpreter<'a> {
     /// from whichever record covers it: the raw allocator
     /// builtins' table, the box builtins' layout table, or
     /// the recorded pointee type.
-    fn alloc_layout(&self, id: u64) -> Option<(u64, u64)> {
+    pub(crate) fn alloc_layout(&self, id: u64) -> Option<(u64, u64)> {
         if let Some(l) = self.alloc_layouts.borrow().get(&id) {
             return Some(*l);
         }
