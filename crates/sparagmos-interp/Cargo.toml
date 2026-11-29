@@ -6,3 +6,8 @@ license.workspace = true
 
 [dependencies]
 sparagmos-mir = { path = "../sparagmos-mir" }
+# libc is used ONLY for OS primitives (mmap / munmap for the
+# guest-memory substrate in interp/guestmem.rs); on Windows
+# the corresponding primitives are declared directly there,
+# as libc's Windows bindings do not carry them.
+libc = "0.2"

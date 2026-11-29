@@ -29,6 +29,7 @@ dependencies = [
 name = "sparagmos-interp"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sparagmos-mir",
 ]
 

@@ -11868,6 +11868,9 @@ impl<'a> Interpreter<'a> {
                         ))
                     }
                 };
+                // R1 census (issue #1162): the requested
+                // extent, noted observationally only.
+                crate::interp::note_alloc_request(size);
                 let align = u128::from(alloc_align_arg(&vals[1]));
                 // The uninitialised form stores nothing per byte,
                 // so only the zeroed form has a materialisation
@@ -11917,6 +11920,9 @@ impl<'a> Interpreter<'a> {
                         ))
                     }
                 };
+                // R1 census (issue #1162): as for
+                // `__rust_alloc` above.
+                crate::interp::note_alloc_request(new_size);
                 let realloc_align = u128::from(alloc_align_arg(&vals[2]));
                 let ptr = unwrap_wrapper(&vals[0]).clone();
                 // A block-base pointer: the empty projection, or
