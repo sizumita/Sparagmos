@@ -811,11 +811,17 @@ on push and schedule runs, and on dispatch runs when the
   census records targets-macho.rs and targets-pe.rs, so
   those two records are attempted. Of the 136 further
   triples targets-elf.rs names, the table covers the 40
-  whose largest buildable set is `core,alloc`; its 95
-  full-set triples are deferred because together they
-  would exceed the repository cache budget, so the
-  remaining blocked compile-check records are the three
-  naming xtensa-esp32-none-elf and targets-elf.rs itself. The measure-host jobs do not run this
+  whose largest buildable set is `core,alloc` and the
+  first 40 of its 95 full-set triples in alphabetical
+  order (the aarch64, aarch64_be, armeb/armv4t/armv5te/
+  armv6/armv7, csky and i586/i686 families, through
+  i686-unknown-netbsd, built with the full
+  `core,std,panic_unwind` set); its remaining 55 full-set
+  triples are deferred because together with the entries
+  already cached they would exceed the repository cache
+  budget, so the remaining blocked compile-check records
+  are the three naming xtensa-esp32-none-elf and
+  targets-elf.rs itself. The measure-host jobs do not run this
   step; the table's triples are judged in the Linux class.
 
 ### Stage 4 (the rustdoc harness)

@@ -234,17 +234,78 @@ class TableTest(unittest.TestCase):
         self.assertEqual(bts.TIER3_STD["xtensa-esp32s2-none-elf"], ca)
         self.assertEqual(bts.TIER3_STD["xtensa-esp32s3-none-elf"], ca)
 
+    def test_increment7_entries(self):
+        full = ("core", "std", "panic_unwind")
+        self.assertEqual(bts.TIER3_STD["aarch64-oe-linux-gnu"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-hermit"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-illumos"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-l4re-uclibc"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-linux-gnu_ilp32"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-netbsd"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-nto-qnx700"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-nto-qnx710"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-nto-qnx710_iosock"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-nuttx"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-openbsd"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-qnx"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-unknown-redox"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64-wrs-vxworks"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64_be-unknown-hermit"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64_be-unknown-linux-gnu_ilp32"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64_be-unknown-linux-musl"], full)
+        self.assertEqual(bts.TIER3_STD["aarch64_be-unknown-netbsd"], full)
+        self.assertEqual(bts.TIER3_STD["armeb-unknown-linux-gnueabi"], full)
+        self.assertEqual(bts.TIER3_STD["armv4t-unknown-linux-gnueabi"], full)
+        self.assertEqual(bts.TIER3_STD["armv5te-unknown-linux-uclibceabi"], full)
+        self.assertEqual(bts.TIER3_STD["armv6-unknown-freebsd"], full)
+        self.assertEqual(bts.TIER3_STD["armv6-unknown-netbsd-eabihf"], full)
+        self.assertEqual(bts.TIER3_STD["armv6k-nintendo-3ds"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-oe-linux-gnueabihf"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-sony-vita-newlibeabihf"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-unknown-freebsd"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-unknown-linux-uclibceabi"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-unknown-linux-uclibceabihf"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-unknown-netbsd-eabihf"], full)
+        self.assertEqual(bts.TIER3_STD["armv7-wrs-vxworks-eabihf"], full)
+        self.assertEqual(bts.TIER3_STD["armv7a-nuttx-eabi"], full)
+        self.assertEqual(bts.TIER3_STD["armv7a-nuttx-eabihf"], full)
+        self.assertEqual(bts.TIER3_STD["csky-unknown-linux-gnuabiv2hf"], full)
+        self.assertEqual(bts.TIER3_STD["i586-unknown-netbsd"], full)
+        self.assertEqual(bts.TIER3_STD["i586-unknown-redox"], full)
+        self.assertEqual(bts.TIER3_STD["i686-oe-linux-gnu"], full)
+        self.assertEqual(bts.TIER3_STD["i686-unknown-haiku"], full)
+        self.assertEqual(bts.TIER3_STD["i686-unknown-hurd-gnu"], full)
+        self.assertEqual(bts.TIER3_STD["i686-unknown-netbsd"], full)
+
     def test_table_entry_set_is_the_union(self):
         self.assertEqual(set(bts.TIER3_STD), {
             "aarch64-kmc-solid_asp3",
             "aarch64-nintendo-switch-freestanding",
+            "aarch64-oe-linux-gnu",
             "aarch64-unknown-helenos",
+            "aarch64-unknown-hermit",
+            "aarch64-unknown-illumos",
+            "aarch64-unknown-l4re-uclibc",
+            "aarch64-unknown-linux-gnu_ilp32",
             "aarch64-unknown-linux-pauthtest",
             "aarch64-unknown-managarm-mlibc",
+            "aarch64-unknown-netbsd",
+            "aarch64-unknown-nto-qnx700",
+            "aarch64-unknown-nto-qnx710",
+            "aarch64-unknown-nto-qnx710_iosock",
+            "aarch64-unknown-nuttx",
+            "aarch64-unknown-openbsd",
+            "aarch64-unknown-qnx",
+            "aarch64-unknown-redox",
             "aarch64-unknown-teeos",
             "aarch64-unknown-trusty",
             "aarch64-uwp-windows-msvc",
+            "aarch64-wrs-vxworks",
+            "aarch64_be-unknown-hermit",
             "aarch64_be-unknown-linux-gnu",
+            "aarch64_be-unknown-linux-gnu_ilp32",
+            "aarch64_be-unknown-linux-musl",
+            "aarch64_be-unknown-netbsd",
             "aarch64_be-unknown-none-softfloat",
             "aarch64v8r-unknown-none",
             "aarch64v8r-unknown-none-softfloat",
@@ -253,29 +314,51 @@ class TableTest(unittest.TestCase):
             "arm64e-apple-darwin",
             "arm64e-apple-ios",
             "arm64e-apple-tvos",
+            "armeb-unknown-linux-gnueabi",
             "armebv7r-none-eabi",
             "armebv7r-none-eabihf",
             "armv4t-none-eabi",
+            "armv4t-unknown-linux-gnueabi",
             "armv5te-none-eabi",
+            "armv5te-unknown-linux-uclibceabi",
             "armv6-none-eabi",
             "armv6-none-eabihf",
+            "armv6-unknown-freebsd",
+            "armv6-unknown-netbsd-eabihf",
+            "armv6k-nintendo-3ds",
+            "armv7-oe-linux-gnueabihf",
             "armv7-rtems-eabihf",
+            "armv7-sony-vita-newlibeabihf",
+            "armv7-unknown-freebsd",
+            "armv7-unknown-linux-uclibceabi",
+            "armv7-unknown-linux-uclibceabihf",
+            "armv7-unknown-netbsd-eabihf",
             "armv7-unknown-trusty",
+            "armv7-wrs-vxworks-eabihf",
             "armv7a-kmc-solid_asp3-eabi",
             "armv7a-kmc-solid_asp3-eabihf",
+            "armv7a-nuttx-eabi",
+            "armv7a-nuttx-eabihf",
             "armv7k-apple-watchos",
             "armv7s-apple-ios",
             "avr-none",
             "bpfeb-unknown-none",
             "bpfel-unknown-none",
             "csky-unknown-linux-gnuabiv2",
+            "csky-unknown-linux-gnuabiv2hf",
             "hexagon-unknown-linux-musl",
             "hexagon-unknown-none-elf",
             "hexagon-unknown-qurt",
             "i386-apple-ios",
+            "i586-unknown-netbsd",
+            "i586-unknown-redox",
             "i686-apple-darwin",
+            "i686-oe-linux-gnu",
             "i686-pc-nto-qnx700",
+            "i686-unknown-haiku",
             "i686-unknown-helenos",
+            "i686-unknown-hurd-gnu",
+            "i686-unknown-netbsd",
             "i686-uwp-windows-gnu",
             "i686-uwp-windows-msvc",
             "i686-win7-windows-gnu",

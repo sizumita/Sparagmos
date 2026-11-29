@@ -27,8 +27,14 @@ build-std run as its entry ticket); the remaining 95 carry
 the full set, and each full-set entry installs on the order
 of 100 MB of rlibs, so adding all 95 at once would grow the
 cached sysroots by roughly 9.5 GB, past the 10 GB repository
-cache budget. They are left for a later increment, and
-targets-elf.rs stays blocked until they land. For those triples the only source of a std the pinned
+cache budget. The seventh increment adds the first 40 of
+those 95 in alphabetical order (the aarch64, aarch64_be,
+armeb/armv4t/armv5te/armv6/armv7, csky and i586/i686
+families, through i686-unknown-netbsd), each with the full
+`core,std,panic_unwind` set its sixth-increment probe
+established; the remaining 55 full-set triples are left for
+later increments, and targets-elf.rs stays blocked until
+they land. For those triples the only source of a std the pinned
 compiler will accept is the compiler itself: rustc refuses rlibs
 whose metadata another compiler version produced, so the std
 must be built by the pinned 1.100.0 compiler from its own
@@ -50,8 +56,8 @@ build; xtensa-esp32-none-elf fails the same way inside
 compiler_builtins, so not even core builds for it and it
 stays blocked regardless of this pipeline. (Its
 esp32s2/esp32s3 siblings do build `core,alloc`; their espidf
-variants carry the full set and are part of the deferred 95
-above.) Full std also fails to build for the helenos
+variants carry the full set and are part of the 55 full-set
+triples still deferred after the seventh increment above.) Full std also fails to build for the helenos
 triples, the managarm-mlibc triples, x86_64-lynx-lynxos178
 and i686-pc-nto-qnx700, so those are registered with the
 `core,alloc` set that does build, like m68k. Core-only triples
@@ -100,13 +106,31 @@ TOOLCHAIN = "1.100.0"
 TIER3_STD = {
     "aarch64-kmc-solid_asp3": ("core", "alloc"),
     "aarch64-nintendo-switch-freestanding": ("core", "alloc"),
+    "aarch64-oe-linux-gnu": ("core", "std", "panic_unwind"),
     "aarch64-unknown-helenos": ("core", "alloc"),
+    "aarch64-unknown-hermit": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-illumos": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-l4re-uclibc": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-linux-gnu_ilp32": ("core", "std", "panic_unwind"),
     "aarch64-unknown-linux-pauthtest": ("core", "std", "panic_unwind"),
     "aarch64-unknown-managarm-mlibc": ("core", "alloc"),
+    "aarch64-unknown-netbsd": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-nto-qnx700": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-nto-qnx710": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-nto-qnx710_iosock": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-nuttx": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-openbsd": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-qnx": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-redox": ("core", "std", "panic_unwind"),
     "aarch64-unknown-teeos": ("core", "alloc"),
     "aarch64-unknown-trusty": ("core", "alloc"),
     "aarch64-uwp-windows-msvc": ("core", "std", "panic_unwind"),
+    "aarch64-wrs-vxworks": ("core", "std", "panic_unwind"),
+    "aarch64_be-unknown-hermit": ("core", "std", "panic_unwind"),
     "aarch64_be-unknown-linux-gnu": ("core", "std", "panic_unwind"),
+    "aarch64_be-unknown-linux-gnu_ilp32": ("core", "std", "panic_unwind"),
+    "aarch64_be-unknown-linux-musl": ("core", "std", "panic_unwind"),
+    "aarch64_be-unknown-netbsd": ("core", "std", "panic_unwind"),
     "aarch64_be-unknown-none-softfloat": ("core", "alloc"),
     "aarch64v8r-unknown-none": ("core", "alloc"),
     "aarch64v8r-unknown-none-softfloat": ("core", "alloc"),
@@ -115,29 +139,51 @@ TIER3_STD = {
     "arm64e-apple-darwin": ("core", "std", "panic_unwind"),
     "arm64e-apple-ios": ("core", "std", "panic_unwind"),
     "arm64e-apple-tvos": ("core", "std", "panic_unwind"),
+    "armeb-unknown-linux-gnueabi": ("core", "std", "panic_unwind"),
     "armebv7r-none-eabi": ("core", "alloc"),
     "armebv7r-none-eabihf": ("core", "alloc"),
     "armv4t-none-eabi": ("core", "alloc"),
+    "armv4t-unknown-linux-gnueabi": ("core", "std", "panic_unwind"),
     "armv5te-none-eabi": ("core", "alloc"),
+    "armv5te-unknown-linux-uclibceabi": ("core", "std", "panic_unwind"),
     "armv6-none-eabi": ("core", "alloc"),
     "armv6-none-eabihf": ("core", "alloc"),
+    "armv6-unknown-freebsd": ("core", "std", "panic_unwind"),
+    "armv6-unknown-netbsd-eabihf": ("core", "std", "panic_unwind"),
+    "armv6k-nintendo-3ds": ("core", "std", "panic_unwind"),
+    "armv7-oe-linux-gnueabihf": ("core", "std", "panic_unwind"),
     "armv7-rtems-eabihf": ("core", "alloc"),
+    "armv7-sony-vita-newlibeabihf": ("core", "std", "panic_unwind"),
+    "armv7-unknown-freebsd": ("core", "std", "panic_unwind"),
+    "armv7-unknown-linux-uclibceabi": ("core", "std", "panic_unwind"),
+    "armv7-unknown-linux-uclibceabihf": ("core", "std", "panic_unwind"),
+    "armv7-unknown-netbsd-eabihf": ("core", "std", "panic_unwind"),
     "armv7-unknown-trusty": ("core", "alloc"),
+    "armv7-wrs-vxworks-eabihf": ("core", "std", "panic_unwind"),
     "armv7a-kmc-solid_asp3-eabi": ("core", "alloc"),
     "armv7a-kmc-solid_asp3-eabihf": ("core", "alloc"),
+    "armv7a-nuttx-eabi": ("core", "std", "panic_unwind"),
+    "armv7a-nuttx-eabihf": ("core", "std", "panic_unwind"),
     "armv7k-apple-watchos": ("core", "std", "panic_unwind"),
     "armv7s-apple-ios": ("core", "std", "panic_unwind"),
     "avr-none": ("core", "alloc"),
     "bpfeb-unknown-none": ("core", "alloc"),
     "bpfel-unknown-none": ("core", "alloc"),
     "csky-unknown-linux-gnuabiv2": ("core", "std", "panic_unwind"),
+    "csky-unknown-linux-gnuabiv2hf": ("core", "std", "panic_unwind"),
     "hexagon-unknown-linux-musl": ("core", "std", "panic_unwind"),
     "hexagon-unknown-none-elf": ("core", "alloc"),
     "hexagon-unknown-qurt": ("core", "alloc"),
     "i386-apple-ios": ("core", "std", "panic_unwind"),
+    "i586-unknown-netbsd": ("core", "std", "panic_unwind"),
+    "i586-unknown-redox": ("core", "std", "panic_unwind"),
     "i686-apple-darwin": ("core", "std", "panic_unwind"),
+    "i686-oe-linux-gnu": ("core", "std", "panic_unwind"),
     "i686-pc-nto-qnx700": ("core", "alloc"),
+    "i686-unknown-haiku": ("core", "std", "panic_unwind"),
     "i686-unknown-helenos": ("core", "alloc"),
+    "i686-unknown-hurd-gnu": ("core", "std", "panic_unwind"),
+    "i686-unknown-netbsd": ("core", "std", "panic_unwind"),
     "i686-uwp-windows-gnu": ("core", "std", "panic_unwind"),
     "i686-uwp-windows-msvc": ("core", "std", "panic_unwind"),
     "i686-win7-windows-gnu": ("core", "std", "panic_unwind"),
