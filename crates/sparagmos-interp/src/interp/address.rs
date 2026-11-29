@@ -518,6 +518,271 @@ fn rvalue_liveness(rv: &Rvalue, uses: &mut [u64], n: usize) {
 /// The locals a statement reads (`uses`) and the local it
 /// wholly writes (`defs`): a projected assignment reads its
 /// root (a partial write), an unprojected one defines it.
+/// Whether a place reads through one of the `carriers`:
+/// its root local is a carrier and its projection starts
+/// with a dereference, so the access observes the storage
+/// a carrier denotes rather than the carrier's own value.
+fn place_derefs_carrier(
+    place: &Place,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    carriers.contains(&place.local.0)
+        && matches!(
+            place.projection.first(),
+            Some(ProjectionElem::Deref)
+        )
+}
+
+fn operand_derefs_carrier(
+    op: &Operand,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => {
+            place_derefs_carrier(p, carriers)
+        }
+        Operand::Constant(_) => false,
+    }
+}
+
+/// Whether an rvalue reads through one of the `carriers`
+/// (see [`place_derefs_carrier`]); mirrors the operand
+/// walk of [`rvalue_liveness`].
+fn rvalue_derefs_carrier(
+    rv: &Rvalue,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match rv {
+        Rvalue::Use(op)
+        | Rvalue::UnaryOp(_, op)
+        | Rvalue::Cast(op, _)
+        | Rvalue::Unsize(op, _)
+        | Rvalue::BoxDerefTransmute(op)
+        | Rvalue::DataPtr(op)
+        | Rvalue::Materialize(op, _)
+        | Rvalue::PtrToInt(op)
+        | Rvalue::FnPtrToPtr(op)
+        | Rvalue::PtrField(op, _)
+        | Rvalue::PtrFieldFirstElem(op, _)
+        | Rvalue::PtrCastUnits(op, _)
+        | Rvalue::PtrFirstElem(op)
+        | Rvalue::PtrArrayBase(op)
+        | Rvalue::PtrFieldBase(op, _)
+        | Rvalue::WrapArrayElems(op)
+        | Rvalue::UnwrapArrayElems(op)
+        | Rvalue::UnwrapSliceElems(op)
+        | Rvalue::WrapSliceElems(op)
+        | Rvalue::BytesToStr(op)
+        | Rvalue::IntToPtr(op)
+        | Rvalue::EnumToInt(op, ..)
+        | Rvalue::IntToEnum(op, ..)
+        | Rvalue::SliceEnumToInt(op, ..)
+        | Rvalue::SliceIntToEnum(op, ..)
+        | Rvalue::Reinterpret(op, ..)
+        | Rvalue::IntToPtrWrapped { operand: op, .. }
+        | Rvalue::ScalarToPtrWrapped { operand: op, .. }
+        | Rvalue::EnumToPtrWrapped { operand: op, .. }
+        | Rvalue::IntToEnumWrapped { operand: op, .. }
+        | Rvalue::Repeat(op, _) => {
+            operand_derefs_carrier(op, carriers)
+        }
+        Rvalue::BinaryOp(_, pair)
+        | Rvalue::CheckedBinaryOp(_, pair) => {
+            operand_derefs_carrier(&pair.0, carriers)
+                || operand_derefs_carrier(&pair.1, carriers)
+        }
+        Rvalue::AggregateTuple(ops)
+        | Rvalue::CoroutineAggregate(ops) => ops
+            .iter()
+            .any(|op| operand_derefs_carrier(op, carriers)),
+        Rvalue::AggregateAdt { operands, .. }
+        | Rvalue::ClosureAggregate { operands, .. } => operands
+            .iter()
+            .any(|op| operand_derefs_carrier(op, carriers)),
+        Rvalue::RawPtrAggregate { data, meta } => {
+            operand_derefs_carrier(data, carriers)
+                || meta
+                    .as_ref()
+                    .is_some_and(|m| operand_derefs_carrier(m, carriers))
+        }
+        Rvalue::PtrOffset(a, b, ..) => {
+            operand_derefs_carrier(a, carriers)
+                || operand_derefs_carrier(b, carriers)
+        }
+        // A reference formed through a dereference
+        // (`&*holder`, the raw-pointer formation) denotes
+        // the taken storage but does not read it: the
+        // formed reference is itself a denoting local, and
+        // a later read through it is what the scan catches.
+        Rvalue::Ref(_) | Rvalue::Reborrow(_) => false,
+        Rvalue::Len(p)
+        | Rvalue::Discriminant(p, ..)
+        | Rvalue::CopyForDeref(p)
+        | Rvalue::ShapedLoad(p, ..) => {
+            place_derefs_carrier(p, carriers)
+        }
+        Rvalue::ThreadLocalRef(_) | Rvalue::Unsupported(_) => false,
+    }
+}
+
+/// Whether a statement reads through one of the
+/// `carriers` (see [`place_derefs_carrier`]); mirrors
+/// [`statement_liveness`].
+fn statement_derefs_carrier(
+    kind: &StatementKind,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match kind {
+        StatementKind::Assign(place, rv) => {
+            place_derefs_carrier(place, carriers)
+                || rvalue_derefs_carrier(rv, carriers)
+        }
+        StatementKind::ShapedStore { place, value, .. } => {
+            place_derefs_carrier(place, carriers)
+                || operand_derefs_carrier(value, carriers)
+        }
+        StatementKind::SetDiscriminant { place, .. } => {
+            place_derefs_carrier(place, carriers)
+        }
+        StatementKind::Assume(op) => {
+            operand_derefs_carrier(op, carriers)
+        }
+        StatementKind::CopyNonOverlapping { src, dst, count } => {
+            operand_derefs_carrier(src, carriers)
+                || operand_derefs_carrier(dst, carriers)
+                || operand_derefs_carrier(count, carriers)
+        }
+        StatementKind::StorageLive(_)
+        | StatementKind::StorageDead(_)
+        | StatementKind::Nop
+        | StatementKind::Coverage(..)
+        | StatementKind::Unsupported(_) => false,
+    }
+}
+
+/// Whether a terminator reads through one of the
+/// `carriers` (see [`place_derefs_carrier`]); mirrors
+/// [`terminator_liveness`], which likewise does not model
+/// an asm block's register steps as place reads.
+fn terminator_derefs_carrier(
+    kind: &TerminatorKind,
+    carriers: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    match kind {
+        TerminatorKind::SwitchInt { discr, .. } => {
+            operand_derefs_carrier(discr, carriers)
+        }
+        TerminatorKind::Call {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|op| operand_derefs_carrier(op, carriers))
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::CallIndirect {
+            func,
+            args,
+            destination,
+            ..
+        } => {
+            operand_derefs_carrier(func, carriers)
+                || args
+                    .iter()
+                    .any(|op| operand_derefs_carrier(op, carriers))
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::CallTrait {
+            receiver,
+            args,
+            stamp,
+            destination,
+            ..
+        } => {
+            operand_derefs_carrier(receiver, carriers)
+                || operand_derefs_carrier(args, carriers)
+                || stamp.as_ref().is_some_and(|s| {
+                    operand_derefs_carrier(s, carriers)
+                })
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::CallBuiltin {
+            args, destination, ..
+        } => {
+            args.iter()
+                .any(|op| operand_derefs_carrier(op, carriers))
+                || place_derefs_carrier(destination, carriers)
+        }
+        TerminatorKind::Drop { place, .. } => {
+            place_derefs_carrier(place, carriers)
+        }
+        TerminatorKind::Assert { cond, .. } => {
+            operand_derefs_carrier(cond, carriers)
+        }
+        TerminatorKind::Goto { .. }
+        | TerminatorKind::Resume
+        | TerminatorKind::Abort
+        | TerminatorKind::Return
+        | TerminatorKind::Unreachable
+        | TerminatorKind::InlineAsm { .. }
+        | TerminatorKind::Unsupported(_) => false,
+    }
+}
+
+/// The locals whose values may denote `taken`'s storage:
+/// the direct holders of a reference to it (the locals
+/// whose `carry` set names it) and, transitively, every
+/// local a reference formed through one of those flows
+/// into -- a raw pointer formed as `&*holder` denotes the
+/// taken storage, not the holder's own, while the
+/// one-step `carry` graph records it as holding the
+/// holder.
+fn denoting_locals(
+    carry: &[sparagmos_mir::FastSet<usize>],
+    taken: usize,
+) -> sparagmos_mir::FastSet<usize> {
+    let mut denoting: sparagmos_mir::FastSet<usize> =
+        sparagmos_mir::FastSet::default();
+    loop {
+        let mut changed = false;
+        for (h, held) in carry.iter().enumerate() {
+            if h == taken || denoting.contains(&h) {
+                continue;
+            }
+            if held.contains(&taken)
+                || held.iter().any(|t| denoting.contains(t))
+            {
+                denoting.insert(h);
+                changed = true;
+            }
+        }
+        if !changed {
+            return denoting;
+        }
+    }
+}
+
+/// Whether any statement or terminator of `body` reads
+/// through one of the denoting locals of a taken storage.
+/// Such a read observes the taken storage itself, so the
+/// storage must stay distinct for as long as the denoting
+/// graph reaches: the block-end extension of the
+/// address-taken exposure in `compute_slot_layout` may
+/// only be narrowed to the denoting locals' live range
+/// when this is false.
+fn body_derefs_carrier(
+    body: &Body,
+    denoting: &sparagmos_mir::FastSet<usize>,
+) -> bool {
+    let carriers = denoting;
+    body.blocks.iter().any(|block| {
+        block
+            .statements
+            .iter()
+            .any(|stmt| statement_derefs_carrier(&stmt.kind, &carriers))
+            || terminator_derefs_carrier(&block.terminator, &carriers)
+    })
+}
+
 /// Whether an assignment's destination value denotes a
 /// source local's storage: the statement forms a reference
 /// to a place, extracts a pointer's address integer, or
@@ -1845,9 +2110,55 @@ impl<'a> Interpreter<'a> {
                     }
                 } else {
                     let block_len = body.blocks[bi].statements.len();
+                    // The extension within the take block does
+                    // not always have to run to the block's
+                    // end: the storage only needs to stay
+                    // distinct while a holder can still
+                    // observe it. When every holder is an
+                    // unmanaged local whose exact live points
+                    // are known (a managed holder's range is a
+                    // hull, not points) and no holder ever
+                    // dereferences the taken storage, the
+                    // holders' last live point in this block
+                    // is the storage's real horizon -- past it
+                    // the reference survives only as an
+                    // integer or not at all, and extending
+                    // further would scatter a later
+                    // block-scoped local whose scope is
+                    // disjoint (the `&v as *const _ as usize`
+                    // scopes, whose holders die at the cast
+                    // mid-block and whose second scope must
+                    // be free to take the slot).
+                    let mut cap = block_len;
+                    {
+                        // The denoting locals of this storage:
+                        // its direct holders and everything a
+                        // reference formed through one of them
+                        // flows into. The cap may only use
+                        // their points when none of them is
+                        // managed (a managed range is a hull,
+                        // not points) and nothing ever
+                        // dereferences the storage through one
+                        // of them.
+                        let denoting = denoting_locals(&carry, taken);
+                        if !denoting.iter().any(|&h| managed[h])
+                            && !body_derefs_carrier(body, &denoting)
+                        {
+                            let last = base_points
+                                .iter()
+                                .filter(|((l, b), _)| {
+                                    *b == bi && denoting.contains(l)
+                                })
+                                .flat_map(|(_, pts)| pts.iter().copied())
+                                .max();
+                            if let Some(last) = last {
+                                cap = last.max(from);
+                            }
+                        }
+                    }
                     let pts =
                         live_points.entry((taken, bi)).or_default();
-                    for b in from..=block_len {
+                    for b in from..=cap {
                         if !pts.contains(&b) {
                             pts.push(b);
                         }
