@@ -1508,8 +1508,26 @@ impl<'a> Interpreter<'a> {
                 for w in 0..words {
                     cur[w] = tu[w] | (cur[w] & !td[w]);
                 }
+                // A destination is also noted at its defining
+                // boundary: the destination's storage is
+                // written while the statement reads its
+                // sources, so the two coexist at that
+                // boundary. Without the note, a local's
+                // interval starts one boundary after the
+                // statement that creates it, and the
+                // temporaries of its own initializer -- whose
+                // ranges end at that statement -- read as
+                // disjoint from it: the address integer of
+                // `let a = &v as *const _ as usize` would
+                // share a slot with `v`, and `a`, live across
+                // the second scope, would then block the
+                // second `v` from that slot (the
+                // equal-pointers-unequal shape).
                 for l in 0..n {
-                    if cur[l / 64] >> (l % 64) & 1 == 1 && !managed[l] {
+                    if (cur[l / 64] >> (l % 64) & 1 == 1
+                        || td[l / 64] >> (l % 64) & 1 == 1)
+                        && !managed[l]
+                    {
                         live_points
                             .entry((l, bi))
                             .or_default()
@@ -1524,7 +1542,10 @@ impl<'a> Interpreter<'a> {
                         cur[w] = su[w] | (cur[w] & !sd[w]);
                     }
                     for l in 0..n {
-                        if cur[l / 64] >> (l % 64) & 1 == 1 && !managed[l] {
+                        if (cur[l / 64] >> (l % 64) & 1 == 1
+                            || sd[l / 64] >> (l % 64) & 1 == 1)
+                            && !managed[l]
+                        {
                             live_points.entry((l, bi)).or_default().push(si);
                         }
                     }
@@ -6209,6 +6230,173 @@ mod ptr_equality_tests {
             ),
             live_price,
             "live frame's price is unchanged by the eviction"
+        );
+    }
+
+    /// Two block-scoped locals in *different blocks* of one
+    /// body (the equal-pointers-unequal shape with a call or
+    /// a print between the scopes) share a slot: the second
+    /// scope's holder is defined and last used inside its
+    /// own block, so nothing about it is live in the first
+    /// scope's block -- a block-level liveness that counts a
+    /// use the same block's earlier definition satisfies as
+    /// live-in would propagate the holder to every
+    /// predecessor block and scatter the second local. A
+    /// local spanning both scopes shares with neither.
+    #[test]
+    fn scoped_locals_in_later_blocks_share_slots() {
+        let mut program = Program::new();
+        let goto = |t: usize| TerminatorKind::Goto {
+            target: BasicBlock(t),
+        };
+        let block0 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(7),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(7))),
+                ),
+                Statement::assign(
+                    Place::from_index(2),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(3),
+                    Rvalue::Ref(Place::from_index(2)),
+                ),
+                Statement::assign(
+                    Place::from_index(1),
+                    Rvalue::PtrToInt(Operand::Copy(Place::from_index(3))),
+                ),
+            ],
+            goto(1),
+        );
+        let block1 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(5),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(6),
+                    Rvalue::Ref(Place::from_index(5)),
+                ),
+                Statement::assign(
+                    Place::from_index(4),
+                    Rvalue::PtrToInt(Operand::Copy(Place::from_index(6))),
+                ),
+            ],
+            goto(2),
+        );
+        let block2 = BasicBlockData::new(
+            vec![Statement::assign(
+                Place::from_index(0),
+                Rvalue::Use(Operand::Copy(Place::from_index(7))),
+            )],
+            TerminatorKind::Return,
+        );
+        program.add_function(Body::new(
+            "probe::f",
+            0,
+            vec![
+                Ty::Uint(UintTy::Usize),
+                Ty::Uint(UintTy::Usize),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Uint(UintTy::Usize),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Int(IntTy::I32),
+            ],
+            vec![block0, block1, block2],
+        ));
+        let interp = Interpreter::new(&program);
+        let slots = slots_of(&interp, "probe::f");
+        assert_eq!(
+            slots[2], slots[5],
+            "disjoint block-scoped locals share a slot"
+        );
+        assert_ne!(slots[7], slots[2], "a spanning local does not");
+        assert_ne!(slots[7], slots[5], "a spanning local does not");
+        assert_ne!(
+            slots[1], slots[2],
+            "the address integer does not share with its pointee"
+        );
+    }
+
+    /// The strict-provenance shape: the first scope's
+    /// address reaches its integer through a *call* whose
+    /// destination is the integer local (`addr()`), and the
+    /// integer is live across the second scope. A scalar
+    /// call destination cannot hold the pointer, so it must
+    /// not absorb the argument's carry -- absorbing it
+    /// would keep the first local's storage alive for the
+    /// integer's whole range and scatter the second local,
+    /// though the two scopes are disjoint.
+    #[test]
+    fn scalar_call_result_does_not_carry_the_pointee() {
+        let mut program = Program::new();
+        let block0 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(2),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(3),
+                    Rvalue::Ref(Place::from_index(2)),
+                ),
+            ],
+            TerminatorKind::Call {
+                func: "probe::addr".to_string(),
+                args: vec![Operand::Copy(Place::from_index(3))],
+                destination: Place::from_index(1),
+                target: Some(BasicBlock(1)),
+            },
+        );
+        let block1 = BasicBlockData::new(
+            vec![
+                Statement::assign(
+                    Place::from_index(4),
+                    Rvalue::Use(Operand::Constant(Constant::Uint(0))),
+                ),
+                Statement::assign(
+                    Place::from_index(5),
+                    Rvalue::Ref(Place::from_index(4)),
+                ),
+                Statement::assign(
+                    Place::from_index(6),
+                    Rvalue::PtrToInt(Operand::Copy(Place::from_index(5))),
+                ),
+                Statement::assign(
+                    Place::from_index(0),
+                    Rvalue::Use(Operand::Copy(Place::from_index(1))),
+                ),
+            ],
+            TerminatorKind::Return,
+        );
+        program.add_function(Body::new(
+            "probe::f",
+            0,
+            vec![
+                Ty::Uint(UintTy::Usize),
+                Ty::Uint(UintTy::Usize),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Int(IntTy::I32),
+                Ty::Ref(Box::new(Ty::Int(IntTy::I32))),
+                Ty::Uint(UintTy::Usize),
+            ],
+            vec![block0, block1],
+        ));
+        let interp = Interpreter::new(&program);
+        let slots = slots_of(&interp, "probe::f");
+        assert_eq!(
+            slots[2], slots[4],
+            "disjoint scopes share a slot across a scalar call result"
+        );
+        assert_ne!(
+            slots[1], slots[2],
+            "the address integer does not share with its pointee"
         );
     }
 
