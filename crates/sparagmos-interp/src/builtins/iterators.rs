@@ -4721,6 +4721,30 @@ impl<'a> Interpreter<'a> {
                 slice_iter_step_real(self, frames, self_ty, &fields, false)
             {
                 step?
+            } else if let Some(remaining) = iter_zst_remaining(&fields) {
+                // The zero-sized form the real-layout step
+                // above declines: the end field is the
+                // terminal length as a provenance-free
+                // address and the front pointer never moves;
+                // each step hands it out again and decrements
+                // the stored terminal index, the same
+                // representation the back step reads (see
+                // `iter_zst_bounds`). The `slice::IterMut`
+                // step below reads the same form.
+                if remaining == 0 {
+                    (fields, none_value())
+                } else {
+                    let item = iter_ptr_value(&ptr_field)
+                        .expect("front pointer checked");
+                    let (_, stored_end) =
+                        iter_zst_bounds(&fields).expect("remaining checked");
+                    let new_end =
+                        Value::Ref(RefTarget::Address(stored_end - 1));
+                    (
+                        vec![ptr_field, new_end, fields[2].clone()],
+                        some_value(item),
+                    )
+                }
             } else {
                 return Err(InterpError::type_mismatch(
                     "slice::Iter state",
@@ -9159,7 +9183,20 @@ fn iter_zst_bounds(fields: &[Value]) -> Option<(u64, u64)> {
         }
     }
     let end_field = fields.get(1)?;
-    let Value::Ref(RefTarget::Address(end)) = iter_ptr_value(end_field)? else {
+    let end_ptr = iter_ptr_value(end_field)?;
+    if matches!(end_ptr, Value::Ref(RefTarget::Null)) {
+        // The provenance-free terminal length zero: a
+        // zero-length zero-sized iterator's end is the
+        // null pointer (the address a zero word denotes,
+        // and the form the word decodes back to).
+        let ptr = iter_ptr_value(fields.first()?)?;
+        if matches!(ptr, Value::Ref(RefTarget::Address(_))) {
+            return None;
+        }
+        let cur = iter_ptr_index(fields.first()?, None).unwrap_or(0) as u64;
+        return Some((cur, 0));
+    }
+    let Value::Ref(RefTarget::Address(end)) = end_ptr else {
         return None;
     };
     let ptr = iter_ptr_value(fields.first()?)?;

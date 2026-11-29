@@ -690,22 +690,20 @@ impl<'a> Interpreter<'a> {
                     .get(&func)
                     .and_then(|body| body.local_ty(Local(*local)))
                     .cloned();
-                let frame = &mut frames[*frame_pos];
                 let place_desc = describe_resolved(*local, head);
-                let slot = frame.locals.get_mut(*local).ok_or_else(|| InterpError::UnknownLocal {
-                    func: func.clone(),
-                    local: *local,
-                })?;
-                assign_projected(
-                    slot,
-                    head,
-                    value,
-                    &func,
-                    &place_desc,
-                    false,
-                    Some(self.program()),
-                    root_ty,
-                )
+                let frame = &frames[*frame_pos];
+                self.modify_local(frames, frame, *local, |slot| {
+                    assign_projected(
+                        slot,
+                        head,
+                        value,
+                        &func,
+                        &place_desc,
+                        false,
+                        Some(self.program()),
+                        root_ty,
+                    )
+                })
             }
         }
     }

@@ -102,6 +102,17 @@ pub(crate) enum DefaultState {
     Zero,
 }
 
+/// How a byte span sits in its allocation's init map.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitSpan {
+    /// No byte of the span is initialised.
+    AllUninit,
+    /// Every byte of the span is initialised.
+    AllInit,
+    /// Some bytes are initialised, some are not.
+    Mixed,
+}
+
 /// One allocation table entry: the bookkeeping that is not
 /// bytes, for one live allocation or registered extent.
 #[derive(Clone, Debug)]
@@ -116,14 +127,14 @@ pub(crate) struct AllocEntry {
     /// `(start, end)` offset pairs relative to the allocation's
     /// base address. Range sets keep sparse extents O(1): an
     /// untouched allocation has an empty set whatever its size.
-    pub init: Vec<(u64, u64)>,
+    pub init: std::rc::Rc<Vec<(u64, u64)>>,
     /// Byte ranges explicitly marked uninitialised after the
     /// fact (a `Value::Uninit` store, a `MaybeUninit` write):
     /// they shadow the entry's default, so a range of a
     /// `Zero`-default allocation reads as uninitialised here
     /// even though its neighbours answer zero. Same encoding
     /// as `init`.
-    pub uninit: Vec<(u64, u64)>,
+    pub uninit: std::rc::Rc<Vec<(u64, u64)>>,
     /// Whether the allocation's drop glue has completed (the
     /// legacy model's `glue_dropped_allocs` registry, as a bit
     /// in the table).
@@ -139,8 +150,8 @@ impl AllocEntry {
             size,
             align,
             default,
-            init: Vec::new(),
-            uninit: Vec::new(),
+            init: std::rc::Rc::new(Vec::new()),
+            uninit: std::rc::Rc::new(Vec::new()),
             drop_completed: false,
             tag: None,
         }
@@ -165,23 +176,21 @@ fn range_insert(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
     if start >= end {
         return;
     }
+    // The ranges are sorted and merged, so only a contiguous
+    // window can overlap or touch the inserted range: the
+    // first range ending at or after `start`, extended while
+    // the following ranges begin at or before the (growing)
+    // merged end.
+    let lo = ranges.partition_point(|&(_, re)| re < start);
     let mut s = start;
     let mut e = end;
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len() + 1);
-    for &(rs, re) in ranges.iter() {
-        if re < s || e < rs {
-            out.push((rs, re));
-        } else {
-            s = s.min(rs);
-            e = e.max(re);
-        }
+    let mut hi = lo;
+    while hi < ranges.len() && ranges[hi].0 <= e {
+        s = s.min(ranges[hi].0);
+        e = e.max(ranges[hi].1);
+        hi += 1;
     }
-    // `out` holds the disjoint ranges in order; the merged
-    // range belongs at the position of the first range it
-    // absorbed or skipped past.
-    let pos = out.partition_point(|&(_, re)| re < s);
-    out.insert(pos, (s, e));
-    *ranges = out;
+    ranges.splice(lo..hi, [(s, e)]);
 }
 
 /// Remove `(start, end)` from a sorted, merged, half-open
@@ -190,20 +199,24 @@ fn range_remove(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
     if start >= end {
         return;
     }
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len() + 1);
-    for &(rs, re) in ranges.iter() {
-        if re <= start || rs >= end {
-            out.push((rs, re));
-            continue;
-        }
+    // Only the window of ranges overlapping `(start, end)`
+    // changes: the first range ending after `start`, extended
+    // while ranges begin before `end`. The window's edge
+    // ranges leave their non-overlapped pieces behind.
+    let lo = ranges.partition_point(|&(_, re)| re <= start);
+    let mut pieces: Vec<(u64, u64)> = Vec::new();
+    let mut hi = lo;
+    while hi < ranges.len() && ranges[hi].0 < end {
+        let (rs, re) = ranges[hi];
         if rs < start {
-            out.push((rs, start));
+            pieces.push((rs, start));
         }
         if re > end {
-            out.push((end, re));
+            pieces.push((end, re));
         }
+        hi += 1;
     }
-    *ranges = out;
+    ranges.splice(lo..hi, pieces);
 }
 
 /// Whether `(start, end)` is fully covered by the range set.
@@ -212,7 +225,8 @@ fn range_covered(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
         return true;
     }
     let mut pos = start;
-    for &(rs, re) in ranges {
+    let lo = ranges.partition_point(|&(_, re)| re <= start);
+    for &(rs, re) in &ranges[lo..] {
         if re <= pos {
             continue;
         }
@@ -402,30 +416,34 @@ unsafe impl Allocator for GuestAllocator {
         }
         let old_addr = ptr.as_ptr() as u64;
         let new_addr = new_block.as_ptr() as *mut u8 as u64;
-        let init_ranges: Vec<(u64, u64)> = {
+        let init_ranges: std::rc::Rc<Vec<(u64, u64)>> = {
             let mut st = self.heap.borrow_mut();
             let (ranges, default, shadows) = match st.table.get(&old_addr) {
                 Some(entry) => (entry.init.clone(), entry.default, entry.uninit.clone()),
-                None => (Vec::new(), DefaultState::Uninit, Vec::new()),
+                None => (
+                    std::rc::Rc::new(Vec::new()),
+                    DefaultState::Uninit,
+                    std::rc::Rc::new(Vec::new()),
+                ),
             };
             if let Some(entry) = st.table.get_mut(&new_addr) {
                 entry.default = default;
-                for &(s, e) in &ranges {
+                for &(s, e) in ranges.iter() {
                     let end = e.min(new_layout.size() as u64);
                     if s < end {
-                        range_insert(&mut entry.init, s, end);
+                        range_insert(std::rc::Rc::make_mut(&mut entry.init), s, end);
                     }
                 }
-                for &(s, e) in &shadows {
+                for &(s, e) in shadows.iter() {
                     let end = e.min(new_layout.size() as u64);
                     if s < end {
-                        range_insert(&mut entry.uninit, s, end);
+                        range_insert(std::rc::Rc::make_mut(&mut entry.uninit), s, end);
                     }
                 }
             }
             ranges
         };
-        for (s, e) in init_ranges {
+        for (s, e) in init_ranges.iter().copied() {
             let end = e.min(new_layout.size() as u64);
             if s < end {
                 // SAFETY: both ranges are live allocations of
@@ -478,18 +496,22 @@ unsafe impl Allocator for GuestAllocator {
             Some(entry) => {
                 let old = entry.size;
                 entry.size = new_size;
-                entry.init = entry
-                    .init
-                    .iter()
-                    .filter(|&&(s, _)| s < new_size)
-                    .map(|&(s, e)| (s, e.min(new_size)))
-                    .collect();
-                entry.uninit = entry
-                    .uninit
-                    .iter()
-                    .filter(|&&(s, _)| s < new_size)
-                    .map(|&(s, e)| (s, e.min(new_size)))
-                    .collect();
+                entry.init = std::rc::Rc::new(
+                    entry
+                        .init
+                        .iter()
+                        .filter(|&&(s, _)| s < new_size)
+                        .map(|&(s, e)| (s, e.min(new_size)))
+                        .collect(),
+                );
+                entry.uninit = std::rc::Rc::new(
+                    entry
+                        .uninit
+                        .iter()
+                        .filter(|&&(s, _)| s < new_size)
+                        .map(|&(s, e)| (s, e.min(new_size)))
+                        .collect(),
+                );
                 old
             }
             None => return Err(AllocError),
@@ -525,6 +547,10 @@ struct Region {
 /// One interpreter instance's guest memory: the region
 /// reservations, the heap allocator, and the allocation table
 /// for the non-heap extents (stack / statics / const carves).
+
+
+
+
 pub(crate) struct GuestMemory {
     /// Mapped regions (heap, stacks, statics, const), in
     /// creation order.
@@ -910,8 +936,10 @@ impl GuestMemory {
         let off = addr - base;
         let end = off + len;
         let mut pos = off;
-        let mut ranges = entry.init.iter().peekable();
-        let mut shadows = entry.uninit.iter().peekable();
+        let init_lo = entry.init.partition_point(|&(_, re)| re <= off);
+        let uninit_lo = entry.uninit.partition_point(|&(_, re)| re <= off);
+        let mut ranges = entry.init[init_lo..].iter().peekable();
+        let mut shadows = entry.uninit[uninit_lo..].iter().peekable();
         while pos < end {
             // Skip ranges that end at or before pos.
             while let Some(&&(_, re)) = ranges.peek() {
@@ -973,17 +1001,48 @@ impl GuestMemory {
     pub(crate) fn read_bytes_maybe(&self, addr: u64, len: u64) -> InterpResult<Vec<Option<u8>>> {
         let (base, entry) = self.entry_range(addr, len)?;
         let off = addr - base;
+        let end = off + len;
         let mut out = vec![None; len as usize];
-        for i in 0..len {
-            let pos = off + i;
-            if range_covered(&entry.init, pos, pos + 1) {
+        // One windowed pass over the init ranges overlapping
+        // the span (they are sorted and merged, so a single
+        // scan from the first range that can overlap): a
+        // covered byte reads from the mapping.
+        let init = &entry.init;
+        let start = init.partition_point(|&(_, re)| re <= off);
+        for &(rs, re) in &init[start..] {
+            if rs >= end {
+                break;
+            }
+            let lo = rs.max(off);
+            let hi = re.min(end);
+            for pos in lo..hi {
                 // SAFETY: the byte is inside the owning
                 // allocation's mapping and initialised.
-                out[i as usize] = Some(unsafe { *((addr + i) as *const u8) });
-            } else if entry.default == DefaultState::Zero
-                && !range_covered(&entry.uninit, pos, pos + 1)
-            {
-                out[i as usize] = Some(0);
+                out[(pos - off) as usize] =
+                    Some(unsafe { *((base + pos) as *const u8) });
+            }
+        }
+        if entry.default == DefaultState::Zero {
+            // A byte the init map does not cover and the
+            // uninit map does not claim reads as zero: assume
+            // zero for every byte still unknown, then hand
+            // the uninit-claimed positions back to None.
+            for b in out.iter_mut() {
+                if b.is_none() {
+                    *b = Some(0);
+                }
+            }
+            let uninit = &entry.uninit;
+            let start = uninit.partition_point(|&(_, re)| re <= off);
+            for &(rs, re) in &uninit[start..] {
+                if rs >= end {
+                    break;
+                }
+                let lo = rs.max(off);
+                let hi = re.min(end);
+                for pos in lo..hi {
+                    out[(pos - off) as usize] = None;
+                }
             }
         }
         Ok(out)
@@ -1004,8 +1063,8 @@ impl GuestMemory {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
         }
         self.with_entry_mut(base, |entry| {
-            range_insert(&mut entry.init, off, off + len);
-            range_remove(&mut entry.uninit, off, off + len);
+            range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
+            range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
         });
         Ok(())
     }
@@ -1044,8 +1103,8 @@ impl GuestMemory {
             let off = addr + start as u64 - base;
             let run_len = run.len() as u64;
             self.with_entry_mut(base, |entry| {
-                range_insert(&mut entry.init, off, off + run_len);
-                range_remove(&mut entry.uninit, off, off + run_len);
+                range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + run_len);
+                range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + run_len);
             });
         }
         Ok(())
@@ -1061,10 +1120,139 @@ impl GuestMemory {
         let (base, _) = self.entry_range(addr, len)?;
         let off = addr - base;
         self.with_entry_mut(base, |entry| {
-            range_remove(&mut entry.init, off, off + len);
-            range_insert(&mut entry.uninit, off, off + len);
+            range_remove(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
+            range_insert(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
         });
         Ok(())
+    }
+
+
+    /// The init-map state of `[addr, addr + len)`: `None` when
+    /// no live allocation contains the span. A zero-length span
+    /// inside an allocation reads as all-uninitialised (it
+    /// carries no bytes that could be initialised).
+    pub(crate) fn init_span(&self, addr: u64, len: u64) -> Option<InitSpan> {
+        let (base, entry) = self.find_entry(addr, len)?;
+        if len == 0 {
+            return Some(InitSpan::AllUninit);
+        }
+        let off = addr - base;
+        let end = off + len;
+        // Initialised coverage of the span: the entry's init
+        // ranges, plus the whole span for a `Zero` default (its
+        // untouched bytes read as initialised zeros), minus the
+        // uninit shadows in both cases.
+        let init_lo = entry.init.partition_point(|&(_, re)| re <= off);
+        let mut inits: Vec<(u64, u64)> = entry.init[init_lo..]
+            .iter()
+            .copied()
+            .take_while(|&(s, _)| s < end)
+            .map(|(s, e)| (s.max(off), e.min(end)))
+            .collect();
+        if entry.default == DefaultState::Zero {
+            inits.push((off, end));
+        }
+        let uninit_lo = entry.uninit.partition_point(|&(_, re)| re <= off);
+        let shadows: Vec<(u64, u64)> = entry.uninit[uninit_lo..]
+            .iter()
+            .copied()
+            .take_while(|&(s, _)| s < end)
+            .map(|(s, e)| (s.max(off), e.min(end)))
+            .collect();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for seg in inits {
+            let mut segs = vec![seg];
+            for &(ss, se) in &shadows {
+                let mut next = Vec::new();
+                for (a, b) in segs {
+                    if se <= a || ss >= b {
+                        next.push((a, b));
+                    } else {
+                        if ss > a {
+                            next.push((a, ss));
+                        }
+                        if se < b {
+                            next.push((se, b));
+                        }
+                    }
+                }
+                segs = next;
+            }
+            spans.extend(segs);
+        }
+        spans.sort_unstable();
+        // Total initialised coverage of the span (the union
+        // length of the clipped, shadow-subtracted segments):
+        // a span whose first byte is uninitialised but whose
+        // later bytes are written -- a niche enum whose tag
+        // sits past a don't-care byte -- is Mixed, not
+        // AllUninit.
+        let mut covered = 0u64;
+        let mut merged: Option<(u64, u64)> = None;
+        for (s, e) in spans {
+            match merged {
+                Some((ms, me)) if s <= me => {
+                    merged = Some((ms, me.max(e)));
+                }
+                Some((ms, me)) => {
+                    covered += me - ms;
+                    merged = Some((s, e));
+                }
+                None => merged = Some((s, e)),
+            }
+        }
+        if let Some((ms, me)) = merged {
+            covered += me - ms;
+        }
+        Some(if covered == 0 {
+            InitSpan::AllUninit
+        } else if covered >= len {
+            InitSpan::AllInit
+        } else {
+            InitSpan::Mixed
+        })
+    }
+
+    /// Mark `[addr, addr + len)` initialised without writing
+    /// bytes: the store a value takes when the value itself
+    /// lives in a side table (a host handle) and the memory
+    /// span only carries its token.
+    pub(crate) fn mark_init(&mut self, addr: u64, len: u64) {
+        if len == 0 {
+            return;
+        }
+        let Ok((base, _)) = self.entry_range(addr, len) else {
+            return;
+        };
+        let off = addr - base;
+        self.with_entry_mut(base, |entry| {
+            range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
+            range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
+        });
+    }
+
+    /// Read a scalar word of `size` bytes (at most 16) at
+    /// `addr` with the init map folded in: `Ok(None)` when no
+    /// byte of the word is initialised; otherwise the word's
+    /// little-endian bits, with uninitialised bytes read as
+    /// zero — a partially written word (the stack-smash shape)
+    /// reads as the bytes that are there.
+    pub(crate) fn read_word_init(&self, addr: u64, size: u64) -> InterpResult<Option<u128>> {
+        match self.init_span(addr, size) {
+            None => Err(InterpError::type_mismatch(
+                "guest memory access",
+                "an address inside a live allocation",
+                format!("{addr:#x} (+{size} bytes)"),
+            )),
+            Some(InitSpan::AllUninit) => Ok(None),
+            Some(_) => {
+                let mut bits: u128 = 0;
+                for (i, byte) in self.read_bytes_maybe(addr, size)?.into_iter().enumerate() {
+                    bits |= (byte.unwrap_or(0) as u128) << (8 * i);
+                }
+                Ok(Some(bits))
+            }
+        }
     }
 
     /// Apply `f` to the entry at exact base `base`, whichever

@@ -237,12 +237,7 @@ impl<'a> Interpreter<'a> {
             } => {
                 let frame_pos = self.frame_pos(frames, *frame)?;
                 let frame = &frames[frame_pos];
-                let base = frame.locals.get(*local).cloned().ok_or_else(|| {
-                    InterpError::UnknownLocal {
-                        func: frame.func.clone(),
-                        local: *local,
-                    }
-                })?;
+                let base = self.load_local(frame, *local)?;
                 // A never-written place of an evidently zero-sized
                 // type still denotes a value for drop glue: optimized
                 // MIR deletes the (no-op) write of a ZST aggregate,
@@ -1267,12 +1262,12 @@ impl<'a> Interpreter<'a> {
                                         )?;
                                         continue;
                                     }
-                                    let mut locals = vec![Value::Uninit; local_count];
+                                    let mut initial: Vec<(usize, Value)> = Vec::new();
                                     for (i, arg) in call_args.into_iter().enumerate() {
-                                        locals[1 + i] = arg;
+                                        initial.push((1 + i, arg));
                                     }
                                     let frame_id = self.fresh_frame_id();
-                                    self.register_frame_base(
+                                    let frame_base = self.register_frame_base(
                                         &frames, frame_id, &drop_fn,
                                     );
                                     self.drop_continuations.push(DropContinuation {
@@ -1284,8 +1279,10 @@ impl<'a> Interpreter<'a> {
                                         self.charge_stack(frames, self.frame_stack_bytes(callee))?;
                                     frames.push(Frame {
                                         id: frame_id,
+                                        layout_cache: self.slot_layout(&drop_fn),
                                         func: drop_fn,
-                                        locals,
+                                        stack_base: frame_base,
+
                                         stack_bytes,
                                         block: 0,
                                         stmt: 0,
@@ -1295,8 +1292,12 @@ impl<'a> Interpreter<'a> {
                                         in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
                                     });
+                                    let new_pos = frames.len() - 1;
+                                    for (idx, value) in initial {
+                                        let frame = &frames[new_pos];
+                                        self.store_local(frames, frame, idx, value)?;
+                                    }
                                     return Ok(());
                                 }
                                 return Err(InterpError::type_mismatch(
@@ -1544,12 +1545,13 @@ impl<'a> Interpreter<'a> {
                             self.call_to_completion(frames, &drop_name, call_args)?;
                             continue;
                         }
-                        let mut locals = vec![Value::Uninit; local_count];
+                        let mut initial: Vec<(usize, Value)> = Vec::new();
                         for (index, arg) in call_args.into_iter().enumerate() {
-                            locals[1 + index] = arg;
+                            initial.push((1 + index, arg));
                         }
                         let frame_id = self.fresh_frame_id();
-                        self.register_frame_base(&frames, frame_id, &drop_name);
+                        let frame_base =
+                            self.register_frame_base(&frames, frame_id, &drop_name);
                         self.drop_continuations.push(DropContinuation {
                             callee_frame: frame_id,
                             session: active,
@@ -1559,8 +1561,10 @@ impl<'a> Interpreter<'a> {
                             self.charge_stack(frames, self.frame_stack_bytes(callee))?;
                         frames.push(Frame {
                             id: frame_id,
+                            layout_cache: self.slot_layout(&drop_name),
                             func: drop_name,
-                            locals,
+                            stack_base: frame_base,
+
                             stack_bytes,
                             block: 0,
                             stmt: 0,
@@ -1570,8 +1574,12 @@ impl<'a> Interpreter<'a> {
                             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
                         });
+                        let new_pos = frames.len() - 1;
+                        for (idx, value) in initial {
+                            let frame = &frames[new_pos];
+                            self.store_local(frames, frame, idx, value)?;
+                        }
                         return Ok(());
                     }
                     P::RcWeakRelease => {
@@ -2009,10 +2017,10 @@ impl<'a> Interpreter<'a> {
                             )?;
                             continue;
                         }
-                        let mut locals = vec![Value::Uninit; local_count];
-                        locals[1] = dtor_arg;
+                        let initial: Vec<(usize, Value)> = vec![(1, dtor_arg)];
                         let frame_id = self.fresh_frame_id();
-                        self.register_frame_base(&frames, frame_id, &func);
+                        let frame_base =
+                            self.register_frame_base(&frames, frame_id, &func);
                         self.drop_continuations.push(DropContinuation {
                             callee_frame: frame_id,
                             session: active,
@@ -2022,8 +2030,10 @@ impl<'a> Interpreter<'a> {
                             self.charge_stack(frames, self.frame_stack_bytes(callee))?;
                         frames.push(Frame {
                             id: frame_id,
+                            layout_cache: self.slot_layout(&func),
                             func,
-                            locals,
+                            stack_base: frame_base,
+
                             stack_bytes,
                             block: 0,
                             stmt: 0,
@@ -2033,8 +2043,12 @@ impl<'a> Interpreter<'a> {
                             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
                         });
+                        let new_pos = frames.len() - 1;
+                        for (idx, value) in initial {
+                            let frame = &frames[new_pos];
+                            self.store_local(frames, frame, idx, value)?;
+                        }
                         return Ok(());
                     }
                 }
@@ -2173,8 +2187,9 @@ impl<'a> Interpreter<'a> {
                 if projection.is_empty() {
                     if frames.last().map(|f| f.id) == Some(*frame) {
                         let frame_pos = self.frame_pos(frames, *frame)?;
-                        if let Some(slot) = frames[frame_pos].locals.get_mut(*local) {
-                            *slot = Value::Uninit;
+                        let frame_ref = &frames[frame_pos];
+                        if self.local_value_opt(frame_ref, *local).is_some() {
+                            self.store_local(frames, frame_ref, *local, Value::Uninit)?;
                         }
                     }
                 } else if matches!(active.completion, GlueCompletion::Jump(_)) {
@@ -2193,10 +2208,8 @@ impl<'a> Interpreter<'a> {
                     // wherever it lives. A root frame that has
                     // already left the stack has no cell to clear.
                     if let Ok(frame_pos) = self.frame_pos(frames, *frame) {
-                        let stored = frames[frame_pos]
-                            .locals
-                            .get(*local)
-                            .cloned()
+                        let stored = self
+                            .load_local(&frames[frame_pos], *local)
                             .unwrap_or(Value::Uninit);
                         let func = frames.last().map(|f| f.func.as_str()).unwrap_or("");
                         if projection_enters_coroutine(&stored, projection, func) {

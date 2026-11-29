@@ -256,9 +256,9 @@ impl<'a> Interpreter<'a> {
                 .get(&frame.func)
                 .and_then(|b| b.caller_location_local)
             {
-                if let Some(received) = frame.locals.get(local) {
-                    if Self::location_of_stamp(received).is_some() {
-                        self.note_panic_stamp(received.clone());
+                if let Ok(received) = self.load_local(frame, local) {
+                    if Self::location_of_stamp(&received).is_some() {
+                        self.note_panic_stamp(received);
                         return;
                     }
                 }
@@ -341,8 +341,8 @@ impl<'a> Interpreter<'a> {
             let Some(local) = body.caller_location_local else {
                 continue;
             };
-            if let Some(stamp) = frame.locals.get(local) {
-                if let Some(loc) = Self::location_of_stamp(stamp) {
+            if let Ok(stamp) = self.load_local(frame, local) {
+                if let Some(loc) = Self::location_of_stamp(&stamp) {
                     return Some(loc);
                 }
             }
@@ -382,9 +382,9 @@ impl<'a> Interpreter<'a> {
             // a panic raised in it reports (std's propagation),
             // ahead of the frame's own operation site.
             if let Some(local) = body.caller_location_local {
-                if let Some(received) = frame.locals.get(local) {
-                    if Self::location_of_stamp(received).is_some() {
-                        self.note_panic_stamp(received.clone());
+                if let Ok(received) = self.load_local(frame, local) {
+                    if Self::location_of_stamp(&received).is_some() {
+                        self.note_panic_stamp(received);
                         return;
                     }
                 }

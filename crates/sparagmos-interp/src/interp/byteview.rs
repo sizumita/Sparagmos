@@ -1453,13 +1453,14 @@ impl<'a> Interpreter<'a> {
 
     /// Record a byte a raw pointer wrote at `pos`, past the
     /// end of the storage of the local a place target roots
-    /// at, in the owning frame's past-end bytes (see the
-    /// `Frame::past_end_bytes` field): the write denotes the
+    /// at, in the frame's stack bytes at that address (see
+    /// [`Self::past_end_addr`]): the write denotes the
     /// frame's stack past the local, not the local's own
     /// value, so it neither replaces nor errors against the
-    /// local. `None` when the target is not a frame place, or
+    /// local. `None` when the target is not a frame place,
     /// when the storage it roots at is a union's (see
-    /// `base_is_union`).
+    /// `base_is_union`), or when the address is outside the
+    /// guest stack region.
     fn record_past_end_byte(
         &self,
         frames: &mut Vec<Frame>,
@@ -1477,10 +1478,9 @@ impl<'a> Interpreter<'a> {
         else {
             return None;
         };
-        frames
-            .get_mut(*frame_pos)?
-            .past_end_bytes
-            .insert((*local, pos), byte);
+        let frame = frames.get(*frame_pos)?;
+        let addr = self.past_end_addr(frame, *local, pos)?;
+        self.memory.borrow_mut().write_bytes(addr, &[byte]).ok()?;
         Some(())
     }
 
@@ -1488,8 +1488,9 @@ impl<'a> Interpreter<'a> {
     /// roots at (see [`Self::record_past_end_byte`]): the
     /// outer `None` is a target that is not a frame place, or
     /// a root storage that is a union's (see
-    /// `base_is_union`); inside, the byte a past-end write
-    /// left there, or `None` for a position no write reached.
+    /// `base_is_union`); inside, the byte at that stack
+    /// address, or `None` for a position no write reached
+    /// (the stack byte there is indeterminate).
     fn past_end_byte(
         &self,
         frames: &[Frame],
@@ -1507,8 +1508,17 @@ impl<'a> Interpreter<'a> {
             return None;
         };
         let frame = frames.get(*frame_pos)?;
-        Some(frame.past_end_bytes.get(&(*local, pos)).copied())
+        let addr = self.past_end_addr(frame, *local, pos)?;
+        let byte = self
+            .memory
+            .borrow()
+            .read_bytes_maybe(addr, 1)
+            .ok()
+            .and_then(|bytes| bytes.into_iter().next())
+            .flatten();
+        Some(byte)
     }
+
 
     /// The error a judged byte-view verdict reports.
     fn byte_view_error(
@@ -1767,7 +1777,7 @@ impl<'a> Interpreter<'a> {
                 projection,
             } => {
                 let frame = frames.get(*frame_pos)?;
-                let base = frame.locals.get(*local)?;
+                let base = self.local_value_opt(frame, *local)?;
                 let body = self.program().functions.get(&frame.func)?;
                 let declared_ty = body.local_tys.get(*local)?.clone();
                 // A byte-displaced access over a Vec place
@@ -1784,7 +1794,7 @@ impl<'a> Interpreter<'a> {
                 {
                     self.vec_place_array_ty(
                         body.local_elem_sizes.get(*local).copied().flatten(),
-                        base,
+                        &base,
                         &declared_ty,
                     )
                     .unwrap_or(declared_ty)
@@ -1793,7 +1803,7 @@ impl<'a> Interpreter<'a> {
                 };
                 f(
                     projection,
-                    base,
+                    &base,
                     &base_ty,
                     &frame.func,
                     &describe_resolved(*local, projection),
@@ -3194,8 +3204,18 @@ impl<'a> Interpreter<'a> {
             Resolved::Place {
                 frame_pos, local, ..
             } => {
-                let slot = frames.get_mut(*frame_pos)?.locals.get_mut(*local)?;
-                self.splice_storage_byte(slot, &layout, pos, byte)?
+                let frame = frames.get(*frame_pos)?;
+                let mut root = self.load_local(frame, *local).ok()?;
+                let verdict = self.splice_storage_byte(&mut root, &layout, pos, byte)?;
+                // The splice's own mutations of the root are
+                // the write; a byte the verdict places outside
+                // the root's storage is not (it lands in the
+                // frame's stack bytes through the past-end
+                // path below).
+                if !matches!(verdict, Err(ByteVerdict::Outside(_))) {
+                    self.store_local(frames, frame, *local, root).ok()?;
+                }
+                verdict
             }
             Resolved::Static { name, .. } => {
                 let mut store = self.statics.borrow_mut();
@@ -5110,7 +5130,7 @@ impl<'a> Interpreter<'a> {
         match target {
             Resolved::Place {
                 frame_pos, local, ..
-            } => frames.get(*frame_pos)?.locals.get(*local).cloned(),
+            } => self.local_value_opt(frames.get(*frame_pos)?, *local),
             Resolved::Static { name, .. } => self.static_base(name).ok(),
             Resolved::Alloc { id, .. } => self.alloc_base(*id).ok(),
             Resolved::Value(..) => None,
@@ -5130,9 +5150,8 @@ impl<'a> Interpreter<'a> {
             Resolved::Place {
                 frame_pos, local, ..
             } => {
-                let slot = frames.get_mut(*frame_pos)?.locals.get_mut(*local)?;
-                *slot = value;
-                Some(Ok(()))
+                let frame = frames.get(*frame_pos)?;
+                Some(self.store_local(frames, frame, *local, value))
             }
             Resolved::Static { name, .. } => {
                 let mut store = self.statics.borrow_mut();

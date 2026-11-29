@@ -579,11 +579,9 @@ fn resolve_local_base(
     // local type, which names an ADT by its definition only.
     let (value, desc): (Value, Option<Desc>) = match source {
         crate::ir::DebugVar::Place(local, proj) => {
-            let value = frame
-                .locals
-                .get(*local)
-                .cloned()
-                .ok_or_else(|| format!("variable `{}` has no storage", expr.base))?;
+            let value = interp
+                .load_local(frame, *local)
+                .map_err(|_| format!("variable `{}` has no storage", expr.base))?;
             let desc = entry
                 .ty
                 .as_ref()

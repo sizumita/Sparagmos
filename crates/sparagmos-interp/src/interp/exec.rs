@@ -53,18 +53,19 @@ impl<'a> Interpreter<'a> {
         // [`ir::Program::init_constructors`]).
         self.run_init_constructors()?;
 
-        let mut locals = vec![Value::Uninit; body.local_count()];
+        let mut initial: Vec<(usize, Value)> = Vec::new();
         for (i, arg) in args.into_iter().enumerate() {
-            locals[i + 1] = arg;
+            initial.push((i + 1, arg));
         }
         let entry_id = self.fresh_frame_id();
         self.entry_frame_id.set(Some(entry_id));
-        self.register_frame_base(&[], entry_id, entry);
+        let entry_base = self.register_frame_base(&[], entry_id, entry);
         let stack_bytes = self.charge_stack(&[], self.frame_stack_bytes(body))?;
         let mut frames: Vec<Frame> = vec![Frame {
             id: entry_id,
             func: entry.to_string(),
-            locals,
+            stack_base: entry_base,
+            layout_cache: self.slot_layout(entry),
             stack_bytes,
             block: 0,
             stmt: 0,
@@ -74,8 +75,11 @@ impl<'a> Interpreter<'a> {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
         }];
+        for (idx, value) in initial {
+            let frame = &frames[0];
+            self.store_local(&frames, frame, idx, value)?;
+        }
         // The entry thread's scheduler loop: drive the entry
         // segment one quantum at a time; when its quantum expires
         // with other threads runnable, give each of them a
@@ -241,6 +245,7 @@ impl<'a> Interpreter<'a> {
     /// suspended leaves that frame on the stack, and the
     /// caller's terminator is not re-executed.
     pub(crate) fn restore_moved_args(
+        &self,
         frames: &mut Vec<Frame>,
         caller_id: u64,
         moved: Vec<(usize, Value)>,
@@ -248,10 +253,16 @@ impl<'a> Interpreter<'a> {
         if frames.last().map(|f| f.id) != Some(caller_id) {
             return;
         }
-        let frame = frames.last_mut().expect("frame");
+        let pos = frames.len() - 1;
+        let count = self
+            .program()
+            .get(&frames[pos].func)
+            .map(|b| b.local_count())
+            .unwrap_or(0);
         for (local, value) in moved {
-            if let Some(slot) = frame.locals.get_mut(local) {
-                *slot = value;
+            if local < count {
+                let frame = &frames[pos];
+                let _ = self.store_local(frames, frame, local, value);
             }
         }
     }
@@ -998,7 +1009,7 @@ impl<'a> Interpreter<'a> {
                         self.start_call(frames, func, arg_values, destination, *target)
                     };
                     if matches!(outcome, Err(InterpError::Suspended)) {
-                        Self::restore_moved_args(frames, caller_id, moved_args);
+                        self.restore_moved_args(frames, caller_id, moved_args);
                     }
                     outcome?;
                 }
@@ -2026,7 +2037,7 @@ impl<'a> Interpreter<'a> {
                             validity_panic.as_deref(),
                         );
                         if matches!(builtin_outcome, Err(InterpError::Suspended)) {
-                            Self::restore_moved_args(frames, caller_id, moved_args);
+                            self.restore_moved_args(frames, caller_id, moved_args);
                         }
                         let consumed_final =
                             self.consumed_iter_final.borrow_mut().take();
@@ -2417,8 +2428,9 @@ impl<'a> Interpreter<'a> {
     /// if its stack was smashed: the word at the frame's
     /// return-address slot — the first word past the frame's
     /// slot extent, where the native return address sits —
-    /// as the frame's past-end bytes recorded it (see
-    /// `Frame::past_end_bytes`). A fill that walks a pointer
+    /// read from the frame's stack bytes in guest memory
+    /// (the footprint `register_frame_base` reserves for
+    /// it). A fill that walks a pointer
     /// up the stack writing one function address (the
     /// `tests/ui/abi/stack-protector.rs` shape) overwrites
     /// that slot among the slots it crosses; the slot's own
@@ -2437,44 +2449,34 @@ impl<'a> Interpreter<'a> {
     /// cases therefore resolve differently from the heuristic
     /// where the two disagree.
     fn smashed_return_target(&self, frame: &Frame) -> Option<Value> {
-        let layout = self.slot_layout(&frame.func)?;
-        let extent = layout.extent;
-        for (local, slot) in layout.slots.iter().enumerate() {
-            let Some(slot) = slot else { continue };
-            if extent < *slot {
-                continue;
-            }
-            let start = (extent - slot) as usize;
-            let mut bytes = [0u8; 8];
-            let mut complete = true;
-            for (i, b) in bytes.iter_mut().enumerate() {
-                match frame.past_end_bytes.get(&(local, start + i)) {
-                    Some(v) => *b = *v,
-                    None => {
-                        complete = false;
-                        break;
-                    }
-                }
-            }
-            if !complete {
-                continue;
-            }
-            let addr = u64::from_le_bytes(bytes);
-            if addr == 0 {
-                continue;
-            }
-            let callable =
-                self.exposed_callable(&Value::Uint(u128::from(addr)))?;
-            if let Value::FnPtr(name) = &callable {
-                if self.program.get(name).is_none() {
-                    return None;
-                }
-            } else {
+        let (base, extent) = self.frame_slot_area(frame)?;
+        let bytes = self
+            .memory
+            .borrow()
+            .read_bytes_maybe(base + extent, 8)
+            .ok()?;
+        if bytes.iter().any(|b| b.is_none()) {
+            return None;
+        }
+        let bytes: [u8; 8] = bytes
+            .into_iter()
+            .map(|b| b.unwrap_or(0))
+            .collect::<Vec<_>>()
+            .try_into()
+            .ok()?;
+        let addr = u64::from_le_bytes(bytes);
+        if addr == 0 {
+            return None;
+        }
+        let callable = self.exposed_callable(&Value::Uint(u128::from(addr)))?;
+        if let Value::FnPtr(name) = &callable {
+            if self.program.get(name).is_none() {
                 return None;
             }
-            return Some(callable);
+        } else {
+            return None;
         }
-        None
+        Some(callable)
     }
 
     /// Execute a return from the top frame: deliver the return
@@ -2546,7 +2548,7 @@ impl<'a> Interpreter<'a> {
         let frame = frames.pop().expect("frame");
         let mut value = match &hijacked {
             Some(target) => self.call_callable_sync(frames, target, None, Vec::new())?,
-            None => frame.locals.first().cloned().unwrap_or(Value::Uninit),
+            None => self.load_local(&frame, 0).unwrap_or(Value::Uninit),
         };
         if hijacked.is_none() && value == Value::Uninit {
             // rustc MIR never writes the return place of
@@ -2774,17 +2776,14 @@ impl<'a> Interpreter<'a> {
                         local,
                         projection,
                     } => {
-                        let frame = &mut frames[frame_pos];
-                        let func = frame.func.clone();
-                        let slot = frame.locals.get_mut(local).ok_or_else(|| {
-                            InterpError::UnknownLocal {
-                                func: func.clone(),
-                                local,
-                            }
-                        })?;
+                        let func = frames[frame_pos].func.clone();
                         let place_desc = describe_resolved(local, &projection);
-                        let value = navigate_mut(slot, &projection, &func, &place_desc)?;
-                        Self::set_discriminant_value(value, *variant, place)
+                        let frame = &frames[frame_pos];
+                        self.modify_local(frames, frame, local, |slot| {
+                            let value =
+                                navigate_mut(slot, &projection, &func, &place_desc)?;
+                            Self::set_discriminant_value(value, *variant, place)
+                        })
                     }
                     Resolved::Static { name, projection } => {
                         let mut store = self.statics.borrow_mut();

@@ -100,12 +100,9 @@ impl<'a> Interpreter<'a> {
             if forwarded_written.is_some_and(|w| w[seed.arch as usize]) {
                 continue;
             }
-            let value = frames
-                .last()
-                .expect("frame")
-                .locals
-                .get(seed.local as usize)
-                .cloned()
+            let frame = frames.last().expect("frame");
+            let value = self
+                .load_local(frame, seed.local as usize)
                 .unwrap_or(Value::Uninit);
             arch[seed.arch as usize] = asm_scalar_bits(&value, &seed.scalar)?;
             arch_written[seed.arch as usize] = true;
@@ -174,12 +171,9 @@ impl<'a> Interpreter<'a> {
         // test before saving the vector register area.
         for seed in arg_seeds.iter().filter(|sd| sd.arch == u8::MAX) {
             let Some(family) = seed.va_family else { continue };
-            let value = frames
-                .last()
-                .expect("frame")
-                .locals
-                .get(seed.local as usize)
-                .cloned()
+            let frame = frames.last().expect("frame");
+            let value = self
+                .load_local(frame, seed.local as usize)
                 .unwrap_or(Value::Uninit);
             let Value::VaList(id) = value else { continue };
             let Some(va_args) = self.va_list_args(id) else { continue };
@@ -585,7 +579,9 @@ impl<'a> Interpreter<'a> {
                     }
                 }
             };
-            frames.last_mut().expect("frame").locals[0] = value;
+            let pos = frames.len() - 1;
+            let frame = &frames[pos];
+            self.store_local(frames, frame, 0, value)?;
             }
         }
         if naked_shape {

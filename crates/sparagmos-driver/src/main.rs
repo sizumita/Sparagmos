@@ -1036,7 +1036,7 @@ fn driver_main_inner() {
     let mut compiler_stdout: Option<String> = None;
     let mut guest_stderr_file: Option<String> = None;
     let mut guest_stdout_passthrough = false;
-    let mut memory_model = sparagmos_interp::MemoryModel::Legacy;
+    let mut memory_model = sparagmos_interp::MemoryModel::Bytes;
     let mut guest_env_file: Option<String> = None;
     let mut guest_cwd: Option<String> = None;
     let mut guest_program_name: Option<String> = None;

@@ -24,9 +24,9 @@ impl<'a> Interpreter<'a> {
                 // delegates to the general read unchanged.
                 if place.is_direct_local() {
                     let frame = frames.last().expect("frame");
-                    if let Some(value) = frame.locals.get(place.local.0) {
-                        if *value != Value::Uninit {
-                            return Ok(value.clone());
+                    if let Ok(value) = self.load_local(frame, place.local.0) {
+                        if value != Value::Uninit {
+                            return Ok(value);
                         }
                     }
                 }
@@ -53,10 +53,11 @@ impl<'a> Interpreter<'a> {
                 if place.is_direct_local() {
                     let idx = place.local.0;
                     let frame = frames.last().expect("frame");
-                    if let Some(value) = frame.locals.get(idx) {
-                        if *value != Value::Uninit {
-                            let value = value.clone();
-                            frames.last_mut().expect("frame").locals[idx] = Value::Uninit;
+                    if let Ok(value) = self.load_local(frame, idx) {
+                        if value != Value::Uninit {
+                            let pos = frames.len() - 1;
+                            let frame = &frames[pos];
+                            self.store_local(frames, frame, idx, Value::Uninit)?;
                             return Ok(value);
                         }
                     }
@@ -74,9 +75,10 @@ impl<'a> Interpreter<'a> {
                     None => self.read_place(frames, body, place)?,
                 };
                 if place.is_direct_local() {
-                    let frame = frames.last_mut().expect("frame");
-                    if let Some(slot) = frame.locals.get_mut(place.local.0) {
-                        *slot = Value::Uninit;
+                    if place.local.0 < body.local_count() {
+                        let pos = frames.len() - 1;
+                        let frame = &frames[pos];
+                        self.store_local(frames, frame, place.local.0, Value::Uninit)?;
                     }
                 } else if let Some((proj, desc)) = &fast {
                     self.clear_local_proj(frames, place.local.0, proj, desc)?;
