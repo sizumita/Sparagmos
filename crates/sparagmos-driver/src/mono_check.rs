@@ -1691,6 +1691,7 @@ pub fn check_required_consts() -> Option<String> {
             lto_prefer_dynamic_finding(tcx),
             target_cpu_finding(tcx),
             native_static_lib_finding(tcx),
+            rmeta_rlib_finding(tcx),
             dump_symbol_finding(tcx),
             packed_stack_finding(tcx, &roots_only),
         ] {
@@ -1747,6 +1748,7 @@ pub fn check_required_consts() -> Option<String> {
         .or_else(|| lto_prefer_dynamic_finding(tcx))
         .or_else(|| target_cpu_finding(tcx))
         .or_else(|| native_static_lib_finding(tcx))
+        .or_else(|| rmeta_rlib_finding(tcx))
         .or_else(|| dump_symbol_finding(tcx))
         .or_else(|| packed_stack_finding(tcx, &walk.visited))
 }
@@ -1844,6 +1846,29 @@ static AUX_CRATES: std::sync::Mutex<Vec<(String, bool)>> = std::sync::Mutex::new
 /// the list.
 pub fn set_aux_crates(crates: Vec<(String, bool)>) {
     *AUX_CRATES.lock().unwrap() = crates;
+}
+
+/// Whether the caller's compilation produces a link output
+/// (see `set_main_link_output`): the rlib-form verdict
+/// (`rmeta_rlib_finding`) consults it, because only a linked
+/// output's creation loads upstream crates in rlib form.
+static MAIN_LINK_OUTPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Publish whether the main compilation the caller asked for
+/// produces a link output (an `--emit` list with a `link`
+/// kind, or no `--emit` at all: see
+/// `aux_build::caller_link_output` in the driver). Called
+/// once per driver run, before the main compilation's session
+/// starts. The default is `true` (the default emit set
+/// links), matching a caller that set no `--emit`.
+pub fn set_main_link_output(on: bool) {
+    MAIN_LINK_OUTPUT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the main compilation produces a link output (see
+/// `set_main_link_output`).
+fn main_link_output() -> bool {
+    MAIN_LINK_OUTPUT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether the named crate is one this process built as an
@@ -2350,6 +2375,70 @@ fn native_static_lib_finding(
                  rlib or staticlib output, searching the \
                  session's native library paths for the \
                  target's static-library file name)"
+            ));
+        }
+    }
+    None
+}
+
+/// The rlib-form verdict, mirroring the crate load
+/// `rustc_metadata` performs when a linked output is created
+/// (`add_upstream_rust_crates` in `rustc_codegen_ssa`'s
+/// `back::link`): creating an executable or a static library
+/// loads every upstream crate the session loaded in rlib
+/// form, and a crate that was found only as metadata is a
+/// fatal error ("crate `NAME` required to be available in
+/// rlib format, but was not found in this form"). The
+/// replay's evidence is the same the loader's is: a crate
+/// this process built as an auxiliary whose native build was
+/// metadata-only (`aux_native_metadata_only` -- its artifact
+/// is an rmeta with no rlib beside it), loaded by the local
+/// crate as more than a macro dependency, in a compilation
+/// whose own outputs include a link output (the caller's
+/// `--emit` list carries a `link` kind, or there is no
+/// `--emit` at all: see `set_main_link_output`).
+///
+/// The crate-type scope is the loader's: an rlib output
+/// records its upstream crates by name and never loads them
+/// in rlib form, and a dylib / cdylib output loads an
+/// upstream crate in rlib form only for the items code
+/// generation demands from it -- the demand side, whose
+/// metadata-only failure the missing-MIR verdict already
+/// replays. An executable or staticlib output links every
+/// loaded upstream crate unconditionally, which is the shape
+/// replayed here. (Verified against the pinned rustc
+/// 1.100.0: a bin or staticlib declaring a metadata-only
+/// extern crate fails with this error even when nothing of
+/// the crate is used, and a bin using only a struct literal
+/// of it fails the same way; the same declarations under
+/// `--emit=metadata`, under `--emit=obj,metadata`, or as an
+/// rlib output succeed, as does a bin whose metadata-only
+/// `--extern` is never declared by an `extern crate` item.)
+fn rmeta_rlib_finding(tcx: rustc_middle::ty::TyCtxt<'_>) -> Option<String> {
+    use rustc_structures::CrateType;
+
+    if !main_link_output() {
+        return None;
+    }
+    let types = tcx.crate_types();
+    if !types.iter().any(|ty| {
+        matches!(ty, CrateType::Executable | CrateType::StaticLib)
+    }) {
+        return None;
+    }
+    for cnum in tcx.crates(()) {
+        if tcx.crate_dep_kind(*cnum).macros_only() {
+            continue;
+        }
+        let name = tcx.crate_name(*cnum);
+        if aux_native_metadata_only(name.as_str()) == Some(true) {
+            return Some(format!(
+                "crate `{name}` required to be available in rlib \
+                 format, but was not found in this form (rustc \
+                 loads every upstream crate in rlib form when it \
+                 creates an executable or static library output, \
+                 and this crate's auxiliary build produced only \
+                 metadata)"
             ));
         }
     }
