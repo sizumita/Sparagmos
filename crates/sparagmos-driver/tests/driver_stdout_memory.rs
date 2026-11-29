@@ -211,3 +211,52 @@ fn collected_small_child_output_keeps_its_shape() {
     let out = run_driver(&src);
     assert_run_ok(&out, "small-output", "small-output-ok\n");
 }
+
+/// A collected output past the aggregate threshold consumed
+/// through the byte-slice argument readers: the shape of
+/// `tests/ui/process/process-spawn-failure.rs` and
+/// `tests/ui/process/process-remove-from-env.rs`, which hand
+/// the collected `stdout` vector to
+/// `String::from_utf8_lossy` (and read it back through
+/// `str::from_utf8`). The element reading behind those
+/// builtins resolved the vector value itself and handed its
+/// bookkeeping fields out as elements (the buffer aggregate
+/// first), so the conversion stopped with a type mismatch
+/// over an ADT element; the reading now continues into the
+/// buffer the vector's pointer denotes.
+const BYTE_SLICE_CONSUMERS_GUEST: &str = r#"
+use std::process::Command;
+use std::env;
+
+fn main() {
+    let args = env::args().collect::<Vec<_>>();
+    if args.len() == 1 {
+        let me = env::current_exe().unwrap();
+        let output = Command::new(me).arg("child").output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), 6008);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(text.len(), 6008);
+        assert!(text.contains("ENDMARK\n"));
+        assert_eq!(text.lines().count(), 61);
+        let s = std::str::from_utf8(&output.stdout).unwrap();
+        assert_eq!(s.len(), 6008);
+        assert!(s.starts_with("xxxx"));
+        println!("byte-slice-consumers-ok");
+    } else {
+        let line = "x".repeat(99);
+        for _ in 0..60 {
+            println!("{line}");
+        }
+        println!("ENDMARK");
+    }
+}
+"#;
+
+#[test]
+fn collected_output_reads_through_byte_slice_consumers() {
+    let dir = temp_dir("byteslice");
+    let src = fixture(&dir, "byte_slice_consumers.rs", BYTE_SLICE_CONSUMERS_GUEST);
+    let out = run_driver(&src);
+    assert_run_ok(&out, "byte-slice-consumers", "byte-slice-consumers-ok\n");
+}

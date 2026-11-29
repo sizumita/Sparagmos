@@ -643,6 +643,33 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The elements of a vector in its real aggregate form,
+    /// read from the buffer the vector's pointer denotes,
+    /// truncated to the length the form records: the form's
+    /// own fields are its bookkeeping (the buffer pointer,
+    /// the capacity, the length), not its elements, so an
+    /// element reading that resolved the vector value itself
+    /// must continue into the buffer instead of handing the
+    /// fields out as elements (the shape a collected child
+    /// output past the aggregate limit takes; see
+    /// `collected_bytes_value` in the process builtins).
+    /// `None` when the value is not such a vector or its
+    /// buffer does not resolve to a readable value; the
+    /// caller keeps its ordinary element reading.
+    fn real_form_vec_elems(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+    ) -> Option<SliceElems<'static>> {
+        let (_, len) = crate::builtins::vec_real_aggregate_parts(value)?;
+        let ptr = Self::real_vec_buffer_ptr(value)?;
+        let target = self.deref_value(frames, &ptr).ok()?;
+        let buffer = self.read_resolved(frames, &target).ok()?;
+        elements_of(Cow::Owned(buffer))
+            .ok()
+            .map(|elems| elems.truncated(len))
+    }
+
     pub(super) fn slice_elements_ref<'x>(
         &self,
         frames: &'x [Frame],
@@ -744,6 +771,23 @@ impl<'a> Interpreter<'a> {
                         let (inner, _) = self.slice_elements(frames, base.as_ref())?;
                         SliceElems::Values(Cow::Owned(inner)).truncated(*len as usize)
                     }
+                    // A base that resolves to a vector in
+                    // its real aggregate form (see
+                    // `real_form_vec_elems`): its elements
+                    // are its buffer's, not its bookkeeping
+                    // fields'.
+                    Value::Enum { .. }
+                        if crate::builtins::vec_real_aggregate_parts(&base)
+                            .is_some() =>
+                    {
+                        match self.real_form_vec_elems(frames, &base) {
+                            Some(elems) => {
+                                elems.truncated(*len as usize)
+                            }
+                            None => elements_of(base)?
+                                .truncated(*len as usize),
+                        }
+                    }
                     _ => elements_of(base)?.truncated(*len as usize),
                 };
                 let elems = match self.seq_snapshot_key(frames, value) {
@@ -761,7 +805,14 @@ impl<'a> Interpreter<'a> {
             }
             _ => {
                 let resolved = self.resolve_ref(frames, value)?;
-                let elems = elements_of(resolved)?;
+                // A value that is a vector in its real
+                // aggregate form (see `real_form_vec_elems`):
+                // its elements are its buffer's, not its
+                // bookkeeping fields'.
+                let elems = match self.real_form_vec_elems(frames, &resolved) {
+                    Some(elems) => elems,
+                    None => elements_of(resolved)?,
+                };
                 let len = elems.len() as u128;
                 let elems = match self.seq_snapshot_key(frames, value) {
                     Some((frame_pos, local, path)) => elems.with_rescue(|elems| {
