@@ -19,8 +19,16 @@ triples), which become attemptable once those 17 entries are
 installed. Of the six records still blocked after the fourth
 increment, those two are now covered; four remain blocked:
 three name xtensa-esp32-none-elf (that backend cannot build
-even core, see below) and targets-elf.rs names 135 further
-triples, most of them one-off exotic-OS spellings. For those triples the only source of a std the pinned
+even core, see below) and targets-elf.rs, which names 136
+further triples, xtensa-esp32-none-elf among them. The sixth
+increment adds every one of the other 135 whose largest
+buildable set is `core,alloc` (40 triples, each with one green
+build-std run as its entry ticket); the remaining 95 carry
+the full set, and each full-set entry installs on the order
+of 100 MB of rlibs, so adding all 95 at once would grow the
+cached sysroots by roughly 9.5 GB, past the 10 GB repository
+cache budget. They are left for a later increment, and
+targets-elf.rs stays blocked until they land. For those triples the only source of a std the pinned
 compiler will accept is the compiler itself: rustc refuses rlibs
 whose metadata another compiler version produced, so the std
 must be built by the pinned 1.100.0 compiler from its own
@@ -40,7 +48,13 @@ compiler (`Cannot select` in std's main_thread), so that
 triple is registered with the `core,alloc` set that does
 build; xtensa-esp32-none-elf fails the same way inside
 compiler_builtins, so not even core builds for it and it
-stays blocked regardless of this pipeline. Core-only triples
+stays blocked regardless of this pipeline. (Its
+esp32s2/esp32s3 siblings do build `core,alloc`; their espidf
+variants carry the full set and are part of the deferred 95
+above.) Full std also fails to build for the helenos
+triples, the managarm-mlibc triples, x86_64-lynx-lynxos178
+and i686-pc-nto-qnx700, so those are registered with the
+`core,alloc` set that does build, like m68k. Core-only triples
 (the `-none` family and similar) have no std to build;
 `core,alloc` is their ceiling, and records whose test files
 use std then fail at the guest compile on their merits
@@ -84,10 +98,16 @@ TOOLCHAIN = "1.100.0"
 # every set (build-std requires it as the root). Order inside a
 # set does not matter; build-std resolves the dependency closure.
 TIER3_STD = {
+    "aarch64-kmc-solid_asp3": ("core", "alloc"),
+    "aarch64-nintendo-switch-freestanding": ("core", "alloc"),
+    "aarch64-unknown-helenos": ("core", "alloc"),
     "aarch64-unknown-linux-pauthtest": ("core", "std", "panic_unwind"),
+    "aarch64-unknown-managarm-mlibc": ("core", "alloc"),
+    "aarch64-unknown-teeos": ("core", "alloc"),
     "aarch64-unknown-trusty": ("core", "alloc"),
     "aarch64-uwp-windows-msvc": ("core", "std", "panic_unwind"),
     "aarch64_be-unknown-linux-gnu": ("core", "std", "panic_unwind"),
+    "aarch64_be-unknown-none-softfloat": ("core", "alloc"),
     "aarch64v8r-unknown-none": ("core", "alloc"),
     "aarch64v8r-unknown-none-softfloat": ("core", "alloc"),
     "amdgcn-amd-amdhsa": ("core", "alloc"),
@@ -97,7 +117,14 @@ TIER3_STD = {
     "arm64e-apple-tvos": ("core", "std", "panic_unwind"),
     "armebv7r-none-eabi": ("core", "alloc"),
     "armebv7r-none-eabihf": ("core", "alloc"),
+    "armv4t-none-eabi": ("core", "alloc"),
     "armv5te-none-eabi": ("core", "alloc"),
+    "armv6-none-eabi": ("core", "alloc"),
+    "armv6-none-eabihf": ("core", "alloc"),
+    "armv7-rtems-eabihf": ("core", "alloc"),
+    "armv7-unknown-trusty": ("core", "alloc"),
+    "armv7a-kmc-solid_asp3-eabi": ("core", "alloc"),
+    "armv7a-kmc-solid_asp3-eabihf": ("core", "alloc"),
     "armv7k-apple-watchos": ("core", "std", "panic_unwind"),
     "armv7s-apple-ios": ("core", "std", "panic_unwind"),
     "avr-none": ("core", "alloc"),
@@ -105,8 +132,12 @@ TIER3_STD = {
     "bpfel-unknown-none": ("core", "alloc"),
     "csky-unknown-linux-gnuabiv2": ("core", "std", "panic_unwind"),
     "hexagon-unknown-linux-musl": ("core", "std", "panic_unwind"),
+    "hexagon-unknown-none-elf": ("core", "alloc"),
+    "hexagon-unknown-qurt": ("core", "alloc"),
     "i386-apple-ios": ("core", "std", "panic_unwind"),
     "i686-apple-darwin": ("core", "std", "panic_unwind"),
+    "i686-pc-nto-qnx700": ("core", "alloc"),
+    "i686-unknown-helenos": ("core", "alloc"),
     "i686-uwp-windows-gnu": ("core", "std", "panic_unwind"),
     "i686-uwp-windows-msvc": ("core", "std", "panic_unwind"),
     "i686-win7-windows-gnu": ("core", "std", "panic_unwind"),
@@ -135,31 +166,54 @@ TIER3_STD = {
     "mipsisa64r6-unknown-linux-gnuabi64": ("core", "std", "panic_unwind"),
     "mipsisa64r6el-unknown-linux-gnuabi64": ("core", "std", "panic_unwind"),
     "msp430-none-elf": ("core", "alloc"),
+    "powerpc-unknown-helenos": ("core", "alloc"),
     "powerpc-unknown-linux-gnuspe": ("core", "std", "panic_unwind"),
     "powerpc64-ibm-aix": ("core", "std", "panic_unwind"),
+    "powerpc64-sony-ps3": ("core", "alloc"),
     "riscv32e-unknown-none-elf": ("core", "alloc"),
     "riscv32em-unknown-none-elf": ("core", "alloc"),
     "riscv32emc-unknown-none-elf": ("core", "alloc"),
     "riscv32gc-unknown-linux-gnu": ("core", "std", "panic_unwind"),
     "riscv32gc-unknown-linux-musl": ("core", "std", "panic_unwind"),
+    "riscv32im-risc0-zkvm-elf": ("core", "alloc"),
+    "riscv32ima-unknown-none-elf": ("core", "alloc"),
+    "riscv32imac-unknown-nuttx-elf": ("core", "alloc"),
+    "riscv32imac-unknown-xous-elf": ("core", "alloc"),
+    "riscv32imafc-unknown-nuttx-elf": ("core", "alloc"),
+    "riscv32imc-unknown-nuttx-elf": ("core", "alloc"),
+    "riscv32imfc-unknown-none-elf": ("core", "alloc"),
     "riscv64gc-unknown-fuchsia": ("core", "std", "panic_unwind"),
+    "riscv64gc-unknown-managarm-mlibc": ("core", "alloc"),
+    "riscv64gc-unknown-nuttx-elf": ("core", "alloc"),
+    "riscv64im-unknown-none-elf": ("core", "alloc"),
+    "riscv64imac-unknown-nuttx-elf": ("core", "alloc"),
     "s390x-unknown-none-softfloat": ("core", "alloc"),
     "sparc-unknown-linux-gnu": ("core", "std", "panic_unwind"),
     "sparc-unknown-none-elf": ("core", "alloc"),
+    "sparc64-unknown-helenos": ("core", "alloc"),
     "thumbv4t-none-eabi": ("core", "alloc"),
     "thumbv5te-none-eabi": ("core", "alloc"),
+    "thumbv6-none-eabi": ("core", "alloc"),
     "thumbv7a-pc-windows-msvc": ("core", "std", "panic_unwind"),
     "thumbv7a-uwp-windows-msvc": ("core", "std", "panic_unwind"),
+    "thumbv7a-vex-v5": ("core", "alloc"),
     "wasm64-unknown-unknown": ("core", "std", "panic_unwind"),
     "x86_64-apple-tvos": ("core", "std", "panic_unwind"),
     "x86_64-apple-watchos-sim": ("core", "std", "panic_unwind"),
+    "x86_64-lynx-lynxos178": ("core", "alloc"),
     "x86_64-pc-cygwin": ("core", "std", "panic_unwind"),
+    "x86_64-unknown-helenos": ("core", "alloc"),
     "x86_64-unknown-hermit": ("core", "std", "panic_unwind"),
+    "x86_64-unknown-linux-none": ("core", "alloc"),
+    "x86_64-unknown-managarm-mlibc": ("core", "alloc"),
+    "x86_64-unknown-trusty": ("core", "alloc"),
     "x86_64-uwp-windows-gnu": ("core", "std", "panic_unwind"),
     "x86_64-uwp-windows-msvc": ("core", "std", "panic_unwind"),
     "x86_64-win7-windows-gnu": ("core", "std", "panic_unwind"),
     "x86_64-win7-windows-msvc": ("core", "std", "panic_unwind"),
     "x86_64h-apple-darwin": ("core", "std", "panic_unwind"),
+    "xtensa-esp32s2-none-elf": ("core", "alloc"),
+    "xtensa-esp32s3-none-elf": ("core", "alloc"),
 }
 
 # triple -> the `-C target-cpu` its build-std run must carry.
