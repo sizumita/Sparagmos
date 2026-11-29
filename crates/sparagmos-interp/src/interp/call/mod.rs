@@ -127,6 +127,20 @@ impl<'a> Interpreter<'a> {
         // spelling only; the value-semantics models answer for
         // every spelling alike.
         if let Some(kind) = impl_path_trait_method(&canonical) {
+            // The `ToOwned::to_owned` model selects the owned
+            // shape from the borrowed type (see the dispatch
+            // arms for `OsStr` / `Path` / `CStr`), and the
+            // receiver value alone cannot denominate it, so --
+            // exactly as for `Default::default` below -- the
+            // Self type the impl-qualified name itself carries
+            // is handed to the model as its generic argument.
+            // Every other method here computes from the
+            // receiver value alone and needs no argument.
+            if kind == crate::builtins::Builtin::ToOwned {
+                if let Some(self_ty) = impl_qualified_self_type(&canonical) {
+                    return Some((canonical, kind, vec![self_ty]));
+                }
+            }
             return Some((canonical, kind, Vec::new()));
         }
         // The same for the primitive arithmetic traits
