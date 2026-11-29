@@ -2538,6 +2538,17 @@ pub struct Body {
     /// interpreter's sequence-position judgment (see
     /// `array_position`). Empty for hand-built bodies.
     pub local_elem_sizes: Vec<Option<u64>>,
+    /// The element alignment of each local whose declared type
+    /// is a sequence type, indexed by local: the alignment
+    /// companion of [`Self::local_elem_sizes`] (conversion-
+    /// computed; see `mir_convert`'s `local_elem_align`). A
+    /// sequence buffer's dangling address is its element
+    /// type's alignment, and a pricing leaf can be the
+    /// type-erased unit pointee, which denominates nothing;
+    /// this table carries the alignment conversion computed
+    /// while the generic arguments were still at hand.
+    /// Empty for hand-built bodies.
+    pub local_elem_aligns: Vec<Option<u64>>,
     /// The native size of each local's declared type, indexed
     /// by local (conversion-computed; see `mir_convert`'s
     /// per-body tables). The IR type of an ADT local drops its
@@ -2641,6 +2652,7 @@ impl Body {
             local_tys,
             return_discriminants: None,
             local_elem_sizes: Vec::new(),
+            local_elem_aligns: Vec::new(),
             local_sizes: Vec::new(),
             char_locals: Vec::new(),
             field_elem_sizes: Vec::new(),
