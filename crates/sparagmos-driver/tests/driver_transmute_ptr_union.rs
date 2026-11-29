@@ -214,3 +214,65 @@ fn main() {
     run_ok("union-float-ptr-opt", src, true, "true\n");
     run_ok("union-float-ptr", src, false, "true\n");
 }
+
+/// The failing record verbatim (tests/ui/union/
+/// union-nonzero.rs): alongside the null-pointer crossing
+/// itself, the record asserts that no `Option` over these
+/// unions reuses a niche from a pointer field -- the size
+/// of every `Option<U>` stays strictly larger than the
+/// union, for a reference field paired with an integer, a
+/// unit, a fieldless enum, and a second reference, and for
+/// the one-field union. The crossing was implemented by
+/// deriving the union shape from its field types and total
+/// size; this case pins the whole record, not just the
+/// crossing, at both opt levels.
+#[test]
+fn union_nonzero_record_verbatim() {
+    let src = r#"#![allow(dead_code)]
+use std::mem::{size_of, transmute};
+union U1<A: Copy> { a: A }
+union U2<A: Copy, B: Copy> { a: A, b: B }
+#[derive(Clone, Copy)]
+enum E { A = 0, B = 1 }
+fn main() {
+    assert!(size_of::<Option<U2<&u8, u8>>>() > size_of::<U2<&u8, u8>>());
+    assert!(size_of::<Option<U2<&u8, ()>>>() > size_of::<U2<&u8, ()>>());
+    assert!(size_of::<Option<U2<u8, E>>>() > size_of::<U2<u8, E>>());
+    assert!(size_of::<Option<U1<&u8>>>() > size_of::<U1<&u8>>());
+    assert!(size_of::<Option<U2<&u8, &u8>>>() > size_of::<U2<&u8, &u8>>());
+    let zeroed: U2<&u8, ()> = unsafe { transmute(std::ptr::null::<u8>()) };
+    if let None = Some(zeroed) {
+        panic!("union took a niche from its pointer field");
+    }
+    println!("record-ok");
+}
+"#;
+    run_ok("union-nonzero-opt", src, true, "record-ok\n");
+    run_ok("union-nonzero", src, false, "record-ok\n");
+}
+
+/// A raw pointer transmuted into a union whose other field
+/// is a `NonNull`: the field read reinterprets the pointer
+/// storage through the wrapper shape, and the reverse
+/// crossing (a union built through its `NonNull` field,
+/// transmuted back out to a raw pointer) reads the live
+/// field the same way.
+#[test]
+fn ptr_into_union_with_nonnull_field() {
+    let src = r#"use std::mem::transmute;
+use std::ptr::NonNull;
+#[derive(Clone, Copy)]
+union W { p: *const u8, n: NonNull<u8> }
+fn main() {
+    let x = 9u8;
+    unsafe {
+        let w: W = transmute(&x as *const u8);
+        println!("nonnull={}", w.n.as_ptr() == &x as *const u8 as *mut u8);
+        let p: *const u8 = transmute(W { n: NonNull::from(&x) });
+        println!("back={}", p == &x as *const u8);
+    }
+}
+"#;
+    run_ok("ptr-nonnull-opt", src, true, "nonnull=true\nback=true\n");
+    run_ok("ptr-nonnull", src, false, "nonnull=true\nback=true\n");
+}
