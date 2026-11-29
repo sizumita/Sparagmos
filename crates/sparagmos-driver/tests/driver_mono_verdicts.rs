@@ -41,6 +41,13 @@
 //! LLVM's declaration does not have is rejected by code
 //! generation, as is an auto-upgraded intrinsic whose
 //! deprecation lint the declaration denies.
+//! The query-depth verdict is pinned as well: a crate
+//! whose recursion limit is too small for the shallowest
+//! layout query (a bare `fn main() {}` under
+//! `#![recursion_limit = "0"]`) is rejected by rustc when
+//! code generation computes the layout of `isize`, while
+//! conversion's own layout queries for the crate are
+//! speculative and discounted, so conversion accepted it.
 //! The target-cpu session validation is pinned as well:
 //! rustc rejects, as code generation starts, a target whose
 //! spec requires an explicit cpu when none is set, and a
@@ -2384,6 +2391,44 @@ fn llvm_intrinsic_known_generic_converts() {
          fn main() { unsafe { sqrtf(2.0); brev(1); } }\n",
     );
     let (code, stdout, stderr) = case.convert(&src, &[], true);
+    assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("converted:"), "stdout={stdout}");
+}
+
+#[test]
+fn recursion_limit_zero_query_depth_rejected() {
+    // The record's own shape (tests/ui/recursion/
+    // recursion_limit/zero-overflow, `//@ build-fail`): a
+    // bare `fn main() {}` under a recursion limit of 0.
+    // Code generation computes the layout of `isize`, a
+    // query that raises the query depth by 2, so rustc
+    // rejects the crate with "queries overflow the depth
+    // limit!"; conversion must report the same failure.
+    let case = Case::new("recursion-limit-zero-overflow");
+    let src = case.write(
+        "case.rs",
+        "#![recursion_limit = \"0\"]\nfn main() {}\n",
+    );
+    let (code, _stdout, stderr) = case.convert(&src, &[], false);
+    assert_eq!(code, 1, "stderr={stderr}");
+    assert!(
+        stderr.contains("queries overflow the depth limit!"),
+        "stderr={stderr}"
+    );
+}
+
+#[test]
+fn recursion_limit_two_converts() {
+    // The acceptance guarding the rejection above: the
+    // limit rustc's own help suggests for the bare-main
+    // shape admits the shallowest layout query, and the
+    // same crate converts.
+    let case = Case::new("recursion-limit-two");
+    let src = case.write(
+        "case.rs",
+        "#![recursion_limit = \"2\"]\nfn main() {}\n",
+    );
+    let (code, stdout, stderr) = case.convert(&src, &[], false);
     assert_eq!(code, 0, "stdout={stdout}\nstderr={stderr}");
     assert!(stdout.contains("converted:"), "stdout={stdout}");
 }
