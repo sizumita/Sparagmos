@@ -709,6 +709,16 @@ fn convert_all_with(
         eager_resolution_rounds(program, &keys, &mut out, &mut all_static_seeds);
     }
     failures.retain(|key, _| !out.functions.contains_key(key));
+    // The recorded tuple layouts collected during
+    // conversion, keyed by converted element vector (see
+    // `ir::Program::tuple_layouts`); poisoned keys (two
+    // layouts for one key) are dropped.
+    out.tuple_layouts = conv
+        .tuple_layouts_by_elems
+        .borrow()
+        .iter()
+        .filter_map(|(elems, layout)| layout.clone().map(|l| (elems.clone(), l)))
+        .collect();
     out.adt_layouts = program.adt_layouts.clone();
     out.adt_dst_layouts = program.adt_dst_layouts.clone();
     // The vtable identities the driver recorded as it minted

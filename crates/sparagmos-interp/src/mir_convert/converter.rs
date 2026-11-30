@@ -72,6 +72,17 @@ pub(super) struct Converter<'a> {
     /// Storage layouts of the program's tuple types (see
     /// `MirProgram`).
     pub(super) tuple_layouts: &'a mir::TupleLayouts,
+    /// Recorded tuple layouts keyed by the converted
+    /// element types, collected as tuple types are
+    /// converted (see `ir::Program::tuple_layouts`).
+    /// Behind a `RefCell` because type conversion takes
+    /// `&self`. An entry is removed again when a distinct
+    /// tuple type with the same converted element vector
+    /// records a different layout (the key cannot tell
+    /// them apart, so neither may claim it).
+    pub(super) tuple_layouts_by_elems: std::cell::RefCell<
+        sparagmos_mir::FastMap<Vec<ir::Ty>, Option<(u64, Vec<(u64, u64)>)>>,
+    >,
     /// Direct tag layouts of the program's enum instances
     /// (see `MirProgram`).
     pub(super) adt_tag_layouts: &'a mir::AdtTagLayouts,
@@ -259,6 +270,9 @@ impl<'a> Converter<'a> {
             adt_dst_layouts: &program.adt_dst_layouts,
             adt_field_layouts: &program.adt_field_layouts,
             tuple_layouts: &program.tuple_layouts,
+            tuple_layouts_by_elems: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
             adt_tag_layouts: &program.adt_tag_layouts,
             drop_trivial_adts: &program.drop_trivial_adts,
             drop_no_impl_adts: &program.drop_no_impl_adts,

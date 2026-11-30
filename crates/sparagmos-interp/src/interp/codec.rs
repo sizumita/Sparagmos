@@ -1061,11 +1061,22 @@ impl<'p> Codec<'p> {
         })
     }
 
-    /// The natural layout of a tuple type: `(offset, size)`
-    /// per field and the total size, computed with the
-    /// arithmetic of `address.rs`'s `tuple_layout` (see the
-    /// module doc for why the natural walk is what M1-1 has).
+    /// The layout of a tuple type: `(offset, size)` per
+    /// field and the total size. The compiler's recorded
+    /// layout comes first (see
+    /// `ir::Program::tuple_layouts`): a tuple's storage
+    /// order is the compiler's choice, and the recorded
+    /// offsets are the ones the compiler's own layout
+    /// queries - and every native reader of the bytes -
+    /// use. A tuple type with no recorded layout keeps
+    /// the declaration-order walk, computed with the
+    /// arithmetic of `address.rs`'s `tuple_layout`
+    /// (see the module doc for why the natural walk is
+    /// what M1-1 has).
     fn tuple_layout(&self, ts: &[Ty]) -> Option<(Vec<(u64, u64)>, u64)> {
+        if let Some((total, spans)) = self.program.tuple_layouts.get(ts) {
+            return Some((spans.clone(), *total));
+        }
         let mut offsets = Vec::with_capacity(ts.len());
         let mut cursor: u128 = 0;
         let mut max_align = 1u64;
@@ -1357,6 +1368,41 @@ mod tests {
                 Value::Uint(1),
             ])
         );
+    }
+
+    #[test]
+    fn tuple_uses_the_recorded_layout() {
+        let mut p = program();
+        // (i16, i32, i16) as the compiler lays it out: the
+        // i32 first at 0, then the two i16s at 4 and 6;
+        // total size 8. The declaration-order walk would
+        // put the i32 at 4 and the total at 12.
+        let elems = vec![
+            Ty::Int(IntTy::I16),
+            Ty::Int(IntTy::I32),
+            Ty::Int(IntTy::I16),
+        ];
+        p.tuple_layouts
+            .insert(elems.clone(), (8, vec![(4, 2), (0, 4), (6, 2)]));
+        let codec = Codec::new(&p);
+        let mut m = mem();
+        let addr = m.alloc(8, 4).unwrap();
+        let ty = Ty::Tuple(elems);
+        let value = Value::Tuple(vec![
+            Value::Int(40),
+            Value::Int(41),
+            Value::Int(42),
+        ]);
+        codec.store(&mut m, addr, &ty, &value).unwrap();
+        // The i32's bytes sit at offset 0, the first i16's
+        // at offset 4.
+        let mut word = [0u8; 4];
+        m.read_bytes(addr, &mut word).unwrap();
+        assert_eq!(i32::from_le_bytes(word), 41);
+        let mut half = [0u8; 2];
+        m.read_bytes(addr + 4, &mut half).unwrap();
+        assert_eq!(i16::from_le_bytes(half), 40);
+        assert_eq!(codec.load(&m, addr, &ty).unwrap(), value);
     }
 
     #[test]
