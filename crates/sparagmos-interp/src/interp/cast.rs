@@ -453,22 +453,21 @@ impl<'a> Interpreter<'a> {
             .get(&func)
             .and_then(|body| body.local_ty(Local(local)))
             .cloned();
-        let frame = frames.last_mut().expect("frame");
-        let slot = frame.locals.get_mut(local).ok_or_else(|| InterpError::UnknownLocal {
-            func: func.clone(),
-            local,
-        })?;
-        let slot = navigate_mut_grow(
-            slot,
-            proj,
-            &func,
-            desc,
-            false,
-            Some(self.program()),
-            root_ty,
-        )?;
-        *slot = Value::Uninit;
-        Ok(())
+        let pos = frames.len() - 1;
+        let frame = &frames[pos];
+        self.modify_local(frames, frame, local, |slot| {
+            let slot = navigate_mut_grow(
+                slot,
+                proj,
+                &func,
+                desc,
+                false,
+                Some(self.program()),
+                root_ty,
+            )?;
+            *slot = Value::Uninit;
+            Ok(())
+        })
     }
 }
 

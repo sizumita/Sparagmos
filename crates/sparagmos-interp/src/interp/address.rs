@@ -375,6 +375,11 @@ const FRAME_INFO_LIMIT: usize = 16_384;
 /// just returned still sees the arithmetic price.
 const FRAME_INFO_RECENT: u64 = 4_096;
 
+/// Slack kept above the first frame based in a stack
+/// region, where past-end writes displaced past a local's
+/// end land (see `stack_base_below`).
+const STACK_TOP_SLACK: u64 = 64 * 1024;
+
 /// The address of a zero-sized root: the type's alignment,
 /// the canonical dangling address (`NonNull::dangling`, an
 /// empty allocation's buffer pointer, a reference to a
@@ -529,12 +534,30 @@ fn liveness_set(set: &mut [u64], l: usize, n: usize) {
     }
 }
 
+/// The locals a place's projection reads: a dynamic index
+/// step names the local holding the index. A place's root is
+/// counted by the caller; the projection's locals are uses
+/// in their own right — while slots were addresses only, an
+/// uncounted index local merely coloured wrong, but with
+/// slots as the locals' storage it would share its slot
+/// with the very value the indexed access reads alongside
+/// it (an index argument landing on the value argument's
+/// bytes).
+fn place_projection_liveness(place: &Place, uses: &mut [u64], n: usize) {
+    for elem in &place.projection {
+        if let ProjectionElem::Index(local) = elem {
+            liveness_set(uses, local.0, n);
+        }
+    }
+}
+
 /// The locals an operand reads: the root local of the place
 /// it copies or moves (a projected place reads its root).
 fn operand_liveness(op: &Operand, uses: &mut [u64], n: usize) {
     match op {
         Operand::Copy(p) | Operand::Move(p) => {
             liveness_set(uses, p.local.0, n);
+            place_projection_liveness(p, uses, n);
         }
         Operand::Constant(_) => {}
     }
@@ -608,6 +631,7 @@ fn rvalue_liveness(rv: &Rvalue, uses: &mut [u64], n: usize) {
         | Rvalue::Reborrow(p)
         | Rvalue::ShapedLoad(p, ..) => {
             liveness_set(uses, p.local.0, n);
+            place_projection_liveness(p, uses, n);
         }
         Rvalue::ThreadLocalRef(_) | Rvalue::Unsupported(_) => {}
     }
@@ -937,13 +961,16 @@ fn statement_liveness(
             } else {
                 liveness_set(uses, place.local.0, n);
             }
+            place_projection_liveness(place, uses, n);
         }
         StatementKind::ShapedStore { place, value, .. } => {
             operand_liveness(value, uses, n);
             liveness_set(uses, place.local.0, n);
+            place_projection_liveness(place, uses, n);
         }
         StatementKind::SetDiscriminant { place, .. } => {
             liveness_set(uses, place.local.0, n);
+            place_projection_liveness(place, uses, n);
         }
         StatementKind::Assume(op) => operand_liveness(op, uses, n),
         StatementKind::CopyNonOverlapping { src, dst, count } => {
@@ -978,6 +1005,7 @@ fn terminator_liveness(
         } else {
             liveness_set(uses, place.local.0, n);
         }
+        place_projection_liveness(place, uses, n);
     }
     match kind {
         TerminatorKind::SwitchInt { discr, .. } => {
@@ -1027,6 +1055,7 @@ fn terminator_liveness(
         }
         TerminatorKind::Drop { place, .. } => {
             liveness_set(uses, place.local.0, n);
+            place_projection_liveness(place, uses, n);
         }
         TerminatorKind::Assert { cond, .. } => {
             operand_liveness(cond, uses, n);
@@ -1035,11 +1064,41 @@ fn terminator_liveness(
             // The return terminator reads the return place.
             liveness_set(uses, 0, n);
         }
+        TerminatorKind::InlineAsm {
+            regs,
+            ret,
+            arg_seeds,
+            ..
+        } => {
+            // The block reads its operands' input values and
+            // its argument seeds' locals, and writes its
+            // operands' write-back places (and, for a naked
+            // shape, the return place). While slots were
+            // addresses only, an uncounted asm block coloured
+            // two simultaneously-live locals onto one address
+            // and the value store masked it; with slots as
+            // the locals' storage the same sharing overwrites
+            // a live operand with its neighbour, so the
+            // block's reads and writes count here in full.
+            for reg in regs {
+                if let Some(op) = &reg.init {
+                    operand_liveness(op, uses, n);
+                }
+                if let Some(dest) = &reg.dest {
+                    dest_liveness(dest, uses, defs, n);
+                }
+            }
+            for seed in arg_seeds {
+                liveness_set(uses, seed.local as usize, n);
+            }
+            if ret.is_some() {
+                liveness_set(defs, 0, n);
+            }
+        }
         TerminatorKind::Goto { .. }
         | TerminatorKind::Resume
         | TerminatorKind::Abort
         | TerminatorKind::Unreachable
-        | TerminatorKind::InlineAsm { .. }
         | TerminatorKind::Unsupported(_) => {}
     }
 }
@@ -1540,9 +1599,9 @@ impl<'a> Interpreter<'a> {
     /// address normally. A descent that would cross the
     /// region's base starts a fresh region instead (see
     /// [`Self::carve_stack_region`]).
-    pub(crate) fn register_frame_base(&self, frames: &[Frame], id: u64, func: &str) {
-        if self.frame_info.borrow().contains_key(&id) {
-            return;
+    pub(crate) fn register_frame_base(&self, frames: &[Frame], id: u64, func: &str) -> u64 {
+        if let Some((_, base)) = self.frame_info.borrow().get(&id) {
+            return *base;
         }
         let caller_base = frames.iter().rev().find_map(|f| {
             self.frame_info
@@ -1551,16 +1610,73 @@ impl<'a> Interpreter<'a> {
                 .map(|(_, b)| *b)
         });
         let (extent, align) = match self.slot_layout(func) {
-            Some(l) => (l.extent, l.align.max(16)),
+            Some(l) => {
+                (l.extent, l.align.max(16))
+            }
             None => (16, 16),
         };
-        let base = self.stack_base_below(caller_base, extent, align);
+        // The frame's footprint on the stack is its slot
+        // extent plus one word past it: the return-address
+        // slot, where the native return address sits and a
+        // smashed stack rewrites it (see
+        // `smashed_return_target`). The word belongs to no
+        // local and to no caller's slot: the descent and the
+        // retained range account for it, the slot layout
+        // does not.
+        let footprint = extent + 8;
+        let parked = self.parked_extents();
+        let base = self.stack_base_below(caller_base, footprint, align, &parked);
         let mut info = self.frame_info.borrow_mut();
         info.insert(id, (func.to_string(), base));
-        self.stack_ranges.borrow_mut().insert(base, (id, extent));
+        self.stack_ranges.borrow_mut().insert(base, (id, footprint));
+        if base < self.stack_lo.get() {
+            self.stack_lo.set(base);
+        }
         if info.len() > FRAME_INFO_LIMIT {
             self.evict_frame_bases(&mut info, frames, id);
         }
+        drop(info);
+        // A fresh frame's slot area starts uninitialised: the
+        // bytes there are whatever a previous occupant left
+        // (a dead frame's bytes stay observable through raw
+        // pointers until overwritten), but the init map must
+        // not let the new frame's loads mistake them for its
+        // own writes.
+        if footprint > 0 {
+            let _ = self.memory.borrow_mut().mark_uninit(base, footprint);
+        }
+        base
+    }
+
+    /// The (base, extent) slot areas of frames parked in
+    /// thread segments — suspended coroutines and parked
+    /// thread stacks. A fresh frame must not be based inside
+    /// one: natively a suspended frame's stack is its own
+    /// allocation, disjoint from the running stack, and the
+    /// parked frame's slot bytes and init state must survive
+    /// until it resumes. Empty when the thread table is
+    /// momentarily borrowed (registration then proceeds
+    /// without the avoidance, as eviction defers too).
+    fn parked_extents(&self) -> Vec<(u64, u64)> {
+        let Ok(threads) = self.threads.try_borrow() else {
+            return Vec::new();
+        };
+        let mut ids = sparagmos_mir::FastSet::default();
+        for slot in threads.values() {
+            if let Some(parked) = &slot.parked {
+                ids.extend(parked.frames.iter().map(|f| f.id));
+                ids.extend(parked.below.iter().copied());
+            }
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        self.stack_ranges
+            .borrow()
+            .iter()
+            .filter(|(_, (id, _))| ids.contains(id))
+            .map(|(base, (_, extent))| (*base, *extent))
+            .collect()
     }
 
     /// The base for a frame of `extent` bytes and alignment
@@ -1573,24 +1689,53 @@ impl<'a> Interpreter<'a> {
         caller_base: Option<u64>,
         extent: u64,
         align: u64,
+        parked: &[(u64, u64)],
     ) -> u64 {
         let tid = self.current_thread_id();
         let top = self.thread_stack_top(tid);
-        let candidate = match caller_base {
+        // A frame based at a region's top keeps slack above
+        // it: natively the entry frame's caller has its own
+        // frame there, and a write displaced past a local's
+        // end (the stack-protector shape) denotes that stack
+        // above the frame, not the region's edge. The slack
+        // is stack no local addresses, so past-end writes
+        // land there undisturbed and read back.
+        let mut candidate = match caller_base {
             Some(cb) if cb >= extent => align_down_u64(cb - extent, align),
-            _ => align_down_u64(top - extent, align),
+            _ => align_down_u64(top - extent - STACK_TOP_SLACK, align),
         };
         let region_base = self
             .stack_regions
             .borrow()
             .get(&tid)
             .and_then(|regions| regions.last().copied());
-        match region_base {
-            Some(rb) if candidate < rb => {
-                let top = self.carve_stack_region(tid);
-                align_down_u64(top - extent, align)
+        if matches!(region_base, Some(rb) if candidate < rb) {
+            let top = self.carve_stack_region(tid, extent);
+            return align_down_u64(top - extent - STACK_TOP_SLACK, align);
+        }
+        // Descend past any parked frame's slot area the
+        // candidate would overlap (see `parked_extents`); a
+        // descent that crosses the region's base starts a
+        // fresh region instead, as an ordinary overflow of
+        // the region does. A fresh region is a disjoint
+        // reservation, so its top candidate cannot overlap
+        // a parked extent.
+        loop {
+            let Some(&(pb, _)) = parked
+                .iter()
+                .find(|&&(pb, pe)| candidate < pb + pe && pb < candidate + extent)
+            else {
+                return candidate;
+            };
+            if pb < extent {
+                let top = self.carve_stack_region(tid, extent);
+                return align_down_u64(top - extent - STACK_TOP_SLACK, align);
             }
-            _ => candidate,
+            candidate = align_down_u64(pb - extent, align);
+            if matches!(region_base, Some(rb) if candidate < rb) {
+                let top = self.carve_stack_region(tid, extent);
+                return align_down_u64(top - extent - STACK_TOP_SLACK, align);
+            }
         }
     }
 
@@ -1611,7 +1756,7 @@ impl<'a> Interpreter<'a> {
                 .unwrap_or(0);
             return base + len;
         }
-        self.carve_stack_region(tid)
+        self.carve_stack_region(tid, 0)
     }
 
     /// Carve a fresh guest stack region for thread `tid` and
@@ -1619,18 +1764,38 @@ impl<'a> Interpreter<'a> {
     /// configured stack budget (see `InterpConfig`): the
     /// substrate commits lazily on Unix, so the reservation
     /// costs address space, not pages.
-    fn carve_stack_region(&self, tid: u64) -> u64 {
+    fn carve_stack_region(&self, tid: u64, min_len: u64) -> u64 {
         let budget = if tid == 1 {
             self.config.main_stack_size
         } else {
             self.config.thread_stack_size
         };
-        let len = (budget as u64).saturating_mul(2).max(1 << 22);
+        // The caller's minimum is the frame footprint it
+        // must fit; the region also owes the headroom the
+        // top-of-stack placement subtracts before the first
+        // frame's base (STACK_TOP_SLACK plus alignment), or
+        // a frame that exactly fills its region would land
+        // its base below the region's start.
+        let len = (budget as u64)
+            .saturating_mul(2)
+            .max(1 << 22)
+            .max(min_len.saturating_add(STACK_TOP_SLACK).saturating_add(4096));
         let base = self
             .memory
             .borrow_mut()
             .add_stack(len)
             .expect("guest stack region reservation");
+        // The region is one extent in the guest memory's
+        // allocation table, uninitialised throughout: frame
+        // slots address into it, and the codec's reads and
+        // writes find their containing allocation here.
+        let _ = self.memory.borrow_mut().register_extent(
+            base,
+            len,
+            1,
+            DefaultState::Uninit,
+            Some("guest stack region".to_string()),
+        );
         self.stack_regions
             .borrow_mut()
             .entry(tid)
@@ -2139,6 +2304,34 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // Strong escapes (populated by the exposure scan
+        // below): taken locals a holder of whose reference
+        // is live outside the block that takes it, or whose
+        // reference escapes the holder graph altogether
+        // (stored through a dereference). Such a local's
+        // storage can be observed -- and, through a raw
+        // pointer formed from the reference, displaced from
+        // and written past its end -- at points in the
+        // frame's later blocks, where the frame's own
+        // temporaries are being stored. A write through
+        // such a pointer at a position past the local's end
+        // denotes the frame's stack above the local, so the
+        // slot assignment keeps a strongly escaping local
+        // above every local that does not strongly escape:
+        // any other local placed above it would have its
+        // own stores land in the escaped local's past-end
+        // bytes (and the escaped local's past-end reads
+        // would answer with them), where the native layout
+        // the past-end and stack-protector shapes encode
+        // has only the saved return address and the
+        // caller's frame above an escaped local. A taken
+        // local whose holders all die inside the take's
+        // block (a reference consumed by a scalar-returning
+        // call, above all) is not strong: nothing can
+        // observe its storage afterwards, and it keeps the
+        // ordinary colouring.
+        let mut strong_escapes: sparagmos_mir::FastSet<usize> =
+            sparagmos_mir::FastSet::default();
         // Address-taken exposure: def/use liveness ends a
         // local's range at the statement that borrows it, but
         // the borrow keeps the storage alive for as long as
@@ -2249,15 +2442,150 @@ impl<'a> Interpreter<'a> {
                                     }
                                 }
                             }
+                            // A reference formed through a
+                            // dereference of another local
+                            // (`&*holder`, the raw-pointer
+                            // formation over a held reference)
+                            // denotes the storage the root
+                            // local's value denotes, not the
+                            // root's own storage: the
+                            // destination carries whatever the
+                            // root carries. (A reference to
+                            // the root itself is the takes
+                            // scan's own record, above.)
+                            Rvalue::Ref(place)
+                            | Rvalue::Reborrow(place)
+                                if place.projection.iter().any(|s| {
+                                    matches!(
+                                        s,
+                                        ProjectionElem::Deref
+                                    )
+                                }) =>
+                            {
+                                absorb_pairs.push((dest, place.local.0));
+                            }
+                            // The transmute family, the
+                            // unsizing coercion (the
+                            // destination is the operand's
+                            // pointer with metadata attached:
+                            // the same storage, fattened), the
+                            // first-element retargets (an
+                            // array pointer re-aimed at its
+                            // first element denotes storage
+                            // inside the operand's storage),
+                            // and the pointer-arithmetic form
+                            // are bit-preserving derivations
+                            // (`PtrToInt` / `IntToPtr` are
+                            // excluded: conversion spells the
+                            // plain `as` casts with them too,
+                            // and a cast through an integer
+                            // keeps the provenance-stripping
+                            // reading, so only the forms a
+                            // cast never takes -- the enum /
+                            // wrapped / reinterpret forms --
+                            // carry): the
+                            // destination holds the source's
+                            // bits (a pointer as an integer,
+                            // an integer as a pointer, a
+                            // displaced pointer), so whatever
+                            // storage the source denoted, the
+                            // destination may denote again --
+                            // a `transmute` pair through a
+                            // `usize` resurfaces the pointer
+                            // exactly as the direct holder
+                            // would. A plain `as` cast is
+                            // not in this family: it is the
+                            // provenance-stripping conversion
+                            // (see the call exception below),
+                            // except between two pointer
+                            // types, where it re-types the
+                            // same pointer.
+                            Rvalue::Materialize(op, _)
+                            | Rvalue::PtrField(op, _)
+                            | Rvalue::PtrCastUnits(op, _)
+                            | Rvalue::PtrFieldBase(op, _)
+                            | Rvalue::Unsize(op, _)
+                            | Rvalue::PtrFirstElem(op)
+                            | Rvalue::PtrFieldFirstElem(op, _)
+                            | Rvalue::WrapArrayElems(op)
+                            | Rvalue::UnwrapArrayElems(op)
+                            | Rvalue::BytesToStr(op)
+                            | Rvalue::EnumToInt(op, ..)
+                            | Rvalue::IntToEnum(op, ..)
+                            | Rvalue::SliceEnumToInt(op, ..)
+                            | Rvalue::SliceIntToEnum(op, ..)
+                            | Rvalue::Reinterpret(op, ..)
+                            | Rvalue::PtrOffset(op, ..) => {
+                                if let Some(s) = plain_src(op) {
+                                    absorb_pairs.push((dest, s));
+                                }
+                            }
+                            Rvalue::IntToPtrWrapped {
+                                operand: op, ..
+                            }
+                            | Rvalue::ScalarToPtrWrapped {
+                                operand: op, ..
+                            }
+                            | Rvalue::EnumToPtrWrapped {
+                                operand: op, ..
+                            }
+                            | Rvalue::IntToEnumWrapped {
+                                operand: op, ..
+                            } => {
+                                if let Some(s) = plain_src(op) {
+                                    absorb_pairs.push((dest, s));
+                                }
+                            }
+                            Rvalue::Cast(op, ty)
+                                if matches!(ty, Ty::Ref(_)) =>
+                            {
+                                if let Some(s) = plain_src(op) {
+                                    absorb_pairs.push((dest, s));
+                                }
+                            }
                             _ => {}
                         }
                     }
-                    if let TerminatorKind::Call {
-                        args,
-                        destination,
-                        ..
-                    } = &block.terminator
-                    {
+                    // Every call form's destination may
+                    // carry the references its arguments held:
+                    // a modelled builtin embeds its argument
+                    // in the value it returns (a formatting
+                    // argument wraps the reference it was
+                    // built from) exactly as a collected body
+                    // may, so the builtin and trait forms
+                    // propagate like the direct call.
+                    let call_parts: Option<(Vec<&Operand>, &Place)> =
+                        match &block.terminator {
+                            TerminatorKind::Call {
+                                args,
+                                destination,
+                                ..
+                            }
+                            | TerminatorKind::CallBuiltin {
+                                args,
+                                destination,
+                                ..
+                            }
+                            | TerminatorKind::CallIndirect {
+                                args,
+                                destination,
+                                ..
+                            } => Some((
+                                args.iter().collect(),
+                                destination,
+                            )),
+                            TerminatorKind::CallTrait {
+                                receiver,
+                                args,
+                                destination,
+                                ..
+                            } => Some((
+                                vec![receiver, args],
+                                destination,
+                            )),
+                            _ => None,
+                        };
+                    if let Some((args, destination)) = call_parts {
                         if destination.projection.is_empty() {
                             let dest = destination.local.0;
                             // A call whose return type is a
@@ -2305,6 +2633,11 @@ impl<'a> Interpreter<'a> {
                     break;
                 }
             }
+            // Strong escapes: the deref-stored set,
+            // joined in the extension loop below by every
+            // taken local a holder of whose reference is
+            // live outside the take's block.
+            strong_escapes.extend(escapes.iter().copied());
             // The holders' live points as computed from
             // def/use alone, snapshotted before any taken
             // local's extension is added: a taken local's
@@ -2362,6 +2695,9 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
+                }
+                if wide || holder_points.iter().any(|&(b, _)| b != bi) {
+                    strong_escapes.insert(taken);
                 }
                 if wide {
                     for (bj, block) in body.blocks.iter().enumerate() {
@@ -2507,14 +2843,28 @@ impl<'a> Interpreter<'a> {
         // first and pushed a large long-lived local to an
         // offset with an arbitrary alignment residue, which
         // address arithmetic on packed fields observes.
-        let order: Vec<usize> =
-            (0..n).filter(|&l| sizes[l].is_some()).collect();
+        let order: Vec<usize> = (0..n)
+            .filter(|&l| {
+                sizes[l].is_some() && !strong_escapes.contains(&l)
+            })
+            .chain((0..n).filter(|&l| {
+                sizes[l].is_some() && strong_escapes.contains(&l)
+            }))
+            .collect();
         let mut slots: Vec<Option<u64>> = vec![None; n];
         let mut placed: Vec<(u64, u64, Vec<usize>)> = Vec::new();
         let mut extent: u64 = 0;
         for l in order {
             let size = sizes[l].unwrap_or(0);
             let align = aligns[l].max(1);
+            // A strongly escaping local shares a slot only
+            // with other strong escapes, and no other local
+            // shares a strong escape's slot: the two groups
+            // occupy disjoint bands of the frame, the strong
+            // band above the plain band (strong locals are
+            // placed last, and a fresh slot opens at the
+            // current extent).
+            let strong_l = strong_escapes.contains(&l);
             // First fit in offset order: the lowest slot
             // that holds the local and whose occupants it
             // does not interfere with. Slots are created in
@@ -2531,7 +2881,10 @@ impl<'a> Interpreter<'a> {
             for (si, (off, ssize, occupants)) in placed.iter().enumerate() {
                 if *ssize >= size
                     && *off % align == 0
-                    && occupants.iter().all(|&o| !interferes(l, o))
+                    && occupants.iter().all(|&o| {
+                        !interferes(l, o)
+                            && strong_escapes.contains(&o) == strong_l
+                    })
                 {
                     if first_fit.is_none() {
                         first_fit = Some(si);
@@ -2565,7 +2918,7 @@ impl<'a> Interpreter<'a> {
             // the assignment terminates even though a
             // blocker may itself be displaced again by a
             // later placement.
-            if chosen.is_none() {
+            if chosen.is_none() && !strong_l {
                 // Among the slots that hold the local, prefer
                 // the one already holding the most non-blocking
                 // occupants, and among those the one with the
@@ -2683,7 +3036,7 @@ impl<'a> Interpreter<'a> {
 
     /// The address of the storage a target denotes (see
     /// [`Self::pointer_address`]).
-    fn target_address(
+    pub(crate) fn target_address(
         &self,
         frames: &[Frame],
         target: &RefTarget,
@@ -2767,14 +3120,20 @@ impl<'a> Interpreter<'a> {
                         let root = frames
                             .iter()
                             .find(|f| f.id == *frame)
-                            .and_then(|f| f.locals.get(*local));
+                            .and_then(|f| self.local_value_opt(f, *local));
                         self.hybrid_projection_offset(
                             Some(root_ty),
-                            root,
+                            root.as_ref(),
                             projection,
                             leaf_ty,
                         )
                     })?;
+                // The address is about to escape as a
+                // pointer: a value for this local that lives
+                // only in the handle table has no byte image
+                // at the address, so promote it into the slot
+                // first (see `promote_local_to_slot`).
+                self.promote_local_to_slot(frames, *frame, *local);
                 displaced(base.checked_add(slot)?, offset)
             }
             RefTarget::Static { name, projection } => {
@@ -3099,7 +3458,7 @@ impl<'a> Interpreter<'a> {
         // which records it. This is the capacity every other
         // capacity question in the model answers with (see
         // `vec_stored_len`).
-        let cap = crate::builtins::vec_stored_len(frame.locals.get(local)?)?;
+        let cap = crate::builtins::vec_stored_len(&self.local_value_opt(frame, local)?)?;
         // The element denomination: the root type's own
         // walk first (it resolves through the one recorded
         // instance of the `Vec` type), then the element size
@@ -3200,6 +3559,39 @@ impl<'a> Interpreter<'a> {
         addr
     }
 
+    /// The guest address of the byte at `pos` from the
+    /// storage start of frame local `local`: the local's
+    /// slot address, or — for a local with no slot, a `Vec`
+    /// local whose root address is its buffer's (see
+    /// `vec_buffer_address`) — the buffer address, carved on
+    /// the same terms the buffer's own pricing carves it.
+    pub(crate) fn past_end_addr(&self, frame: &Frame, local: usize, pos: usize) -> Option<u64> {
+        let pos = u64::try_from(pos).ok()?;
+        if let Some(slot) = self.local_slot_addr(frame, local) {
+            return slot.checked_add(pos);
+        }
+        if let Some(base) = self.buffer_addrs.borrow().get(&(frame.id, local)) {
+            return base.checked_add(pos);
+        }
+        let value = self.local_value_opt(frame, local)?;
+        let cap = crate::builtins::vec_stored_len(&value)? as u128;
+        let body = self.program().get(&frame.func)?;
+        let root_ty = body.local_ty(crate::ir::Local(local))?;
+        let (size, elem_ty) = self.sequence_elem(&WalkTy::Ty(root_ty.clone()))?;
+        let elem_size = size.or(body
+            .local_elem_sizes
+            .get(local)
+            .copied()
+            .flatten())?;
+        let elem_align = match &elem_ty {
+            WalkTy::Ty(t) => self.ty_align(t),
+            WalkTy::Tag(tag) => u64::try_from(self.layout_of(tag)?.1).ok(),
+        }?;
+        let base = self.buffer_address(frame.id, local, cap, elem_size, elem_align);
+        base.checked_add(pos)
+    }
+
+
     /// The price of a first-element position in an empty
     /// sequence value: the position denotes the sequence's
     /// buffer, and an empty sequence has no buffer storage
@@ -3233,8 +3625,8 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let frame = frames.iter().find(|f| f.id == frame_id)?;
-        let value = frame.locals.get(local)?;
-        let empty = match value {
+        let value = self.local_value_opt(frame, local)?;
+        let empty = match &value {
             Value::SparseVec { len, .. } => *len == 0,
             Value::Tuple(items) => items.is_empty(),
             Value::Enum { fields, .. } => fields.is_empty(),
@@ -3891,8 +4283,8 @@ impl<'a> Interpreter<'a> {
                 let veto_zero = frames
                     .iter()
                     .find(|f| f.id == *frame)
-                    .and_then(|f| f.locals.get(*local))
-                    .map(|v| value_tree_has_scalar(v))
+                    .and_then(|f| self.local_value_opt(f, *local))
+                    .map(|v| value_tree_has_scalar(&v))
                     .unwrap_or(false);
                 match root {
                     Some(root) => RefTarget::Place {
@@ -4560,7 +4952,8 @@ impl<'a> Interpreter<'a> {
                 let base = self
                     .frame_pos(frames, frame)
                     .ok()
-                    .and_then(|pos| frames[pos].locals.get(local));
+                    .and_then(|pos| self.local_value_opt(&frames[pos], local));
+                let base = base.as_ref();
                 let projection = self.offset_projection(
                     frames,
                     Some((frame, local)),
@@ -6194,7 +6587,8 @@ mod panic_report_tests {
         Frame {
             id: 1,
             func: func.to_string(),
-            locals: Vec::new(),
+            stack_base: 0,
+            layout_cache: None,
             stack_bytes: 0,
             block: 0,
             stmt: 0,
@@ -6204,7 +6598,6 @@ mod panic_report_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
         }
     }
 
@@ -6440,11 +6833,12 @@ mod panic_report_tests {
 mod ptr_equality_tests {
     use super::*;
 
-    fn probe_frame(func: &str, locals: Vec<Value>) -> Frame {
-        Frame {
+    fn probe_frame(interp: &Interpreter, func: &str, locals: Vec<Value>) -> Frame {
+        let frame = Frame {
             id: 7,
             func: func.to_string(),
-            locals,
+            stack_base: 0,
+            layout_cache: None,
             stack_bytes: 0,
             block: 0,
             stmt: 0,
@@ -6454,8 +6848,14 @@ mod ptr_equality_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
+        };
+        for (i, value) in locals.into_iter().enumerate() {
+            if value != Value::Uninit {
+                let frames: &[Frame] = std::slice::from_ref(&frame);
+                let _ = interp.store_local(frames, &frame, i, value);
+            }
         }
+        frame
     }
 
     fn place_price(
@@ -6857,7 +7257,7 @@ mod ptr_equality_tests {
             vec![],
         ));
         let interp = Interpreter::new(&program);
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![Value::Unit, Value::Uint(3)],
         )];
@@ -7087,7 +7487,7 @@ mod ptr_equality_tests {
             vec![],
         ));
         let interp = Interpreter::new(&program);
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![Value::Unit, Value::Unit, Value::Enum { variant: 0, fields: vec![] }],
         )];
@@ -7127,7 +7527,7 @@ mod ptr_equality_tests {
             vec![],
         ));
         let interp = Interpreter::new(&program);
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![
                 Value::Unit,
@@ -7334,7 +7734,7 @@ mod ptr_equality_tests {
             variant: 0,
             fields: vec![Value::Uint(n), Value::Bytes(vec![1, 2])],
         };
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![
                 Value::Unit,
@@ -7433,7 +7833,7 @@ mod ptr_equality_tests {
         let program = vec_probe_program();
         let interp = Interpreter::new(&program);
         interp.register_frame_base(&[], 7, "probe::f");
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![Value::Unit, sparse_vec(4, 4), sparse_vec(4, 8)],
         )];
@@ -7492,7 +7892,7 @@ mod ptr_equality_tests {
         let program = vec_probe_program();
         let interp = Interpreter::new(&program);
         interp.register_frame_base(&[], 7, "probe::f");
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![Value::Unit, sparse_vec(0, 0), sparse_vec(0, 0)],
         )];
@@ -7549,7 +7949,7 @@ mod ptr_equality_tests {
         ));
         let interp = Interpreter::new(&program);
         let elems = (0..8).map(|_| Value::Uint(0)).collect::<Vec<_>>();
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![
                 Value::Unit,
@@ -7649,7 +8049,7 @@ mod ptr_equality_tests {
         body.local_sizes = vec![None, Some(12), Some(12)];
         program.add_function(body);
         let interp = Interpreter::new(&program);
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![Value::Unit, Value::Tuple(vec![]), Value::Tuple(vec![])],
         )];
@@ -7722,7 +8122,7 @@ mod ptr_equality_tests {
             vec![block],
         ));
         let interp = Interpreter::new(&program);
-        let frames = vec![probe_frame(
+        let frames = vec![probe_frame(&interp, 
             "probe::f",
             vec![Value::Unit, Value::Tuple(vec![]), Value::Tuple(vec![])],
         )];
@@ -8146,9 +8546,7 @@ impl<'a> Interpreter<'a> {
         let live: Vec<usize> = sharing
             .iter()
             .copied()
-            .filter(|l| {
-                !matches!(frame.locals.get(*l), Some(Value::Uninit) | None)
-            })
+            .filter(|l| self.local_holds_value(frame, *l))
             .collect();
         let chosen = if live.len() == 1 {
             live[0]

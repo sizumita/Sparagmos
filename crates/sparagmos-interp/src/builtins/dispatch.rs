@@ -2750,7 +2750,7 @@ impl<'a> Interpreter<'a> {
                 // this call.
                 if let Some(idx) = body.caller_location_local {
                     let frame = frames.last().expect("frame");
-                    let received = frame.locals.get(idx).cloned().unwrap_or(Value::Uninit);
+                    let received = self.load_local(frame, idx).unwrap_or(Value::Uninit);
                     if !matches!(received, Value::Uninit) {
                         return Ok(received);
                     }

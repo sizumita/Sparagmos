@@ -522,8 +522,8 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         let idx = idx as usize;
         let frame = frames.last().expect("frame");
-        match frame.locals.get(idx) {
-            Some(value) if *value != Value::Uninit => Ok(value.clone()),
+        match self.load_local(frame, idx) {
+            Ok(value) if value != Value::Uninit => Ok(value),
             _ => self.read_place(frames, body, &Place::from_index(idx)),
         }
     }
@@ -617,9 +617,9 @@ impl<'a> Interpreter<'a> {
         }
         let local = local as usize;
         let frame = frames.last().expect("frame");
-        let base = match frame.locals.get(local) {
-            Some(value) => value.clone(),
-            None => return self.read_place(frames, body, place),
+        let base = match self.load_local(frame, local) {
+            Ok(value) => value,
+            Err(_) => return self.read_place(frames, body, place),
         };
         if base == Value::Uninit {
             return self.read_place(frames, body, place);
@@ -687,8 +687,8 @@ impl<'a> Interpreter<'a> {
                 let idx = *idx as usize;
                 let taken = {
                     let frame = frames.last().expect("frame");
-                    match frame.locals.get(idx) {
-                        Some(value) if *value != Value::Uninit => value.clone(),
+                    match self.load_local(frame, idx) {
+                        Ok(value) if value != Value::Uninit => value,
                         _ => {
                             return self.eval_operand(
                                 frames,
@@ -698,7 +698,9 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 };
-                frames.last_mut().expect("frame").locals[idx] = Value::Uninit;
+                let pos = frames.len() - 1;
+                let frame = &frames[pos];
+                self.store_local(frames, frame, idx, Value::Uninit)?;
                 Ok(taken)
             }
             DSrc::LocalProj {
@@ -751,16 +753,15 @@ impl<'a> Interpreter<'a> {
             DDst::Local(idx) => {
                 let idx = *idx as usize;
                 let pos = frames.len() - 1;
-                let slot = match frames[pos].locals.get_mut(idx) {
-                    Some(slot) => slot,
-                    None => {
-                        return Err(InterpError::UnknownLocal {
-                            func: frames[pos].func.clone(),
-                            local: idx,
-                        })
-                    }
-                };
-                *slot = self.normalize_for_ty(value, body.local_ty(Local(idx)))?;
+                if idx >= body.local_count() {
+                    return Err(InterpError::UnknownLocal {
+                        func: frames[pos].func.clone(),
+                        local: idx,
+                    });
+                }
+                let value = self.normalize_for_ty(value, body.local_ty(Local(idx)))?;
+                let frame = &frames[pos];
+                self.store_local(frames, frame, idx, value)?;
                 Ok(())
             }
             DDst::LocalProj { local, proj, desc } => {
@@ -778,15 +779,12 @@ impl<'a> Interpreter<'a> {
                 let local = *local as usize;
                 let pos = frames.len() - 1;
                 let func = frames[pos].func.clone();
-                let slot = match frames[pos].locals.get_mut(local) {
-                    Some(slot) => slot,
-                    None => {
-                        return Err(InterpError::UnknownLocal {
-                            func,
-                            local,
-                        })
-                    }
-                };
+                if local >= body.local_count() {
+                    return Err(InterpError::UnknownLocal {
+                        func,
+                        local,
+                    });
+                }
                 // The general path's projected write judges
                 // the navigation's wrapper descent by the
                 // local's declared type (see
@@ -794,16 +792,21 @@ impl<'a> Interpreter<'a> {
                 // supply the same evidence, or a partially
                 // materialised struct local's second field
                 // write descends into its first field.
-                let slot = navigate_mut_grow(
-                    slot,
-                    proj,
-                    &func,
-                    desc,
-                    false,
-                    Some(self.program()),
-                    body.local_ty(Local(local)).cloned(),
-                )?;
-                *slot = value;
+                let root_ty = body.local_ty(Local(local)).cloned();
+                let frame = &frames[pos];
+                self.modify_local(frames, frame, local, |slot| {
+                    let slot = navigate_mut_grow(
+                        slot,
+                        proj,
+                        &func,
+                        desc,
+                        false,
+                        Some(self.program()),
+                        root_ty,
+                    )?;
+                    *slot = value;
+                    Ok(())
+                })?;
                 Ok(())
             }
             DDst::General(place) => self.write_place(frames, body, place, value),

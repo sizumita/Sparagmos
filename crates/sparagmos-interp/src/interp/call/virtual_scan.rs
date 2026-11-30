@@ -769,9 +769,10 @@ impl<'a> Interpreter<'a> {
         }
         if let Operand::Move(place) = operand {
             if place.is_direct_local() {
-                let frame = frames.last_mut().expect("frame");
-                if let Some(slot) = frame.locals.get_mut(place.local.0) {
-                    *slot = Value::Uninit;
+                if place.local.0 < body.local_count() {
+                    let pos = frames.len() - 1;
+                    let frame = &frames[pos];
+                    self.store_local(frames, frame, place.local.0, Value::Uninit)?;
                 }
             } else if let Ok(target) = self.resolve_place(frames, body, place) {
                 if matches!(target, Resolved::Place { .. }) {

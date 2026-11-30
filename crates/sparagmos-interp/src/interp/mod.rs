@@ -51,6 +51,7 @@ mod census;
 mod codec;
 mod drop_glue;
 mod exec;
+mod frame_mem;
 mod guestmem;
 mod host;
 mod materialize;
@@ -169,21 +170,22 @@ impl SigpipeInit {
 
 /// The memory model a run executes under (migration
 /// phase 1, issue #1162): the legacy value-tree model, or
-/// the byte-addressable guest-memory model whose substrate
-/// and codec land in this increment. Only the legacy model
-/// executes in this increment — the selection is stored so
-/// later increments can route on it, its default flips at
-/// M1-3, and the switch itself is deleted at M1-6: migration
-/// scaffolding, not a permanent dual path.
+/// the byte-addressable guest-memory model. Since M1-3 the
+/// default is the byte model and frame locals live in the
+/// guest stack region under either selection (the legacy
+/// local store no longer exists); the remaining value
+/// stores (heap allocations, statics) retire in M1-4 and
+/// M1-5, and the switch itself is deleted at M1-6:
+/// migration scaffolding, not a permanent dual path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MemoryModel {
     /// The legacy model: storage is a tree of abstract
     /// values, and a pointer is a target plus a projection.
-    #[default]
     Legacy,
     /// The byte model: one byte-addressable guest memory,
     /// and a pointer is the real address of its byte (see
     /// [`GuestMemory`]).
+    #[default]
     Bytes,
 }
 
@@ -344,7 +346,7 @@ pub struct InterpConfig {
     pub stdout_sink: Option<StdoutSink>,
     /// The memory model this run executes under (see
     /// [`MemoryModel`]); migration scaffolding (issue
-    /// #1162), stored only in this increment.
+    /// #1162), deleted at M1-6.
     pub memory_model: MemoryModel,
 }
 
@@ -367,7 +369,7 @@ impl Default for InterpConfig {
             tool_interception: None,
             process_host: None,
             stdout_sink: None,
-            memory_model: MemoryModel::Legacy,
+            memory_model: MemoryModel::Bytes,
         }
     }
 }
@@ -446,14 +448,28 @@ enum ReportBacktrace {
     Full,
 }
 
-/// One call frame: a function's locals plus where to resume.
+/// One call frame: a function's execution state — its locals
+/// live in the guest stack region (see `stack_base`).
 pub(crate) struct Frame {
     /// Unique id within the run; references name their target frame
     /// by this id, so a frame keeps its identity when other frames
     /// are pushed and popped around it.
     pub(crate) id: u64,
     pub(crate) func: String,
-    pub(crate) locals: Vec<Value>,
+    /// The base of this frame's slot area in its thread's
+    /// guest stack region, assigned when the frame is pushed
+    /// (see [`Interpreter::register_frame_base`]): the frame's
+    /// locals live in the stack bytes from here, laid out by
+    /// the body's slot layout, and every local read or write
+    /// goes through the codec over those addresses (see
+    /// `frame_mem`). Zero for a frame no push registered
+    /// (test-constructed frames); the local accessors then
+    /// consult the frame-base registry and register on
+    /// demand.
+    pub(crate) stack_base: u64,
+    /// The body's slot layout, cached at push so local
+    /// accesses do not re-derive it (see `frame_mem`).
+    pub(crate) layout_cache: Option<std::rc::Rc<address::SlotLayout>>,
     /// The frame's stack charge: the total size of the body's
     /// materialised locals, accounted against the owning
     /// thread's stack budget (see [`body_stack_charge`] and
@@ -500,19 +516,6 @@ pub(crate) struct Frame {
     /// for frames entered any other way: their naked blocks
     /// start from a zeroed file defined only by the seedings.
     incoming_asm: Option<([u64; 48], [bool; 48])>,
-    /// Bytes a raw pointer wrote past the end of one of this
-    /// frame's locals, keyed by (local, byte position from the
-    /// local's storage start): native stack storage continues
-    /// past any single local (neighbouring slots, saved
-    /// registers, the return address), so a write through a
-    /// pointer displaced past the local's end lands in the
-    /// frame rather than failing to denote; the frame keeps
-    /// those bytes apart from the local's own value, and a
-    /// later byte-view read at the same position answers from
-    /// here (a position no write reached is the indeterminate
-    /// byte of the stack there). See `byte_view_write` and
-    /// `byte_view_read`.
-    past_end_bytes: std::collections::HashMap<(usize, usize), u8>,
 }
 
 impl Frame {
@@ -669,10 +672,35 @@ pub struct Interpreter<'a> {
     /// reserved address space whose host virtual addresses
     /// ARE the guest addresses. Every storage root — frame
     /// slots, statics, heap allocations, `Vec` buffers,
-    /// interned constants — owns a range in it, and the codec
-    /// mirrors writes between the value stores and this
-    /// memory while the stores remain the resolution path.
+    /// interned constants — owns a range in it. Since M1-3
+    /// frame locals live here outright (the codec is their
+    /// only path in or out); the remaining value stores are
+    /// mirrored until M1-4/M1-5 retire them.
     memory: std::cell::RefCell<crate::interp::guestmem::GuestMemory>,
+    /// Values of frame locals that have no byte image in the
+    /// stack region — the model forms the builtin boundary
+    /// serves (collection element forms, sparse and repeated
+    /// forms, closures, coroutines, dyn references) and the
+    /// host handles (format arguments and counts, formatters,
+    /// builders, va lists, panic payloads) — keyed by
+    /// (frame id, local). A local listed here is read from
+    /// here, never decoded from its slot bytes; its slot span
+    /// is marked initialised, the bytes there being a token
+    /// the guest may observe but the interpreter does not
+    /// decode. See `frame_mem`.
+    local_handles: std::cell::RefCell<sparagmos_mir::FastMap<(u64, usize), Value>>,
+    /// Which local's value currently occupies each stack
+    /// slot's bytes, keyed by (frame, slot address): slot
+    /// colouring shares one slot between locals whose live
+    /// ranges the address-era analysis judged disjoint, and
+    /// where that judgement is optimistic (an argument and a
+    /// call-precondition temporary in real std MIR share a
+    /// slot, both live) a byte store by one would silently
+    /// overwrite the other's value. A store that finds its
+    /// slot occupied by a live neighbour keeps its value in
+    /// the handle table instead (see `store_local`).
+    local_slot_owners:
+        std::cell::RefCell<sparagmos_mir::FastMap<(u64, u64), usize>>,
     /// Real addresses of static storages, carved from the
     /// statics region at load (see
     /// [`Self::init_address_space`]) or on first demand for a
@@ -740,6 +768,14 @@ pub struct Interpreter<'a> {
     /// leave with the frame-info eviction.
     stack_ranges:
         std::cell::RefCell<std::collections::BTreeMap<u64, (u64, u64)>>,
+    /// The lowest frame base ever registered (a monotone
+    /// minimum: eviction only raises the true minimum, so
+    /// the cached bound stays a sound lower bound). An
+    /// address below it names no live frame's bytes, which
+    /// lets the per-store stack-address scan skip its range
+    /// query for the ordinary small integers a program
+    /// mostly stores.
+    stack_lo: std::cell::Cell<u64>,
     /// Allocation layouts recorded by the raw allocator
     /// builtins (`__rust_alloc` and the libc family): (size,
     /// align) by allocation id. Typed creations are covered
@@ -1950,6 +1986,10 @@ impl<'a> Interpreter<'a> {
                 crate::interp::guestmem::GuestMemory::new()
                     .expect("guest memory reservation"),
             ),
+            local_handles: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            local_slot_owners: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
             static_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             static_ranges: std::cell::RefCell::new(
                 std::collections::BTreeMap::new(),
@@ -1975,6 +2015,7 @@ impl<'a> Interpreter<'a> {
             stack_ranges: std::cell::RefCell::new(
                 std::collections::BTreeMap::new(),
             ),
+            stack_lo: std::cell::Cell::new(u64::MAX),
             alloc_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             stdout_buffer_modelled: std::cell::Cell::new(false),
             pre_exec_pid: std::cell::Cell::new(None),

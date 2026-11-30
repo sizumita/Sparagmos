@@ -1098,7 +1098,9 @@ impl<'a> Interpreter<'a> {
                     .drop_continuations
                     .iter()
                     .any(|c| c.callee_frame == cur.id)
-                && !arg_values.iter().any(|v| value_refers_to_frame(v, cur.id));
+                && !arg_values.iter().any(|v| {
+                    value_refers_to_frame(v, cur.id) || self.value_addresses_frame(v, cur.id)
+                });
             if replaceable {
                 let old = frames.pop().expect("frame");
                 tail_inherited = Some((old.return_dest, old.return_block));
@@ -1125,9 +1127,9 @@ impl<'a> Interpreter<'a> {
         if callee.caller_location_local.is_some() && stamp.is_none() {
             stamp = self.def_stamp_value(func);
         }
-        let mut locals = vec![Value::Uninit; callee.local_count()];
+        let mut initial: Vec<(usize, Value)> = Vec::new();
         for (i, v) in arg_values.into_iter().enumerate() {
-            locals[i + 1] = v;
+            initial.push((i + 1, v));
         }
         if let (Some(idx), Some(mut stamp)) = (callee.caller_location_local, stamp) {
             // When the calling frame is itself a track-caller
@@ -1152,19 +1154,19 @@ impl<'a> Interpreter<'a> {
                         // never bound (a body entered with no
                         // stamp from any source) has no location
                         // to forward: the stamp stands.
-                        let received = &caller.locals[caller_idx];
+                        let received = self.load_local(caller, caller_idx)?;
                         if !matches!(received, Value::Uninit) {
-                            stamp = received.clone();
+                            stamp = received;
                         }
                     }
                 }
             }
-            locals[idx] = stamp;
+            initial.push((idx, stamp));
         }
         let stack_bytes = self.charge_stack(frames, self.frame_stack_bytes(callee))?;
         let frame_id = self.fresh_frame_id();
         let frame_func = self.serving_name(func);
-        self.register_frame_base(&frames, frame_id, frame_func);
+        let frame_base = self.register_frame_base(&frames, frame_id, frame_func);
         let (return_dest, return_block) = match tail_inherited {
             Some((dest, block)) => (dest, block),
             None => (Some(destination.clone()), target),
@@ -1172,7 +1174,8 @@ impl<'a> Interpreter<'a> {
         frames.push(Frame {
             id: frame_id,
             func: frame_func.to_string(),
-            locals,
+            stack_base: frame_base,
+            layout_cache: self.slot_layout(frame_func),
             stack_bytes,
             block: 0,
             stmt: 0,
@@ -1182,8 +1185,12 @@ impl<'a> Interpreter<'a> {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
         });
+        let new_pos = frames.len() - 1;
+        for (idx, value) in initial {
+            let frame = &frames[new_pos];
+            self.store_local(&frames, frame, idx, value)?;
+        }
         Ok(())
     }
 
@@ -1231,27 +1238,28 @@ impl<'a> Interpreter<'a> {
                 format!("{} argument(s)", arg_values.len()),
             ));
         }
-        let mut locals = vec![Value::Uninit; body.local_count()];
+        let mut initial: Vec<(usize, Value)> = Vec::new();
         for (i, arg) in arg_values.into_iter().enumerate() {
-            locals[i + 1] = arg;
+            initial.push((i + 1, arg));
         }
         // A detached entry is a shim entry (runtime support
         // calling back into guest code): a track-caller body
         // receives its definition stamp, as in `start_call`.
         if let Some(idx) = body.caller_location_local {
             if let Some(stamp) = self.def_stamp_value(func) {
-                locals[idx] = stamp;
+                initial.push((idx, stamp));
             }
         }
         let stack_bytes = self.charge_stack(frames, self.frame_stack_bytes(body))?;
         let incoming_asm = self.pending_asm_incoming.take();
         let id = self.fresh_frame_id();
         let frame_func = self.serving_name(func);
-        self.register_frame_base(&frames, id, frame_func);
+        let frame_base = self.register_frame_base(&frames, id, frame_func);
         frames.push(Frame {
             id,
             func: frame_func.to_string(),
-            locals,
+            stack_base: frame_base,
+            layout_cache: self.slot_layout(frame_func),
             stack_bytes,
             block: 0,
             stmt: 0,
@@ -1261,8 +1269,12 @@ impl<'a> Interpreter<'a> {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm,
-            past_end_bytes: std::collections::HashMap::new(),
         });
+        let new_pos = frames.len() - 1;
+        for (idx, value) in initial {
+            let frame = &frames[new_pos];
+            self.store_local(&frames, frame, idx, value)?;
+        }
         Ok(())
     }
 

@@ -4702,11 +4702,12 @@ mod resolved_route_tests {
         program
     }
 
-    fn s2_frame() -> Frame {
-        Frame {
+    fn s2_frame(interp: &Interpreter) -> Frame {
+        let frame = Frame {
             id: 0,
             func: "main".to_string(),
-            locals: vec![Value::Uninit, partial_struct()],
+            stack_base: 0,
+            layout_cache: None,
             stack_bytes: 0,
             block: 0,
             stmt: 0,
@@ -4716,8 +4717,12 @@ mod resolved_route_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
-        }
+        };
+        let frames: &[Frame] = std::slice::from_ref(&frame);
+        interp
+            .store_local(frames, &frame, 1, partial_struct())
+            .expect("store");
+        frame
     }
 
     /// Successive projected writes to a local struct place:
@@ -4745,7 +4750,8 @@ mod resolved_route_tests {
         let mut frames = vec![Frame {
             id: 0,
             func: "main".to_string(),
-            locals: vec![Value::Uninit, partial_struct()],
+            stack_base: 0,
+            layout_cache: None,
             stack_bytes: 0,
             block: 0,
             stmt: 0,
@@ -4755,8 +4761,13 @@ mod resolved_route_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
         }];
+        {
+            let frame = &frames[0];
+            interp
+                .store_local(&frames, frame, 1, partial_struct())
+                .expect("store");
+        }
         let target = Resolved::Place {
             frame_pos: 0,
             local: 1,
@@ -4766,7 +4777,7 @@ mod resolved_route_tests {
             .write_resolved(&mut frames, &target, Value::Int(30))
             .expect("write");
         assert_eq!(
-            frames[0].locals[1],
+            interp.load_local(&frames[0], 1).expect("load"),
             Value::Enum {
                 variant: 0,
                 fields: vec![
@@ -4797,7 +4808,7 @@ mod resolved_route_tests {
         let program = s2_program();
         let interp = Interpreter::new(&program);
         let body = program.get("main").unwrap();
-        let frames = vec![s2_frame()];
+        let frames = vec![s2_frame(&interp)];
         let place = Place::from_index(1).field(1);
         assert_eq!(
             interp.read_place(&frames, body, &place).expect("read"),
@@ -4866,7 +4877,7 @@ mod resolved_route_tests {
         let program = e_program();
         let interp = Interpreter::new(&program);
         let body = program.get("main").unwrap();
-        let frames = vec![s2_frame()];
+        let frames = vec![s2_frame(&interp)];
         let place = Place {
             local: Local(1),
             projection: vec![ProjectionElem::Downcast(0), ProjectionElem::Field(1)],
@@ -5290,13 +5301,8 @@ mod resolved_route_tests {
         let mut frames = vec![Frame {
             id: 0,
             func: "main".to_string(),
-            locals: vec![
-                Value::Uninit,
-                Value::Enum {
-                    variant: 0,
-                    fields: vec![Value::Tuple(vec![Value::Int(10), Value::Int(20)])],
-                },
-            ],
+            stack_base: 0,
+            layout_cache: None,
             stack_bytes: 0,
             block: 0,
             stmt: 0,
@@ -5306,8 +5312,21 @@ mod resolved_route_tests {
             in_cleanup: false,
             call_once_env_drop: None,
             incoming_asm: None,
-            past_end_bytes: std::collections::HashMap::new(),
         }];
+        {
+            let frame = &frames[0];
+            interp
+                .store_local(
+                    &frames,
+                    frame,
+                    1,
+                    Value::Enum {
+                        variant: 0,
+                        fields: vec![Value::Tuple(vec![Value::Int(10), Value::Int(20)])],
+                    },
+                )
+                .expect("store");
+        }
         // The unwritten second field must not read as the
         // first field's contents.
         let unread = Resolved::Place {
@@ -5328,7 +5347,7 @@ mod resolved_route_tests {
             .write_resolved(&mut frames, &target, Value::Int(30))
             .expect("write");
         assert_eq!(
-            frames[0].locals[1],
+            interp.load_local(&frames[0], 1).expect("load"),
             Value::Enum {
                 variant: 0,
                 fields: vec![

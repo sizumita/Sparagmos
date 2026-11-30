@@ -1474,14 +1474,7 @@ impl<'a> Interpreter<'a> {
         place: &Place,
     ) -> InterpResult<usize> {
         let frame = frames.last().expect("frame");
-        let value = frame
-            .locals
-            .get(local.0)
-            .cloned()
-            .ok_or_else(|| InterpError::UnknownLocal {
-                func: body.name.clone(),
-                local: local.0,
-            })?;
+        let value = self.load_local(frame, local.0)?;
         match value {
             Value::Uint(v) => usize::try_from(v).map_err(|_| {
                 InterpError::panic(format!("index {v} does not fit in usize"))
@@ -2801,18 +2794,13 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let frame = &frames[*frame_pos];
-                let base = frame.locals.get(*local).ok_or_else(|| {
-                    InterpError::UnknownLocal {
-                        func: frame.func.clone(),
-                        local: *local,
-                    }
-                })?;
+                let base = self.load_local(frame, *local)?;
                 let place_desc = if projection.is_empty() {
                     String::new()
                 } else {
                     describe_resolved(*local, projection)
                 };
-                if *base == Value::Uninit {
+                if base == Value::Uninit {
                     if let Some(zst) = self.zst_local_value(frame, *local) {
                         let value = project_value(zst, projection, &frame.func, &place_desc)?;
                         if value == Value::Uninit {
@@ -2849,7 +2837,7 @@ impl<'a> Interpreter<'a> {
                 let value = match project_value_ref_ev(
                     Some(self.program()),
                     root_ty,
-                    base,
+                    &base,
                     projection,
                     &frame.func,
                     &place_desc,
@@ -2878,7 +2866,7 @@ impl<'a> Interpreter<'a> {
                     }
                     Err(e) => return Err(e),
                 };
-                Ok(value)
+                Ok(Cow::Owned(value.into_owned()))
             }
         }
     }
@@ -3161,23 +3149,14 @@ impl<'a> Interpreter<'a> {
                 projection,
             } => {
                 let frame = &frames[*frame_pos];
-                let stored = frame.locals.get(*local).ok_or_else(|| {
-                    InterpError::UnknownLocal {
-                        func: frame.func.clone(),
-                        local: *local,
-                    }
-                })?;
+                let stored = self.load_local(frame, *local)?;
                 // A zero-sized local's place may never be written
                 // by rustc MIR at all (a unit struct constructor's
                 // body is a bare `return`): an unwritten read of
                 // such a local denotes the type's single value.
-                let zst_base;
-                let base: &Value = if *stored == Value::Uninit {
+                let base: Value = if stored == Value::Uninit {
                     match self.zst_local_value(frame, *local) {
-                        Some(v) => {
-                            zst_base = v;
-                            &zst_base
-                        }
+                        Some(v) => v,
                         None => stored,
                     }
                 } else {
@@ -3231,7 +3210,7 @@ impl<'a> Interpreter<'a> {
                         Some(RefProj::Field(_)) | Some(RefProj::Downcast(_))
                     );
                     if structural && matches!(root_ty, Some(Ty::Ref(_))) {
-                        if let Ok(followed) = self.deref_value(frames, base) {
+                        if let Ok(followed) = self.deref_value(frames, &base) {
                             let progresses = match &followed {
                                 Resolved::Place {
                                     frame_pos: fp,
@@ -3286,7 +3265,7 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let value = match self.project_value_ref_t(
-                    base,
+                    &base,
                     projection,
                     &frame.func,
                     &place_desc,
@@ -3551,17 +3530,19 @@ impl<'a> Interpreter<'a> {
         let alloc_store;
         let static_store;
         let zst_root;
+        let place_root;
         let root_value: &Value = match target {
             Resolved::Place {
                 frame_pos, local, ..
             } => {
                 let frame = frames.get(*frame_pos)?;
-                let stored = frame.locals.get(*local)?;
-                if *stored == Value::Uninit {
+                let stored = self.local_value_opt(frame, *local)?;
+                if stored == Value::Uninit {
                     zst_root = self.zst_local_value(frame, *local)?;
                     &zst_root
                 } else {
-                    stored
+                    place_root = stored;
+                    &place_root
                 }
             }
             Resolved::Static { name, .. } => {
@@ -4113,14 +4094,16 @@ impl<'a> Interpreter<'a> {
                     let target_body = program.get(&func).ok_or_else(|| {
                         InterpError::UnknownFunction { name: func.clone() }
                     })?;
-                    let frame = &mut frames[*frame_pos];
-                    let slot = frame.locals.get_mut(*local).ok_or_else(|| {
-                        InterpError::UnknownLocal {
+                    if *local >= target_body.local_count() {
+                        return Err(InterpError::UnknownLocal {
                             func: func.clone(),
                             local: *local,
-                        }
-                    })?;
-                    *slot = self.normalize_for_ty(value, target_body.local_ty(Local(*local)))?;
+                        });
+                    }
+                    let value =
+                        self.normalize_for_ty(value, target_body.local_ty(Local(*local)))?;
+                    let frame = &frames[*frame_pos];
+                    self.store_local(frames, frame, *local, value)?;
                     return Ok(());
                 }
                 let func = frames[*frame_pos].func.clone();
@@ -4129,24 +4112,20 @@ impl<'a> Interpreter<'a> {
                     .get(&func)
                     .and_then(|body| body.local_ty(Local(*local)))
                     .cloned();
-                let frame = &mut frames[*frame_pos];
                 let place_desc = describe_resolved(*local, projection);
-                let slot = frame.locals.get_mut(*local).ok_or_else(|| {
-                    InterpError::UnknownLocal {
-                        func: func.clone(),
-                        local: *local,
-                    }
-                })?;
-                assign_projected(
-                    slot,
-                    projection,
-                    value,
-                    &func,
-                    &place_desc,
-                    false,
-                    Some(self.program()),
-                    root_ty,
-                )
+                let frame = &frames[*frame_pos];
+                self.modify_local(frames, frame, *local, |slot| {
+                    assign_projected(
+                        slot,
+                        projection,
+                        value,
+                        &func,
+                        &place_desc,
+                        false,
+                        Some(self.program()),
+                        root_ty,
+                    )
+                })
             }
         }
     }
@@ -4277,17 +4256,23 @@ impl<'a> Interpreter<'a> {
                     local,
                     projection,
                 } => {
-                    let frame = &mut frames[*frame_pos];
-                    let func = frame.func.clone();
+                    let func = frames[*frame_pos].func.clone();
                     let place_desc = describe_resolved(*local, projection);
-                    let slot = frame.locals.get_mut(*local).ok_or_else(|| {
-                        InterpError::UnknownLocal {
-                            func: func.clone(),
-                            local: *local,
-                        }
+                    let frame = &frames[*frame_pos];
+                    let mut root = self.load_local(frame, *local)?;
+                    let slot = navigate_mut(&mut root, projection, &func, &place_desc)?;
+                    let len = vec_value_len(slot).ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "vector length slot read-modify-write",
+                            "vector value",
+                            slot.kind_name(),
+                        )
                     })?;
-                    let slot = navigate_mut(slot, projection, &func, &place_desc)?;
-                    len_slot_update!(slot, &place_desc);
+                    let mut current = Value::Uint(len);
+                    let result = f(&mut current)?;
+                    assign_vec_len(slot, current, &place_desc)?;
+                    self.store_local(frames, frame, *local, root)?;
+                    return Ok(result);
                 }
                 Resolved::Static { name, projection } => {
                     let mut store = self.statics.borrow_mut();
@@ -4356,24 +4341,20 @@ impl<'a> Interpreter<'a> {
                     .get(&func)
                     .and_then(|body| body.local_ty(Local(*local)))
                     .cloned();
-                let frame = &mut frames[*frame_pos];
                 let place_desc = describe_resolved(*local, projection);
-                let slot = frame.locals.get_mut(*local).ok_or_else(|| {
-                    InterpError::UnknownLocal {
-                        func: func.clone(),
-                        local: *local,
-                    }
-                })?;
-                let slot = navigate_mut_grow(
-                    slot,
-                    projection,
-                    &func,
-                    &place_desc,
-                    false,
-                    Some(self.program()),
-                    root_ty,
-                )?;
-                f(slot)
+                let frame = &frames[*frame_pos];
+                self.modify_local(frames, frame, *local, |slot| {
+                    let slot = navigate_mut_grow(
+                        slot,
+                        projection,
+                        &func,
+                        &place_desc,
+                        false,
+                        Some(self.program()),
+                        root_ty,
+                    )?;
+                    f(slot)
+                })
             }
         }
     }
@@ -4992,7 +4973,7 @@ fn truncate_to_declared_array(
             _ => return None,
         };
         let frame = frames.last()?;
-        let ref_value = frame.locals.get(place.local.0)?.clone();
+        let ref_value = self.local_value_opt(frame, place.local.0)?;
         let (base, _) = match self.vec_buf_chain_reentry(frames, &ref_value, Some(pointee)) {
             Ok(Some(pair)) => pair,
             Ok(None) => return None,

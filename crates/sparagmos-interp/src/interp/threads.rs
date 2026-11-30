@@ -194,7 +194,7 @@ impl<'a> Interpreter<'a> {
     /// arguments. Computed once per suspension; the scan walks
     /// the segment's own values only, which a quantum of guest
     /// work already dwarfs.
-    fn referenced_below_frames(segment: &[Frame], below: &[Frame]) -> Vec<u64> {
+    fn referenced_below_frames(&self, segment: &[Frame], below: &[Frame]) -> Vec<u64> {
         fn collect(value: &Value, out: &mut sparagmos_mir::FastSet<u64>) {
             match value {
                 Value::Ref(RefTarget::Place { frame, .. }) => {
@@ -238,8 +238,16 @@ impl<'a> Interpreter<'a> {
         }
         let mut referenced = sparagmos_mir::FastSet::default();
         for frame in segment {
-            for local in &frame.locals {
-                collect(local, &mut referenced);
+            let count = self
+                .program()
+                .get(&frame.func)
+                .map(|body| body.local_tys.len())
+                .unwrap_or(0);
+            for local in 0..count {
+                if let Ok(value) = self.load_local(frame, local) {
+                    collect(&value, &mut referenced);
+                    self.collect_address_refs(&value, &mut referenced);
+                }
             }
         }
         below
@@ -368,7 +376,7 @@ impl<'a> Interpreter<'a> {
             // outcome yet, and its TLS destructors have not run:
             // they belong to its completion, below.
             let parked_frames = frames.split_off(base);
-            let below = Self::referenced_below_frames(&parked_frames, frames);
+            let below = self.referenced_below_frames(&parked_frames, frames);
             self.current_thread.set(previous);
             self.thread_stack_base.set(saved_stack_base);
             if let Some(slot) = self.threads.borrow_mut().get_mut(&id) {
@@ -389,7 +397,7 @@ impl<'a> Interpreter<'a> {
             // outcome yet, and its TLS destructors have not run:
             // they belong to its completion, below.
             let parked_frames = frames.split_off(base);
-            let below = Self::referenced_below_frames(&parked_frames, frames);
+            let below = self.referenced_below_frames(&parked_frames, frames);
             self.current_thread.set(previous);
             if let Some(slot) = self.threads.borrow_mut().get_mut(&id) {
                 slot.parked = Some(ParkedThread {

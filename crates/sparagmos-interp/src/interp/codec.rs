@@ -48,13 +48,43 @@ use crate::ir::{Program, ScalarShape, Ty};
 use crate::value::{RefTarget, Value};
 
 /// The codec over one program's layout tables.
+
 pub(crate) struct Codec<'p> {
     program: &'p Program,
+    /// Lenient loads (the frame store's mode): an
+    /// uninitialised read at a scalar / pointer / tag leaf
+    /// decodes as `Value::Uninit` instead of raising the
+    /// uninitialised-read error, so one never-written field
+    /// does not poison its aggregate — the per-field uninit
+    /// semantics the legacy local store had.
+    lenient: bool,
 }
 
 impl<'p> Codec<'p> {
     pub(crate) fn new(program: &'p Program) -> Self {
-        Codec { program }
+        Codec {
+            program,
+            lenient: false,
+        }
+    }
+
+    /// A codec whose loads are lenient (see the `lenient`
+    /// field): used for frame-local traffic.
+    pub(crate) fn lenient(program: &'p Program) -> Self {
+        Codec {
+            program,
+            lenient: true,
+        }
+    }
+
+    /// The lenient load's leaf rule: an uninitialised-read
+    /// error becomes the uninitialised value.
+    fn uninit_or(&self, err: InterpError) -> InterpResult<Value> {
+        if self.lenient && matches!(err, InterpError::UninitializedRead { .. }) {
+            Ok(Value::Uninit)
+        } else {
+            Err(err)
+        }
     }
 
     // ------------------------------------------------ loads
@@ -66,8 +96,10 @@ impl<'p> Codec<'p> {
             Ty::Unit => Ok(Value::Unit),
             Ty::Bool | Ty::Int(_) | Ty::Uint(_) | Ty::Float(_) => {
                 let shape = scalar_shape_of_ty(ty).expect("a scalar type has a scalar shape");
-                let bits = self.read_scalar_bits(mem, addr, shape.bits())?;
-                self.decode_scalar(bits, &shape)
+                match self.read_scalar_bits(mem, addr, shape.bits()) {
+                    Ok(bits) => self.decode_scalar(bits, &shape),
+                    Err(e) => self.uninit_or(e),
+                }
             }
             Ty::Tuple(ts) => {
                 let (offsets, _) = self.tuple_layout(ts).ok_or_else(|| {
@@ -91,6 +123,42 @@ impl<'p> Codec<'p> {
                         format!("{elem:?}"),
                     )
                 })?;
+                // A scalar array loads from one byte image
+                // (see the store arm). The per-byte image
+                // keeps the lenient reading exact: an
+                // element with any uninitialised byte reads
+                // as the uninitialised value, as the
+                // per-element scalar read's error does
+                // under `uninit_or`.
+                if let Some(shape) = scalar_shape_of_ty(elem) {
+                    let width = u64::from(shape.bits() / 8);
+                    if width > 0 && stride == width {
+                        let bytes = mem.read_bytes_maybe(addr, n * stride)?;
+                        let mut items = Vec::with_capacity(*n as usize);
+                        for i in 0..*n {
+                            let at = (i * stride) as usize;
+                            let chunk = &bytes[at..at + stride as usize];
+                            if chunk.iter().all(|b| b.is_some()) {
+                                let mut buf = [0u8; 16];
+                                for (j, b) in chunk.iter().enumerate() {
+                                    buf[j] = b.expect("checked above");
+                                }
+                                items.push(self.decode_scalar(
+                                    u128::from_le_bytes(buf),
+                                    &shape,
+                                )?);
+                            } else if self.lenient {
+                                items.push(Value::Uninit);
+                            } else {
+                                return Err(InterpError::UninitializedRead {
+                                    func: "guest memory".to_string(),
+                                    place: format!("{:#x}", addr + i * stride),
+                                });
+                            }
+                        }
+                        return Ok(Value::Tuple(items));
+                    }
+                }
                 let mut items = Vec::with_capacity(*n as usize);
                 for i in 0..*n {
                     items.push(self.load(mem, addr + i * stride, elem)?);
@@ -99,7 +167,10 @@ impl<'p> Codec<'p> {
             }
             Ty::Adt(name) => self.load_adt(mem, addr, name),
             Ty::Ref(pointee) => self.load_ref(mem, addr, pointee),
-            Ty::FnPtr => Ok(ptr_value(self.read_word(mem, addr)?)),
+            Ty::FnPtr => match self.read_word(mem, addr) {
+                Ok(w) => Ok(ptr_value(w)),
+                Err(e) => self.uninit_or(e),
+            },
             Ty::Str | Ty::Slice(_) => Err(InterpError::type_mismatch(
                 "codec load",
                 "a sized type (a bare str/slice load needs the length only a fat pointer carries)",
@@ -126,8 +197,14 @@ impl<'p> Codec<'p> {
     fn load_ref(&self, mem: &GuestMemory, addr: u64, pointee: &Ty) -> InterpResult<Value> {
         match pointee {
             Ty::Slice(_) | Ty::Str => {
-                let base = self.read_word(mem, addr)?;
-                let len = self.read_word(mem, addr + 8)?;
+                let base = match self.read_word(mem, addr) {
+                    Ok(w) => w,
+                    Err(e) => return self.uninit_or(e),
+                };
+                let len = match self.read_word(mem, addr + 8) {
+                    Ok(w) => w,
+                    Err(e) => return self.uninit_or(e),
+                };
                 Ok(Value::FatRef {
                     base: Box::new(ptr_value(base)),
                     len: u128::from(len),
@@ -138,7 +215,10 @@ impl<'p> Codec<'p> {
                 "a thin or slice fat pointer (a dyn pointer's vtable identity lives in the M1-5 side table)",
                 "dyn pointer",
             )),
-            _ => Ok(ptr_value(self.read_word(mem, addr)?)),
+            _ => match self.read_word(mem, addr) {
+                Ok(w) => Ok(ptr_value(w)),
+                Err(e) => self.uninit_or(e),
+            },
         }
     }
 
@@ -154,10 +234,20 @@ impl<'p> Codec<'p> {
             )
         })?;
         let variant = if let Some(tag) = self.program.adt_tag_layouts.get(&key) {
-            let raw = self.read_uint(mem, addr + tag.offset, tag.size)?;
+            let raw = match self.read_uint(mem, addr + tag.offset, tag.size) {
+                Ok(raw) => raw,
+                Err(e) => return self.uninit_or(e),
+            };
+            // The recorded discriminants are the variants'
+            // values as bit patterns of the discriminant
+            // scalar, which for a signed tag (an `i8`
+            // discriminant of -1, say) is the sign-extended
+            // pattern; the stored bytes are its low `size`
+            // bytes, so compare in the tag's own width.
+            let mask = bit_mask((tag.size * 8) as u32);
             tag.discriminants
                 .iter()
-                .position(|&d| d == raw)
+                .position(|&d| d & mask == raw)
                 .ok_or_else(|| {
                     InterpError::type_mismatch(
                         "codec load",
@@ -166,7 +256,10 @@ impl<'p> Codec<'p> {
                     )
                 })? as u32
         } else if let Some(niche) = self.program.adt_niches.get(&key) {
-            let raw = self.read_uint(mem, addr + niche.niche_offset, u64::from(niche.tag_bits / 8))?;
+            let raw = match self.read_uint(mem, addr + niche.niche_offset, u64::from(niche.tag_bits / 8)) {
+                Ok(raw) => raw,
+                Err(e) => return self.uninit_or(e),
+            };
             let offset = raw.wrapping_sub(niche.niche_start) & bit_mask(niche.tag_bits);
             let span = u128::from(niche.niche_variants.1 - niche.niche_variants.0);
             if offset <= span {
@@ -238,6 +331,9 @@ impl<'p> Codec<'p> {
             InterpError::type_mismatch("codec load", "a recorded union size", name.to_string())
         })?;
         let bytes = mem.read_bytes_maybe(addr, size)?;
+        if self.lenient && bytes.iter().all(|b| b.is_none()) {
+            return Ok(Value::Uninit);
+        }
         Ok(Value::UnionBytes { bytes })
     }
 
@@ -306,6 +402,34 @@ impl<'p> Codec<'p> {
                     }
                     return mem.write_bytes(addr, b);
                 }
+                // A scalar array stores as one byte image:
+                // encode every element first, then write
+                // once. An uninitialised element keeps the
+                // element-wise path below (its store marks
+                // the element's span uninitialised rather
+                // than writing bytes).
+                if let (Some(shape), Value::Tuple(items)) =
+                    (scalar_shape_of_ty(elem), value)
+                {
+                    let width = u64::from(shape.bits() / 8);
+                    if items.len() as u64 == *n
+                        && width > 0
+                        && self.ty_size(elem) == Some(width)
+                        && items
+                            .iter()
+                            .all(|it| !matches!(it, Value::Uninit))
+                    {
+                        let mut image = vec![0u8; (n * width) as usize];
+                        for (i, item) in items.iter().enumerate() {
+                            let bits = self.encode_scalar(item, &shape)?;
+                            let at = i * width as usize;
+                            image[at..at + width as usize].copy_from_slice(
+                                &bits.to_le_bytes()[..width as usize],
+                            );
+                        }
+                        return mem.write_bytes(addr, &image);
+                    }
+                }
                 let Value::Tuple(items) = value else {
                     return Err(InterpError::type_mismatch(
                         "codec store",
@@ -319,8 +443,7 @@ impl<'p> Codec<'p> {
                         format!("an array of {n} elements"),
                         format!("{} elements", items.len()),
                     ));
-                }
-                let stride = self.ty_size(elem).ok_or_else(|| {
+                };                let stride = self.ty_size(elem).ok_or_else(|| {
                     InterpError::type_mismatch(
                         "codec store",
                         "an array element type with a known size",
@@ -383,6 +506,120 @@ impl<'p> Codec<'p> {
                 format!("{ty:?}"),
             )),
         }
+    }
+
+    /// Whether `store` of `value` at type `ty` would
+    /// succeed — the frame store's gate (see `frame_mem`): a
+    /// local whose (type, value) pair has no byte image is
+    /// held in the handle table instead of being encoded.
+    /// Mirrors `store` arm by arm; the scalar arm defers to
+    /// `encode_scalar` itself so the two cannot drift.
+    pub(crate) fn encodable(&self, ty: &Ty, value: &Value) -> bool {
+        if matches!(value, Value::Uninit) {
+            return true;
+        }
+        match ty {
+            Ty::Unit => matches!(value, Value::Unit),
+            Ty::Bool | Ty::Int(_) | Ty::Uint(_) | Ty::Float(_) => {
+                let shape = scalar_shape_of_ty(ty).expect("a scalar type has a scalar shape");
+                self.encode_scalar(value, &shape).is_ok()
+            }
+            Ty::Tuple(ts) => {
+                let Value::Tuple(items) = value else {
+                    return false;
+                };
+                items.len() == ts.len()
+                    && self.tuple_layout(ts).is_some()
+                    && ts
+                        .iter()
+                        .zip(items.iter())
+                        .all(|(t, item)| self.encodable(t, item))
+            }
+            Ty::Array(elem, n) => {
+                if let (Ty::Uint(crate::ir::UintTy::U8), Value::Bytes(b)) = (&**elem, value) {
+                    return b.len() as u64 == *n;
+                }
+                let Value::Tuple(items) = value else {
+                    return false;
+                };
+                items.len() as u64 == *n
+                    && self.ty_size(elem).is_some()
+                    && items.iter().all(|item| self.encodable(elem, item))
+            }
+            Ty::Adt(name) => self.encodable_adt(name, value),
+            Ty::Ref(pointee) => match &**pointee {
+                Ty::Slice(_) | Ty::Str => match value {
+                    Value::FatRef { base, len } => {
+                        word_of(base).is_ok() && u64::try_from(*len).is_ok()
+                    }
+                    _ => false,
+                },
+                Ty::Dynamic(_) => false,
+                _ => word_of(value).is_ok(),
+            },
+            Ty::FnPtr => word_of(value).is_ok(),
+            Ty::Str => matches!(value, Value::Str(_) | Value::Bytes(_)),
+            Ty::Slice(elem) => match value {
+                Value::Tuple(items) => {
+                    self.ty_size(elem).is_some()
+                        && items.iter().all(|item| self.encodable(elem, item))
+                }
+                _ => false,
+            },
+            Ty::FnDef(_) | Ty::Closure(..) | Ty::Coroutine(_) | Ty::Dynamic(_)
+            | Ty::Foreign(_) | Ty::Never => false,
+        }
+    }
+
+    fn encodable_adt(&self, name: &str, value: &Value) -> bool {
+        let Some(key) = self.layout_key(name) else {
+            return false;
+        };
+        if self.is_union(name) {
+            return match value {
+                Value::UnionBytes { .. } => true,
+                Value::Enum { fields, .. } => {
+                    // Mirrors `store_union`: the union's one
+                    // field row, live fields at offset zero,
+                    // uninitialised fields skipped.
+                    let Some(tys) = adt_field_tys_of(self.program, name)
+                        .and_then(|v| v.first())
+                    else {
+                        return false;
+                    };
+                    fields.iter().enumerate().all(|(i, f)| {
+                        matches!(f, Value::Uninit)
+                            || tys
+                                .get(i)
+                                .and_then(|t| t.as_ref())
+                                .is_some_and(|t| self.encodable(t, f))
+                    })
+                }
+                _ => false,
+            };
+        }
+        let Value::Enum { variant, fields } = value else {
+            return false;
+        };
+        let Some(rows) = self
+            .program
+            .adt_field_layouts
+            .get(&key)
+            .and_then(|v| v.get(*variant as usize))
+        else {
+            return false;
+        };
+        let Some(tys) = adt_field_tys_of(self.program, name)
+            .and_then(|v| v.get(*variant as usize))
+        else {
+            return false;
+        };
+        fields.len() == rows.len()
+            && fields.len() == tys.len()
+            && fields
+                .iter()
+                .zip(tys.iter())
+                .all(|(f, t)| t.as_ref().is_some_and(|t| self.encodable(t, f)))
     }
 
     fn store_ref(
@@ -501,7 +738,16 @@ impl<'p> Codec<'p> {
             })?;
             self.write_uint(mem, addr + tag.offset, *discr, tag.size)?;
         } else if let Some(niche) = self.program.adt_niches.get(&key) {
-            if *variant >= niche.niche_variants.0 && *variant <= niche.niche_variants.1 {
+            // The untagged variant writes nothing here: its
+            // tag is the niche field's own value, which the
+            // field store above already wrote (its index
+            // inside the niche range is a dead slot -- the
+            // value `niche_start + untagged` is never a
+            // stored tag).
+            if *variant != niche.untagged_variant
+                && *variant >= niche.niche_variants.0
+                && *variant <= niche.niche_variants.1
+            {
                 let v = niche.niche_start + u128::from(*variant - niche.niche_variants.0);
                 self.write_uint(mem, addr + niche.niche_offset, v, u64::from(niche.tag_bits / 8))?;
             }
@@ -897,6 +1143,28 @@ mod tests {
             "Niched".to_string(),
             vec![vec![], vec![Some(Ty::Uint(UintTy::U32))]],
         );
+        // enum Signed { Neg, Zero, Pos } — a direct tag of
+        // one byte at offset 0 whose discriminants are the
+        // signed values -1 / 0 / 1, recorded as the
+        // sign-extended bit patterns an `i8` discriminant
+        // carries (the shape of `std::cmp::Ordering`).
+        p.adt_layouts.insert("Signed".to_string(), (1, 1));
+        p.adt_field_layouts.insert(
+            "Signed".to_string(),
+            vec![vec![], vec![], vec![]],
+        );
+        p.adt_tag_layouts.insert(
+            "Signed".to_string(),
+            sparagmos_mir::EnumTag {
+                offset: 0,
+                size: 1,
+                discriminants: vec![u128::MAX, 0, 1],
+            },
+        );
+        p.adt_field_tys.insert(
+            "Signed".to_string(),
+            vec![vec![], vec![], vec![]],
+        );
         // union U { i: u32, f: f32 }
         p.adt_layouts.insert("U".to_string(), (4, 4));
         p.adt_debug_shapes.insert(
@@ -1187,5 +1455,181 @@ mod tests {
             .store(&mut m, zaddr, &Ty::Uint(UintTy::U32), &Value::Uninit)
             .unwrap();
         assert!(codec.load(&m, zaddr, &Ty::Uint(UintTy::U32)).is_err());
+    }
+    #[test]
+    fn lenient_load_decodes_uninit_leaves_per_field() {
+        let p = program();
+        let strict = Codec::new(&p);
+        let lenient = Codec::lenient(&p);
+        let mut m = mem();
+        // A tuple (u32, u16) with only its first element
+        // stored: the strict load fails the whole value, the
+        // lenient load decodes the unwritten element as
+        // `Uninit` — the frame store's per-field semantics.
+        let ty = Ty::Tuple(vec![Ty::Uint(UintTy::U32), Ty::Uint(UintTy::U16)]);
+        let addr = m.alloc(8, 4).unwrap();
+        strict
+            .store(&mut m, addr, &Ty::Uint(UintTy::U32), &Value::Uint(7))
+            .unwrap();
+        assert!(strict.load(&m, addr, &ty).is_err());
+        assert_eq!(
+            lenient.load(&m, addr, &ty).unwrap(),
+            Value::Tuple(vec![Value::Uint(7), Value::Uninit]),
+        );
+        // A wholly uninitialised span decodes as `Uninit` at
+        // scalar and pointer types; a struct decodes per
+        // field, each field `Uninit`.
+        let addr = m.alloc(16, 8).unwrap();
+        assert_eq!(
+            lenient.load(&m, addr, &Ty::Uint(UintTy::U64)).unwrap(),
+            Value::Uninit,
+        );
+        assert_eq!(
+            lenient.load(&m, addr, &Ty::Adt("Padded".to_string())).unwrap(),
+            Value::Enum {
+                variant: 0,
+                fields: vec![Value::Uninit, Value::Uninit, Value::Uninit],
+            },
+        );
+        assert_eq!(
+            lenient
+                .load(&m, addr, &Ty::Ref(Box::new(Ty::Uint(UintTy::U8))))
+                .unwrap(),
+            Value::Uninit,
+        );
+        // An enum whose tag was never written decodes whole,
+        // where the strict load errors on the tag read.
+        let tagged = Ty::Adt("Tagged".to_string());
+        assert!(strict.load(&m, addr, &tagged).is_err());
+        assert_eq!(lenient.load(&m, addr, &tagged).unwrap(), Value::Uninit);
+        // A union with no written byte decodes as `Uninit`
+        // leniently, as the maybe-image strictly.
+        let union_ty = Ty::Adt("U".to_string());
+        assert!(matches!(
+            strict.load(&m, addr, &union_ty).unwrap(),
+            Value::UnionBytes { .. }
+        ));
+        assert_eq!(lenient.load(&m, addr, &union_ty).unwrap(), Value::Uninit);
+        // A fat pointer with only its base word stored: the
+        // strict load errors on the length word, the lenient
+        // load decodes the pointer as `Uninit`.
+        let fat = Ty::Ref(Box::new(Ty::Slice(Box::new(Ty::Uint(UintTy::U8)))));
+        strict
+            .store(
+                &mut m,
+                addr,
+                &Ty::Ref(Box::new(Ty::Uint(UintTy::U8))),
+                &Value::Ref(RefTarget::Address(0x4000)),
+            )
+            .unwrap();
+        assert!(strict.load(&m, addr, &fat).is_err());
+        assert_eq!(lenient.load(&m, addr, &fat).unwrap(), Value::Uninit);
+    }
+
+    #[test]
+    #[test]
+    fn signed_discriminant_tag_round_trips() {
+        // A tag whose discriminants are signed (recorded as
+        // sign-extended bit patterns) stores only the tag's
+        // low bytes; the load must compare in the tag's own
+        // width or the negative variants name no variant.
+        let program = program();
+        let codec = Codec::new(&program);
+        let mut mem = mem();
+        let ty = Ty::Adt("Signed".to_string());
+        for variant in 0..3u32 {
+            let value = Value::Enum {
+                variant,
+                fields: vec![],
+            };
+            let addr = mem.alloc(16, 16).unwrap();
+            codec.store(&mut mem, addr, &ty, &value).unwrap();
+            let back = codec.load(&mem, addr, &ty).unwrap();
+            mem.dealloc(addr, 16, 16);
+            assert_eq!(back, value, "variant {variant}");
+        }
+    }
+
+    #[test]
+    fn encodable_separates_plain_data_from_model_forms() {
+        let p = program();
+        let codec = Codec::new(&p);
+        let padded = Ty::Adt("Padded".to_string());
+        // Plain data encodes.
+        assert!(codec.encodable(
+            &padded,
+            &Value::Enum {
+                variant: 0,
+                fields: vec![Value::Uint(1), Value::Int(-1), Value::Uint(2)],
+            },
+        ));
+        assert!(codec.encodable(&Ty::Uint(UintTy::U64), &Value::Uint(3)));
+        assert!(codec.encodable(
+            &Ty::Ref(Box::new(Ty::Uint(UintTy::U8))),
+            &Value::Ref(RefTarget::Address(0x1000)),
+        ));
+        assert!(codec.encodable(
+            &Ty::FnPtr,
+            &Value::Ref(RefTarget::Address(0x1000)),
+        ));
+        // The collection trap: an enum whose fields are an
+        // element list, at an ADT whose declared rows are the
+        // struct's fields — the counts or kinds disagree, so
+        // the value is a model form, not the struct's image.
+        assert!(!codec.encodable(
+            &padded,
+            &Value::Enum {
+                variant: 0,
+                fields: vec![Value::Uint(1), Value::Uint(2)],
+            },
+        ));
+        assert!(!codec.encodable(
+            &padded,
+            &Value::Enum {
+                variant: 0,
+                fields: vec![
+                    Value::Ref(RefTarget::Address(0x1000)),
+                    Value::Uint(2),
+                    Value::Uint(3),
+                ],
+            },
+        ));
+        // A pointer in target spelling has no word yet.
+        assert!(!codec.encodable(
+            &Ty::Ref(Box::new(Ty::Uint(UintTy::U8))),
+            &Value::Ref(RefTarget::Static {
+                name: "S".to_string(),
+                projection: Vec::new(),
+            }),
+        ));
+        // A function item's name is not its address (M1-5).
+        assert!(!codec.encodable(&Ty::FnPtr, &Value::FnPtr("f".to_string())));
+        // Sparse and repeated forms, closures: no byte image.
+        assert!(!codec.encodable(
+            &Ty::Array(Box::new(Ty::Uint(UintTy::U8)), 4),
+            &Value::SparseVec {
+                elems: Vec::new(),
+                len: 4,
+                cap: 4,
+            },
+        ));
+        assert!(!codec.encodable(
+            &Ty::Array(Box::new(Ty::Uint(UintTy::U8)), 4),
+            &Value::Repeated {
+                elem: Box::new(Value::Uint(0)),
+                len: 4,
+                overrides: Vec::new(),
+            },
+        ));
+        assert!(!codec.encodable(
+            &Ty::Closure("c".to_string(), 0),
+            &Value::Closure {
+                def: "c".to_string(),
+                env: Vec::new(),
+            },
+        ));
+        // A bare string value at an ADT type is the String
+        // model form, not the struct's image.
+        assert!(!codec.encodable(&padded, &Value::Str("x".to_string())));
     }
 }
