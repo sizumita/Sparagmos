@@ -7697,13 +7697,13 @@ mod ptr_equality_tests {
         let p0 = Value::FatRef { base: Box::new(base.clone()), len: 0 };
         let p1 = Value::FatRef { base: Box::new(base), len: 1 };
         let addr_of = |v: &Value| interp.pointer_address(&[], v, None).map(u128::from);
-        let lt = eval_binary(BinOp::Lt, &p0, &p1, None, false, &addr_of)
+        let lt = eval_binary(BinOp::Lt, &p0, &p1, None, false, &addr_of, &|_| None)
             .expect("lt");
         assert_eq!(lt.0, Value::Bool(true));
-        let eq = eval_binary(BinOp::Eq, &p0, &p1, None, false, &addr_of)
+        let eq = eval_binary(BinOp::Eq, &p0, &p1, None, false, &addr_of, &|_| None)
             .expect("eq");
         assert_eq!(eq.0, Value::Bool(false));
-        let cmp = eval_binary(BinOp::Cmp, &p0, &p1, None, false, &addr_of)
+        let cmp = eval_binary(BinOp::Cmp, &p0, &p1, None, false, &addr_of, &|_| None)
             .expect("cmp");
         assert_eq!(
             cmp.0,
@@ -7715,8 +7715,9 @@ mod ptr_equality_tests {
     /// Dyn-pointer order is (address, vtable word): two
     /// trait objects over one address with different
     /// vtables are unequal, and their order is the vtable
-    /// words' order — the same words the pointers flatten
-    /// to.
+    /// words' order — the vtable addresses the pointers
+    /// flatten to, so the comparison agrees with the order
+    /// a guest computes from the transmuted words.
     #[test]
     fn dyn_pointer_order_uses_the_vtable_word() {
         let program = Program::new();
@@ -7744,13 +7745,14 @@ mod ptr_equality_tests {
             vtable_methods: Vec::new(),
         };
         let addr_of = |v: &Value| interp.pointer_address(&[], v, None).map(u128::from);
-        let eq = eval_binary(BinOp::Eq, &d1, &d2, None, false, &addr_of)
+        let word_of = |v: &Value| interp.dyn_vtable_word(v);
+        let eq = eval_binary(BinOp::Eq, &d1, &d2, None, false, &addr_of, &word_of)
             .expect("eq");
         assert_eq!(eq.0, Value::Bool(false));
-        let w1 = crate::interp::vtable_key("probe::C", &["probe::T1".to_string()]);
-        let w2 = crate::interp::vtable_key("probe::C", &["probe::T2".to_string()]);
+        let w1 = interp.dyn_vtable_word(&d1).expect("w1");
+        let w2 = interp.dyn_vtable_word(&d2).expect("w2");
         assert_ne!(w1, w2);
-        let cmp = eval_binary(BinOp::Cmp, &d1, &d2, None, false, &addr_of)
+        let cmp = eval_binary(BinOp::Cmp, &d1, &d2, None, false, &addr_of, &word_of)
             .expect("cmp");
         let want = match w1.cmp(&w2) {
             std::cmp::Ordering::Less => 0,

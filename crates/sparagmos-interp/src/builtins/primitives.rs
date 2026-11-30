@@ -36,7 +36,7 @@ impl<'a> Interpreter<'a> {
         let (result, overflowed) =
             eval_binary(op, lhs, rhs, Some(&ty), true, &|v| {
                 self.pointer_address(frames, v, None).map(u128::from)
-            })?;
+            }, &|v| self.dyn_vtable_word(v))?;
         if overflowed && self.overflow_checks_at(frames) {
             return Err(InterpError::panic_str_payload(
                 primitive_overflow_message(op),

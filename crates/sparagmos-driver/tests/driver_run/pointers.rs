@@ -5065,3 +5065,71 @@ fn run_mode_enum_variant_vec_absorbed_u16_write_preserves_tail() {
         "ok\n",
     );
 }
+
+// ----- dyn pointer order agrees with the transmuted words -----
+
+const DYN_WORD_ORDER_SRC: &str = r#"
+#![allow(ambiguous_wide_pointer_comparisons)]
+use std::mem;
+
+trait Foo {
+    fn foo(&self) -> usize;
+}
+impl<T> Foo for T {
+    fn foo(&self) -> usize {
+        mem::size_of::<T>()
+    }
+}
+
+fn main() {
+    let u8_ = (0u8, 1u8);
+    let u32_ = (4u32, 5u32);
+    // Two pairs of trait-object pointers, each pair over one
+    // data address with two different vtables: the order of
+    // a pair is decided by the vtable word alone.
+    let buf: &mut [*const dyn Foo] = &mut [&u8_, &u8_.0, &u32_, &u32_.0];
+    buf.sort_by(|u, v| {
+        let u: [*const (); 2] = unsafe { mem::transmute(*u) };
+        let v: [*const (); 2] = unsafe { mem::transmute(*v) };
+        u.cmp(&v)
+    });
+    // After sorting by the flattened words, direct fat-pointer
+    // comparison must agree: the sequence is strictly inorder.
+    for i in 0..buf.len() {
+        for j in 0..buf.len() {
+            if i < j {
+                assert!(buf[i] < buf[j], "pair {i} {j} out of order");
+            } else if i == j {
+                assert!(buf[i] == buf[j]);
+            } else {
+                assert!(buf[i] > buf[j], "pair {i} {j} out of order");
+            }
+        }
+    }
+    println!("dyn word order ok");
+}
+"#;
+
+#[test]
+fn run_mode_dyn_pointer_order_matches_transmuted_words() {
+    // Regression (Issue #1162): the wide-pointer comparison
+    // ordered `dyn` pointers by a structural hash of the
+    // (concrete, traits) pair while the pointers flatten to
+    // their vtable addresses, so `<` on two trait objects
+    // over one address disagreed with the order of the
+    // transmuted words (tests/ui/mir/mir_raw_fat_ptr.rs).
+    let dir = temp_dir("dyn-word-order");
+    let src = fixture(&dir, "dyn_word_order.rs", DYN_WORD_ORDER_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dyn pointer order matches the transmuted words; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "dyn word order ok\n",
+        "guest asserts held"
+    );
+}
