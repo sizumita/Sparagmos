@@ -2305,6 +2305,40 @@ impl<'a> Interpreter<'a> {
         addr
     }
 
+    /// The vtable word of a `dyn` pointer value: the
+    /// const-region address [`Self::vtable_address_for_pair`]
+    /// assigns its (concrete type, trait set) pair. This is
+    /// the word the pointer flattens to -- the word a guest
+    /// reads back through a transmute or a raw load -- and
+    /// therefore the word the wide-pointer comparison in
+    /// `eval_binary` orders by. `None` for a value that is
+    /// not a `dyn` pointer.
+    pub(crate) fn dyn_vtable_word(&self, value: &Value) -> Option<u128> {
+        let Value::DynRef {
+            concrete,
+            traits,
+            drop_glue,
+            type_id,
+            vtable_methods,
+            ..
+        } = value
+        else {
+            return None;
+        };
+        let word = self.vtable_address_for_pair(
+            concrete,
+            traits,
+            VtableTemplate {
+                concrete: concrete.clone(),
+                traits: traits.clone(),
+                glue: drop_glue.as_deref().cloned(),
+                type_id: *type_id,
+                vtable_methods: vtable_methods.clone(),
+            },
+        );
+        Some(u128::from(word))
+    }
+
     /// The const-region address of the vtable serving
     /// (`concrete`, `traits`): the recorded identity's
     /// address when the conversion recorded one for the pair

@@ -191,12 +191,16 @@ fn structural_ptr_order(lhs: &Value, rhs: &Value) -> Option<std::cmp::Ordering> 
     Some(pos_a.0.cmp(&pos_b.0))
 }
 
-/// The comparison discriminator of a vtable: a structural
-/// hash of the (concrete type, trait set) pair a `dyn` value
-/// carries. Two values of the same pair share the key and
-/// two of different pairs (barring a hash collision) do not,
-/// which is all the wide-pointer comparison in `eval_binary`
-/// asks of it.
+/// The fallback comparison discriminator of a vtable: a
+/// structural hash of the (concrete type, trait set) pair a
+/// `dyn` value carries. Two values of the same pair share
+/// the key and two of different pairs (barring a hash
+/// collision) do not. The wide-pointer comparison in
+/// `eval_binary` orders by the vtable *address* word the
+/// pointer flattens to (see `dyn_vtable_word` on the
+/// interpreter); this hash is only the discriminator for
+/// call sites that have no interpreter to resolve the
+/// address with (unit tests of the arithmetic itself).
 pub(crate) fn vtable_key(concrete: &str, traits: &[String]) -> u128 {
     fn fnv1a(bytes: &[u8]) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -217,6 +221,7 @@ pub(crate) fn eval_binary(
     dest_ty: Option<&Ty>,
     checked_form: bool,
     addr_of: &dyn Fn(&Value) -> Option<u128>,
+    vtable_word_of: &dyn Fn(&Value) -> Option<u128>,
 ) -> InterpResult<(Value, bool)> {
     use BinOp::*;
     // Boolean operations.
@@ -567,19 +572,29 @@ pub(crate) fn eval_binary(
                 // pointers over one address -- the null address
                 // included -- with different vtables, which native
                 // wide-pointer equality keeps distinct, so the
-                // comparison key carries the vtable key — a
-                // structural hash of the (concrete type, trait
-                // set) pair — alongside the address (the address
-                // itself, for null checks and `PtrToInt`, stays
-                // the base's). The key is a comparison
-                // discriminator only: it is not an address, and
-                // nothing outside this comparison reads it.
+                // comparison key carries the vtable word alongside
+                // the address (the address itself, for null checks
+                // and `PtrToInt`, stays the base's). The vtable
+                // word is the address the pointer flattens to --
+                // the word a guest reads back through a transmute
+                // or a raw memory load -- because the native
+                // wide-pointer order is the lexicographic order of
+                // exactly those two words; a discriminator that
+                // orders differently (a structural hash of the
+                // pair, as this used before M1-2 made the words
+                // real addresses) makes `<` on pointers disagree
+                // with the guest's own word comparison. Call sites
+                // with no interpreter to resolve the address fall
+                // back to the structural hash (`vtable_key`).
                 Value::DynRef {
                     concrete, traits, ..
                 } => addr_of(v).map(|a| {
                     (
                         a,
-                        Some(vtable_key(concrete, traits)),
+                        Some(
+                            vtable_word_of(v)
+                                .unwrap_or_else(|| vtable_key(concrete, traits)),
+                        ),
                     )
                 }),
                 Value::Ref(_) | Value::FnPtr(_) => addr_of(v).map(|a| (a, None)),
@@ -935,7 +950,7 @@ mod binop_denom_tests {
     use crate::value::Value;
 
     fn run(op: BinOp, lhs: &Value, rhs: &Value) -> Value {
-        eval_binary(op, lhs, rhs, Some(&Ty::Bool), false, &|_| None)
+        eval_binary(op, lhs, rhs, Some(&Ty::Bool), false, &|_| None, &|_| None)
             .expect("comparison evaluates")
             .0
     }

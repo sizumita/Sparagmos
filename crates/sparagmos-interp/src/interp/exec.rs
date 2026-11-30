@@ -3195,7 +3195,7 @@ impl<'a> Interpreter<'a> {
                 eval_binary(*op, &lhs, &rhs, dest_ty, false, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
                         .map(u128::from)
-                })
+                }, &|v| self.dyn_vtable_word(v))
                 .map(|(v, _)| v)
             }
             Rvalue::CheckedBinaryOp(op, pair) => {
@@ -3206,7 +3206,7 @@ impl<'a> Interpreter<'a> {
                 let (v, overflowed) = eval_binary(*op, &lhs, &rhs, dest_ty, true, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
                         .map(u128::from)
-                })?;
+                }, &|v| self.dyn_vtable_word(v))?;
                 Ok(Value::Tuple(vec![v, Value::Bool(overflowed)]))
             }
             Rvalue::UnaryOp(UnOp::PtrMetadata, operand) => {

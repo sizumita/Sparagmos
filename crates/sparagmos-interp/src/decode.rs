@@ -845,7 +845,7 @@ impl<'a> Interpreter<'a> {
                 eval_binary(*op, &lhs, &rhs, dest_ty, false, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
                         .map(u128::from)
-                })
+                }, &|v| self.dyn_vtable_word(v))
                 .map(|(v, _)| v)
             }
             DRvalue::CheckedBinaryOp(op, lhs, rhs) => {
@@ -856,7 +856,7 @@ impl<'a> Interpreter<'a> {
                 let (v, overflowed) = eval_binary(*op, &lhs, &rhs, dest_ty, true, &|v| {
                     self.pointer_address(frames, v, leaf.as_ref())
                         .map(u128::from)
-                })?;
+                }, &|v| self.dyn_vtable_word(v))?;
                 Ok(Value::Tuple(vec![v, Value::Bool(overflowed)]))
             }
             DRvalue::UnaryOp(op, src) => {
@@ -1194,13 +1194,13 @@ mod dispatch_prototype {
     fn add_ll(ctx: &mut Ctx, dst: u32, a: u32, b: u32) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = ctx.slots[b as usize].clone();
-        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &|_: &Value| None).unwrap();
+        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &|_: &Value| None, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = v;
     }
     fn add_lc(ctx: &mut Ctx, dst: u32, a: u32, c: u128) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = Value::Uint(c);
-        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &|_: &Value| None).unwrap();
+        let (v, _) = eval_binary(BinOp::Add, &lhs, &rhs, None, false, &|_: &Value| None, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = v;
     }
     fn mov(ctx: &mut Ctx, dst: u32, a: u32) {
@@ -1211,13 +1211,13 @@ mod dispatch_prototype {
     fn lt_ll(ctx: &mut Ctx, dst: u32, a: u32, b: u32) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = ctx.slots[b as usize].clone();
-        let (v, _) = eval_binary(BinOp::Lt, &lhs, &rhs, None, false, &|_: &Value| None).unwrap();
+        let (v, _) = eval_binary(BinOp::Lt, &lhs, &rhs, None, false, &|_: &Value| None, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = v;
     }
     fn checked_add_ll(ctx: &mut Ctx, dst: u32, a: u32, b: u32) {
         let lhs = ctx.slots[a as usize].clone();
         let rhs = ctx.slots[b as usize].clone();
-        let (v, overflowed) = eval_binary(BinOp::Add, &lhs, &rhs, None, true, &|_: &Value| None).unwrap();
+        let (v, overflowed) = eval_binary(BinOp::Add, &lhs, &rhs, None, true, &|_: &Value| None, &|_: &Value| None).unwrap();
         ctx.slots[dst as usize] = Value::Tuple(vec![v, Value::Bool(overflowed)]);
     }
 
