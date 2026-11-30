@@ -179,6 +179,14 @@ pub(crate) struct AllocEntry {
     /// whole content, read and spliced as bytes, never as an
     /// element list.
     pub flat_bytes: bool,
+    /// The block lived in guest memory before a write the
+    /// byte paths could not judge demoted it into the
+    /// handle table: its byte-priced regions (a raw table's
+    /// control bytes, read back by address through the
+    /// vector loads) stay in memory even while the block is
+    /// handle-held, so byte-priced writes keep landing
+    /// there. A block born handle-held never sets this.
+    pub demoted: bool,
 }
 
 impl AllocEntry {
@@ -197,6 +205,7 @@ impl AllocEntry {
             elem_width: None,
             box_layout: None,
             flat_bytes: false,
+            demoted: false,
         }
     }
 }
@@ -217,6 +226,7 @@ pub(crate) struct AllocInfo {
     pub elem_width: Option<Option<u64>>,
     pub box_layout: Option<(u64, u64)>,
     pub flat_bytes: bool,
+    pub demoted: bool,
 }
 
 /// Insert `(start, end)` into a sorted, merged, half-open
@@ -1050,6 +1060,7 @@ impl GuestMemory {
             elem_width: entry.elem_width,
             box_layout: entry.box_layout,
             flat_bytes: entry.flat_bytes,
+            demoted: entry.demoted,
         })
     }
 
@@ -1129,6 +1140,13 @@ impl GuestMemory {
     /// (see [`AllocEntry::flat_bytes`]).
     pub(crate) fn set_entry_flat_bytes(&mut self, addr: u64, flat_bytes: bool) {
         self.with_entry_mut(addr, |entry| entry.flat_bytes = flat_bytes);
+    }
+
+    /// Record that the block at `addr` was demoted from
+    /// guest memory into the handle table (see
+    /// [`AllocEntry::demoted`]).
+    pub(crate) fn set_entry_demoted(&mut self, addr: u64, demoted: bool) {
+        self.with_entry_mut(addr, |entry| entry.demoted = demoted);
     }
 
     /// Move the heap allocation at `base` to a fresh carve

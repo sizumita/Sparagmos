@@ -517,10 +517,17 @@ impl<'a> Interpreter<'a> {
         self.heap_ranges
             .borrow_mut()
             .insert(new_addr, (new_id, new_extent, align));
-        if let Some(handle) = self.alloc_handles.borrow_mut().remove(&id) {
+        // The removals bind first and drop their mutable
+        // borrows before the insertions borrow again: a
+        // borrow taken in an `if let` scrutinee lives for
+        // the whole block, and borrowing the same table
+        // inside it panics.
+        let handle = self.alloc_handles.borrow_mut().remove(&id);
+        if let Some(handle) = handle {
             self.alloc_handles.borrow_mut().insert(new_id, handle);
         }
-        if self.alloc_exposed.borrow_mut().remove(&id) {
+        let exposed = self.alloc_exposed.borrow_mut().remove(&id);
+        if exposed {
             self.alloc_exposed.borrow_mut().insert(new_id);
         }
         Some(new_id)
@@ -710,6 +717,7 @@ impl<'a> Interpreter<'a> {
         None
     }
 
+
     /// Record the declared type of allocation `id` in its
     /// GuestMemory table entry. A creation point that knows
     /// the type calls this once, when the allocation is made.
@@ -850,6 +858,21 @@ impl<'a> Interpreter<'a> {
             }
         }
         projection.to_vec()
+    }
+
+    /// Mark element block `id` as demoted from guest
+    /// memory into the handle table (see
+    /// `AllocEntry::demoted` in `guestmem`).
+    pub(crate) fn mark_alloc_demoted(&self, id: u64) {
+        if let Some(addr) = self.alloc_addrs.borrow().get(&id).copied() {
+            self.memory.borrow_mut().set_entry_demoted(addr, true);
+        }
+    }
+
+    /// Whether element block `id` was demoted from guest
+    /// memory into the handle table.
+    pub(crate) fn alloc_was_demoted(&self, id: u64) -> bool {
+        self.alloc_entry(id).map(|info| info.demoted).unwrap_or(false)
     }
 
     pub(crate) fn is_elem_block(&self, id: u64) -> bool {

@@ -4953,7 +4953,10 @@ impl<'a> Interpreter<'a> {
         // the byte-denominated bucket pointers of a raw table
         // versus its element-denominated ones. Byte offsets
         // resolve against the block's byte slots directly.
-        if base.is_empty() && matches!(projection.last(), Some(RefProj::ByteOffset(_))) {
+        if base.is_empty()
+            && (matches!(projection.last(), Some(RefProj::ByteOffset(_)))
+                || (size == 1 && projection.is_empty()))
+        {
             return Some(Ok(vec![RefProj::ByteOffset(total)]));
         }
         let size_i = i128::from(size);
@@ -5178,15 +5181,16 @@ impl<'a> Interpreter<'a> {
                     return Ok(RefTarget::Alloc { id, projection });
                 }
                 // The projection computation reads the block
-                // through a reference: a handle-held block's
-                // value is borrowed in place; a memory-backed
-                // block's value is loaded once for the call
-                // (see `alloc_offset_absorb`).
+                // through a reference: the block's value is
+                // loaded once for the call (see
+                // `alloc_offset_absorb`). The load is an owned
+                // copy, not a borrow of the handle table: the
+                // computation below can re-enter the allocator
+                // (a growth the offset's own evaluation
+                // triggers), and a live borrow across it
+                // panics the reallocation's handle move.
                 let owned;
-                let handle_store = self.alloc_handles.borrow();
-                let base = if self.alloc_is_handle_held(id) {
-                    handle_store.get(&id)
-                } else {
+                let base = {
                     owned = self.alloc_value(id);
                     owned.as_ref()
                 };

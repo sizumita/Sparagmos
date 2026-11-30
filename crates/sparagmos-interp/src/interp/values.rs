@@ -1875,13 +1875,103 @@ impl<'a> Interpreter<'a> {
                 if let Some(projection) = projection {
                     if let Some(RefProj::ByteOffset(d)) = projection.last() {
                         if *d != 0 {
+                            // A length-typed destination
+                            // means the guest pointer is a
+                            // fat pointer scalarised to its
+                            // data part (a byte slice formed
+                            // at a byte displacement into
+                            // its buffer): the allocation's
+                            // denomination names the
+                            // remaining length, as in the
+                            // undisplaced fallback below.
+                            if matches!(dest_ty, Some(Ty::Uint(_))) {
+                                let target =
+                                    self.deref_value(frames, v)?;
+                                if let Some(len) =
+                                    self.alloc_slice_len(&target)
+                                {
+                                    return Ok(Value::Uint(len));
+                                }
+                            }
                             return Ok(Value::Unit);
                         }
                     }
                 }
                 let target = self.deref_value(frames, v)?;
                 let pointee = self.read_resolved(frames, &target)?;
-                self.metadata_of_pointee(frames, &pointee, dest_ty)
+                let meta =
+                    self.metadata_of_pointee(frames, &pointee, dest_ty)?;
+                // A fat pointer scalarised to a thin
+                // reference over its allocation (the shape
+                // an opt-level-3 box deref transmute
+                // yields) carries no length in the value:
+                // the pointee read names an element, whose
+                // metadata is the unit value, while the
+                // slice the pointer denotes spans the
+                // allocation from the projection's
+                // displacement to its end -- the count the
+                // allocation's recorded denomination
+                // names (see `alloc_slice_len`).
+                if meta == Value::Unit
+                    && matches!(dest_ty, Some(Ty::Uint(_)))
+                {
+                    if let Some(len) = self.alloc_slice_len(&target) {
+                        return Ok(Value::Uint(len));
+                    }
+                    // A data pointer extracted through an
+                    // aggregate's fields (an `OsStr`'s
+                    // byte pointer out of its owning
+                    // `OsString` value, stored in an
+                    // allocation): the aggregate the field
+                    // steps descend from carries the
+                    // length -- in its own metadata search
+                    // (a byte-string field's length, a
+                    // sibling length field) -- so read the
+                    // value at the field steps' base and
+                    // ask it, then the allocation's whole
+                    // value.
+                    if let Resolved::Alloc { id, projection } =
+                        &target
+                    {
+                        let mut prefix = projection.clone();
+                        while matches!(
+                            prefix.last(),
+                            Some(RefProj::Field(_))
+                                | Some(RefProj::Downcast(_))
+                        ) {
+                            prefix.pop();
+                        }
+                        let mut candidates: Vec<Value> = Vec::new();
+                        if prefix.len() < projection.len() {
+                            let base = Resolved::Alloc {
+                                id: *id,
+                                projection: prefix,
+                            };
+                            if let Ok(value) =
+                                self.read_resolved(frames, &base)
+                            {
+                                candidates.push(value);
+                            }
+                        }
+                        if let Some(whole) = self.alloc_value(*id) {
+                            candidates.push(whole);
+                        }
+                        for whole in candidates {
+                            if let Ok(found) = self
+                                .metadata_of_pointee(
+                                    frames,
+                                    &whole,
+                                    dest_ty,
+                                )
+                            {
+                                if matches!(found, Value::Uint(_)) {
+                                    return Ok(found);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(meta)
             }
             // A built box (a one-field aggregate whose field is
             // the allocation pointer) carries its pointee's
@@ -1889,7 +1979,16 @@ impl<'a> Interpreter<'a> {
             Value::Enum { fields, .. } if fields.len() == 1 => {
                 let target = self.deref_value(frames, v)?;
                 let pointee = self.read_resolved(frames, &target)?;
-                self.metadata_of_pointee(frames, &pointee, dest_ty)
+                let meta =
+                    self.metadata_of_pointee(frames, &pointee, dest_ty)?;
+                if meta == Value::Unit
+                    && matches!(dest_ty, Some(Ty::Uint(_)))
+                {
+                    if let Some(len) = self.alloc_slice_len(&target) {
+                        return Ok(Value::Uint(len));
+                    }
+                }
+                Ok(meta)
             }
             other => Err(InterpError::type_mismatch(
                 "PtrMetadata",
@@ -1897,6 +1996,60 @@ impl<'a> Interpreter<'a> {
                 other.kind_name(),
             )),
         }
+    }
+
+    /// The slice length a reference into an allocation
+    /// denotes, from the allocation's recorded denomination:
+    /// an array record's element count, or the block's
+    /// extent over its recorded element size (a slice record
+    /// or the recorded element width), less the projection's
+    /// element displacement (index steps, or byte offsets
+    /// that are whole elements). `None` when the target is
+    /// not an allocation, carries no denomination, or its
+    /// projection steps sideways off the element sequence.
+    fn alloc_slice_len(&self, target: &Resolved) -> Option<u128> {
+        let Resolved::Alloc { id, projection } = target else {
+            return None;
+        };
+        let (count, elem_size) = match self.alloc_ty(*id) {
+            Some(Ty::Array(elem, n)) => {
+                (u128::from(n), self.ty_size(&elem)?)
+            }
+            Some(Ty::Slice(elem)) => {
+                let size = self.ty_size(&elem)?;
+                if size == 0 {
+                    return None;
+                }
+                let extent = self.alloc_entry(*id)?.size;
+                (u128::from(extent) / u128::from(size), size)
+            }
+            _ => {
+                let size = self.elem_block_width(*id)?;
+                if size == 0 {
+                    return None;
+                }
+                let extent = self.alloc_entry(*id)?.size;
+                (u128::from(extent) / u128::from(size), size)
+            }
+        };
+        if elem_size == 0 {
+            return None;
+        }
+        let mut disp: u128 = 0;
+        for step in projection {
+            match step {
+                RefProj::Index(k) => disp += *k as u128,
+                RefProj::ByteOffset(d) => {
+                    if *d < 0 || (*d as u128) % u128::from(elem_size) != 0
+                    {
+                        return None;
+                    }
+                    disp += (*d as u128) / u128::from(elem_size);
+                }
+                _ => return None,
+            }
+        }
+        count.checked_sub(disp)
     }
 
     /// The metadata denoted by a pointee value (see

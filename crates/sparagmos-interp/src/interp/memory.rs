@@ -825,6 +825,160 @@ impl<'a> Interpreter<'a> {
     /// declared types); with `None` the copy reads the element
     /// boundary off the values' shapes alone, as it did before the
     /// type was threaded through.
+    /// The destination side of a byte-granular copy whose
+    /// source read as one scalar tree (see
+    /// `exec_copy_nonoverlapping`): the copy has already
+    /// denominated the value's exact byte image through
+    /// `tree_to_bytes`, so when the destination is a raw
+    /// element block the bytes land in its guest memory at
+    /// the byte position the target names -- the bare value
+    /// is not re-denominated at the block's write paths,
+    /// where its leaf widths cannot be recovered (a bucket
+    /// copied out of a hash table at `(i32, i32)` would
+    /// otherwise be re-priced at the platform word,
+    /// overwriting the neighbouring bucket and recording a
+    /// false element type, or demote the block outright).
+    /// The tree's denominated type is recorded for the
+    /// block when it has none: it is the type the copy
+    /// itself just proved the bytes decode under, and the
+    /// block's later displaced field reads denominate
+    /// through it. `None` when the destination is not such
+    /// a block, is handle-held (its fiction is the store
+    /// the copy's value write must reach), or the position
+    /// does not land inside the block.
+    fn copy_bytes_into_elem_block(
+        &self,
+        dst_target: &Resolved,
+        tree: &Value,
+        bytes: &[u8],
+    ) -> Option<InterpResult<()>> {
+        let Resolved::Alloc { id, projection } = dst_target else {
+            return None;
+        };
+        let id = *id;
+        if !self.is_elem_block(id) || self.alloc_is_handle_held(id) {
+            return None;
+        }
+        // The copy is byte-granular, so the target's lone
+        // step denominates a byte position in either form.
+        let pos: u64 = match projection.as_slice() {
+            [] => 0,
+            [RefProj::ByteOffset(d)] if *d >= 0 => *d as u64,
+            [RefProj::Index(k)] => *k as u64,
+            _ => return None,
+        };
+        let extent = self
+            .alloc_entry(id)
+            .map(|info| info.size)
+            .unwrap_or(0);
+        if pos + bytes.len() as u64 > extent {
+            return None;
+        }
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        if self.alloc_ty(id).is_none() {
+            if let Some(t) = Self::scalar_tree_ty(tree, bytes.len()) {
+                self.record_alloc_ty(id, t);
+            }
+        }
+        let mut mem = self.memory.borrow_mut();
+        Some(mem.write_bytes(addr + pos, bytes))
+    }
+
+    /// The type a scalar tree denominates when serialised
+    /// to exactly `total` bytes (the denomination
+    /// `tree_to_bytes` proves): every leaf shares one
+    /// width, `total * 8 / leaf_count` bits, and one kind.
+    /// `None` for a shape with no such denomination -- a
+    /// mixed tree, a non-scalar leaf, an ADT structure the
+    /// model cannot name as a type from a value alone, or
+    /// a width the model does not store.
+    fn scalar_tree_ty(value: &Value, total: usize) -> Option<Ty> {
+        fn leaves(value: &Value, out: &mut Vec<Value>) -> Option<()> {
+            match value {
+                Value::Tuple(items) => {
+                    for item in items {
+                        leaves(item, out)?;
+                    }
+                    Some(())
+                }
+                Value::Enum { fields, .. } => {
+                    for field in fields {
+                        leaves(field, out)?;
+                    }
+                    Some(())
+                }
+                Value::Int(_)
+                | Value::Uint(_)
+                | Value::Float(_)
+                | Value::Bool(_) => {
+                    out.push(value.clone());
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        let mut flat = Vec::new();
+        leaves(value, &mut flat)?;
+        let count = flat.len() as u32;
+        if count == 0 || (total as u32).checked_mul(8)? % count != 0 {
+            return None;
+        }
+        let width = total as u32 * 8 / count;
+        let first = &flat[0];
+        if !flat.iter().all(|leaf| {
+            matches!(
+                (first, leaf),
+                (Value::Int(_), Value::Int(_))
+                    | (Value::Uint(_), Value::Uint(_))
+                    | (Value::Float(_), Value::Float(_))
+                    | (Value::Bool(_), Value::Bool(_))
+            )
+        }) {
+            return None;
+        }
+        fn build(value: &Value, width: u32) -> Option<Ty> {
+            match value {
+                Value::Int(_) => Some(Ty::Int(match width {
+                    8 => crate::ir::IntTy::I8,
+                    16 => crate::ir::IntTy::I16,
+                    32 => crate::ir::IntTy::I32,
+                    64 => crate::ir::IntTy::I64,
+                    128 => crate::ir::IntTy::I128,
+                    _ => return None,
+                })),
+                Value::Uint(_) => Some(Ty::Uint(match width {
+                    8 => crate::ir::UintTy::U8,
+                    16 => crate::ir::UintTy::U16,
+                    32 => crate::ir::UintTy::U32,
+                    64 => crate::ir::UintTy::U64,
+                    128 => crate::ir::UintTy::U128,
+                    _ => return None,
+                })),
+                Value::Float(_) => Some(Ty::Float(match width {
+                    32 => crate::ir::FloatTy::F32,
+                    64 => crate::ir::FloatTy::F64,
+                    _ => return None,
+                })),
+                Value::Bool(_) => {
+                    if width == 8 {
+                        Some(Ty::Bool)
+                    } else {
+                        None
+                    }
+                }
+                Value::Tuple(items) => Some(Ty::Tuple(
+                    items
+                        .iter()
+                        .map(|item| build(item, width))
+                        .collect::<Option<Vec<_>>>()?,
+                )),
+                Value::Enum { .. } => None,
+                _ => None,
+            }
+        }
+        build(value, width)
+    }
+
     pub(crate) fn exec_copy_nonoverlapping(
         &self,
         frames: &mut Vec<Frame>,
@@ -982,6 +1136,20 @@ impl<'a> Interpreter<'a> {
                                 // (a hash table's resize copying its
                                 // buckets byte-granularly).
                                 let tree = tree.clone();
+                                // A raw element block destination
+                                // takes the byte image itself: the
+                                // copy has already denominated it
+                                // exactly, and the bare value's leaf
+                                // widths cannot be re-derived at
+                                // the block's write paths (see
+                                // `copy_bytes_into_elem_block`).
+                                if let Some(done) = self
+                                    .copy_bytes_into_elem_block(
+                                        &dst_target, &tree, &bytes,
+                                    )
+                                {
+                                    return done;
+                                }
                                 self.write_resolved(frames, &dst_target, tree)?;
                                 return Ok(());
                             }
@@ -4797,23 +4965,45 @@ impl<'a> Interpreter<'a> {
                 let mut mem = self.memory.borrow_mut();
                 return Some(codec.store(&mut mem, at, &t, &denominated));
             }
-            let t = root_ty?;
+            // The whole element at the byte offset: the
+            // caller's type denominates it when present; a
+            // caller naming none writes through the type on
+            // record for the block (the inside-element path
+            // above already trusts the record the same way),
+            // priced by bytes -- the offset must be a whole
+            // number of elements and the element must land
+            // inside the block.
+            let t = match root_ty {
+                Some(t) => t.clone(),
+                None => self.alloc_ty(id)?,
+            };
+            let size = self.ty_size_full(&t)?;
+            if size == 0 || (*d as u64) % size != 0 {
+                return None;
+            }
+            let extent = self
+                .alloc_entry(id)
+                .map(|info| info.size)
+                .unwrap_or(0);
+            if *d as u64 + size > extent {
+                return None;
+            }
             if self.alloc_ty(id).is_none() {
                 self.record_alloc_ty(id, t.clone());
             }
             let denominated = self.denominate_value(frames, &value, None)?;
-            let denominated = if codec.encodable(t, &denominated) {
+            let denominated = if codec.encodable(&t, &denominated) {
                 denominated
             } else {
-                let shaped = self.fat_shaped_value(frames, t, &denominated);
-                if codec.encodable(t, &shaped) {
+                let shaped = self.fat_shaped_value(frames, &t, &denominated);
+                if codec.encodable(&t, &shaped) {
                     shaped
                 } else {
                     return None;
                 }
             };
             let mut mem = self.memory.borrow_mut();
-            return Some(codec.store(&mut mem, at, t, &denominated));
+            return Some(codec.store(&mut mem, at, &t, &denominated));
         }
         let Some(RefProj::Index(i)) = projection.first() else {
             return None;
@@ -4938,15 +5128,24 @@ impl<'a> Interpreter<'a> {
             }
             // No denomination on record anywhere: the value
             // itself is the only evidence of the element's
-            // shape (a raw table's first bucket write arrives
-            // this way, through an untyped pointer). A tuple
-            // of scalar leaves denominates as the tuple of
-            // the leaves' word types -- the platform word
-            // for an integer leaf, whose width the value
-            // alone cannot name -- and the write records it,
-            // first writer wins, so the block's later
-            // accesses share the denomination.
-            if self.alloc_ty(id).is_none() {
+            // shape. A lone scalar denominates at its word
+            // type -- the platform word is the width a scalar
+            // value in this model carries -- and the write
+            // records it, first writer wins, so the block's
+            // later accesses share the denomination. An
+            // aggregate value declines: its leaves' widths
+            // are not the platform word (a bucket copied out
+            // of a hash table is `(i32, i32)`, not
+            // `(isize, isize)`), so pricing it here would
+            // store the wrong width over its neighbours and
+            // record a false element type for the block.
+            // Aggregate copies arrive through the copy paths,
+            // which denominate their byte image exactly (see
+            // `copy_bytes_into_elem_block`); any other
+            // aggregate write keeps the demote below.
+            if self.alloc_ty(id).is_none()
+                && !matches!(value, Value::Tuple(_) | Value::Enum { .. })
+            {
                 if let Some(t) = Self::word_ty_of_value(&value) {
                     if let Some(size) = self.ty_size_full(&t) {
                         if size > 0 {
@@ -5395,15 +5594,84 @@ impl<'a> Interpreter<'a> {
                         self.record_alloc_ty(*id, t.clone());
                     }
                 }
+                // A bare uninitialised value at an element
+                // position of a memory-resident block is a
+                // clearing of that element's bytes, not a
+                // reason to invent a handle fiction for the
+                // block: the guest memory tracks
+                // initialisation itself, and a fiction
+                // seeded here would shadow the block's real
+                // memory content (its control region, its
+                // bulk-copied elements) behind a hole. The
+                // canonical writer is a table rehash copying
+                // bucket pairs whose second slot is a hole.
+                // Handle-held blocks keep the fiction write
+                // below, which clears the held slot.
+                if matches!(value, Value::Uninit)
+                    && self.is_elem_block(*id)
+                    && !self.alloc_is_handle_held(*id)
+                {
+                    let extent = self
+                        .alloc_entry(*id)
+                        .map(|info| info.size)
+                        .unwrap_or(0);
+                    let width = self
+                        .alloc_ty(*id)
+                        .and_then(|t| self.ty_size(&t))
+                        .or_else(|| self.elem_block_width(*id));
+                    let span: Option<(u64, u64)> =
+                        match raw_projection.as_slice() {
+                            [] => Some((0, extent)),
+                            [RefProj::Index(k), ..] => width.map(
+                                |w| (*k as u64 * w, w),
+                            ),
+                            [RefProj::ByteOffset(d), ..]
+                                if *d >= 0 =>
+                            {
+                                let pos = *d as u64;
+                                let size = width
+                                    .unwrap_or(extent - pos);
+                                Some((pos, size))
+                            }
+                            _ => None,
+                        };
+                    if let Some((pos, size)) = span {
+                        if pos + size <= extent && size > 0 {
+                            if let Some(addr) = self
+                                .alloc_addrs
+                                .borrow()
+                                .get(id)
+                                .copied()
+                            {
+                                self.memory
+                                    .borrow_mut()
+                                    .mark_uninit(addr + pos, size)?;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 // A flat byte fill at a byte-denominated
                 // position (the intrinsic fill over a raw
                 // block's control region is the canonical
-                // shape): a tuple of byte-sized scalars, or a
-                // single one, at the block's base or at a byte
-                // offset is the bytes themselves, written
-                // directly -- no type denominates them, and
-                // the handle table must not shadow a region
-                // the block's other accesses price in bytes.
+                // shape): a tuple of one repeated byte-sized
+                // scalar, or a single one, spanning to the
+                // block's end is the bytes themselves,
+                // written directly -- no type denominates
+                // them, and the handle table must not shadow
+                // a region the block's other accesses price
+                // in bytes. The span-to-the-end condition is
+                // what tells a fill from an aggregate
+                // element whose fields coincide in value:
+                // a fill region is the allocation's tail
+                // (a control region, a fresh buffer's whole
+                // extent), while an element write lands
+                // inside a block that continues past it.
+                // (A recorded element width of one byte
+                // does not arbitrate: a raw table's bucket
+                // array is zero-filled byte-wise before its
+                // first element write, so the record only
+                // proves byte traffic happened.)
                 // Typed writes keep the paths below.
                 if root_ty.is_none()
                     && !self.alloc_is_handle_held(*id)
@@ -5426,7 +5694,25 @@ impl<'a> Interpreter<'a> {
                                     }
                                 }
                             }
-                            if ok { Some(bytes) } else { None }
+                            // The fill shape only: one byte
+                            // value repeated (the intrinsic
+                            // fill writes `vec![fill; n]`). A
+                            // tuple of differing byte-valued
+                            // scalars is an aggregate element
+                            // whose fields happen to be small
+                            // (a hash table bucket), and pricing
+                            // each field at one byte would
+                            // write a prefix of the element and
+                            // leave the rest uninitialised.
+                            if ok
+                                && bytes
+                                    .iter()
+                                    .all(|b| *b == bytes[0])
+                            {
+                                Some(bytes)
+                            } else {
+                                None
+                            }
                         }
                         other => Self::byte_sized_scalar(other)
                             .map(|b| vec![b]),
@@ -5444,7 +5730,7 @@ impl<'a> Interpreter<'a> {
                                 .alloc_entry(*id)
                                 .map(|info| info.size)
                                 .unwrap_or(0);
-                            if pos + bytes.len() as u64 <= extent {
+                            if pos + bytes.len() as u64 == extent {
                                 let addr = self
                                     .alloc_addrs
                                     .borrow()
@@ -5453,6 +5739,92 @@ impl<'a> Interpreter<'a> {
                                     .unwrap_or(0);
                                 let mut mem = self.memory.borrow_mut();
                                 return mem.write_bytes(addr + pos, &bytes);
+                            }
+                        }
+                    }
+                }
+                // A handle-held element block's byte-priced
+                // positions stay in its guest memory even
+                // after a demote: a single byte (under any
+                // one-field wrappers) at a byte-denominated
+                // position is the byte the block's memory
+                // readers consult -- the group loads over a
+                // raw table's control region are the
+                // canonical case -- so it is written there,
+                // not into the handle fiction. The fiction's
+                // slots at byte positions stay uninitialised
+                // and keep deferring to the bytes on the read
+                // side, so the two stores never disagree
+                // about a byte position.
+                if self.alloc_is_handle_held(*id) && self.is_elem_block(*id) {
+                    if let Some(byte) = Self::byte_sized_scalar(&value) {
+                        // Which positions are byte-priced in the
+                        // block's own economy? A block that was
+                        // demoted out of guest memory denominates
+                        // its raw regions in bytes: every lone byte
+                        // position is one (a raw table's control
+                        // region is the canonical case), and its
+                        // byte writes must land in memory because
+                        // the vector loads read them back by
+                        // address. A block born handle-held
+                        // denominates its positions by its
+                        // elements: only a position no element
+                        // reading can reach -- an index whose
+                        // element-priced position falls outside
+                        // the block -- is a byte position there.
+                        // A byte offset denominates itself in
+                        // both. (A wide element whose value
+                        // happens to fit in a byte -- a `usize`
+                        // slot holding 1 -- is an element write
+                        // on a born-held block, and only its
+                        // first byte would land here.)
+                        let demoted = self.alloc_was_demoted(*id);
+                        let elem_width = self
+                            .alloc_ty(*id)
+                            .and_then(|t| {
+                                self.ty_size_full(&t)
+                                    .or_else(|| self.ty_size(&t))
+                            })
+                            .or_else(|| self.elem_block_width(*id));
+                        let extent0 = self
+                            .alloc_entry(*id)
+                            .map(|info| info.size)
+                            .unwrap_or(0);
+                        let pos: Option<u64> = match raw_projection.as_slice() {
+                            [] if demoted => Some(0),
+                            [RefProj::ByteOffset(d)] if *d >= 0 => {
+                                Some(*d as u64)
+                            }
+                            [RefProj::Index(k)] if demoted => {
+                                Some(*k as u64)
+                            }
+                            [RefProj::Index(k)] => match elem_width {
+                                Some(w)
+                                    if w > 1
+                                        && (*k as u64)
+                                            .saturating_mul(w)
+                                            >= extent0 =>
+                                {
+                                    Some(*k as u64)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(pos) = pos {
+                            let extent = self
+                                .alloc_entry(*id)
+                                .map(|info| info.size)
+                                .unwrap_or(0);
+                            if pos < extent {
+                                let addr = self
+                                    .alloc_addrs
+                                    .borrow()
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let mut mem = self.memory.borrow_mut();
+                                return mem.write_bytes(addr + pos, &[byte]);
                             }
                         }
                     }
@@ -5529,6 +5901,20 @@ impl<'a> Interpreter<'a> {
                         let seed_ty = root_ty
                             .cloned()
                             .or_else(|| self.alloc_ty(*id));
+                        let extent = self
+                            .alloc_entry(*id)
+                            .map(|info| info.size)
+                            .unwrap_or(0);
+                        let seed_ty = seed_ty.filter(|t| {
+                            // A seed type denominating one
+                            // element of a larger block loads
+                            // that element alone; the fiction
+                            // built on it would shadow the
+                            // block's remaining elements with
+                            // the element's own fields.
+                            self.ty_size_full(t)
+                                .is_some_and(|size| size >= extent)
+                        });
                         let loaded = seed_ty.and_then(|t| {
                             let addr = self
                                 .alloc_addrs
@@ -5571,6 +5957,11 @@ impl<'a> Interpreter<'a> {
                     &mut base, *id, projection, value, root_ty,
                 )?;
                 self.alloc_handles.borrow_mut().insert(*id, base);
+                // The block lived in memory until this
+                // write: its byte-priced regions stay in
+                // memory from here on (see the byte-write
+                // branch above and `AllocEntry::demoted`).
+                self.mark_alloc_demoted(*id);
                 Ok(())
             }
             Resolved::Place {

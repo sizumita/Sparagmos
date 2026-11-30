@@ -3890,6 +3890,37 @@ impl<'a> Interpreter<'a> {
         index: usize,
         elem: Option<&Ty>,
     ) -> InterpResult<Option<Resolved>> {
+        // A byte-displaced allocation target: the position
+        // denominates in bytes, so the sequence's elements
+        // advance from it by their byte size. The flat index
+        // rule below advances the raw slot by the element
+        // count instead, which conflates the byte position
+        // with an element position whenever an element is
+        // wider than a byte (a raw table's resize moving a
+        // bucket value whole from a byte-computed pointer:
+        // the second bucket landed one byte past the first
+        // rather than one element past it).
+        if let Resolved::Alloc { id, projection } = target {
+            if self.is_elem_block(*id) {
+                if let [RefProj::ByteOffset(d)] = projection.as_slice() {
+                    let elem_size = elem
+                        .and_then(|ty| self.ty_size(ty))
+                        .unwrap_or(1);
+                    let Some(step) =
+                        (index as i128).checked_mul(elem_size as i128)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(at) = d.checked_add(step) else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Resolved::Alloc {
+                        id: *id,
+                        projection: vec![RefProj::ByteOffset(at)],
+                    }));
+                }
+            }
+        }
         // A byte-denominated allocation target (see
         // `elem_block_projection`) reads its elements at the
         // byte slot, as the plain read/write paths do.
