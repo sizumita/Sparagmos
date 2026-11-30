@@ -221,3 +221,51 @@ fn run_mode_imported_main_from_inner_mod() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello world!\n");
 }
+
+const CALL_CHURN_SRC: &str = r#"
+fn leaf(x: u64) -> u64 {
+    x.wrapping_mul(31).wrapping_add(7)
+}
+
+fn deep(n: u64) -> u64 {
+    if n == 0 {
+        1
+    } else {
+        deep(n - 1).wrapping_add(leaf(n))
+    }
+}
+
+fn main() {
+    // Heavy call churn mixing plain frames, a closure with
+    // a shared-slot local and deep recursion: the run must
+    // stay correct no matter how much per-frame state the
+    // interpreter has retired along the way.
+    let mut acc = 0u64;
+    let mut k = 0u64;
+    for i in 0..200_000u64 {
+        let f = move |y: u64| y + k;
+        acc = acc.wrapping_add(f(leaf(i)));
+        k = acc % 97;
+    }
+    acc = acc.wrapping_add(deep(400));
+    println!("acc={}", acc);
+}
+"#;
+
+#[test]
+fn run_mode_call_churn_stays_correct() {
+    let dir = temp_dir("call-churn");
+    let src = fixture(&dir, "case.rs", CALL_CHURN_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "call churn must run to completion; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "acc=620010388727\n",
+        "call churn stdout mismatch; stderr={stderr}"
+    );
+}
