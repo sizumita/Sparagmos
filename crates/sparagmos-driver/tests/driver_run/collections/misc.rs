@@ -156,3 +156,31 @@ fn run_mode_typed_arena_empty_drop_mir_opt3() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "arena-ok\n");
 }
+const BIG_BYTE_ARRAY_VEC_SRC: &str = r#"
+fn main() {
+    // A Vec of large byte arrays: elements cross between
+    // the byte model and the value model on every
+    // operation, and must keep their bytes intact.
+    let mut v: Vec<[u8; 4097]> = Vec::new();
+    for i in 0..8u8 {
+        v.push([i; 4097]);
+    }
+    let mut total = 0u64;
+    for e in &v {
+        total += e[0] as u64 + e[4096] as u64;
+    }
+    v.sort();
+    println!("len={} total={} first={} last={}", v.len(), total, v[0][0], v[7][0]);
+    let w: Vec<[u8; 4097]> = (0..4u8).map(|i| [i + 10; 4097]).collect();
+    println!("w0={} w3={}", w[0][2000], w[3][2000]);
+}
+"#;
+
+#[test]
+fn run_mode_big_byte_array_vec_round_trip() {
+    run_ok(
+        "big-byte-array-vec",
+        BIG_BYTE_ARRAY_VEC_SRC,
+        "len=8 total=56 first=0 last=7\nw0=10 w3=13\n",
+    );
+}

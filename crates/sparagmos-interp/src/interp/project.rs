@@ -4715,6 +4715,31 @@ pub(crate) fn navigate_mut_grow<'x>(
     } else {
         (projection, ty)
     };
+    // A large byte array that crossed memory loads in the
+    // compact byte form, which has no element slot to hand
+    // out; a mutable write that continues into its elements
+    // (an index step, or a sub-slice step that goes on to
+    // one) expands it to the element form first. The two
+    // forms are interchangeable (the codec stores both to
+    // the same image), and the expanded form is what later
+    // writes keep using.
+    if matches!(slot, Value::Bytes(_))
+        && matches!(
+            projection.first(),
+            Some(RefProj::Index(_)) | Some(RefProj::Subslice { .. })
+        )
+    {
+        let old = std::mem::replace(slot, Value::Uninit);
+        let Value::Bytes(bytes) = old else {
+            unreachable!("matched as bytes above")
+        };
+        *slot = Value::Tuple(
+            bytes
+                .into_iter()
+                .map(|b| Value::Uint(u128::from(b)))
+                .collect(),
+        );
+    }
     if *slot == Value::Uninit {
         // Partial initialization: MIR fills an aggregate place
         // field by field — a `catch_unwind` Data union written
