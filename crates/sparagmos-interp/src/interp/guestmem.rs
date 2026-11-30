@@ -51,7 +51,7 @@
 //! whether that difference matters.)
 
 use std::alloc::{AllocError, Allocator, Layout};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -182,6 +182,17 @@ fn range_insert(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
     // the following ranges begin at or before the (growing)
     // merged end.
     let lo = ranges.partition_point(|&(_, re)| re < start);
+    // Already covered: the only range that can contain the
+    // span is the first one ending at or after `start` (a
+    // range before it ends before `start`, so it cannot
+    // reach `end`; a range after it starts no earlier, so
+    // if this one starts too late no other contains the
+    // span either). The set then does not change.
+    if let Some(&(rs, re)) = ranges.get(lo) {
+        if rs <= start && re >= end {
+            return;
+        }
+    }
     let mut s = start;
     let mut e = end;
     let mut hi = lo;
@@ -204,6 +215,13 @@ fn range_remove(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
     // while ranges begin before `end`. The window's edge
     // ranges leave their non-overlapped pieces behind.
     let lo = ranges.partition_point(|&(_, re)| re <= start);
+    // No overlap at all (the first range ending after
+    // `start` already begins at or after `end`, and every
+    // later range begins no earlier): the set does not
+    // change.
+    if lo >= ranges.len() || ranges[lo].0 >= end {
+        return;
+    }
     let mut pieces: Vec<(u64, u64)> = Vec::new();
     let mut hi = lo;
     while hi < ranges.len() && ranges[hi].0 < end {
@@ -239,6 +257,99 @@ fn range_covered(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
         }
     }
     pos >= end
+}
+
+/// Whether any range of the set overlaps `(start, end)`.
+fn range_overlaps(ranges: &[(u64, u64)], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false;
+    }
+    // The only range that can overlap is the first one
+    // ending after `start` (earlier ranges end at or before
+    // `start`; later ranges begin no earlier than it does).
+    let lo = ranges.partition_point(|&(_, re)| re <= start);
+    matches!(ranges.get(lo), Some(&(rs, _)) if rs < end)
+}
+
+/// The total initialised coverage of `[off, end)` inside
+/// `entry`: the measure of the entry's init ranges clipped
+/// to the span — plus the whole span for a `Zero`-default
+/// entry, whose untouched bytes read as initialised zeros —
+/// minus the uninit shadows in both cases. Computed by a
+/// streaming merge over the two sorted range lists: the
+/// sets are sorted and merged, so one pass with two cursors
+/// measures the union exactly and builds nothing. (The
+/// classification this feeds is total coverage: a span
+/// whose first byte is uninitialised but whose later bytes
+/// are written is Mixed, not AllUninit — see
+/// [`GuestMemory::init_span`].)
+/// The [`InitSpan`] classification of `[off, off + len)`
+/// of `entry` (see `span_coverage`); a zero-length span
+/// reads as all-uninitialised (it carries no bytes that
+/// could be initialised).
+fn span_class(entry: &AllocEntry, off: u64, len: u64) -> InitSpan {
+    if len == 0 {
+        return InitSpan::AllUninit;
+    }
+    let covered = span_coverage(entry, off, off + len);
+    if covered == 0 {
+        InitSpan::AllUninit
+    } else if covered >= len {
+        InitSpan::AllInit
+    } else {
+        InitSpan::Mixed
+    }
+}
+
+fn span_coverage(entry: &AllocEntry, off: u64, end: u64) -> u64 {
+    let shadows = &entry.uninit;
+    if entry.default == DefaultState::Zero {
+        // The whole span counts as initialised except where
+        // a shadow claims it. Shadow ranges are disjoint, so
+        // the clipped lengths sum to the union measure.
+        let mut shadowed = 0u64;
+        let lo = shadows.partition_point(|&(_, re)| re <= off);
+        for &(ss, se) in &shadows[lo..] {
+            if ss >= end {
+                break;
+            }
+            shadowed += se.min(end) - ss.max(off);
+        }
+        return (end - off) - shadowed;
+    }
+    let inits = &entry.init;
+    let mut covered = 0u64;
+    // The shadow cursor persists across segments: a shadow
+    // ending at or before a segment's start can overlap no
+    // later segment either.
+    let mut si = shadows.partition_point(|&(_, re)| re <= off);
+    let lo = inits.partition_point(|&(_, re)| re <= off);
+    for &(rs, re) in &inits[lo..] {
+        if rs >= end {
+            break;
+        }
+        let seg_end = re.min(end);
+        let mut pos = rs.max(off);
+        while si < shadows.len() && shadows[si].1 <= pos {
+            si += 1;
+        }
+        let mut sj = si;
+        while sj < shadows.len() && shadows[sj].0 < seg_end {
+            let (ss, se) = shadows[sj];
+            if ss > pos {
+                covered += ss.min(seg_end) - pos;
+            }
+            pos = pos.max(se);
+            if pos >= seg_end {
+                break;
+            }
+            sj += 1;
+        }
+        if pos < seg_end {
+            covered += seg_end - pos;
+        }
+    }
+    covered
 }
 
 fn align_up(v: u64, align: u64) -> Option<u64> {
@@ -561,6 +672,16 @@ pub(crate) struct GuestMemory {
     /// Allocation table for non-heap extents, keyed by base
     /// address.
     extents: BTreeMap<u64, AllocEntry>,
+    /// Hint for the next entry lookup: the `(base, in
+    /// extents)` of the entry the previous lookup resolved.
+    /// Purely an optimisation of `find_entry` /
+    /// `find_extent_ref`: the candidate entry is always
+    /// fetched fresh from its table and must contain the
+    /// whole requested range, so a stale hint (the entry
+    /// was removed, or a different entry now sits at the
+    /// base) simply falls back to the full scan and can
+    /// never return an entry the scan would not.
+    entry_hint: Cell<Option<(u64, bool)>>,
     /// Bump cursor (offset) into the statics region.
     statics_cursor: u64,
     /// Bump cursor (offset) into the const region.
@@ -635,6 +756,7 @@ impl GuestMemory {
                 table: BTreeMap::new(),
             })),
             extents: BTreeMap::new(),
+            entry_hint: Cell::new(None),
             statics_cursor: 0,
             const_cursor: 0,
             statics: (statics_base, statics_len),
@@ -896,11 +1018,56 @@ impl GuestMemory {
     /// fully contains `[addr, addr + len)`; returns the
     /// entry's base and a clone of the entry.
     fn find_entry(&self, addr: u64, len: u64) -> Option<(u64, AllocEntry)> {
+        if let Some((base, in_extents)) = self.entry_hint.get() {
+            if addr >= base {
+                let hit = if in_extents {
+                    self.extents.get(&base).and_then(|entry| {
+                        entry_contains(base, entry.size, addr, len)
+                            .then(|| (base, entry.clone()))
+                    })
+                } else {
+                    self.heap.borrow().table.get(&base).and_then(|entry| {
+                        entry_contains(base, entry.size, addr, len)
+                            .then(|| (base, entry.clone()))
+                    })
+                };
+                if hit.is_some() {
+                    return hit;
+                }
+            }
+        }
         let heap = self.heap.borrow();
         if let Some(hit) = find_in(&heap.table, addr, len) {
+            self.entry_hint.set(Some((hit.0, false)));
             return Some(hit);
         }
-        find_in(&self.extents, addr, len)
+        let hit = find_in(&self.extents, addr, len);
+        if let Some(hit) = &hit {
+            self.entry_hint.set(Some((hit.0, true)));
+        }
+        hit
+    }
+
+    /// [`GuestMemory::find_entry`] without the entry clone,
+    /// for the read paths: only the extents table can lend
+    /// a reference (the heap table sits behind a
+    /// `RefCell`). A miss here is not a miss overall — the
+    /// caller falls back to `find_entry`.
+    fn find_extent_ref(&self, addr: u64, len: u64) -> Option<(u64, &AllocEntry)> {
+        if let Some((base, true)) = self.entry_hint.get() {
+            if addr >= base {
+                if let Some(entry) = self.extents.get(&base) {
+                    if entry_contains(base, entry.size, addr, len) {
+                        return Some((base, entry));
+                    }
+                }
+            }
+        }
+        let hit = find_in_ref(&self.extents, addr, len);
+        if let Some(hit) = &hit {
+            self.entry_hint.set(Some((hit.0, true)));
+        }
+        hit
     }
 
     /// Whether any table entry overlaps `[addr, addr + size)`.
@@ -932,7 +1099,89 @@ impl GuestMemory {
         if len == 0 {
             return Ok(());
         }
+        if let Some((base, entry)) = self.find_extent_ref(addr, len) {
+            return self.read_from_entry(base, entry, addr, buf);
+        }
         let (base, entry) = self.entry_range(addr, len)?;
+        self.read_from_entry(base, &entry, addr, buf)
+    }
+
+    /// The init-map state of `[addr, addr + buf.len())`
+    /// (the classification [`Self::init_span`] reports),
+    /// reading the span's bytes into `buf` in the same
+    /// single table lookup when the span is fully
+    /// initialised — the bytes are then exactly what
+    /// [`Self::read_bytes`] would produce. `Ok(None)` when
+    /// no live allocation contains the span.
+    pub(crate) fn read_span(
+        &self,
+        addr: u64,
+        buf: &mut [u8],
+    ) -> InterpResult<Option<InitSpan>> {
+        if let Some((base, entry)) = self.find_extent_ref(addr, buf.len() as u64) {
+            return self.read_span_in(base, entry, addr, buf).map(Some);
+        }
+        let Some((base, entry)) = self.find_entry(addr, buf.len() as u64) else {
+            return Ok(None);
+        };
+        self.read_span_in(base, &entry, addr, buf).map(Some)
+    }
+
+    /// [`GuestMemory::read_span`] over an entry already
+    /// found.
+    fn read_span_in(
+        &self,
+        base: u64,
+        entry: &AllocEntry,
+        addr: u64,
+        buf: &mut [u8],
+    ) -> InterpResult<InitSpan> {
+        let len = buf.len() as u64;
+        if len == 0 {
+            return Ok(InitSpan::AllUninit);
+        }
+        let off = addr - base;
+        let covered = span_coverage(entry, off, off + len);
+        let span = if covered == 0 {
+            InitSpan::AllUninit
+        } else if covered >= len {
+            InitSpan::AllInit
+        } else {
+            InitSpan::Mixed
+        };
+        if span == InitSpan::AllInit {
+            // Every byte of the span is initialised and
+            // unshadowed (the coverage count just proved
+            // it), so the span's image is the mapping's
+            // bytes verbatim: one copy, where
+            // `read_from_entry` would walk the init ranges
+            // segment by segment to assemble the same
+            // bytes.
+            // SAFETY: [addr, addr + len) is inside the
+            // owning allocation's mapping and fully
+            // initialised, so its bytes are real.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    addr as *const u8,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                );
+            }
+        }
+        Ok(span)
+    }
+
+    /// [`Self::read_bytes`] over an entry already found:
+    /// `base` is the entry's base address and `addr` the
+    /// read's start inside it.
+    fn read_from_entry(
+        &self,
+        base: u64,
+        entry: &AllocEntry,
+        addr: u64,
+        buf: &mut [u8],
+    ) -> InterpResult<()> {
+        let len = buf.len() as u64;
         let off = addr - base;
         let end = off + len;
         let mut pos = off;
@@ -1054,18 +1303,54 @@ impl GuestMemory {
         if bytes.is_empty() {
             return Ok(());
         }
-        let (base, _) = self.entry_range(addr, bytes.len() as u64)?;
-        let off = addr - base;
         let len = bytes.len() as u64;
+        // The owning entry, resolved by reference when it
+        // is an extent (the hot case: frame slots), by
+        // snapshot otherwise.
+        if let Some((base, entry)) = self.find_extent_ref(addr, len) {
+            let off = addr - base;
+            let already = range_covered(&entry.init, off, off + len)
+                && !range_overlaps(&entry.uninit, off, off + len);
+            // SAFETY: [addr, addr + bytes.len()) is inside
+            // the owning allocation's mapping (checked
+            // above).
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
+            }
+            if !already {
+                self.with_entry_mut(base, |entry| {
+                    range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
+                    range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
+                });
+            }
+            return Ok(());
+        }
+        let (base, entry) = self.entry_range(addr, len)?;
+        let off = addr - base;
+        // The steady state of a hot span — a frame slot a
+        // loop rewrites every iteration — is already fully
+        // covered by the init set and untouched by the
+        // uninit shadows: both range updates below are then
+        // no-ops (inserting a contained range, removing a
+        // non-overlapping one), so skip the table update.
+        let already = range_covered(&entry.init, off, off + len)
+            && !range_overlaps(&entry.uninit, off, off + len);
+        // Drop the snapshot before the copy and the table
+        // update: while it lives, the entry's range sets
+        // are shared, and the update would copy them
+        // (`Rc::make_mut`) instead of editing in place.
+        drop(entry);
         // SAFETY: [addr, addr + bytes.len()) is inside the
         // owning allocation's mapping (checked above).
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
         }
-        self.with_entry_mut(base, |entry| {
-            range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
-            range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
-        });
+        if !already {
+            self.with_entry_mut(base, |entry| {
+                range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
+                range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
+            });
+        }
         Ok(())
     }
 
@@ -1130,87 +1415,16 @@ impl GuestMemory {
     /// The init-map state of `[addr, addr + len)`: `None` when
     /// no live allocation contains the span. A zero-length span
     /// inside an allocation reads as all-uninitialised (it
-    /// carries no bytes that could be initialised).
+    /// carries no bytes that could be initialised). The state
+    /// is the span's total initialised coverage (see
+    /// `span_coverage`): no byte covered is `AllUninit`, every
+    /// byte covered is `AllInit`, anything between is `Mixed`.
     pub(crate) fn init_span(&self, addr: u64, len: u64) -> Option<InitSpan> {
+        if let Some((base, entry)) = self.find_extent_ref(addr, len) {
+            return Some(span_class(entry, addr - base, len));
+        }
         let (base, entry) = self.find_entry(addr, len)?;
-        if len == 0 {
-            return Some(InitSpan::AllUninit);
-        }
-        let off = addr - base;
-        let end = off + len;
-        // Initialised coverage of the span: the entry's init
-        // ranges, plus the whole span for a `Zero` default (its
-        // untouched bytes read as initialised zeros), minus the
-        // uninit shadows in both cases.
-        let init_lo = entry.init.partition_point(|&(_, re)| re <= off);
-        let mut inits: Vec<(u64, u64)> = entry.init[init_lo..]
-            .iter()
-            .copied()
-            .take_while(|&(s, _)| s < end)
-            .map(|(s, e)| (s.max(off), e.min(end)))
-            .collect();
-        if entry.default == DefaultState::Zero {
-            inits.push((off, end));
-        }
-        let uninit_lo = entry.uninit.partition_point(|&(_, re)| re <= off);
-        let shadows: Vec<(u64, u64)> = entry.uninit[uninit_lo..]
-            .iter()
-            .copied()
-            .take_while(|&(s, _)| s < end)
-            .map(|(s, e)| (s.max(off), e.min(end)))
-            .collect();
-        let mut spans: Vec<(u64, u64)> = Vec::new();
-        for seg in inits {
-            let mut segs = vec![seg];
-            for &(ss, se) in &shadows {
-                let mut next = Vec::new();
-                for (a, b) in segs {
-                    if se <= a || ss >= b {
-                        next.push((a, b));
-                    } else {
-                        if ss > a {
-                            next.push((a, ss));
-                        }
-                        if se < b {
-                            next.push((se, b));
-                        }
-                    }
-                }
-                segs = next;
-            }
-            spans.extend(segs);
-        }
-        spans.sort_unstable();
-        // Total initialised coverage of the span (the union
-        // length of the clipped, shadow-subtracted segments):
-        // a span whose first byte is uninitialised but whose
-        // later bytes are written -- a niche enum whose tag
-        // sits past a don't-care byte -- is Mixed, not
-        // AllUninit.
-        let mut covered = 0u64;
-        let mut merged: Option<(u64, u64)> = None;
-        for (s, e) in spans {
-            match merged {
-                Some((ms, me)) if s <= me => {
-                    merged = Some((ms, me.max(e)));
-                }
-                Some((ms, me)) => {
-                    covered += me - ms;
-                    merged = Some((s, e));
-                }
-                None => merged = Some((s, e)),
-            }
-        }
-        if let Some((ms, me)) = merged {
-            covered += me - ms;
-        }
-        Some(if covered == 0 {
-            InitSpan::AllUninit
-        } else if covered >= len {
-            InitSpan::AllInit
-        } else {
-            InitSpan::Mixed
-        })
+        Some(span_class(&entry, addr - base, len))
     }
 
     /// Mark `[addr, addr + len)` initialised without writing
@@ -1281,10 +1495,30 @@ impl Drop for GuestMemory {
 /// Find the entry in `map` whose `[base, base + size)` fully
 /// contains `[addr, addr + len)`; returns the entry's base
 /// and a clone of the entry.
+/// Whether `[addr, addr + len)` lies inside the entry
+/// `[base, base + size)`.
+fn entry_contains(base: u64, size: u64, addr: u64, len: u64) -> bool {
+    addr >= base && addr - base <= size && len <= size - (addr - base)
+}
+
 fn find_in(map: &BTreeMap<u64, AllocEntry>, addr: u64, len: u64) -> Option<(u64, AllocEntry)> {
     let (&base, entry) = map.range(..=addr).next_back()?;
-    if addr >= base && addr + len <= base + entry.size {
+    if entry_contains(base, entry.size, addr, len) {
         Some((base, entry.clone()))
+    } else {
+        None
+    }
+}
+
+/// [`find_in`] lending the entry instead of cloning it.
+fn find_in_ref<'m>(
+    map: &'m BTreeMap<u64, AllocEntry>,
+    addr: u64,
+    len: u64,
+) -> Option<(u64, &'m AllocEntry)> {
+    let (&base, entry) = map.range(..=addr).next_back()?;
+    if entry_contains(base, entry.size, addr, len) {
+        Some((base, entry))
     } else {
         None
     }
@@ -1540,6 +1774,71 @@ mod tests {
 
     fn small() -> GuestMemory {
         GuestMemory::with_sizes(1 << 20, 1 << 16, 1 << 16).unwrap()
+    }
+
+    /// `span_coverage` against a per-byte reference over
+    /// hand-built range sets: the streaming merge must
+    /// measure exactly the union the set-built computation
+    /// did (init ranges, plus the whole span under a `Zero`
+    /// default, minus the uninit shadows).
+    #[test]
+    fn span_coverage_matches_per_byte_reference() {
+        fn reference(entry: &AllocEntry, off: u64, end: u64) -> u64 {
+            let mut covered = 0u64;
+            for pos in off..end {
+                let in_init = entry
+                    .init
+                    .iter()
+                    .any(|&(s, e)| s <= pos && pos < e);
+                let shadowed = entry
+                    .uninit
+                    .iter()
+                    .any(|&(s, e)| s <= pos && pos < e);
+                let init = (in_init || entry.default == DefaultState::Zero)
+                    && !shadowed;
+                if init {
+                    covered += 1;
+                }
+            }
+            covered
+        }
+        // A tiny deterministic generator (no external
+        // crates): overlapping-prone range sets over a
+        // 64-byte span, both defaults, several span windows.
+        let mut state = 0x2545F4914F6CDD1Du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..300 {
+            let mut entry = AllocEntry::new(64, 1, DefaultState::Uninit);
+            if next() % 2 == 0 {
+                entry.default = DefaultState::Zero;
+            }
+            let mut build = |next: &mut dyn FnMut() -> u64| {
+                let mut ranges: Vec<(u64, u64)> = Vec::new();
+                for _ in 0..next() % 5 {
+                    let s = next() % 72;
+                    let e = s + next() % 24;
+                    range_insert(&mut ranges, s, e.min(80));
+                }
+                ranges
+            };
+            entry.init = std::rc::Rc::new(build(&mut next));
+            entry.uninit = std::rc::Rc::new(build(&mut next));
+            for _ in 0..12 {
+                let off = next() % 64;
+                let end = off + next() % (65 - off.min(64));
+                let end = end.min(64);
+                assert_eq!(
+                    span_coverage(&entry, off, end),
+                    reference(&entry, off, end),
+                    "entry {entry:?} span [{off}, {end})"
+                );
+            }
+        }
     }
 
     #[test]
