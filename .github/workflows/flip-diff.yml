@@ -23,6 +23,17 @@ name: Flip Diff
 #   succeeds without measuring. If the diff contains any loss, the
 #   job FAILS and auto-merge is blocked.
 # - A labelled pull request re-runs automatically on every push.
+# - Hollow-pass guard: a pull request with no flip-diff mention
+#   anywhere and no flip-diff label skips measurement by design.
+#   But if measurement intent is present — the body mentions
+#   flip-diff anywhere (a heading, a malformed `flip-diff:` line,
+#   prose), or a label begins with flip-diff — and zero keywords
+#   resolve, the job FAILS: a malformed request must never pass
+#   as a silent success (PR #1169's body carried a
+#   `## Flip-diff keywords` heading and a `flip-diff:` line, which
+#   resolved to nothing and skipped). The same applies when
+#   keywords resolve but select zero records: the population step
+#   fails instead of reporting gain 0 / loss 0 over nothing.
 # - workflow_dispatch runs are reporting only: they never fail on
 #   losses. The dispatch form takes the target explicitly (a PR
 #   number, or a head ref plus a base ref), so it also works for pull
@@ -128,9 +139,30 @@ jobs:
             head_ref="$PR_HEAD_SHA"
             base_ref="$PR_BASE_SHA"
           fi
-          if [ -z "$keywords" ]; then
+          # A keyword string of only separators (a label like
+          # `flip-diff:+`, a body line with an empty tail) resolves
+          # to no keywords at all; judge emptiness on the stripped
+          # core, not the raw string.
+          keywords_core="$(printf '%s' "$keywords" | tr -d ',+`[:space:]')"
+          if [ -z "$keywords_core" ]; then
             if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
               echo "::error::no flip-diff keywords resolved (label flip-diff:<kw1+kw2+...> or dispatch input required)"
+              exit 1
+            fi
+            # Hollow-pass guard: measurement intent with zero
+            # resolved keywords fails loudly instead of skipping.
+            # Intent is the body mentioning flip-diff anywhere, or
+            # a label beginning with flip-diff (which the resolver
+            # above could not parse into keywords).
+            intent=""
+            if printf '%s' "$PR_BODY" | grep -qi 'flip-diff'; then
+              intent="the pull request body mentions flip-diff"
+            fi
+            if [ "$(echo "$LABELS_JSON" | jq -r '[.[] | select(ascii_downcase | startswith("flip-diff"))] | length')" != "0" ]; then
+              intent="a label beginning with flip-diff is present"
+            fi
+            if [ -n "$intent" ]; then
+              echo "::error::flip-diff keywords did not resolve, but $intent, so measurement was intended: refusing to skip silently. Use a canonical form — a body line 'flip-diff keywords: kw1, kw2' or a label 'flip-diff:kw1+kw2' — or remove the flip-diff mention."
               exit 1
             fi
             echo "skip=1" >> "$GITHUB_OUTPUT"
@@ -685,6 +717,20 @@ jobs:
             --survey "$SURVEY_JSON" \
             --keywords "${{ steps.cfg.outputs.keywords }}" \
             --out "$RUNNER_TEMP/population.json"
+
+      # Hollow-pass guard, second half: keywords that resolve but
+      # match no record would run both drivers over an empty
+      # population and report gain 0 / loss 0. Fail here, before
+      # the driver builds, instead.
+      - name: Guard against an empty population
+        if: steps.cfg.outputs.skip != '1'
+        run: |
+          count="$(jq '.tests | length' "$RUNNER_TEMP/population.json")"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::flip-diff keywords (${{ steps.cfg.outputs.keywords }}) selected 0 records: a measurement over an empty population would report gain 0 / loss 0 without measuring anything. Fix the keywords so they match test paths."
+            exit 1
+          fi
+          echo "population: $count records"
 
       - name: Build head driver
         if: steps.cfg.outputs.skip != '1'

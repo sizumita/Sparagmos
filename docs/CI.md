@@ -60,6 +60,16 @@ workflow was dispatched on, and only the code under test comes from
 the target ref. When a PR number is given, the result comment is
 posted to that PR.
 
+Keywords can also be requested with a `flip-diff keywords: kw1, kw2`
+line in the PR body, for keyword sets too long for a label. A PR that
+never mentions flip-diff and carries no flip-diff label skips the
+measurement and passes. If the body mentions flip-diff anywhere, or
+a label begins with `flip-diff`, but no keywords resolve — a
+malformed line, an empty label tail — the job fails instead of
+skipping, so a measurement that was asked for can never pass
+unmeasured; keywords that resolve but match no record fail the same
+way at the population step.
+
 Results land in the job summary and as a comment on the PR. The job
 does not fail on losses: some flips are known flakes, and whether a
 loss blocks the merge is the integrator's call. Flip-diff runs are
