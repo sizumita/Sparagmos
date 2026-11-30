@@ -49,6 +49,12 @@ use crate::value::{RefTarget, Value};
 
 /// The codec over one program's layout tables.
 
+/// The smallest byte array the codec loads in the
+/// compact `Value::Bytes` form (see the array load arm):
+/// at a page of bytes the per-element form's host cost
+/// stops being negligible.
+pub(crate) const BYTES_LOAD_MIN: u64 = 4096;
+
 pub(crate) struct Codec<'p> {
     program: &'p Program,
     /// Lenient loads (the frame store's mode): an
@@ -123,6 +129,34 @@ impl<'p> Codec<'p> {
                         format!("{elem:?}"),
                     )
                 })?;
+                // A large byte array loads as its bytes
+                // (the `Value::Bytes` form the store arm
+                // accepts): materialising one value per byte
+                // would make every crossing of a large byte
+                // array between the byte model and the value
+                // model cost host memory proportional to its
+                // length in values, not bytes. Small byte
+                // arrays keep the element form: consumers
+                // across the interpreter dispatch on it (the
+                // string and slice machinery reads element
+                // values), and their crossings are cheap at
+                // that size. A span with uninitialised bytes
+                // keeps the element-wise path below, whose
+                // per-element reading reports them exactly.
+                if matches!(**elem, Ty::Uint(crate::ir::UintTy::U8))
+                    && stride == 1
+                    && *n >= BYTES_LOAD_MIN
+                {
+                    let bytes = mem.read_bytes_maybe(addr, *n)?;
+                    if bytes.iter().all(|b| b.is_some()) {
+                        return Ok(Value::Bytes(
+                            bytes
+                                .into_iter()
+                                .map(|b| b.expect("checked above"))
+                                .collect(),
+                        ));
+                    }
+                }
                 // A scalar array loads from one byte image
                 // (see the store arm). The per-byte image
                 // keeps the lenient reading exact: an
@@ -1271,6 +1305,58 @@ mod tests {
         assert_eq!(bytes[3], None);
         assert_eq!(bytes[4], Some(0xF9)); // -7i32 little-endian
         assert_eq!(bytes[8], Some(0xCD));
+    }
+
+    #[test]
+    fn byte_array_loads_as_bytes() {
+        let p = program();
+        let codec = Codec::new(&p);
+        let mut m = mem();
+        // A large byte array loads in the compact byte
+        // form, not one value per byte.
+        let n = BYTES_LOAD_MIN + 4;
+        let addr = m.alloc(n, 1).unwrap();
+        let ty = Ty::Array(Box::new(Ty::Uint(UintTy::U8)), n);
+        let value = Value::Bytes((0..n).map(|i| (i % 251) as u8).collect());
+        codec.store(&mut m, addr, &ty, &value).unwrap();
+        assert_eq!(codec.load(&m, addr, &ty).unwrap(), value);
+        // A tuple of byte values stores to the same image
+        // and loads back as the byte form.
+        let tuple = Value::Tuple(
+            (0..n).map(|i| Value::Uint(u128::from((i % 251) as u8))).collect(),
+        );
+        codec.store(&mut m, addr, &ty, &tuple).unwrap();
+        assert_eq!(codec.load(&m, addr, &ty).unwrap(), value);
+        // A span with an uninitialised byte keeps the
+        // element-wise load: under the lenient codec the
+        // hole reads as `Uninit`, the written bytes as
+        // their values.
+        let addr2 = m.alloc(5, 1).unwrap();
+        let ty5 = Ty::Array(Box::new(Ty::Uint(UintTy::U8)), 5);
+        let partial = Value::Tuple(vec![
+            Value::Uint(1),
+            Value::Uninit,
+            Value::Uint(3),
+            Value::Uint(4),
+            Value::Uint(5),
+        ]);
+        codec.store(&mut m, addr2, &ty5, &partial).unwrap();
+        let lenient = Codec::lenient(&p);
+        assert_eq!(lenient.load(&m, addr2, &ty5).unwrap(), partial);
+        // A small byte array keeps the element form.
+        let addr3 = m.alloc(5, 1).unwrap();
+        let small = Value::Bytes(vec![9, 7, 5, 3, 1]);
+        codec.store(&mut m, addr3, &ty5, &small).unwrap();
+        assert_eq!(
+            codec.load(&m, addr3, &ty5).unwrap(),
+            Value::Tuple(vec![
+                Value::Uint(9),
+                Value::Uint(7),
+                Value::Uint(5),
+                Value::Uint(3),
+                Value::Uint(1),
+            ])
+        );
     }
 
     #[test]
