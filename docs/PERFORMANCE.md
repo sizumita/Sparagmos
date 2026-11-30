@@ -449,3 +449,78 @@ Semantics are unchanged: the full test suites pass (workspace
 loop_sum profile is diffuse per-step machinery (value clone /
 drop of scalar temporaries, checked-operation tuples), with no
 single dominant cost left.
+
+## Update 2026-11-30 (gpu-3070): byte-model access-path caching (M1-3.5)
+
+M1-3 moved frame locals onto guest stack memory through the
+codec and made the byte model the default, but every local
+access paid per-access bookkeeping (declaration derivation,
+slot-ownership checks, init-span judgement, codec dispatch),
+and the scalar kernels regressed 2.4–3.7x against the legacy
+model. This pass removes the repeated derivation from the
+access path; nothing about execution semantics changes.
+
+- The slot layout now derives each local's declaration once,
+  alongside the slots: the declared type and size (the same
+  fallback chain the layout's size pass runs) plus, for tuple
+  locals, the element offsets the codec's tuple arm used to
+  re-derive per access. The layout is a pure function of the
+  immutable program body and is already cached per body, so
+  the declarations need no invalidation. The layout also
+  records which slots the colouring shares between locals;
+  the slot-ownership bookkeeping is consulted and recorded
+  only for shared slots (an unshared slot's ownership
+  questions answer exactly from its init map).
+- Scalar loads take one memory lookup (`read_span`): the
+  span's init state and, when fully initialised, its bytes,
+  classified by a streaming coverage count over the entry's
+  init/uninit range sets that allocates nothing. A tuple of
+  plain scalars (the checked-arithmetic temporary shape)
+  loads elementwise from the same single span read at the
+  cached offsets, and stores as the codec tuple arm's own
+  element writes, skipping the denominate / encodable /
+  layout walks; a store the slot's live sharer blocks takes
+  the handle-table outcome directly, which is the general
+  path's outcome for this shape (denomination is the identity
+  on scalar leaves and the pair is encodable).
+- GuestMemory lookup: an entry hint (the base and table of
+  the entry the previous lookup resolved) is tried first;
+  the candidate is always fetched fresh and must contain the
+  whole range, so a stale hint falls back to the full scan
+  and can never answer differently. Read paths over extents
+  borrow the entry instead of cloning it. `write_bytes`
+  drops its entry snapshot before the init-map update (the
+  update no longer copies the range sets through
+  `Rc::make_mut`), skips the update entirely when the span
+  is already covered and unshadowed, and a fully covered
+  span reads back as one copy.
+
+End-to-end driver runs (`sparagmos-driver run`, release,
+gpu-3070; large kernels median of 3, small median of 5),
+against the legacy-model driver (ea7df229, pre-migration)
+and the M1-3 driver (999b9d5a):
+
+| kernel | legacy | M1-3 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 22.388 s | 12.343 s | 2.06x |
+| fib_rec | 9.758 s | 32.034 s | 20.806 s | 2.13x |
+| matmul_kernel | 5.350 s | 18.651 s | 10.218 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.514 s | 0.315 s | 1.67x |
+| fib_rec_s | 0.272 s | 0.672 s | 0.475 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.518 s | 0.315 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.658 s | 0.636 s | 2.28x |
+| string_concat_s | 0.267 s | 0.304 s | 0.286 s | 1.07x |
+
+Five of the eight kernels are back within 2x of the legacy
+model; the scalar large kernels improved 1.5–1.8x over M1-3.
+Three remain above 2x. loop_sum and fib_rec are diffuse
+per-access cost (handle-table probes, init-map range
+operations on the shared stack extent, frame registration
+per call) with no single dominant item left in profile.
+vec_push_sum_s barely moved: its cost is not the frame
+access path but the heap model — a Vec buffer still lives
+as a value tree in the allocation store, and push/index
+operations clone it (at 200k elements over 90% of execution
+is `Vec<Value>` clone/drop); that store is the heap
+increment's (M1-4) deletion target, where the buffer becomes
+guest memory and the cost disappears with it.

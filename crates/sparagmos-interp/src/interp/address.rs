@@ -475,6 +475,36 @@ pub(crate) struct SlotLayout {
     /// local it prices. A frame's base is aligned to it, as a
     /// native frame's is to its most-aligned local.
     pub(crate) align: u64,
+    /// The declared (type, size) of each local, derived by
+    /// the same fallback chain the layout's own size pass
+    /// runs (the type walk's size, then a recorded element
+    /// size for arrays, then the conversion-recorded sizes,
+    /// skipped for `Vec` locals): the per-local declaration
+    /// the frame accessors read on every load and store,
+    /// derived once here instead of per access. `None` where
+    /// the declared size is underivable — the same locals
+    /// the layout does not price, which never have a slot.
+    pub(crate) decls: Vec<Option<LocalDecl>>,
+    /// Whether each local's slot is shared with another
+    /// local of the body (the colouring's reuse): the slot
+    /// ownership bookkeeping in `frame_mem` has work to do
+    /// only for shared slots, and an unshared slot's access
+    /// path skips it.
+    pub(crate) shared: Vec<bool>,
+}
+
+/// One local's declaration as the slot layout derives it
+/// (see the `decls` field of [`SlotLayout`]).
+pub(crate) struct LocalDecl {
+    pub(crate) ty: Ty,
+    pub(crate) size: u64,
+    /// Element `(offset, size)` pairs when `ty` is a
+    /// tuple: the layout the codec's tuple arm re-derives
+    /// on every access (its element sizes and alignments
+    /// are the type walk's, which for the scalar elements
+    /// the frame fast paths take agree with it), derived
+    /// once here alongside the declaration.
+    pub(crate) tuple_elems: Option<std::rc::Rc<Vec<(u64, u64)>>>,
 }
 
 /// The block successors the storage-liveness dataflow runs
@@ -3026,10 +3056,49 @@ impl<'a> Interpreter<'a> {
         // is at least one slot of the frame alignment.
         let extent = u64::try_from(align_up_u128(u128::from(extent), 16).max(16))
             .ok()?;
+        // The per-local declarations, from the size pass
+        // above (its chain is the declaration derivation's:
+        // see the `decls` field), and the sharing map: an
+        // offset held by two or more locals is a shared slot.
+        let decls: Vec<Option<LocalDecl>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, size)| {
+                size.map(|size| {
+                    let ty = body.local_tys[i].clone();
+                    let tuple_elems = match &ty {
+                        Ty::Tuple(ts) => self
+                            .tuple_layout(ts)
+                            .map(|(elems, _)| std::rc::Rc::new(elems)),
+                        _ => None,
+                    };
+                    LocalDecl {
+                        ty,
+                        size,
+                        tuple_elems,
+                    }
+                })
+            })
+            .collect();
+        let mut offset_counts: sparagmos_mir::FastMap<u64, u32> =
+            sparagmos_mir::FastMap::default();
+        for off in slots.iter().flatten() {
+            *offset_counts.entry(*off).or_insert(0) += 1;
+        }
+        let shared: Vec<bool> = slots
+            .iter()
+            .map(|slot| {
+                slot.is_some_and(|off| {
+                    offset_counts.get(&off).copied().unwrap_or(0) > 1
+                })
+            })
+            .collect();
         Some(SlotLayout {
             slots,
             extent,
             align: aligns.iter().copied().max().unwrap_or(1),
+            decls,
+            shared,
         })
     }
 

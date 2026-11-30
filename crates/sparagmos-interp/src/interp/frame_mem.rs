@@ -36,7 +36,7 @@ use super::codec::Codec;
 use super::guestmem::InitSpan;
 use super::*;
 use crate::error::{InterpError, InterpResult};
-use crate::ir::{Local, Ty};
+use crate::ir::Ty;
 use crate::value::{RefTarget, Value};
 
 /// Whether a type is a sequence's own type: an array, a
@@ -159,44 +159,43 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The declared type and byte size of `local` in
-    /// `frame`, the size by the same fallback chain the slot
-    /// layout computation charges (the type walk's size,
-    /// then a recorded element size for arrays, then the
-    /// conversion-recorded sizes — skipped for `Vec` locals,
-    /// whose recorded sizes denominate their buffer).
+    /// `frame`, read from the body's slot layout, which
+    /// derives it once alongside the slots (by the same
+    /// fallback chain: the type walk's size, then a recorded
+    /// element size for arrays, then the conversion-recorded
+    /// sizes — skipped for `Vec` locals, whose recorded
+    /// sizes denominate their buffer). Every caller pairs
+    /// the declaration with the local's slot address, which
+    /// exists only under the same layout, so a body with no
+    /// layout answers `None` here exactly where those
+    /// callers already take their no-slot path; a local the
+    /// layout prices always carries its declaration, since
+    /// an underivable size is what keeps a local slotless.
     fn local_decl(&self, frame: &Frame, local: usize) -> Option<(Ty, u64)> {
-        let body = self.program().get(&frame.func)?;
-        let ty = body.local_ty(Local(local))?.clone();
-        let size = self
-            .ty_size_full(&ty)
-            .or_else(|| match &ty {
-                Ty::Array(_, n) => body
-                    .local_elem_sizes
-                    .get(local)
-                    .copied()
-                    .flatten()
-                    .and_then(|elem| n.checked_mul(elem)),
-                _ => None,
-            })
-            .or_else(|| {
-                let vec_local = matches!(
-                    &ty,
-                    Ty::Adt(name)
-                        if name.as_str() == "std::vec::Vec"
-                            || name.as_str() == "alloc::vec::Vec"
-                );
-                if vec_local {
-                    None
-                } else {
-                    body.local_sizes.get(local).copied().flatten().or_else(|| {
-                        body.local_field_layouts
-                            .get(local)
-                            .and_then(|m| m.get(&Vec::new()))
-                            .map(|&(size, _)| size)
-                    })
-                }
-            })?;
-        Some((ty, size))
+        self.frame_layout(frame)?
+            .decls
+            .get(local)
+            .and_then(|d| d.as_ref())
+            .map(|d| (d.ty.clone(), d.size))
+    }
+
+    /// The frame's layout resolved once for an access: the
+    /// local's (slot address, declared type, declared size,
+    /// slot-shared flag), borrowed from the layout. `None`
+    /// when the local has no slot or its declaration is
+    /// underivable (the two coincide: an underivable size is
+    /// what keeps a local slotless).
+    fn local_slot_decl<'l>(
+        &self,
+        layout: &'l SlotLayout,
+        frame: &Frame,
+        local: usize,
+    ) -> Option<(u64, &'l LocalDecl, bool)> {
+        let off = layout.slots.get(local).copied().flatten()?;
+        let decl = layout.decls.get(local).and_then(|d| d.as_ref())?;
+        let addr = self.frame_stack_base(frame)?.checked_add(off)?;
+        let shared = layout.shared.get(local).copied().unwrap_or(true);
+        Some((addr, decl, shared))
     }
 
     /// Read local `local` of `frame`: from the handle table
@@ -209,55 +208,112 @@ impl<'a> Interpreter<'a> {
         if let Some(value) = self.local_handles.borrow().get(&(frame.id, local)) {
             return Ok(value.clone());
         }
-        let count = self
-            .program()
-            .get(&frame.func)
-            .map(|body| body.local_tys.len())
-            .unwrap_or(0);
-        if local >= count {
+        let Some(layout) = self.frame_layout(frame) else {
+            // A body with no slot layout: no local has a
+            // slot, so a declared local was only ever written
+            // to the handle table (consulted above) and an
+            // undeclared one is the unknown-local error.
+            let count = self
+                .program()
+                .get(&frame.func)
+                .map(|body| body.local_tys.len())
+                .unwrap_or(0);
+            if local >= count {
+                return Err(InterpError::UnknownLocal {
+                    func: frame.func.clone(),
+                    local,
+                });
+            }
+            return Ok(Value::Uninit);
+        };
+        if local >= layout.decls.len() {
             return Err(InterpError::UnknownLocal {
                 func: frame.func.clone(),
                 local,
             });
         }
-        let Some(addr) = self.local_slot_addr(frame, local) else {
+        let Some((addr, decl, _)) = self.local_slot_decl(&layout, frame, local) else {
             return Ok(Value::Uninit);
         };
-        let Some((ty, size)) = self.local_decl(frame, local) else {
-            return Ok(Value::Uninit);
-        };
+        let (ty, size) = (&decl.ty, decl.size);
         if size == 0 {
             return Ok(Value::Uninit);
         }
         let mem = self.memory.borrow();
-        match mem.init_span(addr, size) {
-            Some(InitSpan::AllUninit) | None => Ok(Value::Uninit),
-            Some(InitSpan::AllInit) => match &ty {
-                // A fully initialised plain scalar's image
-                // is its word: the codec's scalar arm decodes
-                // the same bytes the same way (an unsigned
-                // word, a sign-extended signed word, a
-                // nonzero byte for a boolean).
-                Ty::Uint(_) => {
-                    let mut buf = [0u8; 16];
-                    mem.read_bytes(addr, &mut buf[..size as usize])?;
-                    Ok(Value::Uint(u128::from_le_bytes(buf)))
+        match ty {
+            // A plain scalar's span state and bytes come
+            // from one memory lookup (`read_span`): a fully
+            // initialised scalar's image is its word, which
+            // the codec's scalar arm decodes the same way
+            // (an unsigned word, a sign-extended signed
+            // word, a nonzero byte for a boolean).
+            Ty::Uint(_) | Ty::Int(_) | Ty::Bool if size <= 16 => {
+                let mut buf = [0u8; 16];
+                match mem.read_span(addr, &mut buf[..size as usize])? {
+                    Some(InitSpan::AllUninit) | None => Ok(Value::Uninit),
+                    Some(InitSpan::AllInit) => Ok(match ty {
+                        Ty::Uint(_) => Value::Uint(u128::from_le_bytes(buf)),
+                        Ty::Int(_) => {
+                            let raw = u128::from_le_bytes(buf);
+                            let shift = 128 - size * 8;
+                            Value::Int(((raw << shift) as i128) >> shift)
+                        }
+                        _ => Value::Bool(buf[0] != 0),
+                    }),
+                    Some(InitSpan::Mixed) => {
+                        Codec::lenient(self.program()).load(&mem, addr, ty)
+                    }
                 }
-                Ty::Int(_) => {
-                    let mut buf = [0u8; 16];
-                    mem.read_bytes(addr, &mut buf[..size as usize])?;
-                    let raw = u128::from_le_bytes(buf);
-                    let shift = 128 - size * 8;
-                    Ok(Value::Int(((raw << shift) as i128) >> shift))
+            }
+            // A tuple of plain scalars (the checked-
+            // arithmetic temporary shape) whose span is
+            // fully initialised decodes elementwise from
+            // one span read, at the element offsets the
+            // layout derived once — the codec's tuple arm
+            // decodes the same elements from the same
+            // offsets. Any other span state takes the
+            // general path below, exactly as before.
+            Ty::Tuple(ts)
+                if size <= 128
+                    && decl.tuple_elems.is_some()
+                    && ts
+                        .iter()
+                        .all(|t| matches!(t, Ty::Uint(_) | Ty::Int(_) | Ty::Bool)) =>
+            {
+                let elems = &**decl.tuple_elems.as_ref().expect("tuple decl");
+                let mut buf = [0u8; 128];
+                match mem.read_span(addr, &mut buf[..size as usize])? {
+                    Some(InitSpan::AllUninit) | None => Ok(Value::Uninit),
+                    Some(InitSpan::AllInit) => Ok(Value::Tuple(
+                        ts.iter()
+                            .zip(elems.iter())
+                            .map(|(t, &(off, esz))| {
+                                let b = &buf[off as usize..(off + esz) as usize];
+                                let mut word = [0u8; 16];
+                                word[..b.len()].copy_from_slice(b);
+                                match t {
+                                    Ty::Uint(_) => {
+                                        Value::Uint(u128::from_le_bytes(word))
+                                    }
+                                    Ty::Int(_) => {
+                                        let raw = u128::from_le_bytes(word);
+                                        let shift = 128 - esz * 8;
+                                        Value::Int(((raw << shift) as i128) >> shift)
+                                    }
+                                    _ => Value::Bool(b[0] != 0),
+                                }
+                            })
+                            .collect(),
+                    )),
+                    Some(InitSpan::Mixed) => {
+                        Codec::lenient(self.program()).load(&mem, addr, ty)
+                    }
                 }
-                Ty::Bool => {
-                    let mut buf = [0u8; 1];
-                    mem.read_bytes(addr, &mut buf)?;
-                    Ok(Value::Bool(buf[0] != 0))
-                }
-                _ => Codec::lenient(self.program()).load(&mem, addr, &ty),
+            }
+            _ => match mem.init_span(addr, size) {
+                Some(InitSpan::AllUninit) | None => Ok(Value::Uninit),
+                Some(_) => Codec::lenient(self.program()).load(&mem, addr, ty),
             },
-            Some(_) => Codec::lenient(self.program()).load(&mem, addr, &ty),
         }
     }
 
@@ -299,6 +355,18 @@ impl<'a> Interpreter<'a> {
         self.load_local(frame, local).ok()
     }
 
+    /// The (slot address, declared size) of `local` in
+    /// `frame`, read from the layout's declaration without
+    /// cloning the declared type: the span the slot-sharing
+    /// questions below ask about. `None` exactly where the
+    /// slot address or the declaration is missing — the two
+    /// coincide (see `local_decl`).
+    fn local_slot_span(&self, frame: &Frame, local: usize) -> Option<(u64, u64)> {
+        let layout = self.frame_layout(frame)?;
+        let (addr, decl, _) = self.local_slot_decl(&layout, frame, local)?;
+        Some((addr, decl.size))
+    }
+
     /// Whether the local currently holds a value (was
     /// written and not since cleared): the question the
     /// slot-sharing disambiguation asks of the locals that
@@ -310,10 +378,7 @@ impl<'a> Interpreter<'a> {
         if self.local_handles.borrow().contains_key(&(frame.id, local)) {
             return true;
         }
-        let (Some(addr), Some((_, size))) = (
-            self.local_slot_addr(frame, local),
-            self.local_decl(frame, local),
-        ) else {
+        let Some((addr, size)) = self.local_slot_span(frame, local) else {
             return false;
         };
         if let Some(owner) = self
@@ -344,17 +409,26 @@ impl<'a> Interpreter<'a> {
         local: usize,
         value: Value,
     ) -> InterpResult<()> {
-
-
         let key = (frame.id, local);
-        // The local's slot address and declared type, once:
-        // every branch below asks the same two questions.
-        let slot = self
-            .local_slot_addr(frame, local)
-            .zip(self.local_decl(frame, local));
+        // The local's slot address, declared type and size,
+        // and whether its slot is shared, resolved once from
+        // the frame's layout: every branch below asks the
+        // same questions. The slot ownership bookkeeping is
+        // consulted only for shared slots — an unshared
+        // slot's only possible owner is this local itself, so
+        // the checks below are vacuous there and no ownership
+        // entry is ever recorded for one (the ownership
+        // readers answer from the init map instead, which
+        // tells an unshared slot's state exactly).
+        let layout = self.frame_layout(frame);
+        let slot: Option<(u64, &LocalDecl, bool)> = layout
+            .as_ref()
+            .and_then(|layout| self.local_slot_decl(layout, frame, local));
+        let slot4: Option<(u64, &Ty, u64, bool)> =
+            slot.map(|(addr, decl, shared)| (addr, &decl.ty, decl.size, shared));
         if matches!(value, Value::Uninit) {
             self.local_handles.borrow_mut().remove(&key);
-            if let Some((addr, (_, size))) = slot {
+            if let Some((addr, _, size, shared)) = slot4 {
                 // The clear uninits this local's own bytes
                 // only: where a sharing neighbour owns the
                 // slot, the bytes are the neighbour's value,
@@ -362,11 +436,14 @@ impl<'a> Interpreter<'a> {
                 // them (the legacy store cleared a per-local
                 // entry; the shared span is not this local's
                 // to uninit).
-                let owner = self
-                    .local_slot_owners
-                    .borrow()
-                    .get(&(frame.id, addr))
-                    .copied();
+                let owner = if shared {
+                    self.local_slot_owners
+                        .borrow()
+                        .get(&(frame.id, addr))
+                        .copied()
+                } else {
+                    None
+                };
                 if size > 0 && (owner.is_none() || owner == Some(local)) {
                     self.memory.borrow_mut().mark_uninit(addr, size)?;
                 }
@@ -399,8 +476,8 @@ impl<'a> Interpreter<'a> {
         // and the codec's scalar arm would write exactly
         // these bytes -- the general path below is the same
         // store with the aggregate machinery around it.
-        if let Some((addr, (ty, size))) = &slot {
-            if *size > 0 {
+        if let Some((addr, ty, size, shared)) = slot4 {
+            if size > 0 {
                 let word = match (ty, &value) {
                     (Ty::Uint(_), Value::Uint(v)) => Some(*v),
                     (Ty::Int(_), Value::Int(v)) => Some(*v as u128),
@@ -410,38 +487,129 @@ impl<'a> Interpreter<'a> {
                 if let Some(word) = word {
                     let word64 = word as u64;
                     let hit = matches!(value, Value::Uint(_) | Value::Int(_))
-                        && ((word64 >= *addr && word64 < *addr + *size)
+                        && ((word64 >= addr && word64 < addr + size)
                             || self.frame_id_at_address(word64).is_some());
                     if !hit {
-                        let blocked = match self
-                            .local_slot_owners
-                            .borrow()
-                            .get(&(frame.id, *addr))
-                        {
-                            Some(&owner) if owner != local => {
-                                self.local_lives_in_slot(frame, owner)
-                            }
-                            _ => false,
-                        };
+                        let blocked = shared
+                            && match self
+                                .local_slot_owners
+                                .borrow()
+                                .get(&(frame.id, addr))
+                            {
+                                Some(&owner) if owner != local => {
+                                    self.local_lives_in_slot(frame, owner)
+                                }
+                                _ => false,
+                            };
                         if !blocked {
                             let bytes = word.to_le_bytes();
                             self.local_handles.borrow_mut().remove(&key);
                             self.memory.borrow_mut().write_bytes(
-                                *addr,
-                                &bytes[..*size as usize],
+                                addr,
+                                &bytes[..size as usize],
                             )?;
-                            self.local_slot_owners
-                                .borrow_mut()
-                                .insert((frame.id, *addr), local);
+                            if shared {
+                                self.local_slot_owners
+                                    .borrow_mut()
+                                    .insert((frame.id, addr), local);
+                            }
                             return Ok(());
                         }
                     }
                 }
             }
         }
-        let self_hit = match &slot {
-            Some((addr, (_, size))) if *size > 0 => {
-                value_words_hit(&value, *addr, *addr + *size, 0)
+        // Fast path for a tuple of plain scalars (the
+        // checked-arithmetic temporary shape, (value,
+        // overflow)): the codec's tuple arm writes each
+        // element's scalar bytes at the element's offset,
+        // so with the offsets derived once in the layout
+        // the store is those same writes without the
+        // denominate / encodable / layout walks around
+        // them. The self-hit and slot-ownership questions
+        // are the general path's, asked the same way; a
+        // shape this path declines falls through to it.
+        if let (Some((addr, decl, shared)), Some((_, _, size, _))) = (slot, slot4) {
+            if size > 0 {
+                if let (Ty::Tuple(ts), Value::Tuple(items), Some(elems)) =
+                    (&decl.ty, &value, &decl.tuple_elems)
+                {
+                    let scalars = items.len() == ts.len()
+                        && elems.len() == ts.len()
+                        && items.iter().zip(ts.iter()).all(|(item, t)| {
+                            matches!(
+                                (item, t),
+                                (Value::Uint(_), Ty::Uint(_))
+                                    | (Value::Int(_), Ty::Int(_))
+                                    | (Value::Bool(_), Ty::Bool)
+                            )
+                        });
+                    if scalars {
+                        let hit = value_words_hit(&value, addr, addr + size, 0)
+                            || value_words_in_frames(&value, self, 0);
+                        if !hit {
+                            let blocked = shared
+                                && match self
+                                    .local_slot_owners
+                                    .borrow()
+                                    .get(&(frame.id, addr))
+                                {
+                                    Some(&owner) if owner != local => {
+                                        self.local_lives_in_slot(frame, owner)
+                                    }
+                                    _ => false,
+                                };
+                            if blocked {
+                                // The general path's outcome
+                                // for this shape is already
+                                // determined: denomination is
+                                // the identity on scalar leaves
+                                // and the pair is encodable, so
+                                // it would compute the same
+                                // `blocked`, keep the value in
+                                // the handle table, and — the
+                                // slot's recorded owner being
+                                // the sharer, or none — release
+                                // no ownership and mark no
+                                // token.
+                                self.local_handles.borrow_mut().insert(key, value);
+                                return Ok(());
+                            }
+                            {
+                                self.local_handles.borrow_mut().remove(&key);
+                                {
+                                    let mut mem = self.memory.borrow_mut();
+                                    for (item, &(off, esz)) in
+                                        items.iter().zip(elems.iter())
+                                    {
+                                        let word = match item {
+                                            Value::Uint(v) => *v,
+                                            Value::Int(v) => *v as u128,
+                                            Value::Bool(b) => u128::from(*b),
+                                            _ => unreachable!("scalar shape checked"),
+                                        };
+                                        let bytes = word.to_le_bytes();
+                                        mem.write_bytes(
+                                            addr + off,
+                                            &bytes[..esz as usize],
+                                        )?;
+                                    }
+                                }
+                                if shared {
+                                    self.local_slot_owners
+                                        .borrow_mut()
+                                        .insert((frame.id, addr), local);
+                                }
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let self_hit = match slot4 {
+            Some((addr, _, size, _)) if size > 0 => {
+                value_words_hit(&value, addr, addr + size, 0)
             }
             _ => false,
         } || value_words_in_frames(&value, self, 0);
@@ -449,8 +617,8 @@ impl<'a> Interpreter<'a> {
             .then(|| self.denominate_value(frames, &value, Some((frame.id, local))))
             .flatten()
         {
-            if let Some((addr, (ty, size))) = &slot {
-                if *size > 0 && Codec::new(self.program()).encodable(ty, &denominated) {
+            if let Some((addr, ty, size, shared)) = slot4 {
+                if size > 0 && Codec::new(self.program()).encodable(ty, &denominated) {
                     // Slot colouring shares this slot with
                     // other locals; when one of them currently
                     // lives in the slot's bytes, writing ours
@@ -462,27 +630,30 @@ impl<'a> Interpreter<'a> {
                     // handle table instead: reads consult the
                     // table first, so the local behaves the
                     // same, and the neighbour keeps its bytes.
-                    blocked = match self
-                        .local_slot_owners
-                        .borrow()
-                        .get(&(frame.id, *addr))
-                    {
-                        Some(&owner) if owner != local => {
-                            self.local_lives_in_slot(frame, owner)
-                        }
-                        _ => false,
-                    };
+                    blocked = shared
+                        && match self
+                            .local_slot_owners
+                            .borrow()
+                            .get(&(frame.id, addr))
+                        {
+                            Some(&owner) if owner != local => {
+                                self.local_lives_in_slot(frame, owner)
+                            }
+                            _ => false,
+                        };
                     if !blocked {
                         self.local_handles.borrow_mut().remove(&key);
                         Codec::new(self.program()).store(
                             &mut self.memory.borrow_mut(),
-                            *addr,
+                            addr,
                             ty,
                             &denominated,
                         )?;
-                        self.local_slot_owners
-                            .borrow_mut()
-                            .insert((frame.id, *addr), local);
+                        if shared {
+                            self.local_slot_owners
+                                .borrow_mut()
+                                .insert((frame.id, addr), local);
+                        }
                         stored = true;
                     }
                 }
@@ -493,10 +664,12 @@ impl<'a> Interpreter<'a> {
             // A handle-held value no longer occupies its
             // slot's bytes: release the ownership so a
             // sharing neighbour may take the slot over.
-            if let Some((addr, _)) = slot {
-                let mut owners = self.local_slot_owners.borrow_mut();
-                if owners.get(&(frame.id, addr)) == Some(&local) {
-                    owners.remove(&(frame.id, addr));
+            if let Some((addr, _, _, shared)) = slot4 {
+                if shared {
+                    let mut owners = self.local_slot_owners.borrow_mut();
+                    if owners.get(&(frame.id, addr)) == Some(&local) {
+                        owners.remove(&(frame.id, addr));
+                    }
                 }
             }
             if !blocked {
@@ -562,10 +735,7 @@ impl<'a> Interpreter<'a> {
         if self.local_handles.borrow().contains_key(&(frame.id, local)) {
             return false;
         }
-        let (Some(addr), Some((_, size))) = (
-            self.local_slot_addr(frame, local),
-            self.local_decl(frame, local),
-        ) else {
+        let Some((addr, size)) = self.local_slot_span(frame, local) else {
             return false;
         };
         if let Some(owner) = self
