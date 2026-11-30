@@ -2016,10 +2016,15 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// The (offset, size) of each field of a tuple type under
-    /// the declaration-order layout the value model stores
-    /// tuples in, and the tuple's total size.
+    /// The (offset, size) of each field of a tuple type
+    /// and the tuple's total size: the compiler's recorded
+    /// layout when conversion collected one (see
+    /// `ir::Program::tuple_layouts`), the declaration-order
+    /// layout the value model stores tuples in otherwise.
     pub(crate) fn tuple_layout(&self, ts: &[Ty]) -> Option<(Vec<(u64, u64)>, u64)> {
+        if let Some((total, spans)) = self.program().tuple_layouts.get(ts) {
+            return Some((spans.clone(), *total));
+        }
         let mut offsets = Vec::with_capacity(ts.len());
         let mut cursor: u128 = 0;
         let mut max_align = 1u64;

@@ -555,6 +555,28 @@ impl<'a> Converter<'a> {
                 for t in ts {
                     out.push(self.convert_ty(t, context)?);
                 }
+                // Record the compiler's storage layout of
+                // this tuple type under its converted
+                // element vector, so the byte model's tuple
+                // layout can place the elements where the
+                // compiler did (see
+                // `ir::Program::tuple_layouts`). A second,
+                // different layout under the same key
+                // poisons it: the converted elements cannot
+                // tell the two tuple types apart.
+                let tag = crate::builtins::ty_tag(ty, self.names);
+                if let Some(layout) = self.tuple_layouts.get(&tag) {
+                    let mut by_elems = self.tuple_layouts_by_elems.borrow_mut();
+                    match by_elems.get(&out) {
+                        Some(Some(existing)) if existing != layout => {
+                            by_elems.insert(out.clone(), None);
+                        }
+                        Some(_) => {}
+                        None => {
+                            by_elems.insert(out.clone(), Some(layout.clone()));
+                        }
+                    }
+                }
                 ir::Ty::Tuple(out)
             }
             mir::Ty::Adt(def, _) => ir::Ty::Adt(self.def_display_name(def)),

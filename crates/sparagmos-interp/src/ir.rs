@@ -2792,6 +2792,21 @@ pub struct Program {
     /// `align_of_val` builtins compose a DST value's layout
     /// from its descriptor and the tail's dynamic layout.
     pub adt_dst_layouts: sparagmos_mir::AdtDstLayouts,
+    /// Recorded storage layouts of the program's tuple
+    /// types, keyed by the tuple's element types in
+    /// declaration order: the total size and each element's
+    /// `(offset, size)` in storage, as the compiler laid
+    /// the tuple out (see `sparagmos_mir::TupleLayouts` for
+    /// the per-type record this is derived from). A tuple's
+    /// storage order is the compiler's choice - elements
+    /// may be reordered and padding inserted - so the byte
+    /// model's tuple layout consults this table before the
+    /// declaration-order walk. An element vector with no
+    /// entry (the type never passed conversion, or two
+    /// distinct tuple types with the same converted element
+    /// vector recorded different layouts) keeps the
+    /// declaration-order layout.
+    pub tuple_layouts: sparagmos_mir::FastMap<Vec<Ty>, (u64, Vec<(u64, u64)>)>,
     /// What each vtable-pointer identity number in the program
     /// denotes: the concrete type and trait bounds a `dyn`
     /// pointer formed for that vtable answers to, with the

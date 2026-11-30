@@ -269,3 +269,42 @@ fn run_mode_call_churn_stays_correct() {
         "call churn stdout mismatch; stderr={stderr}"
     );
 }
+
+const REORDERED_TUPLE_SRC: &str = r#"
+#[derive(Debug)]
+struct MixedPadding {
+    x: ((i16, i32, i16), (i64, i32)),
+    y: (i64, i16, i32, i16),
+}
+
+fn main() {
+    // The compiler lays this struct's tuples out with
+    // reordered elements and compacted sizes; building it
+    // by aggregate and reading it back must observe the
+    // compiler's layout, not declaration order.
+    let b = MixedPadding {
+        x: ((40, 41, 42), (43, 44)),
+        y: (45, 46, 47, 48),
+    };
+    println!("{:?}", b);
+    println!("x00={} y3={}", b.x.0.0, b.y.3);
+}
+"#;
+
+#[test]
+fn run_mode_reordered_tuple_layout() {
+    let dir = temp_dir("reordered-tuple");
+    let src = fixture(&dir, "case.rs", REORDERED_TUPLE_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "reordered tuple case must run to completion; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "MixedPadding { x: ((40, 41, 42), (43, 44)), y: (45, 46, 47, 48) }\nx00=40 y3=48\n",
+        "reordered tuple stdout mismatch; stderr={stderr}"
+    );
+}
