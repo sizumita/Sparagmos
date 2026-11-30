@@ -524,3 +524,39 @@ operations clone it (at 200k elements over 90% of execution
 is `Vec<Value>` clone/drop); that store is the heap
 increment's (M1-4) deletion target, where the buffer becomes
 guest memory and the cost disappears with it.
+
+## Update 2026-11-30 (gpu-3070): heap allocations in guest memory (M1-4)
+
+The heap increment deletes the interpreter's allocation
+value store: a `Box`'s pointee and every allocator-builtin
+block now live as bytes in the guest heap, written and read
+through the codec at their real addresses, and the side
+registries that shadowed the store (recorded types, layouts,
+element denominations, glue-dropped marks, string buffer
+bookkeeping) fold into the guest-memory allocation table.
+End-to-end driver runs (`sparagmos-driver run`, release,
+gpu-3070; large kernels median of 3, small median of 5),
+against the legacy-model driver (ea7df229, pre-migration)
+and the M1-3.5 pass:
+
+| kernel | legacy | M1-3.5 | M1-4 | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.343 s | 12.394 s | 2.07x |
+| fib_rec | 9.758 s | 20.806 s | 16.468 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.218 s | 10.253 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.315 s | 0.321 s | 1.70x |
+| fib_rec_s | 0.272 s | 0.475 s | 0.418 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.315 s | 0.320 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.636 s | 0.651 s | 2.33x |
+| string_concat_s | 0.267 s | 0.286 s | 0.292 s | 1.09x |
+
+The scalar kernels are unchanged from M1-3.5 (fib_rec
+improves by a fifth); the heap store's removal does not by
+itself move them, as M1-3.5's profile predicted for the
+frame path. vec_push_sum_s does NOT improve either, against
+the structural expectation recorded in the M1-3.5 entry:
+with the buffer in guest memory its cost is no longer
+`Vec<Value>` clone/drop, but it is not lower in aggregate —
+the remaining cost sits in the per-push interpreter path
+(the modelled growth and element accesses themselves),
+which the heap increment does not shorten.

@@ -3,8 +3,13 @@
 //! interpreter instance, in which a guest address is the host
 //! virtual address itself — no remapping, no offsetting, no
 //! tagging. This module is the substrate the byte memory model
-//! is built on; in this increment nothing in the execution path
-//! uses it yet.
+//! is built on: frame locals have lived in its stack regions
+//! since M1-3, and heap allocations live in its heap region
+//! since M1-4 — the interpreter's allocation store is this
+//! module's allocation table, and a heap allocation's content
+//! is its bytes here (or, for the model forms that have no
+//! byte image, a handle-table entry keyed by the allocation
+//! id, exactly as frame locals pair slots with handles).
 //!
 //! Regions:
 //!
@@ -57,6 +62,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 
 use crate::error::{InterpError, InterpResult};
+use crate::ir::Ty;
 
 /// Default heap reservation: 2 TiB of virtual address space.
 pub(crate) const DEFAULT_HEAP_LEN: u64 = 1 << 41;
@@ -142,6 +148,37 @@ pub(crate) struct AllocEntry {
     /// The recorded pointee type tag, when the allocating site
     /// named one (the legacy model's `alloc_tys` registry).
     pub tag: Option<String>,
+    /// The allocation's recorded root type, when a creation
+    /// point or a first typed write named one (the interpreter
+    /// `alloc_tys` registry the value model kept beside the
+    /// store, folded into the table by M1-4).
+    pub ty: Option<Ty>,
+    /// The layout a raw allocator call recorded for the block
+    /// (the interpreter `alloc_layouts` registry, folded into
+    /// the table by M1-4), when one was recorded; the carved
+    /// extent above is the accounted size, which a recorded
+    /// layout may understate (a zero-size layout still carves
+    /// a byte).
+    pub layout: Option<(u64, u64)>,
+    /// The block is a raw element block: its positions are
+    /// element-denominated (the interpreter `elem_blocks`
+    /// registry, folded into the table by M1-4).
+    pub elem_block: bool,
+    /// The element width recorded for an element block (the
+    /// interpreter `elem_block_widths` registry, folded into
+    /// the table by M1-4): `None` while no width was recorded,
+    /// `Some(None)` once two recordings disagreed, so no
+    /// single width denominates the block.
+    pub elem_width: Option<Option<u64>>,
+    /// The pointee layout recorded for a box allocation (the
+    /// interpreter `box_layouts` registry, folded into the
+    /// table by M1-4), consumed by the box free path.
+    pub box_layout: Option<(u64, u64)>,
+    /// The block's content is one flat byte string (the
+    /// storage a flat byte insert takes): its bytes are the
+    /// whole content, read and spliced as bytes, never as an
+    /// element list.
+    pub flat_bytes: bool,
 }
 
 impl AllocEntry {
@@ -154,6 +191,12 @@ impl AllocEntry {
             uninit: std::rc::Rc::new(Vec::new()),
             drop_completed: false,
             tag: None,
+            ty: None,
+            layout: None,
+            elem_block: false,
+            elem_width: None,
+            box_layout: None,
+            flat_bytes: false,
         }
     }
 }
@@ -168,6 +211,12 @@ pub(crate) struct AllocInfo {
     pub default: DefaultState,
     pub drop_completed: bool,
     pub tag: Option<String>,
+    pub ty: Option<Ty>,
+    pub layout: Option<(u64, u64)>,
+    pub elem_block: bool,
+    pub elem_width: Option<Option<u64>>,
+    pub box_layout: Option<(u64, u64)>,
+    pub flat_bytes: bool,
 }
 
 /// Insert `(start, end)` into a sorted, merged, half-open
@@ -662,6 +711,16 @@ struct Region {
 
 
 
+/// A snapshot of the heap allocator's state, taken by
+/// [`GuestMemory::snapshot_heap`] and consumed by
+/// [`GuestMemory::restore_heap`].
+#[derive(Clone)]
+pub(crate) struct HeapSnapshot {
+    free: BTreeMap<u64, u64>,
+    table: BTreeMap<u64, AllocEntry>,
+    bytes: Vec<(u64, Vec<u8>)>,
+}
+
 pub(crate) struct GuestMemory {
     /// Mapped regions (heap, stacks, statics, const), in
     /// creation order.
@@ -985,6 +1044,12 @@ impl GuestMemory {
             default: entry.default,
             drop_completed: entry.drop_completed,
             tag: entry.tag.clone(),
+            ty: entry.ty.clone(),
+            layout: entry.layout,
+            elem_block: entry.elem_block,
+            elem_width: entry.elem_width,
+            box_layout: entry.box_layout,
+            flat_bytes: entry.flat_bytes,
         })
     }
 
@@ -1012,6 +1077,194 @@ impl GuestMemory {
         self.find_entry(addr, 1)
             .map(|(_, e)| e.drop_completed)
             .unwrap_or(false)
+    }
+
+    /// Record the root type of the allocation at base `addr`
+    /// (see [`AllocEntry::ty`]).
+    pub(crate) fn set_entry_ty(&mut self, addr: u64, ty: Option<Ty>) {
+        self.with_entry_mut(addr, |entry| entry.ty = ty);
+    }
+
+    /// Record the raw layout of the allocation at base `addr`
+    /// (see [`AllocEntry::layout`]).
+    pub(crate) fn set_entry_layout(&mut self, addr: u64, layout: Option<(u64, u64)>) {
+        self.with_entry_mut(addr, |entry| entry.layout = layout);
+    }
+
+    /// Mark the allocation at base `addr` a raw element block
+    /// (see [`AllocEntry::elem_block`]).
+    pub(crate) fn set_entry_elem_block(&mut self, addr: u64, elem_block: bool) {
+        self.with_entry_mut(addr, |entry| entry.elem_block = elem_block);
+    }
+
+    /// Record an element width for the element block at base
+    /// `addr`: the first recording stands; a disagreeing
+    /// second one marks the width ambiguous (see
+    /// [`AllocEntry::elem_width`]).
+    pub(crate) fn record_entry_elem_width(&mut self, addr: u64, width: u64) {
+        self.with_entry_mut(addr, |entry| {
+            match entry.elem_width {
+                None => entry.elem_width = Some(Some(width)),
+                Some(Some(w)) if w != width => entry.elem_width = Some(None),
+                _ => {}
+            }
+        });
+    }
+
+    /// Record the pointee layout of the box allocation at
+    /// base `addr` (see [`AllocEntry::box_layout`]).
+    pub(crate) fn set_entry_box_layout(&mut self, addr: u64, layout: Option<(u64, u64)>) {
+        self.with_entry_mut(addr, |entry| entry.box_layout = layout);
+    }
+
+    /// Take the recorded box layout of the allocation at base
+    /// `addr`, clearing the record.
+    pub(crate) fn take_entry_box_layout(&mut self, addr: u64) -> Option<(u64, u64)> {
+        let mut taken = None;
+        self.with_entry_mut(addr, |entry| taken = entry.box_layout.take());
+        taken
+    }
+
+    /// Mark the allocation at base `addr` a flat byte block
+    /// (see [`AllocEntry::flat_bytes`]).
+    pub(crate) fn set_entry_flat_bytes(&mut self, addr: u64, flat_bytes: bool) {
+        self.with_entry_mut(addr, |entry| entry.flat_bytes = flat_bytes);
+    }
+
+    /// Move the heap allocation at `base` to a fresh carve
+    /// of `new_size` at `new_align`, returning the new base:
+    /// the allocation's table entry — records, default
+    /// state, init map (clipped to the new size) — and its
+    /// initialised, unshadowed bytes move with it, as a
+    /// realloc's contents move. A same-size request keeps
+    /// the carve. `None` when the substrate cannot satisfy
+    /// the new carve, or `base` names no heap allocation.
+    pub(crate) fn grow_entry(
+        &mut self,
+        base: u64,
+        new_size: u64,
+        new_align: u64,
+    ) -> Option<u64> {
+        let old = self.heap.borrow().table.get(&base).cloned()?;
+        if new_size == old.size {
+            return Some(base);
+        }
+        let new_align = new_align.max(1);
+        let new_base = self.alloc(new_size, new_align)?;
+        // Copy the old entry's observable bytes into the new
+        // carve (the fresh entry there validates the spans).
+        for &(start, end) in old.init.iter() {
+            let len = end - start;
+            let Ok(image) = self.read_bytes_maybe(base + start, len) else {
+                continue;
+            };
+            let mut i = 0usize;
+            while i < image.len() {
+                if image[i].is_none() {
+                    i += 1;
+                    continue;
+                }
+                let run_start = i;
+                let mut run: Vec<u8> = Vec::new();
+                while i < image.len() {
+                    match image[i] {
+                        Some(b) => {
+                            run.push(b);
+                            i += 1;
+                        }
+                        None => break,
+                    }
+                }
+                let run_addr = start + run_start as u64;
+                let keep = (new_size - run_addr.min(new_size)) as usize;
+                let run = &run[..run.len().min(keep)];
+                if !run.is_empty() {
+                    let _ = self.write_bytes(new_base + run_addr, run);
+                }
+            }
+        }
+        let mut moved = old.clone();
+        moved.size = new_size;
+        moved.align = new_align;
+        if new_size < old.size {
+            // A shrink clips the init map to the new extent:
+            // ranges past it name bytes the allocation no
+            // longer has.
+            let clip = |ranges: &mut Vec<(u64, u64)>| {
+                for r in ranges.iter_mut() {
+                    r.1 = r.1.min(new_size);
+                }
+                ranges.retain(|&(start, end)| start < end);
+            };
+            clip(std::rc::Rc::make_mut(&mut moved.init));
+            clip(std::rc::Rc::make_mut(&mut moved.uninit));
+        }
+        self.heap.borrow_mut().table.insert(new_base, moved);
+        self.entry_hint.set(None);
+        self.dealloc(base, old.size, old.align);
+        Some(new_base)
+    }
+
+    /// Snapshot the heap allocator's whole state — free list,
+    /// allocation table, and the bytes under every entry's
+    /// initialised, unshadowed ranges — for the pre-exec fork
+    /// copy (see [`Self::restore_heap`]). Bytes outside those
+    /// ranges are unobservable (they answer from the table
+    /// alone: zero for a `Zero` default, the uninitialised
+    /// error otherwise), so they are not copied.
+    pub(crate) fn snapshot_heap(&self) -> HeapSnapshot {
+        let st = self.heap.borrow();
+        let mut bytes: Vec<(u64, Vec<u8>)> = Vec::new();
+        for (&base, entry) in st.table.iter() {
+            for &(start, end) in entry.init.iter() {
+                let len = (end - start) as usize;
+                let Ok(image) = self.read_bytes_maybe(base + start, len as u64) else {
+                    continue;
+                };
+                let mut i = 0usize;
+                while i < image.len() {
+                    if image[i].is_none() {
+                        i += 1;
+                        continue;
+                    }
+                    let run_start = i;
+                    let mut run: Vec<u8> = Vec::new();
+                    while i < image.len() {
+                        match image[i] {
+                            Some(b) => {
+                                run.push(b);
+                                i += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    bytes.push((base + start + run_start as u64, run));
+                }
+            }
+        }
+        HeapSnapshot {
+            free: st.free.clone(),
+            table: st.table.clone(),
+            bytes,
+        }
+    }
+
+    /// Restore a heap snapshot taken by
+    /// [`Self::snapshot_heap`]: allocations created since the
+    /// snapshot vanish, ones freed since return, and every
+    /// copied byte reads as it did. The snapshot's byte runs
+    /// never overlap an uninit shadow (shadowed bytes were
+    /// not copied), so writing them back cannot clear one.
+    pub(crate) fn restore_heap(&mut self, snapshot: HeapSnapshot) {
+        {
+            let mut st = self.heap.borrow_mut();
+            st.free = snapshot.free;
+            st.table = snapshot.table;
+        }
+        self.entry_hint.set(None);
+        for (addr, run) in &snapshot.bytes {
+            let _ = self.write_bytes(*addr, run);
+        }
     }
 
     /// Find the entry (heap table or extents) whose range

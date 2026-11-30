@@ -170,9 +170,9 @@ impl<'a> Interpreter<'a> {
         match value {
             Value::Ref(RefTarget::Alloc { id, projection }) => {
                 // The pointee was already dropped through a
-                // pointer (see `glue_dropped_allocs`): nothing
+                // pointer (see `alloc_glue_dropped`): nothing
                 // is left to drop in it.
-                if self.glue_dropped_allocs.borrow().contains(&id) {
+                if self.alloc_glue_dropped(id) {
                     return Ok(None);
                 }
                 let Ok(base) = self.alloc_base(id) else {
@@ -212,14 +212,14 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Option<Value>> {
         // An allocation an earlier completed session already
         // dropped through a pointer holds nothing left to drop
-        // (see `glue_dropped_allocs`): glue reaching it again,
+        // (see `alloc_glue_dropped`): glue reaching it again,
         // at any projection, finds the storage empty, exactly
         // as the uninitialised storage the session-completion
         // marking used to leave behind read. The entry is only
         // ever recorded as a session completes, so a session's
         // own reads of its root are never affected.
         if let RefTarget::Alloc { id, .. } = root {
-            if self.glue_dropped_allocs.borrow().contains(id) {
+            if self.alloc_glue_dropped(*id) {
                 return Ok(None);
             }
         }
@@ -2132,7 +2132,7 @@ impl<'a> Interpreter<'a> {
             // to the box's glue plan, reaching the pointee
             // through the box) must find nothing left to drop a
             // second time. The dropped state is recorded in
-            // `glue_dropped_allocs`, which only glue reads
+            // the allocation table, which only glue reads
             // consult, instead of overwriting the storage: the
             // shim's other later step is the box destructor's
             // own converted body, whose `size_of_val` on the
@@ -2149,7 +2149,7 @@ impl<'a> Interpreter<'a> {
             ) {
                 if let RefTarget::Alloc { id, projection } = &active.root {
                     if projection.is_empty() {
-                        self.glue_dropped_allocs.borrow_mut().insert(*id);
+                        self.mark_alloc_glue_dropped(*id);
                     } else if let Some(stored) = self.alloc_value_snapshot(id) {
                         // A projected cell is cleared only when it
                         // is part of a coroutine's state: a

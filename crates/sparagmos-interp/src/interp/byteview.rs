@@ -1726,8 +1726,8 @@ impl<'a> Interpreter<'a> {
     /// base whose declared type is
     /// not recorded: a place's is in its home body's table, a
     /// static's in the program's, and an allocation's in the
-    /// record its creation point left (see the `alloc_tys`
-    /// field) -- the same three sources the `MaybeUninit`
+    /// record its creation point left in the allocation
+    /// table -- the same three sources the `MaybeUninit`
     /// entry gate consults.
     pub(crate) fn byte_view_base<'t>(
         &self,
@@ -1838,8 +1838,8 @@ impl<'a> Interpreter<'a> {
                 // layout and stored elements corroborate (see
                 // `elem_block_byte_view_ty`); a block they do
                 // not price keeps the element paths.
-                let alloc_store = self.allocs.borrow();
-                let base = alloc_store.get(id)?;
+                let base_owned = self.alloc_value(*id)?;
+                let base = &base_owned;
                 let func = frames
                     .last()
                     .map(|f| f.func.clone())
@@ -3223,9 +3223,11 @@ impl<'a> Interpreter<'a> {
                 self.splice_storage_byte(slot, &layout, pos, byte)?
             }
             Resolved::Alloc { id, .. } => {
-                let mut store = self.allocs.borrow_mut();
-                let slot = store.get_mut(id)?;
-                self.splice_storage_byte(slot, &layout, pos, byte)?
+                let mut root = self.alloc_value(*id)?;
+                let verdict =
+                    self.splice_storage_byte(&mut root, &layout, pos, byte)?;
+                self.store_alloc_value(frames, *id, root);
+                verdict
             }
             _ => return None,
         };
@@ -5160,9 +5162,10 @@ impl<'a> Interpreter<'a> {
                 Some(Ok(()))
             }
             Resolved::Alloc { id, .. } => {
-                let mut store = self.allocs.borrow_mut();
-                let slot = store.get_mut(id)?;
-                *slot = value;
+                if self.alloc_entry(*id).is_none() {
+                    return None;
+                }
+                self.store_alloc_value(frames, *id, value);
                 Some(Ok(()))
             }
             Resolved::Value(..) => None,

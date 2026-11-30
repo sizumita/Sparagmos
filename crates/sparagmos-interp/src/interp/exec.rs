@@ -2112,9 +2112,6 @@ impl<'a> Interpreter<'a> {
                         match target {
                             Some(bb) => {
                                 self.write_place(frames, body, destination, result)?;
-                                if name == "std::string::String::with_capacity" {
-                                    self.record_string_buffer(frames, body, destination);
-                                }
                                 // A modelled consumer of an owned
                                 // iterator drops the iterator at
                                 // the end of the callee's real
@@ -2678,41 +2675,8 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<()> {
         match &statement.kind {
             StatementKind::Assign(place, rvalue) => {
-                // A recorded string buffer follows a plain move of
-                // the string to its new place (see
-                // `string_buffers`).
-                let transfer = match rvalue {
-                    Rvalue::Use(Operand::Move(src) | Operand::Copy(src)) => {
-                        let key_of = |p: &Place| match self
-                            .resolve_place(frames, body, p)
-                        {
-                            Ok(Resolved::Place {
-                                frame_pos,
-                                local,
-                                projection,
-                            }) if projection.is_empty() => {
-                                Some((frames[frame_pos].id, local))
-                            }
-                            _ => None,
-                        };
-                        match (key_of(src), key_of(place)) {
-                            (Some(from), Some(to)) if from != to => Some((from, to)),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
                 let value = self.eval_rvalue(frames, body, rvalue, body.local_ty(place.local))?;
-                let written = self.write_place(frames, body, place, value);
-                if written.is_ok() {
-                    if let Some((from, to)) = transfer {
-                        let entry = self.string_buffers.borrow_mut().remove(&from);
-                        if let Some(entry) = entry {
-                            self.string_buffers.borrow_mut().insert(to, entry);
-                        }
-                    }
-                }
-                written
+                self.write_place(frames, body, place, value)
             }
             StatementKind::ShapedStore { place, value, shape } => {
                 let value = self.eval_operand(frames, body, value)?;
@@ -2795,14 +2759,38 @@ impl<'a> Interpreter<'a> {
                         Self::set_discriminant_value(value, *variant, place)
                     }
                     Resolved::Alloc { id, projection } => {
-                        let mut store = self.allocs.borrow_mut();
-                        let slot = store
-                            .get_mut(&id)
-                            .ok_or_else(|| self.missing_alloc(id))?;
                         let place_desc = format!("allocation #{id}");
-                        let value =
-                            navigate_mut(slot, &projection, "<allocation>", &place_desc)?;
-                        Self::set_discriminant_value(value, *variant, place)
+                        if self.alloc_is_handle_held(id) {
+                            let mut store = self.alloc_handles.borrow_mut();
+                            let slot = store
+                                .get_mut(&id)
+                                .ok_or_else(|| self.missing_alloc(id))?;
+                            let value = navigate_mut(
+                                slot,
+                                &projection,
+                                "<allocation>",
+                                &place_desc,
+                            )?;
+                            return Self::set_discriminant_value(
+                                value, *variant, place,
+                            );
+                        }
+                        let mut root = self
+                            .alloc_value(id)
+                            .ok_or_else(|| self.missing_alloc(id))?;
+                        let result = {
+                            let value = navigate_mut(
+                                &mut root,
+                                &projection,
+                                "<allocation>",
+                                &place_desc,
+                            )?;
+                            Self::set_discriminant_value(value, *variant, place)
+                        };
+                        if result.is_ok() {
+                            self.store_alloc_value(frames, id, root);
+                        }
+                        result
                     }
                     Resolved::Value(..) => Err(InterpError::type_mismatch(
                         format!("SetDiscriminant on {place}"),

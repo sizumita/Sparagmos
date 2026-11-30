@@ -1025,24 +1025,36 @@ impl<'a> Interpreter<'a> {
                                             && self.is_elem_block(*id)
                                             && {
                                                 // Only the block's shape
-                                                // is judged here, so the
-                                                // store is borrowed for
-                                                // the check: cloning the
-                                                // block's whole contents
-                                                // (a raw table's bucket
-                                                // array, say) to learn
-                                                // that it is a tuple would
-                                                // price every dereference
-                                                // of its base pointer at
-                                                // the block's full size.
-                                                let store = self.allocs.borrow();
-                                                matches!(
-                                                    store.get(id),
-                                                    Some(
-                                                        Value::Tuple(_)
-                                                            | Value::Bytes(_),
+                                                // is judged here: a
+                                                // handle-held block is
+                                                // judged by its value's
+                                                // shape, without cloning
+                                                // the block's whole
+                                                // contents (a raw table's
+                                                // bucket array, say) to
+                                                // learn it is a tuple; a
+                                                // memory-backed block's
+                                                // storage is its bytes
+                                                // or its element
+                                                // sequence in guest
+                                                // memory, either of which
+                                                // is the shape this check
+                                                // names, so its liveness
+                                                // alone decides.
+                                                if self.alloc_is_handle_held(*id) {
+                                                    let store =
+                                                        self.alloc_handles.borrow();
+                                                    matches!(
+                                                        store.get(id),
+                                                        Some(
+                                                            Value::Tuple(_)
+                                                                | Value::Bytes(_),
+                                                        )
                                                     )
-                                                )
+                                                } else {
+                                                    self.alloc_entry(*id)
+                                                        .is_some()
+                                                }
                                             } =>
                                     {
                                         Resolved::Alloc {
@@ -1838,7 +1850,7 @@ impl<'a> Interpreter<'a> {
         // type the home body's table carries, a static's
         // declared type is in the program's table, and an
         // allocation's is in the record its creation point left
-        // (see the `alloc_tys` field). When that type is an ADT
+        // in the allocation table. When that type is an ADT
         // other than `MaybeUninit` itself, an enum stored at
         // the position is that ADT's own value, never a wrapper
         // layer. Positions whose home type the model does not

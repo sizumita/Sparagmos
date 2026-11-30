@@ -987,11 +987,13 @@ impl<'a> Interpreter<'a> {
                 // itself).
                 match zst_value_of_ty(expected) {
                     Some(single) => Ok(single),
-                    None => Err(InterpError::type_mismatch(
-                        "assignment",
-                        format!("{expected:?}"),
-                        other.kind_name(),
-                    )),
+                    None => {
+                        Err(InterpError::type_mismatch(
+                            "assignment",
+                            format!("{expected:?}"),
+                            other.kind_name(),
+                        ))
+                    }
                 }
             }
         }
@@ -1286,16 +1288,16 @@ impl<'a> Interpreter<'a> {
                         Value::Ref(RefTarget::Alloc { id, projection }),
                     ) if projection.is_empty() => {
                         // A fat pointer whose pointee lives in
-                        // the allocation store (a box's
-                        // pointer): the pointer itself is the
-                        // thin store reference, and the length
-                        // is the stored pointee's length.
-                        let len = match self.allocs.borrow().get(id) {
+                        // an allocation (a box's pointer): the
+                        // pointer itself is the thin allocation
+                        // reference, and the length is the
+                        // pointee's length.
+                        let len = match self.alloc_value(*id) {
                             Some(Value::Tuple(items)) => {
                                 items.len() as u128
                             }
-                            Some(Value::FatRef { len, .. }) => *len,
-                            Some(Value::SparseVec { len, .. }) => *len,
+                            Some(Value::FatRef { len, .. }) => len,
+                            Some(Value::SparseVec { len, .. }) => len,
                             Some(Value::Str(s)) => s.len() as u128,
                             Some(Value::Bytes(b)) => b.len() as u128,
                             _ => {
