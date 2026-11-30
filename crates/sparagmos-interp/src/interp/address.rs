@@ -375,6 +375,18 @@ const FRAME_INFO_LIMIT: usize = 16_384;
 /// just returned still sees the arithmetic price.
 const FRAME_INFO_RECENT: u64 = 4_096;
 
+/// Retention bound for the M1-3 frame tables — the handle
+/// table and the slot-owner table in `frame_mem`, both keyed
+/// by frame id (see [`Interpreter::evict_frame_tables`]):
+/// the same growth `FRAME_INFO_LIMIT` answers for frame
+/// bases, one entry per frame ever pushed, unbounded in the
+/// total call count. A call-heavy guest in the byte model
+/// (a sort's comparison churn, an exhaustive checked-step
+/// loop, a build recipe's process tree) grows the driver's
+/// resident set past the runner's per-record cap while
+/// doing no proportional guest work.
+const FRAME_TABLE_LIMIT: usize = 16_384;
+
 /// Slack kept above the first frame based in a stack
 /// region, where past-end writes displaced past a local's
 /// end land (see `stack_base_below`).
@@ -1666,6 +1678,7 @@ impl<'a> Interpreter<'a> {
             self.evict_frame_bases(&mut info, frames, id);
         }
         drop(info);
+        self.evict_frame_tables(frames, id);
         // A fresh frame's slot area starts uninitialised: the
         // bytes there are whatever a previous occupant left
         // (a dead frame's bytes stay observable through raw
@@ -1884,6 +1897,54 @@ impl<'a> Interpreter<'a> {
                 self.stack_ranges.borrow_mut().remove(&base);
             }
         }
+    }
+
+    /// Drop handle-table and slot-owner entries of frames
+    /// that have returned (see the `local_handles` and
+    /// `local_slot_owners` fields): the frame-base eviction
+    /// above bounds `frame_info`, but the two M1-3 tables are
+    /// keyed by frame id too and grew without any bound —
+    /// one entry per frame ever pushed, retained for the
+    /// whole run, so a long-running program's memory grew
+    /// with its total call count (the issue #399 failure,
+    /// reintroduced by the byte model's per-frame tables).
+    /// The protection discipline is `evict_frame_bases`' own:
+    /// the executing stack in `frames`, every parked
+    /// segment's frames and the frames below them they
+    /// reference, and the recent window below `newest` keep
+    /// their entries — an entry is only ever read while its
+    /// frame can still be named, exactly the reachability
+    /// the base eviction relies on. If the thread table is
+    /// momentarily borrowed, the sweep defers to a later
+    /// registration, as the base eviction does.
+    fn evict_frame_tables(&self, frames: &[Frame], newest: u64) {
+        if self.local_handles.borrow().len() <= FRAME_TABLE_LIMIT
+            && self.local_slot_owners.borrow().len() <= FRAME_TABLE_LIMIT
+        {
+            return;
+        }
+        let mut protected: sparagmos_mir::FastSet<u64> =
+            frames.iter().map(|f| f.id).collect();
+        protected.insert(newest);
+        match self.threads.try_borrow() {
+            Ok(threads) => {
+                for slot in threads.values() {
+                    if let Some(parked) = &slot.parked {
+                        protected.extend(parked.frames.iter().map(|f| f.id));
+                        protected.extend(parked.below.iter().copied());
+                    }
+                }
+            }
+            Err(_) => return,
+        }
+        let floor = newest.saturating_sub(FRAME_INFO_RECENT);
+        let keep = |fid: u64| fid >= floor || protected.contains(&fid);
+        self.local_handles
+            .borrow_mut()
+            .retain(|(fid, _), _| keep(*fid));
+        self.local_slot_owners
+            .borrow_mut()
+            .retain(|(fid, _), _| keep(*fid));
     }
 
     /// The alignment of a type, mirroring [`Self::ty_size`].
@@ -7710,6 +7771,66 @@ mod ptr_equality_tests {
             Value::Enum { variant: 0, fields: vec![] },
             "cmp is Less"
         );
+    }
+
+    /// The frame-table sweep drops entries of frames that
+    /// have returned and are outside the recent window,
+    /// and keeps the executing stack's and the window's:
+    /// without it the handle and slot-owner tables grow by
+    /// one entry per frame ever pushed.
+    #[test]
+    fn frame_table_sweep_drops_returned_frames() {
+        let program = Program::new();
+        let interp = Interpreter::new(&program);
+        let newest: u64 = 100_000;
+        let floor = newest - FRAME_INFO_RECENT;
+        {
+            let mut handles = interp.local_handles.borrow_mut();
+            let mut owners = interp.local_slot_owners.borrow_mut();
+            // Two named frames (one live, one returned), a
+            // bulk of long-returned frames past the limit,
+            // and the recent window below `newest`.
+            for fid in [1u64, 2]
+                .into_iter()
+                .chain(10..10 + FRAME_TABLE_LIMIT as u64)
+                .chain(floor..=newest)
+            {
+                handles.insert((fid, 0), Value::Unit);
+                owners.insert((fid, 0x1000), 0);
+            }
+        }
+        // The executing stack names frame 1: old, but live.
+        let live = Frame {
+            id: 1,
+            func: "probe::main".to_string(),
+            stack_base: 0,
+            layout_cache: None,
+            stack_bytes: 0,
+            block: 0,
+            stmt: 0,
+            return_dest: None,
+            return_block: None,
+            unwind_payload: None,
+            in_cleanup: false,
+            call_once_env_drop: None,
+            incoming_asm: None,
+        };
+        interp.evict_frame_tables(&[live], newest);
+        let handles = interp.local_handles.borrow();
+        let owners = interp.local_slot_owners.borrow();
+        // The live frame's entries survive.
+        assert!(handles.contains_key(&(1, 0)));
+        assert!(owners.contains_key(&(1, 0x1000)));
+        // A returned frame outside the window is dropped.
+        assert!(!handles.contains_key(&(2, 0)));
+        assert!(!owners.contains_key(&(2, 0x1000)));
+        // The recent window below `newest` is kept.
+        assert!(handles.contains_key(&(floor, 0)));
+        assert!(owners.contains_key(&(newest, 0x1000)));
+        // And the tables are back near the window's size,
+        // not the total call count's.
+        assert!(handles.len() <= FRAME_INFO_RECENT as usize + 2);
+        assert!(owners.len() <= FRAME_INFO_RECENT as usize + 2);
     }
 
     /// Dyn-pointer order is (address, vtable word): two
