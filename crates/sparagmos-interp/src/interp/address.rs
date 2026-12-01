@@ -106,6 +106,13 @@ impl<'a> Interpreter<'a> {
         let mut val_cur: Option<Value> = root.cloned();
         let mut variant: u32 = 0;
         let mut offset: i128 = 0;
+        // Whether the walk has passed a byte displacement
+        // into byte storage (see the `ByteOffset` arm): the
+        // position is then inside the storage's bytes, whose
+        // elements are bytes by construction, and a sequence
+        // step there denominates in bytes even though neither
+        // cursor survives the displacement.
+        let mut byte_position = false;
         // A step no cursor can denominate ends the walk
         // with no offset: answering with the denominable
         // prefix's offset would merge every position past
@@ -194,6 +201,30 @@ impl<'a> Interpreter<'a> {
             match step {
                 RefProj::ByteOffset(d) => {
                     offset += d;
+                    // A byte displacement into byte storage
+                    // (a constant block, a byte string, a
+                    // scalar's storage) leaves the walk at a
+                    // byte position: an index step that
+                    // follows selects the byte at the combined
+                    // offset, as the value projection spells
+                    // it (see `erased_block_displaced` in
+                    // `interp/project.rs`), so the step
+                    // denominates in bytes whatever the
+                    // caller's leaf type claims.
+                    if val_cur.as_ref().is_some_and(|v| {
+                        matches!(
+                            v,
+                            Value::ErasedBlock { .. }
+                                | Value::Str(_)
+                                | Value::Bytes(_)
+                                | Value::Uint(_)
+                                | Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Bool(_)
+                        )
+                    }) {
+                        byte_position = true;
+                    }
                     ty_cur = None;
                     val_cur = None;
                 }
@@ -271,12 +302,17 @@ impl<'a> Interpreter<'a> {
                             // prices even when neither cursor
                             // can size the element.
                             if *i != 0 {
-                                let value = match val_cur.as_ref() {
-                                    Some(v) => v,
-                                    None => bail!(),
-                                };
-                                let elem = match elem_size_of(value) {
-                                    Some(sz) => sz,
+                                let elem = match val_cur.as_ref() {
+                                    Some(v) => match elem_size_of(v) {
+                                        Some(sz) => sz,
+                                        None => bail!(),
+                                    },
+                                    // A byte position (see the
+                                    // `ByteOffset` arm) has no
+                                    // value cursor left, but its
+                                    // elements are bytes by
+                                    // construction.
+                                    None if byte_position => 1,
                                     None => bail!(),
                                 };
                                 offset += i128::try_from(*i).ok()?
@@ -308,12 +344,16 @@ impl<'a> Interpreter<'a> {
                         }
                         None => {
                             if *start != 0 {
-                                let value = match val_cur.as_ref() {
-                                    Some(v) => v,
-                                    None => bail!(),
-                                };
-                                let elem = match elem_size_of(value) {
-                                    Some(sz) => sz,
+                                let elem = match val_cur.as_ref() {
+                                    Some(v) => match elem_size_of(v) {
+                                        Some(sz) => sz,
+                                        None => bail!(),
+                                    },
+                                    // A byte position (see the
+                                    // `ByteOffset` arm of the
+                                    // index step): its elements
+                                    // are bytes by construction.
+                                    None if byte_position => 1,
                                     None => bail!(),
                                 };
                                 offset += i128::try_from(*start).ok()?
@@ -1402,6 +1442,129 @@ fn pointer_address_moves_with_trailing_byte_displacement() {
         interp.pointer_address(&[], &middle, None),
         Some(base_addr + 1)
     );
+}
+
+#[test]
+fn pointer_address_of_block_byte_position_is_leaf_independent() {
+    // A position inside a constant block reached by a byte
+    // displacement followed by an index step is a byte
+    // position: the index selects the byte at the combined
+    // offset. Its address must not depend on the leaf type
+    // the asking call site declares — a `*const ()` caller
+    // (the erased form the compiler's ub-check helpers pass)
+    // denominates the step as zero-sized where the byte
+    // slice's own caller denominates it in bytes, and the
+    // two spellings priced one position at two addresses.
+    // That split is what aborted `slice::align_to`'s
+    // precondition on formatted output whose pieces live in
+    // a constant block: the check priced the displaced
+    // pointer at the block root plus the byte displacement
+    // alone and saw a misaligned address.
+    let program = Program::new();
+    let interp = Interpreter::new(&program);
+    let block = Value::ErasedBlock {
+        bytes: (0..16u8).map(Some).collect(),
+        relocs: Vec::new(),
+    };
+    let root = interp
+        .pointer_address(
+            &[],
+            &Value::Ref(RefTarget::Value(Box::new(block.clone()), Vec::new())),
+            None,
+        )
+        .expect("block root address");
+    let position = Value::Ref(RefTarget::Value(
+        Box::new(block),
+        vec![RefProj::ByteOffset(7), RefProj::Index(1)],
+    ));
+    for leaf in [
+        None,
+        Some(Ty::Unit),
+        Some(Ty::Uint(UintTy::U8)),
+        Some(Ty::Tuple(vec![
+            Ty::Uint(UintTy::Usize),
+            Ty::Uint(UintTy::Usize),
+        ])),
+    ] {
+        assert_eq!(
+            interp.pointer_address(&[], &position, leaf.as_ref()),
+            Some(root + 8),
+            "leaf {leaf:?} must price the byte position at root + 8"
+        );
+    }
+}
+
+#[test]
+fn pointer_address_of_string_index_is_leaf_independent() {
+    // An index step over a string value denominates from
+    // the value (its elements are bytes), not from the
+    // caller's leaf type: under a `()` leaf the step priced
+    // as zero displacement, and under no leaf it fell back
+    // to an identity carve of the whole reference value —
+    // three addresses for one position.
+    let program = Program::new();
+    let interp = Interpreter::new(&program);
+    let text = Value::Str("ff".to_string());
+    let root = interp
+        .pointer_address(
+            &[],
+            &Value::Ref(RefTarget::Value(Box::new(text.clone()), Vec::new())),
+            None,
+        )
+        .expect("string root address");
+    let position = Value::Ref(RefTarget::Value(
+        Box::new(text),
+        vec![RefProj::Index(2)],
+    ));
+    for leaf in [None, Some(Ty::Unit), Some(Ty::Uint(UintTy::U8))] {
+        assert_eq!(
+            interp.pointer_address(&[], &position, leaf.as_ref()),
+            Some(root + 2),
+            "leaf {leaf:?} must price the index at root + 2"
+        );
+    }
+}
+
+#[test]
+fn fat_pointer_address_is_leaf_independent_over_a_value_slice() {
+    // A fat pointer over a value-rooted slice: the canonical
+    // form's trailing index step denominates from the base
+    // value (a string's elements are bytes) even when the
+    // caller's slice element type cannot denominate it, so
+    // the data address is the base address plus the index —
+    // the same address the thin spelling of the position
+    // prices.
+    let program = Program::new();
+    let interp = Interpreter::new(&program);
+    let text = Value::Str("hello".to_string());
+    let root = interp
+        .pointer_address(
+            &[],
+            &Value::Ref(RefTarget::Value(Box::new(text.clone()), Vec::new())),
+            None,
+        )
+        .expect("string root address");
+    let fat = Value::FatRef {
+        base: Box::new(Value::Ref(RefTarget::Value(
+            Box::new(text),
+            vec![RefProj::Index(1)],
+        ))),
+        len: 4,
+    };
+    for leaf in [
+        None,
+        Some(Ty::Slice(Box::new(Ty::Uint(UintTy::U8)))),
+        Some(Ty::Slice(Box::new(Ty::Tuple(vec![
+            Ty::Uint(UintTy::Usize),
+            Ty::Uint(UintTy::Usize),
+        ])))),
+    ] {
+        assert_eq!(
+            interp.pointer_address(&[], &fat, leaf.as_ref()),
+            Some(root + 1),
+            "leaf {leaf:?} must price the fat data address at root + 1"
+        );
+    }
 }
 
 impl<'a> Interpreter<'a> {
@@ -3377,8 +3540,30 @@ impl<'a> Interpreter<'a> {
                 if projection.is_empty() {
                     return Some(root);
                 }
-                let offset =
-                    self.projection_offset(None, projection, leaf_ty)?;
+                // The base value denominates its own
+                // positions first (the hybrid walk, as the
+                // other root arms end in): a byte string's
+                // elements are bytes and a constant block's
+                // displaced positions are byte positions,
+                // whatever the caller's declared pointee type
+                // claims. The backward walk's leaf
+                // denomination remains for the positions the
+                // value itself cannot denominate. Pricing a
+                // sequence step from the caller's leaf alone
+                // splits one position into two addresses (a
+                // `*const ()` caller denominates a byte
+                // position as zero-sized; the byte slice's own
+                // caller denominates it in bytes).
+                let offset = self
+                    .hybrid_projection_offset(
+                        None,
+                        Some(base),
+                        projection,
+                        leaf_ty,
+                    )
+                    .or_else(|| {
+                        self.projection_offset(None, projection, leaf_ty)
+                    })?;
                 displaced(root, offset)
             }
             RefTarget::Address(addr) => Some(self.address_word(*addr)),
@@ -4479,9 +4664,30 @@ impl<'a> Interpreter<'a> {
                 },
             },
             RefTarget::Value(base, projection) => {
-                let projection = match leaf_ty {
-                    Some(leaf) => self.canonical_projection_bwd(projection, leaf),
-                    None => projection.clone(),
+                // The base value denominates its own
+                // trailing sequence step where it can (a
+                // byte string's elements are bytes, whatever
+                // the caller's leaf type claims): the
+                // conversion must agree with the price the
+                // target walk computes for the converted
+                // form, or one position canonicalises to two
+                // displacements under two callers. The
+                // caller's leaf denominates only the steps
+                // the value itself cannot.
+                let projection = {
+                    let value_sized =
+                        self.value_trailing_elem_size(base, projection);
+                    match (value_sized, leaf_ty) {
+                        (Some(_), _) => self
+                            .canonical_projection_bwd_sized(
+                                projection,
+                                value_sized,
+                            ),
+                        (None, Some(leaf)) => {
+                            self.canonical_projection_bwd(projection, leaf)
+                        }
+                        (None, None) => projection.clone(),
+                    }
                 };
                 // A value materialised from a type-erased
                 // constant block is a typed view of that one
@@ -4714,8 +4920,147 @@ impl<'a> Interpreter<'a> {
     /// the zero-size drop already places in it. A step the leaf
     /// cannot denominate is kept verbatim, as are steps before
     /// the trailing one: walking backwards cannot price them.
+    /// The element size the base value itself denominates
+    /// for the projection's trailing sequence step (the step
+    /// [`Self::canonical_projection_bwd`] converts): the
+    /// value walked along the steps before it, with the
+    /// value cursor's own rules — a byte string's elements
+    /// are bytes, a word-shaped element of an aggregate
+    /// sequence is stored at its type's size, and a position
+    /// past a byte displacement into byte storage (a
+    /// constant block, a byte string, a scalar's storage)
+    /// is a byte position, whose elements are bytes (see
+    /// `erased_block_displaced` in `interp/project.rs`).
+    /// `None` where the value denominates nothing, leaving
+    /// the caller's leaf type to denominate as before.
+    fn value_trailing_elem_size(
+        &self,
+        base: &Value,
+        projection: &[RefProj],
+    ) -> Option<u64> {
+        // The trailing sequence step is the last `Index` or
+        // `Subslice` step: the one the canonical conversion
+        // denominates.
+        let pos = projection
+            .iter()
+            .rposition(|s| matches!(s, RefProj::Index(_) | RefProj::Subslice { .. }))?;
+        fn element_at(value: &Value, idx: usize) -> Option<Value> {
+            match value {
+                Value::Bytes(b) => b
+                    .get(idx)
+                    .or_else(|| b.first())
+                    .map(|b| Value::Uint(u128::from(*b))),
+                Value::Str(t) => t
+                    .as_bytes()
+                    .get(idx)
+                    .or_else(|| t.as_bytes().first())
+                    .map(|b| Value::Uint(u128::from(*b))),
+                Value::Tuple(items) => {
+                    items.get(idx).or_else(|| items.first()).cloned()
+                }
+                Value::SparseVec { elems, .. } => {
+                    elems.get(idx).or_else(|| elems.first()).cloned()
+                }
+                _ => None,
+            }
+        }
+        fn field_at(value: &Value, idx: usize) -> Option<Value> {
+            match value {
+                Value::Tuple(fields) | Value::Enum { fields, .. } => {
+                    fields.get(idx).cloned()
+                }
+                Value::Bytes(b) => {
+                    b.get(idx).map(|b| Value::Uint(u128::from(*b)))
+                }
+                _ => None,
+            }
+        }
+        let mut cur: Option<Value> = Some(base.clone());
+        let mut byte_position = false;
+        for step in &projection[..pos] {
+            match step {
+                RefProj::Field(idx) => {
+                    cur = cur.as_ref().and_then(|v| field_at(v, *idx));
+                }
+                RefProj::Index(i) => {
+                    cur = cur.as_ref().and_then(|v| element_at(v, *i));
+                }
+                RefProj::Subslice { offset: start, .. } => {
+                    cur = cur
+                        .as_ref()
+                        .and_then(|v| element_at(v, *start));
+                }
+                RefProj::ByteOffset(_) => {
+                    if cur.as_ref().is_some_and(|v| {
+                        matches!(
+                            v,
+                            Value::ErasedBlock { .. }
+                                | Value::Str(_)
+                                | Value::Bytes(_)
+                                | Value::Uint(_)
+                                | Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Bool(_)
+                        )
+                    }) {
+                        byte_position = true;
+                    } else if cur.is_some() {
+                        return None;
+                    }
+                    cur = None;
+                }
+                RefProj::Downcast(_) => {
+                    if !matches!(cur, Some(Value::Enum { .. }) | None) {
+                        return None;
+                    }
+                }
+                RefProj::UnionField { idx, .. } => {
+                    cur = cur.as_ref().and_then(|v| field_at(v, *idx));
+                }
+                RefProj::View(_) => {}
+                _ => return None,
+            }
+        }
+        if byte_position {
+            return Some(1);
+        }
+        match cur? {
+            Value::Str(_) | Value::Bytes(_) | Value::ErasedBlock { .. } => {
+                Some(1)
+            }
+            Value::Tuple(items) => items.first().and_then(|v| match v {
+                Value::Ref(_) => Some(8),
+                Value::FatRef { .. } | Value::DynRef { .. } => Some(16),
+                _ => None,
+            }),
+            Value::SparseVec { elems, .. } => {
+                elems.first().and_then(|v| match v {
+                    Value::Ref(_) => Some(8),
+                    Value::FatRef { .. } | Value::DynRef { .. } => Some(16),
+                    _ => None,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn canonical_projection_bwd(&self, projection: &[RefProj], leaf: &Ty) -> Vec<RefProj> {
-        let elem_size = self.leaf_elem_size(leaf);
+        self.canonical_projection_bwd_sized(
+            projection,
+            self.leaf_elem_size(leaf),
+        )
+    }
+
+    /// [`Self::canonical_projection_bwd`] with the trailing
+    /// sequence step's element size already denominated (by
+    /// the caller, from the root the projection walks: a
+    /// value root denominates its own trailing step, see
+    /// [`Self::value_trailing_elem_size`]).
+    fn canonical_projection_bwd_sized(
+        &self,
+        projection: &[RefProj],
+        elem_size: Option<u64>,
+    ) -> Vec<RefProj> {
         let mut out: Vec<RefProj> = Vec::with_capacity(projection.len());
         let mut priced = true;
         for step in projection.iter().rev() {
