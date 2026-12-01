@@ -695,6 +695,78 @@ impl<'a> Interpreter<'a> {
                         self.read_resolved(frames, &target),
                         Ok(Value::SparseVec { .. })
                     );
+                    // A base denoting a sub-slice window of
+                    // an element block (the shape
+                    // `BufGuard::remaining` returns over a
+                    // writer's buffer): the slice's elements
+                    // are the window of the block's element
+                    // sequence. The plain reading resolves
+                    // the window through the block's
+                    // handle-held form, which holds the
+                    // buffer's first byte alone once the
+                    // buffer's bytes live in memory.
+                    if let Resolved::Alloc { id, projection } =
+                        &target
+                    {
+                        if self.is_elem_block(*id) {
+                            if let [RefProj::Subslice {
+                                offset,
+                                len: sub_len,
+                            }] = projection.as_slice()
+                            {
+                                if let Some(elems) =
+                                    self.elem_block_elements(*id)
+                                {
+                                    let window: Vec<Value> =
+                                        elems
+                                            .into_iter()
+                                            .skip(*offset)
+                                            .take(*sub_len)
+                                            .collect();
+                                    let elems = SliceElems::Values(
+                                        Cow::Owned(window),
+                                    )
+                                    .truncated(*len as usize);
+                                    return Ok((elems, *len));
+                                }
+                            }
+                        }
+                    }
+                    // A base denoting an element block at
+                    // its base position: the block's elements
+                    // are its memory's element sequence (the
+                    // codec's whole load), not the block's
+                    // handle-held form -- a block whose
+                    // recorded type is the element type loads
+                    // whole as that one element otherwise,
+                    // and the slice's remaining elements are
+                    // lost (a heap buffer filled by a bulk
+                    // copy and read back through
+                    // `from_raw_parts`).
+                    if let Resolved::Alloc { id, projection } =
+                        &target
+                    {
+                        if self.is_elem_block(*id)
+                            && projection.iter().all(|step| {
+                                matches!(
+                                    step,
+                                    RefProj::Index(0)
+                                        | RefProj::ByteOffset(0)
+                                    | RefProj::Field(0)
+                                )
+                            })
+                        {
+                            if let Some(elems) =
+                                self.elem_block_elements(*id)
+                            {
+                                let elems = SliceElems::Values(
+                                    Cow::Owned(elems),
+                                )
+                                .truncated(*len as usize);
+                                return Ok((elems, *len));
+                            }
+                        }
+                    }
                     // A base denoting a value that is itself a
                     // sequence of exactly the fat length denotes
                     // that sequence directly (see

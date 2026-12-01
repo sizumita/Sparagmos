@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 
 use crate::error::{InterpError, InterpResult};
-use crate::value::Value;
+use crate::value::{RefTarget, Value};
 
 use super::{Builtin, RangeContainsKind};
 
@@ -74,7 +74,25 @@ pub(crate) fn rewrap_like(current: &Value, core: Value) -> Value {
     }
 }
 
+/// The scalar a range bound denotes: a bound that
+/// travelled through an unrecorded (generic) word field
+/// comes back in the field's pointer form, its address
+/// spelling being the bound itself; integer forms stand
+/// as they are.
+fn bound_scalar(value: &Value) -> Value {
+    match value {
+        Value::Ref(RefTarget::Address(addr)) => {
+            Value::Uint(u128::from(*addr))
+        }
+        // The null spelling of the word 0 is the bound 0.
+        Value::Ref(RefTarget::Null) => Value::Uint(0),
+        other => other.clone(),
+    }
+}
+
 pub(super) fn compare_values(a: &Value, b: &Value) -> InterpResult<Ordering> {
+    let a = &bound_scalar(a);
+    let b = &bound_scalar(b);
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
         (Value::Uint(x), Value::Uint(y)) => Ok(x.cmp(y)),
@@ -87,6 +105,7 @@ pub(super) fn compare_values(a: &Value, b: &Value) -> InterpResult<Ordering> {
 }
 
 fn increment(value: &Value) -> InterpResult<Value> {
+    let value = &bound_scalar(value);
     match value {
         Value::Int(v) => Ok(Value::Int(v + 1)),
         Value::Uint(v) => Ok(Value::Uint(v + 1)),
@@ -99,6 +118,7 @@ fn increment(value: &Value) -> InterpResult<Value> {
 }
 
 fn decrement(value: &Value) -> InterpResult<Value> {
+    let value = &bound_scalar(value);
     match value {
         Value::Int(v) => Ok(Value::Int(v - 1)),
         Value::Uint(v) => Ok(Value::Uint(v - 1)),

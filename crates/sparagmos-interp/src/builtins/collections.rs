@@ -8,7 +8,7 @@ use crate::interp::{
     Frame, Interpreter, Resolved,
 };
 use crate::ir::Ty;
-use crate::value::{RefTarget, Value};
+use crate::value::{RefProj, RefTarget, Value};
 
 use super::*;
 
@@ -162,15 +162,38 @@ impl<'a> Interpreter<'a> {
         }
         // The buffer's element block: the allocation the
         // `RawVec` pointer denotes, whose stored value is the
-        // element tuple.
-        let Value::Ref(RefTarget::Alloc { id, .. }) = ptr else {
-            return Ok(None);
+        // element tuple when the block is handle-held, and
+        // whose memory the codec decodes element by element
+        // when the block is memory-resident.
+        let id = match ptr {
+            // The buffer pointer names the block's first
+            // element (an `[Index(0)]` step) or the block
+            // itself; both denote the same base.
+            Value::Ref(RefTarget::Alloc { id, projection })
+                if projection.is_empty()
+                    || matches!(
+                        projection.as_slice(),
+                        [RefProj::Index(0)]
+                    ) =>
+            {
+                *id
+            }
+            Value::Ref(RefTarget::Address(addr)) => {
+                match self.alloc_at_heap_address(*addr) {
+                    Some((id, 0)) => id,
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
         };
-        let Ok(buffer) = self.alloc_base(*id) else {
-            return Ok(None);
-        };
-        let Value::Tuple(slots) = buffer else {
-            return Ok(None);
+        let slots = match self.alloc_base(id) {
+            Ok(Value::Tuple(slots)) => slots,
+            other => {
+                match self.elem_block_elements(id) {
+                    Some(elements) => elements,
+                    None => return Ok(None),
+                }
+            }
         };
         let mut out = Vec::with_capacity(len);
         for i in 0..len {
@@ -705,6 +728,58 @@ pub(super) fn vec_ensure_capacity(
             target
         };
         if reached > 0 {
+            // A capacity the bookkeeping just granted past
+            // the buffer block's own extent must grow the
+            // block itself: the writes the capacity admits
+            // price against the block's guest-memory entry,
+            // and an entry that ends where the old capacity
+            // did turns those writes away from the codec
+            // path (they degrade to byte writes inside the
+            // old extent and diverge from every typed read).
+            // The reallocation moves the block and the
+            // pointer field is repointed, exactly as the
+            // native `__rust_realloc` this reserve stands in
+            // for behaves; pointers formed before the
+            // reserve are invalidated by it in the source
+            // semantics too. A handle-held block is the
+            // exception: its storage is the handle value
+            // itself, which the projected writes grow in
+            // place -- moving its entry would make the
+            // entry the write target while whole-value
+            // reads still consult the handle, and the two
+            // stores would diverge.
+            if reached > cap {
+                if let Some(Value::Ref(RefTarget::Alloc {
+                    id,
+                    ..
+                })) = Interpreter::real_vec_buffer_ptr(slot)
+                {
+                    let want = (reached as u64)
+                        .saturating_mul(elem_size as u64);
+                    let extent = interp
+                        .alloc_entry(id)
+                        .map(|info| info.size)
+                        .unwrap_or(0);
+                    if want > extent && !interp.alloc_is_handle_held(id) {
+                        let align = interp
+                            .alloc_entry(id)
+                            .and_then(|info| info.layout)
+                            .map(|(_, align)| align)
+                            .unwrap_or(8);
+                        if let Some(new_id) =
+                            interp.alloc_realloc(id, want, align)
+                        {
+                            set_real_vec_buffer_ptr(
+                                slot,
+                                Value::Ref(RefTarget::Alloc {
+                                    id: new_id,
+                                    projection: Vec::new(),
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
             ensure_real_vec_buffer_storage(interp, slot, reached, uninit_elem);
         }
         return;

@@ -1530,10 +1530,12 @@ impl<'a> Interpreter<'a> {
     ) -> InterpError {
         let verb = if read { "read" } else { "write" };
         match verdict {
-            ByteVerdict::Uninit => InterpError::UninitializedRead {
-                func: func.to_string(),
-                place: place.to_string(),
-            },
+            ByteVerdict::Uninit => {
+                InterpError::UninitializedRead {
+                    func: func.to_string(),
+                    place: place.to_string(),
+                }
+            }
             ByteVerdict::Outside(pos) => InterpError::UnsupportedProjection {
                 kind: format!(
                     "{verb} through a byte pointer at position {pos}, \
@@ -1726,8 +1728,8 @@ impl<'a> Interpreter<'a> {
     /// base whose declared type is
     /// not recorded: a place's is in its home body's table, a
     /// static's in the program's, and an allocation's in the
-    /// record its creation point left (see the `alloc_tys`
-    /// field) -- the same three sources the `MaybeUninit`
+    /// record its creation point left in the allocation
+    /// table -- the same three sources the `MaybeUninit`
     /// entry gate consults.
     pub(crate) fn byte_view_base<'t>(
         &self,
@@ -1838,8 +1840,8 @@ impl<'a> Interpreter<'a> {
                 // layout and stored elements corroborate (see
                 // `elem_block_byte_view_ty`); a block they do
                 // not price keeps the element paths.
-                let alloc_store = self.allocs.borrow();
-                let base = alloc_store.get(id)?;
+                let base_owned = self.alloc_value(*id)?;
+                let base = &base_owned;
                 let func = frames
                     .last()
                     .map(|f| f.func.clone())
@@ -2488,7 +2490,7 @@ impl<'a> Interpreter<'a> {
             match self.byte_view_position(&base_ty, projection, 0)? {
                 Ok(p) => p,
                 Err(neg) => {
-                    return Some(Err(InterpError::UnsupportedProjection {
+                return Some(Err(InterpError::UnsupportedProjection {
                         kind: format!(
                             "write through a pointer displaced {neg} bytes from a value boundary"
                         ),
@@ -3223,9 +3225,11 @@ impl<'a> Interpreter<'a> {
                 self.splice_storage_byte(slot, &layout, pos, byte)?
             }
             Resolved::Alloc { id, .. } => {
-                let mut store = self.allocs.borrow_mut();
-                let slot = store.get_mut(id)?;
-                self.splice_storage_byte(slot, &layout, pos, byte)?
+                let mut root = self.alloc_value(*id)?;
+                let verdict =
+                    self.splice_storage_byte(&mut root, &layout, pos, byte)?;
+                self.store_alloc_value(frames, *id, root);
+                verdict
             }
             _ => return None,
         };
@@ -3888,9 +3892,66 @@ impl<'a> Interpreter<'a> {
         index: usize,
         elem: Option<&Ty>,
     ) -> InterpResult<Option<Resolved>> {
+        // A block-base target (the empty projection a raw
+        // allocation pointer carries): the sequence runs
+        // over the block's own flat element sequence from
+        // its first slot. Without this the sequence write
+        // falls to the scalar byte-patch fallback, which
+        // reads the fresh block's storage as a word and
+        // writes the word back with one byte replaced --
+        // a multi-element copy into a fresh allocation
+        // (an `alloc` block filled by `copy_nonoverlapping`)
+        // stored arena garbage beside the first element.
+        if let Resolved::Alloc { id, projection } = target {
+            if projection.is_empty() && self.is_elem_block(*id) {
+                return Ok(Some(Resolved::Alloc {
+                    id: *id,
+                    projection: vec![RefProj::Index(index)],
+                }));
+            }
+        }
+        // A byte-displaced allocation target: the position
+        // denominates in bytes, so the sequence's elements
+        // advance from it by their byte size. The flat index
+        // rule below advances the raw slot by the element
+        // count instead, which conflates the byte position
+        // with an element position whenever an element is
+        // wider than a byte (a raw table's resize moving a
+        // bucket value whole from a byte-computed pointer:
+        // the second bucket landed one byte past the first
+        // rather than one element past it).
+        if let Resolved::Alloc { id, projection } = target {
+            if self.is_elem_block(*id) {
+                if let [RefProj::ByteOffset(d)] = projection.as_slice() {
+                    let elem_size = elem
+                        .and_then(|ty| self.ty_size(ty))
+                        .unwrap_or(1);
+                    let Some(step) =
+                        (index as i128).checked_mul(elem_size as i128)
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(at) = d.checked_add(step) else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(Resolved::Alloc {
+                        id: *id,
+                        projection: vec![RefProj::ByteOffset(at)],
+                    }));
+                }
+            }
+        }
         // A byte-denominated allocation target (see
         // `elem_block_projection`) reads its elements at the
         // byte slot, as the plain read/write paths do.
+        // The untranslated projection is kept: which
+        // denomination a folded index carries is a fact
+        // about how the position was formed, and the fold
+        // erases it (see the single-index rule below).
+        let orig_projection: &[RefProj] = match target {
+            Resolved::Alloc { projection, .. } => projection,
+            _ => &[],
+        };
         let byte_translated = match target {
             Resolved::Alloc { id, projection } => Some(Resolved::Alloc {
                 id: *id,
@@ -3907,9 +3968,78 @@ impl<'a> Interpreter<'a> {
         if let Resolved::Alloc { id, projection } = target {
             if self.is_elem_block(*id) {
                 if let [RefProj::Index(a)] = projection.as_slice() {
+                    // The step's denomination is the
+                    // position's own, decided where the
+                    // position was formed. A bare index step
+                    // denominates in elements: it is the
+                    // composition of element pointer
+                    // arithmetic, and the plain paths price
+                    // it by the block's element width (a
+                    // deque growth copying its ring from
+                    // the head element's pointer continues
+                    // at the next element, whatever type
+                    // the block has on record). An index
+                    // `elem_block_projection` folded out of
+                    // a byte displacement denominates in
+                    // bytes -- the sequence advances by the
+                    // copy's element size in bytes, since
+                    // advancing a byte slot by the element
+                    // count would land each wider element
+                    // one byte past the previous one's
+                    // start -- unless the fold itself
+                    // divided the displacement into an
+                    // element index (a sequence type on
+                    // record whose element size divides
+                    // the displacement, the fold's own
+                    // predicate). Any other shape keeps the
+                    // block's record as its denomination
+                    // evidence, as before.
+                    let elem_size = elem
+                        .and_then(|ty| self.ty_size(ty))
+                        .unwrap_or(1);
+                    let bare_index = matches!(
+                        orig_projection,
+                        [RefProj::Index(_)]
+                    );
+                    let folded = !bare_index
+                        && orig_projection.iter().any(|s| {
+                            matches!(s, RefProj::ByteOffset(_))
+                        });
+                    let folded_element = folded
+                        && match self.alloc_ty(*id) {
+                            Some(
+                                Ty::Array(elem_ty, _)
+                                | Ty::Slice(elem_ty),
+                            ) => orig_projection
+                                .iter()
+                                .find_map(|s| match s {
+                                    RefProj::ByteOffset(d) => {
+                                        usize::try_from(*d).ok()
+                                    }
+                                    _ => None,
+                                })
+                                .and_then(|i| {
+                                    self.ty_size_full(&elem_ty)
+                                        .filter(|size| {
+                                            *size > 0
+                                                && i as u64 % size
+                                                    == 0
+                                        })
+                                })
+                                .is_some(),
+                            _ => false,
+                        };
+                    let element_denominated = bare_index
+                        || folded_element
+                        || (!folded && self.alloc_ty(*id).is_some());
+                    let step = if element_denominated {
+                        index
+                    } else {
+                        index * elem_size as usize
+                    };
                     return Ok(Some(Resolved::Alloc {
                         id: *id,
-                        projection: vec![RefProj::Index(a + index)],
+                        projection: vec![RefProj::Index(a + step)],
                     }));
                 }
             }
@@ -5160,9 +5290,10 @@ impl<'a> Interpreter<'a> {
                 Some(Ok(()))
             }
             Resolved::Alloc { id, .. } => {
-                let mut store = self.allocs.borrow_mut();
-                let slot = store.get_mut(id)?;
-                *slot = value;
+                if self.alloc_entry(*id).is_none() {
+                    return None;
+                }
+                self.store_alloc_value(frames, *id, value);
                 Some(Ok(()))
             }
             Resolved::Value(..) => None,

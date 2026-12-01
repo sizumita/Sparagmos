@@ -8668,8 +8668,22 @@ fn array_iter_real_parts(state: &Value) -> Option<ArrayIterRealParts> {
         if fields.len() != 2 {
             return None;
         }
-        match (&fields[0], &fields[1]) {
-            (Value::Uint(a), Value::Uint(b)) => Some((variant, *a, *b)),
+        // A bound that travelled through an unrecorded
+        // (generic) word field carries its pointer
+        // spelling (an address word, or null for 0): the
+        // bound is the word itself.
+        let bound = |v: &Value| -> Option<u128> {
+            match v {
+                Value::Uint(a) => Some(*a),
+                Value::Ref(RefTarget::Address(addr)) => {
+                    Some(u128::from(*addr))
+                }
+                Value::Ref(RefTarget::Null) => Some(0),
+                _ => None,
+            }
+        };
+        match (bound(&fields[0]), bound(&fields[1])) {
+            (Some(a), Some(b)) => Some((variant, a, b)),
             _ => None,
         }
     };

@@ -1401,10 +1401,11 @@ impl<'a> Interpreter<'a> {
     /// Adjust one reference count (field 0 = strong, 1 = weak) of
     /// allocation `id` by `delta`; returns the new count.
     fn rc_adjust_count(&self, id: u64, field: usize, delta: i128) -> InterpResult<u128> {
-        let mut store = self.allocs.borrow_mut();
-        let inner = store.get_mut(&id).ok_or_else(|| self.missing_alloc(id))?;
+        let mut inner = self
+            .alloc_value(id)
+            .ok_or_else(|| self.missing_alloc(id))?;
         let kind = inner.kind_name();
-        let leaf = count_leaf_mut(inner, field).ok_or_else(|| {
+        let leaf = count_leaf_mut(&mut inner, field).ok_or_else(|| {
             InterpError::type_mismatch(
                 "reference-counted allocation",
                 "an RcInner/ArcInner aggregate",
@@ -1418,6 +1419,7 @@ impl<'a> Interpreter<'a> {
             ));
         }
         *leaf = next as u128;
+        self.store_alloc_value(&[], id, inner);
         Ok(next as u128)
     }
 
@@ -1450,9 +1452,8 @@ impl<'a> Interpreter<'a> {
     /// block's slot / wrapper steps (see `rc_inner_prefix`).
     pub(crate) fn rc_inner_loc(&self, value: &Value) -> Option<(u64, Vec<RefProj>)> {
         let id = rc_handle_id(value)?;
-        let store = self.allocs.borrow();
-        let inner = store.get(&id)?;
-        rc_inner_prefix(inner).map(|prefix| (id, prefix))
+        let inner = self.alloc_value(id)?;
+        rc_inner_prefix(&inner).map(|prefix| (id, prefix))
     }
 
     /// The projection naming the pointee (the inner
@@ -1489,8 +1490,7 @@ impl<'a> Interpreter<'a> {
         if weak == 0 {
             let inner = self.alloc_base(id)?;
             if count_leaf(&inner, 0) == Some(0) {
-                self.release_alloc_address(id);
-                self.allocs.borrow_mut().remove(&id);
+                self.free_alloc(id);
             }
         }
         Ok(())

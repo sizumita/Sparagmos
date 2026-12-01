@@ -1025,24 +1025,36 @@ impl<'a> Interpreter<'a> {
                                             && self.is_elem_block(*id)
                                             && {
                                                 // Only the block's shape
-                                                // is judged here, so the
-                                                // store is borrowed for
-                                                // the check: cloning the
-                                                // block's whole contents
-                                                // (a raw table's bucket
-                                                // array, say) to learn
-                                                // that it is a tuple would
-                                                // price every dereference
-                                                // of its base pointer at
-                                                // the block's full size.
-                                                let store = self.allocs.borrow();
-                                                matches!(
-                                                    store.get(id),
-                                                    Some(
-                                                        Value::Tuple(_)
-                                                            | Value::Bytes(_),
+                                                // is judged here: a
+                                                // handle-held block is
+                                                // judged by its value's
+                                                // shape, without cloning
+                                                // the block's whole
+                                                // contents (a raw table's
+                                                // bucket array, say) to
+                                                // learn it is a tuple; a
+                                                // memory-backed block's
+                                                // storage is its bytes
+                                                // or its element
+                                                // sequence in guest
+                                                // memory, either of which
+                                                // is the shape this check
+                                                // names, so its liveness
+                                                // alone decides.
+                                                if self.alloc_is_handle_held(*id) {
+                                                    let store =
+                                                        self.alloc_handles.borrow();
+                                                    matches!(
+                                                        store.get(id),
+                                                        Some(
+                                                            Value::Tuple(_)
+                                                                | Value::Bytes(_),
+                                                        )
                                                     )
-                                                )
+                                                } else {
+                                                    self.alloc_entry(*id)
+                                                        .is_some()
+                                                }
                                             } =>
                                     {
                                         Resolved::Alloc {
@@ -1838,7 +1850,7 @@ impl<'a> Interpreter<'a> {
         // type the home body's table carries, a static's
         // declared type is in the program's table, and an
         // allocation's is in the record its creation point left
-        // (see the `alloc_tys` field). When that type is an ADT
+        // in the allocation table. When that type is an ADT
         // other than `MaybeUninit` itself, an enum stored at
         // the position is that ADT's own value, never a wrapper
         // layer. Positions whose home type the model does not
@@ -2894,6 +2906,40 @@ impl<'a> Interpreter<'a> {
 
 
 
+    /// The length a `Len` rvalue denotes from the place's
+    /// declared type alone, when the walk ends at an array:
+    /// the count is part of the type, so neither a fat
+    /// pointer the place's storage travelled in (an
+    /// allocation's byte-size metadata, the form an
+    /// allocator's byte-slice return takes) nor the
+    /// storage's materialised byte form may answer for it.
+    pub(crate) fn declared_array_len(
+        &self,
+        body: &Body,
+        place: &Place,
+    ) -> Option<u128> {
+        let mut ty = body.local_ty(place.local)?.clone();
+        for step in &place.projection {
+            match step {
+                ProjectionElem::Deref => {
+                    ty = match ty {
+                        Ty::Ref(inner) => (*inner).clone(),
+                        _ => return None,
+                    };
+                }
+                ProjectionElem::Field(i) => {
+                    ty = self.adt_field_ty(&ty, 0, *i as usize)?;
+                }
+                ProjectionElem::Downcast(_) => {}
+                _ => return None,
+            }
+        }
+        match ty {
+            Ty::Array(_, n) => Some(u128::from(n)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fat_deref_len(
         &self,
         frames: &[Frame],
@@ -3104,9 +3150,25 @@ impl<'a> Interpreter<'a> {
         if !matches!(place.projection.last(), Some(ProjectionElem::Field(_))) {
             return None;
         }
+        // Strip every trailing field step, not just the
+        // last: an unsized tail can sit behind a chain of
+        // single-field wrappers (an `OsStr`'s tail slice
+        // behind its `Slice` newtype, a `CStr`'s behind its
+        // own), and every step of the chain denotes the
+        // same tail, whose metadata is the enclosing
+        // pointer's. A sized field in the chain reports
+        // its own length through the value read before this
+        // fallback is consulted, so the strip only ever
+        // prices the tail it names.
+        let mut end = place.projection.len();
+        while end > 0
+            && matches!(place.projection[end - 1], ProjectionElem::Field(_))
+        {
+            end -= 1;
+        }
         let stripped = Place {
             local: place.local,
-            projection: place.projection[..place.projection.len() - 1].to_vec(),
+            projection: place.projection[..end].to_vec(),
         };
         if let Some(len) = self.fat_deref_len(frames, body, &stripped) {
             return Some(len);

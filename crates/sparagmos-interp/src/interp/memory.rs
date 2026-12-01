@@ -825,6 +825,305 @@ impl<'a> Interpreter<'a> {
     /// declared types); with `None` the copy reads the element
     /// boundary off the values' shapes alone, as it did before the
     /// type was threaded through.
+    /// The destination side of a byte-granular copy whose
+    /// source read as one scalar tree (see
+    /// `exec_copy_nonoverlapping`): the copy has already
+    /// denominated the value's exact byte image through
+    /// `tree_to_bytes`, so when the destination is a raw
+    /// element block the bytes land in its guest memory at
+    /// the byte position the target names -- the bare value
+    /// is not re-denominated at the block's write paths,
+    /// where its leaf widths cannot be recovered (a bucket
+    /// copied out of a hash table at `(i32, i32)` would
+    /// otherwise be re-priced at the platform word,
+    /// overwriting the neighbouring bucket and recording a
+    /// false element type, or demote the block outright).
+    /// The tree's denominated type is recorded for the
+    /// block when it has none: it is the type the copy
+    /// itself just proved the bytes decode under, and the
+    /// block's later displaced field reads denominate
+    /// through it. `None` when the destination is not such
+    /// a block, is handle-held (its fiction is the store
+    /// the copy's value write must reach), or the position
+    /// does not land inside the block.
+    /// Whether a whole-value read at `target` would price
+    /// its position by the allocation's recorded element
+    /// denomination rather than by the byte position a
+    /// byte-granular copy means: the target is a
+    /// memory-resident raw element block, whose slots are
+    /// byte positions for the copy's byte-denominated
+    /// pointers, while `read_resolved` walks the block's
+    /// element sequence at the recorded width. A tree read
+    /// at such a position can land on a different element
+    /// (or on the block's byte-priced tail regions) and
+    /// still serialise as a plausible scalar tree, so a
+    /// byte copy must not source its bytes from it.
+    fn copy_probe_mispriced(&self, target: &Resolved) -> bool {
+        let Resolved::Alloc { id, .. } = target else {
+            return false;
+        };
+        self.is_elem_block(*id) && !self.alloc_is_handle_held(*id)
+    }
+
+    /// The `n` bytes a byte-granular copy moves out of a
+    /// memory-resident raw block, read from the block's
+    /// guest memory at the copy's own byte position (the
+    /// position `copy_bytes_into_elem_block` writes to:
+    /// a bare offset or index step denominates a byte
+    /// position there). The block's bytes are the
+    /// authoritative image of its content -- the codec is
+    /// the only value/bytes path for a memory-resident
+    /// block, and a byte copy moves bytes -- so they, not
+    /// a whole-value read at a possibly element-priced
+    /// position, denominate the transfer. `None` when the
+    /// target is not such a block, the position does not
+    /// resolve, or the span is not fully initialised (the
+    /// caller's other paths judge those copies).
+    fn copy_source_memory_bytes(
+        &self,
+        target: &Resolved,
+        n: usize,
+    ) -> Option<Vec<u8>> {
+        let Resolved::Alloc { id, projection } = target else {
+            return None;
+        };
+        let id = *id;
+        if self.alloc_is_handle_held(id) {
+            return None;
+        }
+        let info = self.alloc_entry(id)?;
+        if !info.elem_block && !info.flat_bytes {
+            return None;
+        }
+        let pos: u64 = match projection.as_slice() {
+            [] => 0,
+            [RefProj::ByteOffset(d)] if *d >= 0 => *d as u64,
+            [RefProj::Index(k)] => *k as u64,
+            _ => return None,
+        };
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        let mut buf = vec![0u8; n];
+        let span = self
+            .memory
+            .borrow()
+            .read_span(addr + pos, &mut buf)
+            .ok()?;
+        if matches!(span, Some(crate::interp::guestmem::InitSpan::AllInit)) {
+            Some(buf)
+        } else {
+            None
+        }
+    }
+
+    /// As `copy_source_memory_bytes`, but the span may
+    /// contain uninitialised bytes: an element's byte
+    /// image includes its type's padding, which no store
+    /// initialises, so a bulk copy out of a raw block
+    /// (a table's resize moving its buckets) spans holes
+    /// by construction. Returns the bytes -- zeroes in
+    /// the holes -- with the holes' mask, so the caller
+    /// can return the destination's holes to the
+    /// uninitialised state after the copy, keeping the
+    /// copy's byte-and-init image exact.
+    fn copy_source_memory_bytes_maybe(
+        &self,
+        target: &Resolved,
+        n: usize,
+    ) -> Option<(Vec<u8>, Vec<bool>)> {
+        let Resolved::Alloc { id, projection } = target else {
+            return None;
+        };
+        let id = *id;
+        if self.alloc_is_handle_held(id) {
+            return None;
+        }
+        let info = self.alloc_entry(id)?;
+        if !info.elem_block && !info.flat_bytes {
+            return None;
+        }
+        let pos: u64 = match projection.as_slice() {
+            [] => 0,
+            [RefProj::ByteOffset(d)] if *d >= 0 => *d as u64,
+            [RefProj::Index(k)] => *k as u64,
+            _ => return None,
+        };
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        let bytes = self
+            .memory
+            .borrow()
+            .read_bytes_maybe(addr + pos, n as u64)
+            .ok()?;
+        let mut out = Vec::with_capacity(n);
+        let mut init = Vec::with_capacity(n);
+        for byte in bytes {
+            init.push(byte.is_some());
+            out.push(byte.unwrap_or(0));
+        }
+        Some((out, init))
+    }
+
+    /// As `copy_bytes_into_elem_block`, reporting the byte
+    /// position the image landed at alongside the outcome.
+    fn copy_bytes_into_elem_block_at(
+        &self,
+        dst_target: &Resolved,
+        tree: &Value,
+        bytes: &[u8],
+    ) -> Option<(u64, InterpResult<()>)> {
+        let pos = match dst_target {
+            Resolved::Alloc { projection, .. } => match projection.as_slice() {
+                [] => Some(0u64),
+                [RefProj::ByteOffset(d)] if *d >= 0 => Some(*d as u64),
+                [RefProj::Index(k)] => Some(*k as u64),
+                _ => None,
+            },
+            _ => None,
+        }?;
+        self.copy_bytes_into_elem_block(dst_target, tree, bytes)
+            .map(|done| (pos, done))
+    }
+
+    fn copy_bytes_into_elem_block(
+        &self,
+        dst_target: &Resolved,
+        tree: &Value,
+        bytes: &[u8],
+    ) -> Option<InterpResult<()>> {
+        let Resolved::Alloc { id, projection } = dst_target else {
+            return None;
+        };
+        let id = *id;
+        if !self.is_elem_block(id) || self.alloc_is_handle_held(id) {
+            return None;
+        }
+        // The copy is byte-granular, so the target's lone
+        // step denominates a byte position in either form.
+        let pos: u64 = match projection.as_slice() {
+            [] => 0,
+            [RefProj::ByteOffset(d)] if *d >= 0 => *d as u64,
+            [RefProj::Index(k)] => *k as u64,
+            _ => return None,
+        };
+        let extent = self
+            .alloc_entry(id)
+            .map(|info| info.size)
+            .unwrap_or(0);
+        if pos + bytes.len() as u64 > extent {
+            return None;
+        }
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        // A copy landing at the block's base denominates
+        // the block's elements with its tree's type; a
+        // copy into a later region (a raw table's control
+        // bytes cloned into their mirror at the block's
+        // tail is the standing example) denominates only
+        // the bytes it touches -- recording its byte type
+        // as the block's element type would misprice
+        // every element access that trusts the record.
+        if pos == 0 && self.alloc_ty(id).is_none() {
+            if let Some(t) = Self::scalar_tree_ty(tree, bytes.len()) {
+                self.record_alloc_ty(id, t);
+            }
+        }
+        let mut mem = self.memory.borrow_mut();
+        Some(mem.write_bytes(addr + pos, bytes))
+    }
+
+    /// The type a scalar tree denominates when serialised
+    /// to exactly `total` bytes (the denomination
+    /// `tree_to_bytes` proves): every leaf shares one
+    /// width, `total * 8 / leaf_count` bits, and one kind.
+    /// `None` for a shape with no such denomination -- a
+    /// mixed tree, a non-scalar leaf, an ADT structure the
+    /// model cannot name as a type from a value alone, or
+    /// a width the model does not store.
+    fn scalar_tree_ty(value: &Value, total: usize) -> Option<Ty> {
+        fn leaves(value: &Value, out: &mut Vec<Value>) -> Option<()> {
+            match value {
+                Value::Tuple(items) => {
+                    for item in items {
+                        leaves(item, out)?;
+                    }
+                    Some(())
+                }
+                Value::Enum { fields, .. } => {
+                    for field in fields {
+                        leaves(field, out)?;
+                    }
+                    Some(())
+                }
+                Value::Int(_)
+                | Value::Uint(_)
+                | Value::Float(_)
+                | Value::Bool(_) => {
+                    out.push(value.clone());
+                    Some(())
+                }
+                _ => None,
+            }
+        }
+        let mut flat = Vec::new();
+        leaves(value, &mut flat)?;
+        let count = flat.len() as u32;
+        if count == 0 || (total as u32).checked_mul(8)? % count != 0 {
+            return None;
+        }
+        let width = total as u32 * 8 / count;
+        let first = &flat[0];
+        if !flat.iter().all(|leaf| {
+            matches!(
+                (first, leaf),
+                (Value::Int(_), Value::Int(_))
+                    | (Value::Uint(_), Value::Uint(_))
+                    | (Value::Float(_), Value::Float(_))
+                    | (Value::Bool(_), Value::Bool(_))
+            )
+        }) {
+            return None;
+        }
+        fn build(value: &Value, width: u32) -> Option<Ty> {
+            match value {
+                Value::Int(_) => Some(Ty::Int(match width {
+                    8 => crate::ir::IntTy::I8,
+                    16 => crate::ir::IntTy::I16,
+                    32 => crate::ir::IntTy::I32,
+                    64 => crate::ir::IntTy::I64,
+                    128 => crate::ir::IntTy::I128,
+                    _ => return None,
+                })),
+                Value::Uint(_) => Some(Ty::Uint(match width {
+                    8 => crate::ir::UintTy::U8,
+                    16 => crate::ir::UintTy::U16,
+                    32 => crate::ir::UintTy::U32,
+                    64 => crate::ir::UintTy::U64,
+                    128 => crate::ir::UintTy::U128,
+                    _ => return None,
+                })),
+                Value::Float(_) => Some(Ty::Float(match width {
+                    32 => crate::ir::FloatTy::F32,
+                    64 => crate::ir::FloatTy::F64,
+                    _ => return None,
+                })),
+                Value::Bool(_) => {
+                    if width == 8 {
+                        Some(Ty::Bool)
+                    } else {
+                        None
+                    }
+                }
+                Value::Tuple(items) => Some(Ty::Tuple(
+                    items
+                        .iter()
+                        .map(|item| build(item, width))
+                        .collect::<Option<Vec<_>>>()?,
+                )),
+                Value::Enum { .. } => None,
+                _ => None,
+            }
+        }
+        build(value, width)
+    }
+
     pub(crate) fn exec_copy_nonoverlapping(
         &self,
         frames: &mut Vec<Frame>,
@@ -907,20 +1206,63 @@ impl<'a> Interpreter<'a> {
                     ),
                 };
                 if n > 1 && byte_granular {
-                    let dst_tree = self
-                        .read_resolved(frames, &dst_target)
-                        .ok()
-                        .filter(|v| is_scalar_tree(v));
-                    let src_tree = if dst_tree.is_none() {
+                    // A memory-resident raw block source gives
+                    // up its bytes directly (see
+                    // `copy_source_memory_bytes`): the block's
+                    // recorded element denomination must not
+                    // reprice the copy's byte position, the
+                    // divergence that let a raw table's resize
+                    // copy its control region over a bucket.
+                    let src_mem_bytes =
+                        self.copy_source_memory_bytes(&src_target, n);
+                    // A span the strict read refuses for
+                    // its uninitialised holes (an element's
+                    // padding) still copies byte-exactly
+                    // between two raw blocks: the bytes move
+                    // with their holes, and the holes are
+                    // returned to uninitialised at the
+                    // destination after the write.
+                    let (src_mem_bytes, src_mem_holes) =
+                        match (src_mem_bytes, &src_target, &dst_target) {
+                            (None, Resolved::Alloc { .. }, Resolved::Alloc { .. }) => {
+                                match self.copy_source_memory_bytes_maybe(
+                                    &src_target,
+                                    n,
+                                ) {
+                                    Some((bytes, init)) => {
+                                        (Some(bytes), Some(init))
+                                    }
+                                    None => (None, None),
+                                }
+                            }
+                            (bytes, _, _) => (bytes, None),
+                        };
+                    let dst_tree = if self.copy_probe_mispriced(&dst_target) {
+                        None
+                    } else {
+                        self.read_resolved(frames, &dst_target)
+                            .ok()
+                            .filter(|v| is_scalar_tree(v))
+                    };
+                    let src_tree = if dst_tree.is_none()
+                        && src_mem_bytes.is_none()
+                        && !self.copy_probe_mispriced(&src_target)
+                    {
                         self.read_resolved(frames, &src_target)
                             .ok()
                             .filter(|v| is_scalar_tree(v))
                     } else {
                         None
                     };
-                    if dst_tree.is_some() || src_tree.is_some() {
+                    if dst_tree.is_some()
+                        || src_tree.is_some()
+                        || src_mem_bytes.is_some()
+                    {
                         let bytes = match &src_tree {
                             Some(tree) => tree_to_bytes(tree, n),
+                            None if src_mem_bytes.is_some() => {
+                                src_mem_bytes.clone()
+                            }
                             None => {
                                 // The source's units as bytes: a
                                 // unit can be a one-field wrapper
@@ -970,6 +1312,128 @@ impl<'a> Interpreter<'a> {
                                     return Ok(());
                                 }
                             }
+                            // A raw element block destination
+                            // takes the byte image itself,
+                            // whatever denominated the source:
+                            // the bytes are exact by
+                            // construction on every path that
+                            // reaches here (a serialised tree,
+                            // the block's own memory image, or
+                            // the per-unit sequence reads).
+                            if src_tree.is_none() {
+                                let marker = Value::Bytes(bytes.clone());
+                                if let Some((pos, done)) = self
+                                    .copy_bytes_into_elem_block_at(
+                                        &dst_target, &marker, &bytes,
+                                    )
+                                {
+                                    // The copy denominates the
+                                    // destination block: a verbatim
+                                    // image of whole elements of the
+                                    // source block's recorded element
+                                    // type, landing at an element
+                                    // boundary, names that type as
+                                    // the destination's element type
+                                    // when the destination has none on
+                                    // record -- the denomination the
+                                    // tree-carrying copy path used to
+                                    // record from the source tree, and
+                                    // the one the table's own later
+                                    // element writes are judged by.
+                                    if done.is_ok() {
+                                        if let Some(init) = &src_mem_holes {
+                                            if let Resolved::Alloc {
+                                                id: dst_id,
+                                                ..
+                                            } = &dst_target
+                                            {
+                                                if let Some(dst_addr) = self
+                                                    .alloc_addrs
+                                                    .borrow()
+                                                    .get(dst_id)
+                                                    .copied()
+                                                {
+                                                    let mut mem =
+                                                        self.memory
+                                                            .borrow_mut();
+                                                    let mut run: Option<
+                                                        u64,
+                                                    > = None;
+                                                    for (off, is_init) in
+                                                        init.iter()
+                                                            .enumerate()
+                                                    {
+                                                        let at = pos
+                                                            + off as u64;
+                                                        match (
+                                                            is_init, run,
+                                                        ) {
+                                                            (false, None) => {
+                                                                run =
+                                                                    Some(at);
+                                                            }
+                                                            (true, Some(
+                                                                start,
+                                                            )) => {
+                                                                let _ = mem
+                                                                    .mark_uninit(
+                                                                        dst_addr
+                                                                            + start,
+                                                                        at - start,
+                                                                    );
+                                                                run = None;
+                                                            }
+                                                            _ => {}
+                                                        }
+                                                    }
+                                                    if let Some(start) =
+                                                        run
+                                                    {
+                                                        let _ = mem
+                                                            .mark_uninit(
+                                                                dst_addr
+                                                                    + start,
+                                                                pos + init
+                                                                    .len()
+                                                                    as u64
+                                                                    - start,
+                                                            );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if let (
+                                            Resolved::Alloc { id: src_id, .. },
+                                            Resolved::Alloc { id: dst_id, .. },
+                                        ) = (&src_target, &dst_target)
+                                        {
+                                            if self.alloc_ty(*dst_id).is_none() {
+                                                if let Some(t) =
+                                                    self.alloc_ty(*src_id)
+                                                {
+                                                    if let Some(size) = self
+                                                        .ty_size_full(&t)
+                                                    {
+                                                        if size > 0
+                                                            && (bytes.len()
+                                                                as u64)
+                                                                % size
+                                                                == 0
+                                                            && pos % size == 0
+                                                        {
+                                                            self.record_alloc_ty(
+                                                                *dst_id,
+                                                                t.clone(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    return done;
+                                }
+                            }
                             if let Some(tree) = &src_tree {
                                 // The copy moves exactly the source
                                 // value's bytes (`tree_to_bytes`
@@ -982,6 +1446,20 @@ impl<'a> Interpreter<'a> {
                                 // (a hash table's resize copying its
                                 // buckets byte-granularly).
                                 let tree = tree.clone();
+                                // A raw element block destination
+                                // takes the byte image itself: the
+                                // copy has already denominated it
+                                // exactly, and the bare value's leaf
+                                // widths cannot be re-derived at
+                                // the block's write paths (see
+                                // `copy_bytes_into_elem_block`).
+                                if let Some(done) = self
+                                    .copy_bytes_into_elem_block(
+                                        &dst_target, &tree, &bytes,
+                                    )
+                                {
+                                    return done;
+                                }
                                 self.write_resolved(frames, &dst_target, tree)?;
                                 return Ok(());
                             }
@@ -2068,6 +2546,23 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The (buffer pointer, capacity) of a `String` value in
+    /// its real aggregate form — the one-field wrapper around
+    /// the real-form `Vec<u8>` — or `None` for the abstract
+    /// string form and every other shape.
+    pub(crate) fn string_real_buffer(value: &Value) -> Option<(Value, u128)> {
+        let Value::Enum { fields, .. } = value else {
+            return None;
+        };
+        let inner = fields.first()?;
+        if crate::builtins::vec_real_aggregate_parts(inner).is_none() {
+            return None;
+        }
+        let ptr = Self::real_vec_buffer_ptr(inner)?;
+        let cap = Self::real_vec_cap(inner)?;
+        Some((ptr, cap))
+    }
+
     /// The capacity a vector value in its real aggregate
     /// form stores in its `RawVecInner` slot (the one-field
     /// `UsizeNoHighBit` wrapper around the count), or `None`
@@ -2674,7 +3169,9 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         match ty {
             Some(t) if is_maybe_uninit_ty(t) => Ok(maybe_uninit_form(Value::Uninit)),
-            _ => Err(InterpError::UninitializedRead { func, place }),
+            _ => {
+                Err(InterpError::UninitializedRead { func, place })
+            }
         }
     }
 
@@ -2873,6 +3370,621 @@ impl<'a> Interpreter<'a> {
 }
 
 impl<'a> Interpreter<'a> {
+    /// The projected read over an allocation's root value:
+    /// the value walk the read path runs for a handle-held
+    /// allocation, and for a memory-backed allocation over
+    /// the value its bytes load. An element block's stored
+    /// form is a prefix of its extent (it grows on write;
+    /// see the allocation arm of `write_resolved`): a read
+    /// whose first index step lands past the written prefix
+    /// addresses a slot that was never written, and an index
+    /// step the projector bounds against the prefix measures
+    /// the prefix, not the allocation — both are
+    /// uninitialised reads, never guest bounds violations
+    /// (a guest panic is control flow, not a read result).
+    fn alloc_projected_read(
+        &self,
+        base: &Value,
+        id: u64,
+        projection: &[RefProj],
+        ty: Option<&Ty>,
+        func: String,
+        place_desc: String,
+    ) -> InterpResult<Value> {
+        let past_unwritten = self.is_elem_block(id)
+            && match (base, projection.first()) {
+                (Value::Tuple(items), Some(RefProj::Index(i))) => {
+                    *i >= items.len()
+                }
+                _ => false,
+            };
+        let root_ty = self.alloc_ty(id);
+        let value = match self.project_value_ref_t(
+            base,
+            projection,
+            &func,
+            &place_desc,
+            root_ty,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                let prefix_bounds = is_index_oob_error(&e);
+                if past_unwritten || prefix_bounds {
+                    return self.uninit_read_value(ty, func, place_desc);
+                }
+                return Err(e);
+            }
+        };
+        if value == Value::Uninit {
+            return self.uninit_read_value(ty, func, place_desc);
+        }
+        Ok(value)
+    }
+
+    /// The byte-priced reads of a memory-backed allocation
+    /// (see the allocation arm of `read_resolved_typed`): a
+    /// byte-displaced position reads the value the caller's
+    /// type names at the displaced address; a position the
+    /// mirror pricing denominates loads through the codec at
+    /// its address; an element position of a raw block loads
+    /// the element through the codec at its byte address,
+    /// priced by the caller's element type or — for an
+    /// untyped bulk access — by the block's recorded element
+    /// width, whose bytes construct the unsigned word the
+    /// bulk paths carry. `None` when no byte pricing judges
+    /// the position: the whole-value walk then runs over the
+    /// value the allocation's bytes load.
+    fn alloc_memory_read(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        projection: &[RefProj],
+        ty: Option<&Ty>,
+        func: &str,
+        place_desc: &str,
+    ) -> Option<InterpResult<Value>> {
+        let Resolved::Alloc {
+            id,
+            projection: original,
+        } = target
+        else {
+            return None;
+        };
+        let id = *id;
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        let codec = crate::interp::codec::Codec::lenient(&self.program());
+        // A byte-displaced position (the target's own first
+        // step, before the element-block translation): the
+        // displacement denominates in bytes over the block's
+        // storage.
+        if let Some(RefProj::ByteOffset(d)) = original.first() {
+            if *d < 0 {
+                return None;
+            }
+            let at = addr.checked_add(*d as u64)?;
+            // With steps remaining, the position's value is
+            // the aggregate the steps walk into: the element
+            // type on record for the block denominates it
+            // when the displacement is a whole number of
+            // elements (a bucket field read through a
+            // byte-displaced pointer is the canonical case).
+            // A lone byte-displaced read with no type
+            // evidence keeps the byte denomination.
+            let recorded = if original.len() > 1
+                && matches!(
+                    original.get(1),
+                    Some(RefProj::Field(_)) | Some(RefProj::Downcast(_))
+                )
+            {
+                self.alloc_ty(id).and_then(|t| {
+                    let size = self.ty_size_full(&t)?;
+                    if size == 0 || (*d as u64) % size != 0 {
+                        return None;
+                    }
+                    let value =
+                        codec.load(&self.memory.borrow(), at, &t).ok()?;
+                    // The recorded denomination stands
+                    // only when the element it loads can
+                    // take the remaining steps: a record
+                    // naming a narrower type than the
+                    // element (a byte type a control-region
+                    // copy left on a table block) loads a
+                    // scalar the steps cannot enter, and
+                    // the caller's own denomination must
+                    // judge the read instead.
+                    match self.project_value_ref_t(
+                        &value,
+                        &original[1..],
+                        func,
+                        place_desc,
+                        Some(t.clone()),
+                    ) {
+                        Ok(_) => Some((t, value)),
+                        Err(_) => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let (value, value_ty) = match (ty, recorded) {
+                (_, Some((t, value))) => (value, Some(t)),
+                (Some(t), None) => (
+                    match codec.load(&self.memory.borrow(), at, t) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return None;
+                        }
+                    },
+                    Some(t.clone()),
+                ),
+                (None, Some((t, value))) => (value, Some(t)),
+                (None, None) => {
+                    let mut buf = [0u8; 1];
+                    let value = match self.memory.borrow().read_span(at, &mut buf) {
+                        Ok(Some(crate::interp::guestmem::InitSpan::AllInit)) => {
+                            Value::Uint(u128::from(buf[0]))
+                        }
+                        Ok(_) => {
+                            Value::Uninit
+                        }
+                        Err(_) => return None,
+                    };
+                    (value, None)
+                }
+            };
+            if original.len() > 1 {
+                let projected = self.project_value_ref_t(
+                    &value,
+                    &original[1..],
+                    func,
+                    place_desc,
+                    value_ty,
+                );
+                return Some(projected.and_then(|v| {
+                    if v == Value::Uninit {
+                        self.uninit_read_value(
+                            ty,
+                            func.to_string(),
+                            place_desc.to_string(),
+                        )
+                    } else {
+                        Ok(v)
+                    }
+                }));
+            }
+            return Some(if value == Value::Uninit {
+                self.uninit_read_value(ty, func.to_string(), place_desc.to_string())
+            } else {
+                Ok(value)
+            });
+        }
+        // A position the mirror pricing denominates in bytes
+        // (a typed root's own positions). Element blocks
+        // decline the mirror pricing: the type on record for
+        // a block denominates its elements, not a root value
+        // the projection walks into -- pricing an element
+        // position as a walk into the recorded type reads the
+        // element's own first field where the element itself
+        // is meant (a box's array, read back for its length
+        // metadata, is the canonical case). The element
+        // paths below price a block's positions.
+        if !self.is_elem_block(id) {
+            if let Some((at, leaf_ty)) = self.mirror_position(frames, target) {
+            if let Ok(value) = codec.load(&self.memory.borrow(), at, &leaf_ty) {
+                    return Some(if value == Value::Uninit {
+                        self.uninit_read_value(
+                            ty,
+                            func.to_string(),
+                            place_desc.to_string(),
+                        )
+                    } else {
+                        Ok(value)
+                    });
+                }
+            }
+        }
+        if !self.is_elem_block(id) {
+            return None;
+        }
+        match projection.first() {
+            Some(RefProj::Index(i)) => {
+                let i = *i;
+                // A position inside the element through a
+                // union field: the field's value decodes from
+                // its byte image at the element's position,
+                // priced at the union's stride (see
+                // `alloc_union_field_read`).
+                if let Some(RefProj::UnionField { idx, table }) =
+                    projection.get(1)
+                {
+                    return self.alloc_union_field_read(
+                        id, addr, i, *idx, *table, &projection[2..],
+                        func, place_desc,
+                    );
+                }
+                // Two index steps in a row: the first names
+                // a position in the block's flat sequence
+                // (a slice base formed at the block's first
+                // element) and the second continues from it,
+                // unless the value stored at the first
+                // position is itself an aggregate the second
+                // index ranges over (a nested array value in
+                // the block) -- the reading
+                // `seq_element_target` gives sequence
+                // targets, mirrored for reads. Without it
+                // the pair resolves through the block's
+                // handle-held value, whose element sequence
+                // ends where the value was first built,
+                // while the block's bytes run on (a grown
+                // vector buffer read back by index).
+                if let Some(RefProj::Index(j)) = projection.get(1) {
+                    let j = *j;
+                    let head_target = Resolved::Alloc {
+                        id,
+                        projection: vec![RefProj::Index(i)],
+                    };
+                    if let Some(Ok(head_value)) = self
+                        .alloc_memory_read(
+                            frames,
+                            &head_target,
+                            &[RefProj::Index(i)],
+                            None,
+                            func,
+                            place_desc,
+                        )
+                    {
+                        let absorbs = match &head_value {
+                            Value::Tuple(items) => j < items.len(),
+                            Value::Bytes(bytes) => j < bytes.len(),
+                            _ => false,
+                        };
+                        if !absorbs {
+                            let mut flat =
+                                vec![RefProj::Index(i + j)];
+                            flat.extend_from_slice(&projection[2..]);
+                            let flat_target = Resolved::Alloc {
+                                id,
+                                projection: flat.clone(),
+                            };
+                            return self.alloc_memory_read(
+                                frames,
+                                &flat_target,
+                                &flat,
+                                ty,
+                                func,
+                                place_desc,
+                            );
+                        }
+                    }
+                }
+                // The denominations an element position can
+                // carry, in the order they are trusted: the
+                // caller's own type, the element type on
+                // record for the block, the element width on
+                // record, and the byte denomination. A raw
+                // block mixes denominations (a table's buckets
+                // under one type, its control bytes as bytes),
+                // so a denomination is only taken when the
+                // position it names lands inside the block's
+                // extent and loads there; the first one that
+                // does stands.
+                let extent = self
+                    .alloc_entry(id)
+                    .map(|info| info.size)
+                    .unwrap_or(0);
+                let mut denominations: Vec<(Option<Ty>, u64)> = Vec::new();
+                if let Some(t) = ty {
+                    if let Some(size) = self.ty_size_full(t) {
+                        denominations.push((Some(t.clone()), size));
+                    }
+                }
+                if ty.is_none() || projection.len() > 1 {
+                    if let Some(t) = self.alloc_ty(id) {
+                        if let Some(size) = self.ty_size_full(&t) {
+                            // A recorded sequence type that
+                            // spans the whole block is the
+                            // block's root, not an element
+                            // denomination: an index over it
+                            // names one of the sequence's
+                            // elements (a boxed array read
+                            // back through a slice). A
+                            // sequence type smaller than the
+                            // block denominates its elements,
+                            // as recorded.
+                            if size == extent {
+                                if let Ty::Array(elem, _)
+                                | Ty::Slice(elem) = &t
+                                {
+                                    if let Some(esize) =
+                                        self.ty_size_full(elem)
+                                    {
+                                        denominations.push((
+                                            Some((**elem).clone()),
+                                            esize,
+                                        ));
+                                    }
+                                }
+                            }
+                            denominations.push((Some(t), size));
+                        }
+                    }
+                    if let Some(width) = self.elem_block_width(id) {
+                        denominations.push((None, width));
+                    }
+                }
+                denominations.push((None, 1));
+                let mut found: Option<(Ty, Value)> = None;
+                let mut found_untyped: Option<Value> = None;
+                let mut found_untyped_width: u64 = 0;
+                for (elem_ty, elem_size) in denominations {
+                    if elem_size == 0 {
+                        continue;
+                    }
+                    let Some(at) = (i as u64)
+                        .checked_mul(elem_size)
+                        .and_then(|off| addr.checked_add(off))
+                    else {
+                        continue;
+                    };
+                    if at + elem_size > addr + extent {
+                        continue;
+                    }
+                    match &elem_ty {
+                        Some(t) => {
+                            if let Ok(v) =
+                                codec.load(&self.memory.borrow(), at, t)
+                            {
+                                // With steps remaining, the
+                                // denomination only stands when
+                                // the element it loads can take
+                                // them: the caller's leaf type
+                                // denominates a lone index, not
+                                // the outer step of a walk into
+                                // an aggregate element.
+                                if projection.len() > 1 {
+                                    // An index step over a
+                                    // scalar element is the
+                                    // projector's byte-storage
+                                    // reading, not this walk's
+                                    // next element: the
+                                    // denomination that loaded
+                                    // a scalar cannot take an
+                                    // index step.
+                                    if matches!(
+                                        projection.get(1),
+                                        Some(RefProj::Index(_))
+                                            | Some(RefProj::Field(_))
+                                            | Some(RefProj::Downcast(_))
+                                    ) && matches!(
+                                        v,
+                                        Value::Bool(_)
+                                            | Value::Int(_)
+                                            | Value::Uint(_)
+                                            | Value::Float(_)
+                                            | Value::Float128(_)
+                                            | Value::Unit
+                                    ) {
+                                        continue;
+                                    }
+                                    if let Ok(projected) = self
+                                        .project_value_ref_t(
+                                            &v,
+                                            &projection[1..],
+                                            func,
+                                            place_desc,
+                                            Some(t.clone()),
+                                        )
+                                    {
+                                        return Some(
+                                            if projected
+                                                == Value::Uninit
+                                            {
+                                                self.uninit_read_value(
+                                                    ty,
+                                                    func.to_string(),
+                                                    place_desc
+                                                        .to_string(),
+                                                )
+                                            } else {
+                                                Ok(projected)
+                                            },
+                                        );
+                                    }
+                                    continue;
+                                }
+                                found = Some((t.clone(), v));
+                                break;
+                            }
+                        }
+                        None => {
+                            if elem_size > 16 {
+                                continue;
+                            }
+                            let mut buf = [0u8; 16];
+                            let span = self
+                                .memory
+                                .borrow()
+                                .read_span(at, &mut buf[..elem_size as usize]);
+                            let element = match span {
+                                Ok(Some(
+                                    crate::interp::guestmem::InitSpan::AllInit,
+                                )) => {
+                                    let mut bits: u128 = 0;
+                                    for (k, b) in buf[..elem_size as usize]
+                                        .iter()
+                                        .enumerate()
+                                    {
+                                        bits |= u128::from(*b) << (8 * k);
+                                    }
+                                    Value::Uint(bits)
+                                }
+                                Ok(Some(
+                                    crate::interp::guestmem::InitSpan::AllUninit,
+                                )) => Value::Uninit,
+                                _ => continue,
+                            };
+                            found_untyped = Some(element);
+                            found_untyped_width = elem_size;
+                            break;
+                        }
+                    }
+                }
+                // A position no denomination above priced:
+                // the index can still name a byte offset into
+                // the block (the element-block translation
+                // of a byte-displaced pointer keeps the byte
+                // number as the index), with the element
+                // type on record denominating the aggregate
+                // the remaining steps walk into. The steps
+                // must enter a field past the first -- a
+                // one-field step is a wrapper's, which the
+                // byte denomination below serves -- and the
+                // offset must be a whole number of elements
+                // landing inside the extent.
+                if found.is_none() && projection.len() > 1 {
+                    if let Some(RefProj::Field(k)) = projection.get(1) {
+                        if *k >= 1 {
+                            if let Some(t) = self.alloc_ty(id) {
+                                if let Some(size) = self.ty_size_full(&t) {
+                                    if size > 0
+                                        && (i as u64) % size == 0
+                                        && (i as u64) + size <= extent
+                                    {
+                                        let at = addr + i as u64;
+                                        if let Ok(element) = codec.load(
+                                            &self.memory.borrow(),
+                                            at,
+                                            &t,
+                                        ) {
+                                            let projected = self
+                                                .project_value_ref_t(
+                                                    &element,
+                                                    &projection[1..],
+                                                    func,
+                                                    place_desc,
+                                                    Some(t),
+                                                );
+                                            return Some(projected
+                                                .and_then(|v| {
+                                                    if v == Value::Uninit {
+                                                        self.uninit_read_value(
+                                                            ty,
+                                                            func.to_string(),
+                                                            place_desc
+                                                                .to_string(),
+                                                        )
+                                                    } else {
+                                                        Ok(v)
+                                                    }
+                                                }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let (elem_ty, element) = match (found, found_untyped) {
+                    (Some((t, v)), _) => (Some(t), v),
+                    (None, Some(v)) => (None, v),
+                    (None, None) => return None,
+                };
+                if projection.len() > 1 {
+                    // A byte-denomination element whose
+                    // remaining steps walk into one-field
+                    // wrappers (a control byte's `MaybeUninit`
+                    // shell is the canonical shape): the byte
+                    // was stored under those wrappers -- the
+                    // fill writes carry them -- so the element
+                    // takes the wrapper form back for the
+                    // projection to walk into, one layer per
+                    // leading field step.
+                    let element = if elem_ty.is_none()
+                        && found_untyped_width == 1
+                        && matches!(element, Value::Uint(_))
+                    {
+                        let mut wrapped = element;
+                        for step in &projection[1..] {
+                            if matches!(step, RefProj::Field(0)) {
+                                wrapped = Value::Enum {
+                                    variant: 0,
+                                    fields: vec![wrapped],
+                                };
+                            } else {
+                                break;
+                            }
+                        }
+                        wrapped
+                    } else {
+                        element
+                    };
+                    let projected = self.project_value_ref_t(
+                        &element,
+                        &projection[1..],
+                        func,
+                        place_desc,
+                        elem_ty,
+                    );
+                    return Some(projected.and_then(|v| {
+                        if v == Value::Uninit {
+                            self.uninit_read_value(
+                                ty,
+                                func.to_string(),
+                                place_desc.to_string(),
+                            )
+                        } else {
+                            Ok(v)
+                        }
+                    }));
+                }
+                Some(if element == Value::Uninit {
+                    self.uninit_read_value(
+                        ty,
+                        func.to_string(),
+                        place_desc.to_string(),
+                    )
+                } else {
+                    Ok(element)
+                })
+            }
+            Some(RefProj::Subslice { offset, len }) => {
+                // The window's element denomination: the
+                // slice type the caller names, or -- when it
+                // names none -- the block's own element
+                // record (this arm serves element blocks,
+                // whose recorded type is their element type):
+                // a window formed over a buffer block (a
+                // writer's remaining-bytes view) carries no
+                // slice type at its read sites, and pricing
+                // it by anything else loses the window.
+                let (elem_ty, elem_size) = match ty {
+                    Some(Ty::Slice(elem)) => {
+                        let elem = elem.as_ref().clone();
+                        let size = self.ty_size(&elem)?;
+                        (elem, size)
+                    }
+                    _ => {
+                        let elem = self.alloc_ty(id)?;
+                        let size = self.ty_size(&elem)?;
+                        (elem, size)
+                    }
+                };
+                if elem_size == 0 {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(*len);
+                for k in 0..*len {
+                    let at = addr.checked_add(
+                        (*offset as u64 + k as u64).checked_mul(elem_size)?,
+                    )?;
+                    items.push(codec.load(&self.memory.borrow(), at, &elem_ty).ok()?);
+                }
+                Some(Ok(Value::Tuple(items)))
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn read_resolved(
         &self,
         frames: &[Frame],
@@ -2962,12 +4074,34 @@ impl<'a> Interpreter<'a> {
         let end = pos.checked_add(width)?;
         let bytes: Vec<u8> = match target {
             Resolved::Alloc { id, .. } => {
-                let store = self.allocs.borrow();
-                match store.get(id) {
-                    Some(Value::Bytes(bytes)) if end <= bytes.len() => {
-                        bytes[pos..end].to_vec()
+                // A flat byte block's bytes live in its guest
+                // memory (see `alloc_insert`); a handle-held
+                // byte value (a byte string stored into a
+                // typed allocation) answers from the handle.
+                if let Some(value) = self.alloc_handles.borrow().get(id) {
+                    match value {
+                        Value::Bytes(bytes) if end <= bytes.len() => {
+                            bytes[pos..end].to_vec()
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
+                } else {
+                    let info = self.alloc_entry(*id)?;
+                    if !info.flat_bytes {
+                        return None;
+                    }
+                    let len =
+                        info.layout.map(|(size, _)| size).unwrap_or(0) as usize;
+                    if end > len {
+                        return None;
+                    }
+                    let addr = self.alloc_addrs.borrow().get(id).copied()?;
+                    let mut buf = vec![0u8; width];
+                    self.memory
+                        .borrow()
+                        .read_bytes(addr + pos as u64, &mut buf)
+                        .ok()?;
+                    buf
                 }
             }
             Resolved::Static { name, .. } => {
@@ -3084,64 +4218,116 @@ impl<'a> Interpreter<'a> {
             }
             Resolved::Alloc { id, projection } => {
                 let projection = &self.elem_block_projection(*id, projection);
-                let store = self.allocs.borrow();
-                let base = store
-                    .get(id)
-                    .ok_or_else(|| self.missing_alloc(*id))?;
                 let func = frames
                     .last()
                     .map(|f| f.func.clone())
                     .unwrap_or_else(|| "<allocation>".to_string());
                 let place_desc = format!("allocation #{id}");
-                // An elem block's stored tuple holds only the
-                // elements written so far (it grows on write; see
-                // the allocation arm of `write_resolved`): a read
-                // whose first index step lands past the tuple's
-                // current end addresses a slot that was never
-                // written. That is an uninitialized read, not a
-                // guest bounds violation -- the block's extent is
-                // its byte size, which the tuple's length does
-                // not measure, so the projector's bounds panic
-                // does not apply to it.
-                let past_unwritten = self.is_elem_block(*id)
-                    && match (base, projection.first()) {
-                        (Value::Tuple(items), Some(RefProj::Index(i))) => {
-                            *i >= items.len()
-                        }
-                        _ => false,
+                if self.alloc_is_handle_held(*id) {
+                    let held = {
+                        let store = self.alloc_handles.borrow();
+                        let base = store
+                            .get(id)
+                            .ok_or_else(|| self.missing_alloc(*id))?;
+                        self.alloc_projected_read(
+                            base,
+                            *id,
+                            projection,
+                            ty,
+                            func.clone(),
+                            place_desc.clone(),
+                        )
                     };
-                let root_ty = self.alloc_ty(*id);
-                let value = match self.project_value_ref_t(
-                    base,
-                    projection,
-                    &func,
-                    &place_desc,
-                    root_ty,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        // The stored form of an allocation is a
-                        // prefix of its extent: an index step the
-                        // projector bounds against the prefix
-                        // addresses a slot that was never written,
-                        // exactly as `past_unwritten` judges the
-                        // block's own first step. The projector's
-                        // bounds panic measures the prefix, not
-                        // the allocation, so it is an uninitialized
-                        // read here, never a guest bounds
-                        // violation (a guest panic is control
-                        // flow, not a read result).
-                        let prefix_bounds = is_index_oob_error(&e);
-                        if past_unwritten || prefix_bounds {
-                            return self.uninit_read_value(ty, func, place_desc);
+                    match held {
+                        Ok(value) if value != Value::Uninit => {
+                            return Ok(value);
                         }
-                        return Err(e);
+                        held => {
+                            // The bytes answer only with a
+                            // value: an uninitialised span's
+                            // error must not override the
+                            // handle's own uninitialised
+                            // outcome, whose typed reading the
+                            // caller judges.
+                            if let Some(Ok(value)) =
+                                self.alloc_memory_read(
+                                    frames,
+                                    target,
+                                    projection,
+                                    ty,
+                                    &func,
+                                    &place_desc,
+                                )
+                            {
+                                return Ok(value);
+                            }
+                            return held;
+                        }
+                    }
+                }
+                if !self.alloc_addrs.borrow().contains_key(id) {
+                    return Err(self.missing_alloc(*id));
+                }
+                // The allocation's content is its guest-memory
+                // bytes: a byte-priced position reads through
+                // the codec at its address (see
+                // `alloc_memory_read`).
+                if let Some(read) = self.alloc_memory_read(
+                    frames, target, projection, ty, &func, &place_desc,
+                ) {
+                    return read;
+                }
+                let base = match self.alloc_value(*id) {
+                    Some(value) => value,
+                    None => {
+                        // A whole-value read of an element
+                        // block whose bytes are only partly
+                        // written: the block's byte image is
+                        // its whole value for the byte
+                        // consumers that read it whole (a
+                        // vector load, a bulk copy source),
+                        // with unwritten bytes read as zero --
+                        // the value model's element tuple held
+                        // the same positions as uninitialised
+                        // elements, which the byte flattening
+                        // of such a consumer reads the same
+                        // way. Position reads keep judging
+                        // each span's init state above; only
+                        // the undisplaced whole read lands
+                        // here.
+                        if projection.is_empty()
+                            && self.is_elem_block(*id)
+                        {
+                            let info = self
+                                .alloc_entry(*id)
+                                .ok_or_else(|| self.missing_alloc(*id))?;
+                            let addr = self
+                                .alloc_addrs
+                                .borrow()
+                                .get(id)
+                                .copied()
+                                .ok_or_else(|| self.missing_alloc(*id))?;
+                            let bytes: Vec<u8> = self
+                                .memory
+                                .borrow()
+                                .read_bytes_maybe(addr, info.size)
+                                .map(|image| {
+                                    image
+                                        .into_iter()
+                                        .map(|byte| byte.unwrap_or(0))
+                                        .collect()
+                                })
+                                .unwrap_or_else(|_| {
+                                    vec![0u8; info.size as usize]
+                                });
+                            return Ok(Value::Bytes(bytes));
+                        }
+                        return Err(self.missing_alloc(*id));
                     }
                 };
-                if value == Value::Uninit {
-                    return self.uninit_read_value(ty, func, place_desc);
-                }
-                Ok(value)
+                self.alloc_projected_read(
+                    &base, *id, projection, ty, func, place_desc,
+                )
             }
             Resolved::Place {
                 frame_pos,
@@ -3468,7 +4654,7 @@ impl<'a> Interpreter<'a> {
     /// (a borrow taken in an `if let` scrutinee would otherwise
     /// outlive the branch and block the caller's next write).
     pub(crate) fn alloc_value_snapshot(&self, id: &u64) -> Option<Value> {
-        self.allocs.borrow().get(id).cloned()
+        self.alloc_value(*id)
     }
 
     /// The target a stored-pointer crossing denotes, when a
@@ -3554,12 +4740,26 @@ impl<'a> Interpreter<'a> {
                 stored
             }
             Resolved::Alloc { id, .. } => {
-                alloc_store = self.allocs.borrow();
-                let stored = alloc_store.get(id)?;
-                if *stored == Value::Uninit {
-                    return None;
+                if self.alloc_is_handle_held(*id) {
+                    alloc_store = self.alloc_handles.borrow();
+                    let stored = alloc_store.get(id)?;
+                    if *stored == Value::Uninit {
+                        return None;
+                    }
+                    stored
+                } else {
+                    // A memory-backed allocation's root value
+                    // is the value its bytes load (a raw block
+                    // with no recorded type has no whole value
+                    // and crosses no stored pointer this walk
+                    // can see).
+                    let stored = self.alloc_value(*id)?;
+                    if stored == Value::Uninit {
+                        return None;
+                    }
+                    place_root = stored;
+                    &place_root
                 }
-                stored
             }
             Resolved::Value(..) => unreachable!(),
         };
@@ -3640,6 +4840,1082 @@ impl<'a> Interpreter<'a> {
             }
         }
         None
+    }
+
+    /// The projected write over an allocation's root value:
+    /// the value walk the write path runs for a handle-held
+    /// allocation, and for a memory-backed allocation that
+    /// demotes — over the value its bytes load.
+    fn alloc_projected_write(
+        &self,
+        slot: &mut Value,
+        id: u64,
+        projection: &[RefProj],
+        value: Value,
+        root_ty: Option<&Ty>,
+    ) -> InterpResult<()> {
+        if projection.is_empty() {
+            // A raw block's base pointer denotes its first
+            // element: writing a non-tuple value through it
+            // writes element 0, not the block as a whole. A
+            // tuple value is the block's own array value and
+            // replaces it.
+            if self.is_elem_block(id)
+                && matches!(&*slot, Value::Tuple(_))
+                && !matches!(value, Value::Tuple(_))
+            {
+                let place_desc = format!("allocation #{id}");
+                if let Value::Tuple(items) = &mut *slot {
+                    if items.is_empty() {
+                        items.push(Value::Uninit);
+                    }
+                }
+                let slot = navigate_mut(
+                    slot,
+                    &[RefProj::Index(0)],
+                    "<allocation>",
+                    &place_desc,
+                )?;
+                *slot = value;
+                return Ok(());
+            }
+            *slot = value;
+            return Ok(());
+        }
+        // A raw block's element tuple grows to the written
+        // index: the allocation's byte size is not a
+        // value-level element count, so unwritten elements
+        // materialize as uninitialized slots (reading one
+        // stays an uninitialized-read error, never a
+        // fabricated value).
+        if self.is_elem_block(id) {
+            if let Some(RefProj::Index(i)) = projection.first() {
+                let i = *i;
+                // The same materialisation bound as the tuple
+                // growth: an index at or past it is the
+                // navigation's error to produce, not storage
+                // to allocate (at the extreme index the size
+                // computation itself overflows).
+                if i < crate::builtins::MAX_VEC_SET_LEN_ELEMENTS {
+                    if *slot == Value::Uninit {
+                        *slot = Value::Tuple(vec![Value::Uninit; i + 1]);
+                    }
+                    if let Value::Tuple(items) = &mut *slot {
+                        if i >= items.len() {
+                            items.resize(i + 1, Value::Uninit);
+                        }
+                    }
+                }
+            }
+        }
+        let place_desc = format!("allocation #{id}");
+        // The navigation's root type: the projection is
+        // rooted at the allocation, so the type walked
+        // alongside it is the allocation's own declared
+        // type — the record its creation point made, which
+        // retargeting a pointer at the same storage does not
+        // move (see `record_alloc_ty`). The caller's evidence
+        // names the type at the *pointer's* target, which for
+        // a pointer to a field inside the allocation is that
+        // field's type, not the root's: walking the
+        // root-relative projection from it misaligns the type
+        // walk and the descent can land in a sibling. The
+        // caller's type remains the fallback for an
+        // allocation with no type on record, where it names
+        // the root in the flows that supply it: a plain
+        // allocation's root is the pointee value itself; an
+        // element block's root is its element type, seen as
+        // the element sequence the block's stored tuple is
+        // (an element-block projection starts by indexing
+        // into it).
+        let alloc_root = self.alloc_ty(id).or_else(|| root_ty.cloned());
+        let alloc_root = match alloc_root {
+            Some(element_ty) if self.is_elem_block(id) => {
+                Some(Ty::Slice(Box::new(element_ty)))
+            }
+            other => other,
+        };
+        grow_tuples_along(slot, projection, Some(self.program()), alloc_root.clone());
+        assign_projected(
+            slot,
+            projection,
+            value,
+            "<allocation>",
+            &place_desc,
+            true,
+            Some(self.program()),
+            alloc_root,
+        )
+    }
+
+    /// The byte-priced write of a memory-backed allocation:
+    /// a position the mirror pricing denominates stores the
+    /// value through the codec at its address. `None` when
+    /// the pricing does not judge the position or the value
+    /// has no byte image there (the caller's other paths
+    /// then judge the write).
+    fn alloc_mirror_write(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        value: &Value,
+    ) -> Option<InterpResult<()>> {
+        // Element blocks decline the mirror pricing, as on
+        // the read side (see `alloc_memory_read`): their
+        // recorded type denominates their elements.
+        if let Resolved::Alloc { id, .. } = target {
+            if self.is_elem_block(*id) {
+                return None;
+            }
+        }
+        let (at, leaf_ty) = self.mirror_position(frames, target)?;
+        let denominated = self.denominate_value(frames, value, None)?;
+        let codec = crate::interp::codec::Codec::new(&self.program());
+        if !codec.encodable(&leaf_ty, &denominated) {
+            return None;
+        }
+        let mut mem = self.memory.borrow_mut();
+        Some(codec.store(&mut mem, at, &leaf_ty, &denominated))
+    }
+
+    /// The byte a value denotes when it is a byte-sized
+    /// scalar under any number of one-field wrappers (a
+    /// `MaybeUninit<u8>` control byte is the canonical
+    /// shape): `None` for anything wider or aggregate.
+    fn byte_sized_scalar(value: &Value) -> Option<u8> {
+        match value {
+            Value::Uint(v) if *v <= 0xFF => Some(*v as u8),
+            Value::Int(v) if (-128..=255).contains(v) => Some(*v as u8),
+            Value::Bool(b) => Some(u8::from(*b)),
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                Self::byte_sized_scalar(&fields[0])
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                Self::byte_sized_scalar(&items[0])
+            }
+            _ => None,
+        }
+    }
+
+    /// The scalar type a value's own shape names at a byte
+    /// width (the pricing an untyped bulk write of a scalar
+    /// element uses): the value's kind fixes the shape's
+    /// family, the width its size.
+    fn scalar_ty_for_width(value: &Value, width: u64) -> Option<Ty> {
+        use crate::ir::ScalarShape;
+        let bits = u32::try_from(width.checked_mul(8)?).ok()?;
+        let shape = match value {
+            Value::Uint(_) => ScalarShape::Int {
+                bits,
+                signed: false,
+            },
+            Value::Int(_) => ScalarShape::Int {
+                bits,
+                signed: true,
+            },
+            Value::Float(_) => ScalarShape::Float { bits },
+            Value::Bool(_) => ScalarShape::Bool,
+            Value::Ref(_) | Value::FatRef { .. } => ScalarShape::Ptr,
+            _ => return None,
+        };
+        scalar_shape_to_ty(&shape)
+    }
+
+    /// The element write of a memory-backed raw element
+    /// block (see the read side, `alloc_memory_read`): a
+    /// byte-displaced position stores at the displaced
+    /// address under the caller's type; an element position
+    /// stores the element through the codec at its byte
+    /// address — a single-step projection stores the value
+    /// directly, priced by the caller's element type or by
+    /// the block's recorded element width for an untyped
+    /// bulk write; a position inside the element loads the
+    /// element, assigns into it, and stores it back. `None`
+    /// when no pricing judges the position.
+    /// The type a scalar shape names, where the shape has a
+    /// type counterpart: the denomination a union field's
+    /// write records for its block's elements. Shapes with
+    /// no single type (a niche encoding, a multi-field
+    /// pattern, a bare pointer) record nothing.
+    fn ty_of_scalar_shape(shape: &crate::ir::ScalarShape) -> Option<Ty> {
+        use crate::ir::ScalarShape;
+        match shape {
+            ScalarShape::Int { bits, signed } => match (bits, signed) {
+                (8, true) => Some(Ty::Int(crate::ir::IntTy::I8)),
+                (16, true) => Some(Ty::Int(crate::ir::IntTy::I16)),
+                (32, true) => Some(Ty::Int(crate::ir::IntTy::I32)),
+                (64, true) => Some(Ty::Int(crate::ir::IntTy::I64)),
+                (128, true) => Some(Ty::Int(crate::ir::IntTy::I128)),
+                (8, false) => Some(Ty::Uint(crate::ir::UintTy::U8)),
+                (16, false) => Some(Ty::Uint(crate::ir::UintTy::U16)),
+                (32, false) => Some(Ty::Uint(crate::ir::UintTy::U32)),
+                (64, false) => Some(Ty::Uint(crate::ir::UintTy::U64)),
+                (128, false) => Some(Ty::Uint(crate::ir::UintTy::U128)),
+                _ => None,
+            },
+            ScalarShape::Float { bits } => match bits {
+                16 => Some(Ty::Float(crate::ir::FloatTy::F16)),
+                32 => Some(Ty::Float(crate::ir::FloatTy::F32)),
+                64 => Some(Ty::Float(crate::ir::FloatTy::F64)),
+                128 => Some(Ty::Float(crate::ir::FloatTy::F128)),
+                _ => None,
+            },
+            ScalarShape::Bool => Some(Ty::Bool),
+            // A char travels in this model as a 32-bit
+            // unsigned word (its values are `Value::Uint`),
+            // so the denomination it records is the word
+            // type of the same width.
+            ScalarShape::Char => {
+                Some(Ty::Uint(crate::ir::UintTy::U32))
+            }
+            ScalarShape::Array(elem, n) => Some(Ty::Array(
+                Box::new(Self::ty_of_scalar_shape(elem)?),
+                *n,
+            )),
+            ScalarShape::AdtField { inner, .. } => {
+                Self::ty_of_scalar_shape(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// The word denomination of a value's shape (see the
+    /// last resort of the element write hierarchy): integer
+    /// leaves take the platform word type, a tuple takes
+    /// the tuple of its leaves' denominations. Anything
+    /// else denominates nothing.
+    fn word_ty_of_value(value: &Value) -> Option<Ty> {
+        match value {
+            Value::Uint(_) => Some(Ty::Uint(crate::ir::UintTy::Usize)),
+            Value::Int(_) => Some(Ty::Int(crate::ir::IntTy::Isize)),
+            Value::Bool(_) => Some(Ty::Bool),
+            Value::Float(_) => Some(Ty::Float(crate::ir::FloatTy::F64)),
+            Value::Tuple(items) => {
+                let mut tys = Vec::with_capacity(items.len());
+                for item in items {
+                    tys.push(Self::word_ty_of_value(item)?);
+                }
+                Some(Ty::Tuple(tys))
+            }
+            _ => None,
+        }
+    }
+
+    /// The union stride and field shape a union step names:
+    /// the widest field shape in the table is the stride an
+    /// element position denominates in, and the step's own
+    /// field shape composes and decodes the field's image.
+    fn union_stride_and_shape(
+        &self,
+        idx: usize,
+        table: usize,
+    ) -> Option<(usize, crate::ir::ScalarShape)> {
+        let program = self.program();
+        let shapes = program.union_tables.get(table)?;
+        let shape = shapes.get(idx)?.as_ref()?.clone();
+        let mut stride = 0usize;
+        for field in shapes.iter().flatten() {
+            let bits = field.bits();
+            if bits == 0 || bits % 8 != 0 {
+                return None;
+            }
+            stride = stride.max((bits / 8) as usize);
+        }
+        if stride == 0 {
+            return None;
+        }
+        Some((stride, shape))
+    }
+
+    /// The byte-priced write of a position inside an element
+    /// through a union field (a `MaybeUninit` slot of a raw
+    /// buffer is the canonical case): the field's byte image,
+    /// composed from the union table's shape for the field
+    /// (the composition a value-level crossing performs),
+    /// lands at the element's position at the union's
+    /// stride. The steps inside the field must be field
+    /// steps only -- wrappers over the field's value -- and
+    /// the written value is the field's value seen through
+    /// them, so its image is composed from the value itself
+    /// or from the value wrapped back into the one-field
+    /// aggregates the steps name. Anything else declines.
+    fn alloc_union_field_write(
+        &self,
+        id: u64,
+        addr: u64,
+        i: usize,
+        idx: usize,
+        table: usize,
+        rest: &[RefProj],
+        value: &Value,
+    ) -> Option<InterpResult<()>> {
+        if !rest
+            .iter()
+            .all(|step| matches!(step, RefProj::Field(_)))
+        {
+            return None;
+        }
+        let (stride, shape) = self.union_stride_and_shape(idx, table)?;
+        let candidates = [
+            value.clone(),
+            Value::Enum {
+                variant: 0,
+                fields: vec![value.clone()],
+            },
+            Value::Tuple(vec![value.clone()]),
+        ];
+        let mut image = None;
+        for candidate in &candidates {
+            if let Some(bytes) = self.union_field_bytes(candidate, &shape) {
+                image = Some(bytes);
+                break;
+            }
+        }
+        let image = image?;
+        // The write denominates the block's elements: the
+        // field's type is the element type of a buffer of
+        // such slots (a `MaybeUninit<T>` buffer's elements
+        // are `T`), and consumers that derive a slice's
+        // length from the pointee value in the store read
+        // the element back under it. First writer wins, as
+        // with the byte-offset writes.
+        if self.alloc_ty(id).is_none() {
+            if let Some(ty) = Self::ty_of_scalar_shape(&shape) {
+                self.record_alloc_ty(id, ty);
+            }
+        }
+        let at = addr.checked_add((i as u64).checked_mul(stride as u64)?)?;
+        let extent = self.alloc_entry(id)?.size;
+        if (at - addr) + image.len() as u64 > extent {
+            return None;
+        }
+        let mut mem = self.memory.borrow_mut();
+        Some(mem.write_bytes_maybe(at, &image))
+    }
+
+    /// The byte-priced read matching
+    /// [`Self::alloc_union_field_write`]: the field's value
+    /// decodes from its byte image at the element's
+    /// position, and the steps inside the field project
+    /// from it.
+    fn alloc_union_field_read(
+        &self,
+        id: u64,
+        addr: u64,
+        i: usize,
+        idx: usize,
+        table: usize,
+        rest: &[RefProj],
+        func: &str,
+        place_desc: &str,
+    ) -> Option<InterpResult<Value>> {
+        let (stride, shape) = self.union_stride_and_shape(idx, table)?;
+        let at = addr.checked_add((i as u64).checked_mul(stride as u64)?)?;
+        let extent = self.alloc_entry(id)?.size;
+        if (at - addr) + stride as u64 > extent {
+            return None;
+        }
+        let bytes = self
+            .memory
+            .borrow()
+            .read_bytes_maybe(at, stride as u64)
+            .ok()?;
+        let field = self.union_bytes_decode(&bytes, &shape, func, place_desc);
+        Some(field.and_then(|value| {
+            if rest.is_empty() {
+                Ok(value)
+            } else {
+                self.project_value_ref_t(&value, rest, func, place_desc, None)
+            }
+        }))
+    }
+
+    /// Shape a value's fat-value leaves into the fat-pointer
+    /// form the codec stores: a bare string under a
+    /// string-reference type becomes a fat reference to the
+    /// string's own storage with its byte length, and a byte
+    /// string or element tuple under a slice-reference type
+    /// becomes a fat reference with its element count -- the
+    /// forms a borrow of the value produces, which an
+    /// aggregate construction's leaves do not carry. Other
+    /// shapes pass through unchanged.
+    /// The hole value of a type: the uninitialised value,
+    /// recursed into a tuple's fields so a projected write
+    /// over the hole patches the field it names (a lenient
+    /// load of never-written bytes produces the same shape
+    /// where it can run at all).
+    fn type_hole(ty: &Ty) -> Value {
+        match ty {
+            Ty::Tuple(ts) => {
+                Value::Tuple(ts.iter().map(Self::type_hole).collect())
+            }
+            _ => Value::Uninit,
+        }
+    }
+
+    /// The value with its spelled allocation-root
+    /// pointer leaves rewritten to the address form: a
+    /// stored aggregate's pointers are addresses (the
+    /// denomination rule for aggregate leaves, see
+    /// `denominate_at`), and shaping mints fresh
+    /// allocations -- a string's or a vector's buffer --
+    /// named by allocation. Every allocation carries an
+    /// address from birth, so the rewrite is exact; a
+    /// leaf with no address on record, or a projected
+    /// leaf, is left spelled, and the codec declines the
+    /// value as it does any spelled aggregate.
+    fn address_spelled_alloc_refs(&self, value: &Value) -> Value {
+        match value {
+            Value::Ref(RefTarget::Alloc { id, projection })
+                if projection.is_empty() =>
+            {
+                match self.alloc_addrs.borrow().get(id) {
+                    Some(addr) => {
+                        Value::Ref(RefTarget::Address(*addr))
+                    }
+                    None => value.clone(),
+                }
+            }
+            Value::Enum { variant, fields } => Value::Enum {
+                variant: *variant,
+                fields: fields
+                    .iter()
+                    .map(|f| self.address_spelled_alloc_refs(f))
+                    .collect(),
+            },
+            Value::Tuple(items) => Value::Tuple(
+                items
+                    .iter()
+                    .map(|f| self.address_spelled_alloc_refs(f))
+                    .collect(),
+            ),
+            _ => value.clone(),
+        }
+    }
+
+    fn fat_shaped_value(
+        &self,
+        frames: &[Frame],
+        ty: &Ty,
+        value: &Value,
+    ) -> Value {
+        match (ty, value) {
+            (Ty::Ref(pointee), Value::Str(text))
+                if matches!(&**pointee, Ty::Str) =>
+            {
+                match self.pointer_address(frames, value, None) {
+                    Some(addr) => Value::FatRef {
+                        base: Box::new(Value::Ref(
+                            RefTarget::Address(addr),
+                        )),
+                        len: text.len() as u128,
+                    },
+                    None => value.clone(),
+                }
+            }
+            (Ty::Ref(pointee), Value::Bytes(bytes))
+                if matches!(&**pointee, Ty::Slice(_)) =>
+            {
+                match self.pointer_address(frames, value, None) {
+                    Some(addr) => Value::FatRef {
+                        base: Box::new(Value::Ref(
+                            RefTarget::Address(addr),
+                        )),
+                        len: bytes.len() as u128,
+                    },
+                    None => value.clone(),
+                }
+            }
+            (Ty::Tuple(ts), Value::Tuple(items))
+                if ts.len() == items.len() =>
+            {
+                Value::Tuple(
+                    ts.iter()
+                        .zip(items.iter())
+                        .map(|(t, item)| self.fat_shaped_value(frames, t, item))
+                        .collect(),
+                )
+            }
+            // A string in its abstract form under a
+            // `String` position: the codec stores the
+            // aggregate form (a buffer of the bytes and
+            // the length beside it), so materialise the
+            // storage the abstract form denotes, exactly
+            // as the raw-parts walks' entry does (see
+            // `materialise_string_slot`).
+            (Ty::Adt(name), Value::Str(text))
+                if matches!(
+                    name.as_str(),
+                    "std::string::String" | "alloc::string::String"
+                ) =>
+            {
+                // The aggregate `materialise_string_slot`
+                // builds, over a buffer that is resident in
+                // guest memory from birth (the flat byte
+                // block `alloc_insert` makes of a byte
+                // string): the stored aggregate's pointer
+                // is the buffer's address, so the bytes the
+                // pointer names must be the memory's bytes,
+                // not a handle the address cannot see.
+                let len = text.len();
+                let id = self
+                    .alloc_insert(Value::Bytes(text.as_bytes().to_vec()));
+                self.mark_elem_block(id);
+                self.record_alloc_layout(id, len as u64, 1);
+                let ptr = match self.alloc_addrs.borrow().get(&id) {
+                    Some(addr) => {
+                        Value::Ref(RefTarget::Address(*addr))
+                    }
+                    None => Value::Ref(RefTarget::Alloc {
+                        id,
+                        projection: Vec::new(),
+                    }),
+                };
+                Value::Enum {
+                    variant: 0,
+                    fields: vec![Value::Enum {
+                        variant: 0,
+                        fields: vec![
+                            crate::builtins::raw_vec_value(ptr, len),
+                            Value::Uint(len as u128),
+                        ],
+                    }],
+                }
+            }
+            // A vector in its modelled form (its elements
+            // as the aggregate's fields, or the sparse
+            // form) under a `Vec` position: the codec
+            // stores the real aggregate (a buffer pointer
+            // and capacity in the `RawVec`, the length
+            // beside it), so build that aggregate over a
+            // fresh element block holding the elements --
+            // the construction the collection conversions
+            // use when they materialise a modelled vector
+            // (see `vec_deque_from_value`). A value already
+            // in the real aggregate form stands as it is.
+            (Ty::Adt(name), _)
+                if matches!(
+                    name.as_str(),
+                    "std::vec::Vec" | "alloc::vec::Vec"
+                )
+                    && crate::builtins::vec_real_aggregate_parts(value)
+                        .is_none() =>
+            {
+                // The modelled form's element list: the
+                // element-fields aggregate's fields, or
+                // the sparse form's stored elements up to
+                // its declared length (the same extraction
+                // `value_elements` performs for these
+                // forms in the builtins).
+                let elements = match value {
+                    Value::Enum { fields, .. } => {
+                        Some(fields.clone())
+                    }
+                    Value::Tuple(items) => Some(items.clone()),
+                    Value::SparseVec { elems, len, .. } => {
+                        let len =
+                            usize::try_from(*len).unwrap_or(usize::MAX);
+                        if len <= elems.len() {
+                            Some(elems[..len].to_vec())
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                match elements {
+                    Some(elements) => {
+                        let len = elements.len();
+                        let id =
+                            self.alloc_insert(Value::Tuple(elements));
+                        self.mark_elem_block(id);
+                        let buf = crate::builtins::raw_vec_value(
+                            Value::Ref(RefTarget::Alloc {
+                                id,
+                                projection: Vec::new(),
+                            }),
+                            len,
+                        );
+                        let value = Value::Enum {
+                            variant: 0,
+                            fields: vec![
+                                buf,
+                                Value::Uint(len as u128),
+                            ],
+                        };
+                        self.address_spelled_alloc_refs(&value)
+                    }
+                    None => value.clone(),
+                }
+            }
+            _ => value.clone(),
+        }
+    }
+
+    /// Whether `steps` walk into `ty`: every field step
+    /// lands on a field of the aggregate the walk has
+    /// reached. A caller-supplied root type is an element
+    /// block's element type only when the projection
+    /// remaining after the position step walks into it;
+    /// when it does not, the root type is the projected
+    /// leaf's own type (a field write through a pointer
+    /// the caller formed at the leaf -- `&mut pair.1`
+    /// reaching the block as a byte offset, a field step
+    /// and an `i32` root type) and the block's recorded
+    /// element type denominates the element instead.
+    fn projection_walks_ty(&self, ty: &Ty, steps: &[RefProj]) -> bool {
+        let mut cur = ty.clone();
+        let mut variant = 0usize;
+        for step in steps {
+            match step {
+                RefProj::Downcast(v) => variant = *v as usize,
+                RefProj::Field(k) => {
+                    match self.adt_field_ty(&cur, variant, *k) {
+                        Some(next) => {
+                            cur = next;
+                            variant = 0;
+                        }
+                        None => return false,
+                    }
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn alloc_element_write(
+        &self,
+        frames: &[Frame],
+        id: u64,
+        original: &[RefProj],
+        projection: &[RefProj],
+        value: Value,
+        root_ty: Option<&Ty>,
+    ) -> Option<InterpResult<()>> {
+        if !self.is_elem_block(id) {
+            return None;
+        }
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        let codec = crate::interp::codec::Codec::new(&self.program());
+        // A byte-displaced position (the target's own first
+        // step, before the element-block translation).
+        if let Some(RefProj::ByteOffset(d)) = original.first() {
+            if *d < 0 {
+                return None;
+            }
+            let at = addr.checked_add(*d as u64)?;
+            if original.len() > 1 {
+                // A position inside the element at the byte
+                // offset (a field of a table bucket the raw
+                // pointer names by displacement): load the
+                // element the recorded or caller-supplied
+                // type denominates, assign into it, store it
+                // back -- the index arm's inside-element
+                // path, priced by bytes. The offset must be
+                // a whole number of elements.
+                let t = match root_ty {
+                    Some(t)
+                        if self
+                            .projection_walks_ty(t, &original[1..]) =>
+                    {
+                        t.clone()
+                    }
+                    _ => self.alloc_ty(id)?,
+                };
+                let size = self.ty_size_full(&t)?;
+                if size == 0 || (*d as u64) % size != 0 {
+                    return None;
+                }
+                let extent = self
+                    .alloc_entry(id)
+                    .map(|info| info.size)
+                    .unwrap_or(0);
+                if *d as u64 + size > extent {
+                    return None;
+                }
+                let mut element =
+                    crate::interp::codec::Codec::lenient(&self.program())
+                        .load(&self.memory.borrow(), at, &t)
+                        .ok()?;
+                let place_desc = format!("allocation #{id}");
+                if let Err(e) = assign_projected(
+                    &mut element,
+                    &original[1..],
+                    value,
+                    "<allocation>",
+                    &place_desc,
+                    true,
+                    Some(self.program()),
+                    Some(t.clone()),
+                ) {
+                    return Some(Err(e));
+                }
+                let denominated =
+                    self.denominate_value(frames, &element, None)?;
+                let denominated = if codec.encodable(&t, &denominated) {
+                    denominated
+                } else {
+                    let shaped =
+                        self.fat_shaped_value(frames, &t, &denominated);
+                    if codec.encodable(&t, &shaped) {
+                        shaped
+                    } else {
+                        return None;
+                    }
+                };
+                let mut mem = self.memory.borrow_mut();
+                return Some(codec.store(&mut mem, at, &t, &denominated));
+            }
+            // The whole element at the byte offset: the
+            // caller's type denominates it when present; a
+            // caller naming none writes through the type on
+            // record for the block (the inside-element path
+            // above already trusts the record the same way),
+            // priced by bytes -- the offset must be a whole
+            // number of elements and the element must land
+            // inside the block.
+            let t = match root_ty {
+                Some(t) => t.clone(),
+                None => self.alloc_ty(id)?,
+            };
+            let size = self.ty_size_full(&t)?;
+            if size == 0 || (*d as u64) % size != 0 {
+                return None;
+            }
+            let extent = self
+                .alloc_entry(id)
+                .map(|info| info.size)
+                .unwrap_or(0);
+            if *d as u64 + size > extent {
+                return None;
+            }
+            if self.alloc_ty(id).is_none() {
+                self.record_alloc_ty(id, t.clone());
+            }
+            let denominated = self.denominate_value(frames, &value, None)?;
+            let denominated = if codec.encodable(&t, &denominated) {
+                denominated
+            } else {
+                let shaped = self.fat_shaped_value(frames, &t, &denominated);
+                if codec.encodable(&t, &shaped) {
+                    shaped
+                } else {
+                    return None;
+                }
+            };
+            let mut mem = self.memory.borrow_mut();
+            let stored = codec.store(&mut mem, at, &t, &denominated);
+            return Some(stored);
+        }
+        let Some(RefProj::Index(i)) = projection.first() else {
+            return None;
+        };
+        let i = *i;
+        // A position inside the element through a union
+        // field: the write is the field's byte image at the
+        // element's position, priced in bytes at the union's
+        // stride (see `alloc_union_field_write`).
+        if let Some(RefProj::UnionField { idx, table }) = projection.get(1) {
+            return self.alloc_union_field_write(
+                id, addr, i, *idx, *table, &projection[2..], &value,
+            );
+        }
+        let (elem_ty, elem_size) = match root_ty {
+            Some(t)
+                if projection.len() <= 1
+                    || self.projection_walks_ty(t, &projection[1..]) =>
+            {
+                (Some(t.clone()), Some(self.ty_size_full(t)?))
+            }
+            _ => match self.alloc_ty(id) {
+                Some(t) => {
+                    let size = self.ty_size_full(&t);
+                    (Some(t), size)
+                }
+                None => (None, self.elem_block_width(id)),
+            },
+        };
+        if elem_ty.is_none() && elem_size.is_none() {
+            // No denomination on record for this block's
+            // elements: a single-element write of a byte-sized
+            // scalar (through any one-field wrappers) is a
+            // byte write at the position -- the shape the
+            // bulk fill operations take over a raw table
+            // whose control bytes no typed access has named
+            // yet. Anything wider or deeper declines, as
+            // before.
+            if projection.len() != 1 {
+                return None;
+            }
+            let byte = Self::byte_sized_scalar(&value)?;
+            let at = addr.checked_add(i as u64)?;
+            let mut mem = self.memory.borrow_mut();
+            return Some(mem.write_bytes(at, &[byte]));
+        }
+        if projection.len() == 1 && root_ty.is_none() {
+            // The denominations an element position can
+            // carry, in the order they are trusted (the read
+            // side's hierarchy, mirrored): the element type
+            // on record for the block, the element width on
+            // record, and the byte denomination. A raw block
+            // mixes denominations (a table's buckets under
+            // one type, its control bytes as bytes), so a
+            // denomination only stands when the position it
+            // names lands inside the block's extent and the
+            // value encodes under it; the first one that does
+            // stands. (With a caller-supplied type the
+            // caller's evidence is authoritative and the
+            // single path below judges the write, as before.)
+            let extent = self
+                .alloc_entry(id)
+                .map(|info| info.size)
+                .unwrap_or(0);
+            if let Some(t) = self.alloc_ty(id) {
+                // A sequence type on record is the block's
+                // root type: an index step into the block
+                // names one of its elements, so the
+                // denomination an element position carries
+                // is the sequence's element type (the read
+                // side's root rule, mirrored).
+                let t = match &t {
+                    Ty::Array(elem, _) | Ty::Slice(elem) => {
+                        (**elem).clone()
+                    }
+                    _ => t,
+                };
+                if let Some(size) = self.ty_size_full(&t) {
+                    if size > 0 {
+                        if let Some(at) = (i as u64)
+                            .checked_mul(size)
+                            .and_then(|off| addr.checked_add(off))
+                        {
+                            if at + size <= addr + extent {
+                                if let Some(denominated) = self
+                                    .denominate_value(frames, &value, None)
+                                {
+                                    // Shaping (see the
+                                    // byte-offset arm) rescues
+                                    // a value whose abstract
+                                    // leaves the codec cannot
+                                    // encode.
+                                    let denominated =
+                                        if codec.encodable(&t, &denominated) {
+                                            Some(denominated)
+                                        } else {
+                                            let shaped = self
+                                                .fat_shaped_value(
+                                                    frames,
+                                                    &t,
+                                                    &denominated,
+                                                );
+                                            if codec.encodable(&t, &shaped) {
+                                                Some(shaped)
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                    if let Some(denominated) = denominated {
+                                        let mut mem =
+                                            self.memory.borrow_mut();
+                                        return Some(codec.store(
+                                            &mut mem,
+                                            at,
+                                            &t,
+                                            &denominated,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(width) = self.elem_block_width(id) {
+                if width > 0 && width <= 16 {
+                    if let Some(at) = (i as u64)
+                        .checked_mul(width)
+                        .and_then(|off| addr.checked_add(off))
+                    {
+                        if at + width <= addr + extent {
+                            if let Some(t) =
+                                Self::scalar_ty_for_width(&value, width)
+                            {
+                                // The width on record came
+                                // from a typed bulk access; the
+                                // value's own scalar type at
+                                // that width is the block's
+                                // element denomination, and
+                                // recording it (first writer
+                                // wins, as the lone-scalar arm
+                                // below records its word type)
+                                // lets the block's whole loads
+                                // decode its elements at the
+                                // type they were written with
+                                // instead of refusing for want
+                                // of a type on record. Only a
+                                // write at the block's first
+                                // element denominates the
+                                // block: a byte-shaped sequence
+                                // write over a later region (a
+                                // raw table's control bytes,
+                                // stored as a byte group) names
+                                // that region's type, not the
+                                // block's elements'.
+                                if i == 0 && self.alloc_ty(id).is_none() {
+                                    self.record_alloc_ty(id, t.clone());
+                                }
+                                if let Some(denominated) = self
+                                    .denominate_value(frames, &value, None)
+                                {
+                                    // Shaping (see the
+                                    // byte-offset arm) rescues
+                                    // a value whose abstract
+                                    // leaves the codec cannot
+                                    // encode.
+                                    let denominated =
+                                        if codec.encodable(&t, &denominated) {
+                                            Some(denominated)
+                                        } else {
+                                            let shaped = self
+                                                .fat_shaped_value(
+                                                    frames,
+                                                    &t,
+                                                    &denominated,
+                                                );
+                                            if codec.encodable(&t, &shaped) {
+                                                Some(shaped)
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                    if let Some(denominated) = denominated {
+                                        let mut mem =
+                                            self.memory.borrow_mut();
+                                        return Some(codec.store(
+                                            &mut mem,
+                                            at,
+                                            &t,
+                                            &denominated,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(byte) = Self::byte_sized_scalar(&value) {
+                if (i as u64) < extent {
+                    let at = addr.checked_add(i as u64)?;
+                    let mut mem = self.memory.borrow_mut();
+                    return Some(mem.write_bytes(at, &[byte]));
+                }
+            }
+            // No denomination on record anywhere: the value
+            // itself is the only evidence of the element's
+            // shape. A lone scalar denominates at its word
+            // type -- the platform word is the width a scalar
+            // value in this model carries -- and the write
+            // records it, first writer wins, so the block's
+            // later accesses share the denomination. An
+            // aggregate value declines: its leaves' widths
+            // are not the platform word (a bucket copied out
+            // of a hash table is `(i32, i32)`, not
+            // `(isize, isize)`), so pricing it here would
+            // store the wrong width over its neighbours and
+            // record a false element type for the block.
+            // Aggregate copies arrive through the copy paths,
+            // which denominate their byte image exactly (see
+            // `copy_bytes_into_elem_block`); any other
+            // aggregate write keeps the demote below.
+            if self.alloc_ty(id).is_none()
+                && !matches!(value, Value::Tuple(_) | Value::Enum { .. })
+            {
+                if let Some(t) = Self::word_ty_of_value(&value) {
+                    if let Some(size) = self.ty_size_full(&t) {
+                        if size > 0 {
+                            if let Some(at) = (i as u64)
+                                .checked_mul(size)
+                                .and_then(|off| addr.checked_add(off))
+                            {
+                                if at + size <= addr + extent {
+                                    if let Some(denominated) = self
+                                        .denominate_value(
+                                            frames,
+                                            &value,
+                                            None,
+                                        )
+                                    {
+                                        if codec.encodable(
+                                            &t,
+                                            &denominated,
+                                        ) {
+                                            self.record_alloc_ty(
+                                                id,
+                                                t.clone(),
+                                            );
+                                            let mut mem = self
+                                                .memory
+                                                .borrow_mut();
+                                            return Some(codec.store(
+                                                &mut mem,
+                                                at,
+                                                &t,
+                                                &denominated,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+        let elem_size = elem_size?;
+        if elem_size == 0 {
+            return None;
+        }
+        let at = addr.checked_add((i as u64).checked_mul(elem_size)?)?;
+        if projection.len() == 1 {
+            let t = match &elem_ty {
+                Some(t) => t.clone(),
+                None => Self::scalar_ty_for_width(&value, elem_size)?,
+            };
+            let denominated = self.denominate_value(frames, &value, None)?;
+            if !codec.encodable(&t, &denominated) {
+                return None;
+            }
+            let mut mem = self.memory.borrow_mut();
+            return Some(codec.store(&mut mem, at, &t, &denominated));
+        }
+        // A position inside the element: load the element,
+        // assign into it, store it back.
+        let t = elem_ty?;
+        let mut element = crate::interp::codec::Codec::lenient(&self.program())
+            .load(&self.memory.borrow(), at, &t)
+            .ok()?;
+        let place_desc = format!("allocation #{id}");
+        if let Err(e) = assign_projected(
+            &mut element,
+            &projection[1..],
+            value,
+            "<allocation>",
+            &place_desc,
+            true,
+            Some(self.program()),
+            Some(t.clone()),
+        ) {
+            return Some(Err(e));
+        }
+        let denominated = self.denominate_value(frames, &element, None)?;
+        if !codec.encodable(&t, &denominated) {
+            return None;
+        }
+        let mut mem = self.memory.borrow_mut();
+        Some(codec.store(&mut mem, at, &t, &denominated))
     }
 
     pub(crate) fn write_resolved(
@@ -3790,17 +6066,41 @@ impl<'a> Interpreter<'a> {
         let end = pos.checked_add(width)?;
         match target {
             Resolved::Alloc { id, .. } => {
-                let mut store = self.allocs.borrow_mut();
-                let slot = store.get_mut(id)?;
-                let Value::Bytes(bytes) = slot else {
-                    return None;
-                };
-                if end > bytes.len() {
+                // The flat byte block's bytes live in its
+                // guest memory (see `bytes_storage_read`); a
+                // handle-held byte value splices in place.
+                if self.alloc_is_handle_held(*id) {
+                    let mut store = self.alloc_handles.borrow_mut();
+                    let slot = store.get_mut(id)?;
+                    let Value::Bytes(bytes) = slot else {
+                        return None;
+                    };
+                    if end > bytes.len() {
+                        return None;
+                    }
+                    for k in 0..width {
+                        bytes[pos + k] = ((bits >> (8 * k)) & 0xff) as u8;
+                    }
+                    return Some(Ok(()));
+                }
+                let info = self.alloc_entry(*id)?;
+                if !info.flat_bytes {
                     return None;
                 }
+                let len =
+                    info.layout.map(|(size, _)| size).unwrap_or(0) as usize;
+                if end > len {
+                    return None;
+                }
+                let addr = self.alloc_addrs.borrow().get(id).copied()?;
+                let mut buf = [0u8; 16];
                 for k in 0..width {
-                    bytes[pos + k] = ((bits >> (8 * k)) & 0xff) as u8;
+                    buf[k] = ((bits >> (8 * k)) & 0xff) as u8;
                 }
+                self.memory
+                    .borrow_mut()
+                    .write_bytes(addr + pos as u64, &buf[..width])
+                    .ok()?;
                 Some(Ok(()))
             }
             Resolved::Static { name, .. } => {
@@ -3836,6 +6136,20 @@ impl<'a> Interpreter<'a> {
         value: Value,
         root_ty: Option<&Ty>,
     ) -> InterpResult<()> {
+        // A zero-sized write into an allocation carries no
+        // bytes: it must not record a type on the block,
+        // demote it, or otherwise disturb its denomination.
+        // A `ThinBox`'s unit header written ahead of its
+        // value is the standing case: the header's write is
+        // a no-op the value's own write must find the block
+        // pristine after.
+        if matches!(target, Resolved::Alloc { .. }) {
+            if let Some(ty) = root_ty {
+                if self.ty_size_full(ty) == Some(0) {
+                    return Ok(());
+                }
+            }
+        }
         // A typed write at an allocation's root is a write
         // of the allocation's whole storage value: the first
         // such write records the allocation's root type, the
@@ -3974,112 +6288,438 @@ impl<'a> Interpreter<'a> {
                     root_ty,
                 )
             }
-            Resolved::Alloc { id, projection } => {
-                let projection = &self.elem_block_projection(*id, projection);
-                let mut store = self.allocs.borrow_mut();
-                let slot = store
-                    .get_mut(id)
-                    .ok_or_else(|| self.missing_alloc(*id))?;
-                if projection.is_empty() {
-                    // A raw block's base pointer denotes its
-                    // first element: writing a non-tuple value
-                    // through it writes element 0, not the
-                    // block as a whole. A tuple value is the
-                    // block's own array value and replaces it.
-                    if self.is_elem_block(*id)
-                        && matches!(&*slot, Value::Tuple(_))
-                        && !matches!(value, Value::Tuple(_))
-                    {
-                        let place_desc = format!("allocation #{id}");
-                        if let Value::Tuple(items) = &mut *slot {
-                            if items.is_empty() {
-                                items.push(Value::Uninit);
+            Resolved::Alloc { id, projection: raw_projection } => {
+                // The caller's type denominates the block
+                // only when the write addresses the block's
+                // root or one whole element of it: a write
+                // at a byte-denominated position inside the
+                // block (a raw table's control byte, priced
+                // as the byte it is) names that position's
+                // type, and recording it as the block's type
+                // would misprice every element access that
+                // trusts the record -- the table block whose
+                // record said `u8` for its bucket pairs is
+                // the standing example. Element writes carry
+                // their own denomination records in the
+                // element write paths below.
+                if let Some(t) = root_ty {
+                    if self.alloc_ty(*id).is_none() {
+                        let denominates = match raw_projection
+                            .as_slice()
+                        {
+                            [] => true,
+                            [RefProj::Index(_)] => self
+                                .ty_size_full(t)
+                                .is_some_and(|size| size > 1),
+                            [RefProj::ByteOffset(d)] => {
+                                *d >= 0
+                                    && self
+                                        .ty_size_full(t)
+                                        .is_some_and(|size| {
+                                            size > 1
+                                                && (*d as u64)
+                                                    % size
+                                                    == 0
+                                        })
+                            }
+                            _ => false,
+                        };
+                        if denominates {
+                            self.record_alloc_ty(*id, t.clone());
+                        }
+                    }
+                }
+                // A bare uninitialised value at an element
+                // position of a memory-resident block is a
+                // clearing of that element's bytes, not a
+                // reason to invent a handle fiction for the
+                // block: the guest memory tracks
+                // initialisation itself, and a fiction
+                // seeded here would shadow the block's real
+                // memory content (its control region, its
+                // bulk-copied elements) behind a hole. The
+                // canonical writer is a table rehash copying
+                // bucket pairs whose second slot is a hole.
+                // Handle-held blocks keep the fiction write
+                // below, which clears the held slot.
+                if matches!(value, Value::Uninit)
+                    && self.is_elem_block(*id)
+                    && !self.alloc_is_handle_held(*id)
+                {
+                    let extent = self
+                        .alloc_entry(*id)
+                        .map(|info| info.size)
+                        .unwrap_or(0);
+                    let width = self
+                        .alloc_ty(*id)
+                        .and_then(|t| self.ty_size(&t))
+                        .or_else(|| self.elem_block_width(*id));
+                    let span: Option<(u64, u64)> =
+                        match raw_projection.as_slice() {
+                            [] => Some((0, extent)),
+                            [RefProj::Index(k), ..] => width.map(
+                                |w| (*k as u64 * w, w),
+                            ),
+                            [RefProj::ByteOffset(d), ..]
+                                if *d >= 0 =>
+                            {
+                                let pos = *d as u64;
+                                let size = width
+                                    .unwrap_or(extent - pos);
+                                Some((pos, size))
+                            }
+                            _ => None,
+                        };
+                    if let Some((pos, size)) = span {
+                        if pos + size <= extent && size > 0 {
+                            if let Some(addr) = self
+                                .alloc_addrs
+                                .borrow()
+                                .get(id)
+                                .copied()
+                            {
+                                self.memory
+                                    .borrow_mut()
+                                    .mark_uninit(addr + pos, size)?;
+                                return Ok(());
                             }
                         }
-                        let slot = navigate_mut(
-                            slot,
-                            &[RefProj::Index(0)],
-                            "<allocation>",
-                            &place_desc,
-                        )?;
-                        *slot = value;
-                        return Ok(());
                     }
-                    *slot = value;
+                }
+                // A flat byte fill at a byte-denominated
+                // position (the intrinsic fill over a raw
+                // block's control region is the canonical
+                // shape): a tuple of one repeated byte-sized
+                // scalar, or a single one, spanning to the
+                // block's end is the bytes themselves,
+                // written directly -- no type denominates
+                // them, and the handle table must not shadow
+                // a region the block's other accesses price
+                // in bytes. The span-to-the-end condition is
+                // what tells a fill from an aggregate
+                // element whose fields coincide in value:
+                // a fill region is the allocation's tail
+                // (a control region, a fresh buffer's whole
+                // extent), while an element write lands
+                // inside a block that continues past it.
+                // (A recorded element width of one byte
+                // does not arbitrate: a raw table's bucket
+                // array is zero-filled byte-wise before its
+                // first element write, so the record only
+                // proves byte traffic happened.)
+                // Typed writes keep the paths below.
+                if root_ty.is_none()
+                    && !self.alloc_is_handle_held(*id)
+                    && !self
+                        .alloc_entry(*id)
+                        .map(|info| info.flat_bytes)
+                        .unwrap_or(false)
+                {
+                    let flat: Option<Vec<u8>> = match &value {
+                        Value::Tuple(items) if !items.is_empty() => {
+                            let mut bytes =
+                                Vec::with_capacity(items.len());
+                            let mut ok = true;
+                            for item in items {
+                                match Self::byte_sized_scalar(item) {
+                                    Some(b) => bytes.push(b),
+                                    None => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            // The fill shape only: one byte
+                            // value repeated (the intrinsic
+                            // fill writes `vec![fill; n]`). A
+                            // tuple of differing byte-valued
+                            // scalars is an aggregate element
+                            // whose fields happen to be small
+                            // (a hash table bucket), and pricing
+                            // each field at one byte would
+                            // write a prefix of the element and
+                            // leave the rest uninitialised.
+                            if ok
+                                && bytes
+                                    .iter()
+                                    .all(|b| *b == bytes[0])
+                            {
+                                Some(bytes)
+                            } else {
+                                None
+                            }
+                        }
+                        other => Self::byte_sized_scalar(other)
+                            .map(|b| vec![b]),
+                    };
+                    if let Some(bytes) = flat {
+                        let pos: Option<u64> = match raw_projection.as_slice() {
+                            [] => Some(0),
+                            [RefProj::ByteOffset(d)] if *d >= 0 => {
+                                Some(*d as u64)
+                            }
+                            _ => None,
+                        };
+                        if let Some(pos) = pos {
+                            let extent = self
+                                .alloc_entry(*id)
+                                .map(|info| info.size)
+                                .unwrap_or(0);
+                            if pos + bytes.len() as u64 == extent {
+                                let addr = self
+                                    .alloc_addrs
+                                    .borrow()
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let mut mem = self.memory.borrow_mut();
+                                return mem.write_bytes(addr + pos, &bytes);
+                            }
+                        }
+                    }
+                }
+                // A handle-held element block's byte-priced
+                // positions stay in its guest memory even
+                // after a demote: a single byte (under any
+                // one-field wrappers) at a byte-denominated
+                // position is the byte the block's memory
+                // readers consult -- the group loads over a
+                // raw table's control region are the
+                // canonical case -- so it is written there,
+                // not into the handle fiction. The fiction's
+                // slots at byte positions stay uninitialised
+                // and keep deferring to the bytes on the read
+                // side, so the two stores never disagree
+                // about a byte position.
+                if self.alloc_is_handle_held(*id) && self.is_elem_block(*id) {
+                    if let Some(byte) = Self::byte_sized_scalar(&value) {
+                        // Which positions are byte-priced in the
+                        // block's own economy? A block that was
+                        // demoted out of guest memory denominates
+                        // its raw regions in bytes: every lone byte
+                        // position is one (a raw table's control
+                        // region is the canonical case), and its
+                        // byte writes must land in memory because
+                        // the vector loads read them back by
+                        // address. A block born handle-held
+                        // denominates its positions by its
+                        // elements: only a position no element
+                        // reading can reach -- an index whose
+                        // element-priced position falls outside
+                        // the block -- is a byte position there.
+                        // A byte offset denominates itself in
+                        // both. (A wide element whose value
+                        // happens to fit in a byte -- a `usize`
+                        // slot holding 1 -- is an element write
+                        // on a born-held block, and only its
+                        // first byte would land here.)
+                        let demoted = self.alloc_was_demoted(*id);
+                        let elem_width = self
+                            .alloc_ty(*id)
+                            .and_then(|t| {
+                                self.ty_size_full(&t)
+                                    .or_else(|| self.ty_size(&t))
+                            })
+                            .or_else(|| self.elem_block_width(*id));
+                        let extent0 = self
+                            .alloc_entry(*id)
+                            .map(|info| info.size)
+                            .unwrap_or(0);
+                        let pos: Option<u64> = match raw_projection.as_slice() {
+                            [] if demoted => Some(0),
+                            [RefProj::ByteOffset(d)] if *d >= 0 => {
+                                Some(*d as u64)
+                            }
+                            [RefProj::Index(k)] if demoted => {
+                                Some(*k as u64)
+                            }
+                            [RefProj::Index(k)] => match elem_width {
+                                Some(w)
+                                    if w > 1
+                                        && (*k as u64)
+                                            .saturating_mul(w)
+                                            >= extent0 =>
+                                {
+                                    Some(*k as u64)
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(pos) = pos {
+                            let extent = self
+                                .alloc_entry(*id)
+                                .map(|info| info.size)
+                                .unwrap_or(0);
+                            if pos < extent {
+                                let addr = self
+                                    .alloc_addrs
+                                    .borrow()
+                                    .get(id)
+                                    .copied()
+                                    .unwrap_or(0);
+                                let mut mem = self.memory.borrow_mut();
+                                return mem.write_bytes(addr + pos, &[byte]);
+                            }
+                        }
+                    }
+                }
+                let projection = &self.elem_block_projection(*id, raw_projection);
+                if self.alloc_is_handle_held(*id) {
+                    let mut store = self.alloc_handles.borrow_mut();
+                    let slot = store
+                        .get_mut(id)
+                        .ok_or_else(|| self.missing_alloc(*id))?;
+                    return self.alloc_projected_write(
+                        slot, *id, projection, value, root_ty,
+                    );
+                }
+                if !self.alloc_addrs.borrow().contains_key(id) {
+                    return Err(self.missing_alloc(*id));
+                }
+                // A raw block's base pointer denotes its first
+                // element: a whole-root write of a non-tuple
+                // value writes element 0, not the block as a
+                // whole (the element write below applies it).
+                let zero;
+                let projection: &[RefProj] = if projection.is_empty()
+                    && self.is_elem_block(*id)
+                    && !matches!(value, Value::Tuple(_))
+                {
+                    zero = [RefProj::Index(0)];
+                    &zero
+                } else {
+                    projection
+                };
+                if projection.is_empty() {
+                    // A whole-root write: the value becomes
+                    // the allocation's content.
+                    self.store_alloc_value(frames, *id, value);
                     return Ok(());
                 }
-                // A raw block's element tuple grows to the
-                // written index: the allocation's byte size is
-                // not a value-level element count, so unwritten
-                // elements materialize as uninitialized slots
-                // (reading one stays an uninitialized-read
-                // error, never a fabricated value).
-                if self.is_elem_block(*id) {
-                    if let Some(RefProj::Index(i)) = projection.first() {
-                        let i = *i;
-                        // A block no write has materialized yet
-                        // holds no value at all: the first element
-                        // write materializes the element tuple,
-                        // with the slots it skips over
-                        // uninitialized, exactly as the grow
-                        // below treats a short tuple.
-                        // The same materialisation bound as
-                        // the tuple growth: an index at or past
-                        // it is the navigation's error to
-                        // produce, not storage to allocate (at
-                        // the extreme index the size computation
-                        // itself overflows).
-                        if i < crate::builtins::MAX_VEC_SET_LEN_ELEMENTS {
-                            if *slot == Value::Uninit {
-                                *slot = Value::Tuple(vec![Value::Uninit; i + 1]);
-                            }
-                            if let Value::Tuple(items) = &mut *slot {
-                                if i >= items.len() {
-                                    items.resize(i + 1, Value::Uninit);
+                // Byte-priced positions: the mirror pricing's
+                // codec store, then the element write.
+                if let Some(done) = self.alloc_mirror_write(frames, target, &value)
+                {
+                    return done;
+                }
+                if let Some(done) = self.alloc_element_write(
+                    frames,
+                    *id,
+                    raw_projection,
+                    projection,
+                    value.clone(),
+                    root_ty,
+                ) {
+                    return done;
+                }
+                // No byte pricing judges the write: demote —
+                // the projected assignment runs over the
+                // loaded whole value, which then lives in the
+                // handle table.
+                // For a raw element block the type on record
+                // denominates ONE element, so a whole value
+                // loaded at that type is one element, not the
+                // block: it must not seed the fiction. (A byte
+                // image of the whole block is the only other
+                // form `alloc_value` returns for such a block,
+                // and it denominates the block exactly.)
+                let whole = self.alloc_value(*id).filter(|_| {
+                    if !self.is_elem_block(*id) {
+                        return true;
+                    }
+                    let extent = self
+                        .alloc_entry(*id)
+                        .map(|info| info.size)
+                        .unwrap_or(0);
+                    match self.alloc_ty(*id) {
+                        Some(t) => self
+                            .ty_size_full(&t)
+                            .is_some_and(|size| size >= extent),
+                        None => true,
+                    }
+                });
+                let mut base = match whole {
+                    Some(value) => value,
+                    None => {
+                        // No whole value loads: seed the
+                        // projected write from the type on
+                        // record (or the write's own root
+                        // type) with a lenient load, whose
+                        // uninitialised leaves decode as the
+                        // uninitialised value -- the fiction
+                        // the projected write then patches.
+                        // The block's byte-priced regions are
+                        // not part of the fiction and keep
+                        // being served from memory (see the
+                        // read side's fallback). A fresh
+                        // block with no type to load seeds
+                        // from the uninitialised hole itself.
+                        let seed_ty = root_ty
+                            .cloned()
+                            .or_else(|| self.alloc_ty(*id));
+                        let extent = self
+                            .alloc_entry(*id)
+                            .map(|info| info.size)
+                            .unwrap_or(0);
+                        let seed_ty = seed_ty.filter(|t| {
+                            // A seed type denominating one
+                            // element of a larger block loads
+                            // that element alone; the fiction
+                            // built on it would shadow the
+                            // block's remaining elements with
+                            // the element's own fields.
+                            self.ty_size_full(t)
+                                .is_some_and(|size| size >= extent)
+                        });
+                        let loaded = seed_ty.and_then(|t| {
+                            let addr = self
+                                .alloc_addrs
+                                .borrow()
+                                .get(id)
+                                .copied()?;
+                            crate::interp::codec::Codec::lenient(
+                                &self.program(),
+                            )
+                            .load(&self.memory.borrow(), addr, &t)
+                            .ok()
+                            .or_else(|| Some(Self::type_hole(&t)))
+                        });
+                        match loaded {
+                            Some(value) => value,
+                            None => {
+                                // A live allocation with no
+                                // loadable seed: the projected
+                                // write patches the
+                                // uninitialised hole, and the
+                                // positions the resulting
+                                // fiction cannot serve keep
+                                // reading from the block's
+                                // bytes (the read side's
+                                // fallback). Only an allocation
+                                // the store no longer holds is
+                                // missing.
+                                if self.alloc_entry(*id).is_some() {
+                                    Value::Uninit
+                                } else {
+                                    return Err(
+                                        self.missing_alloc(*id)
+                                    );
                                 }
                             }
                         }
                     }
-                }
-                let place_desc = format!("allocation #{id}");
-                // The navigation's root type: the projection is
-                // rooted at the allocation, so the type walked
-                // alongside it is the allocation's own declared
-                // type — the record its creation point made,
-                // which retargeting a pointer at the same storage
-                // does not move (see `record_alloc_ty`). The
-                // caller's evidence names the type at the
-                // *pointer's* target, which for a pointer to a
-                // field inside the allocation is that field's
-                // type, not the root's: walking the root-relative
-                // projection from it misaligns the type walk and
-                // the descent can land in a sibling. The caller's
-                // type remains the fallback for an allocation
-                // with no type on record, where it names the root
-                // in the flows that supply it: a plain
-                // allocation's root is the pointee value itself;
-                // an element block's root is its element type,
-                // seen as the element sequence the block's stored
-                // tuple is (an element-block projection starts by
-                // indexing into it).
-                let alloc_root = self.alloc_ty(*id).or_else(|| root_ty.cloned());
-                let alloc_root = match alloc_root {
-                    Some(element_ty) if self.is_elem_block(*id) => {
-                        Some(Ty::Slice(Box::new(element_ty)))
-                    }
-                    other => other,
                 };
-                grow_tuples_along(slot, projection, Some(self.program()), alloc_root.clone());
-                assign_projected(
-                    slot,
-                    projection,
-                    value,
-                    "<allocation>",
-                    &place_desc,
-                    true,
-                    Some(self.program()),
-                    alloc_root,
-                )
+                self.alloc_projected_write(
+                    &mut base, *id, projection, value, root_ty,
+                )?;
+                self.alloc_handles.borrow_mut().insert(*id, base);
+                // The block lived in memory until this
+                // write: its byte-priced regions stay in
+                // memory from here on (see the byte-write
+                // branch above and `AllocEntry::demoted`).
+                self.mark_alloc_demoted(*id);
+                Ok(())
             }
             Resolved::Place {
                 frame_pos,
@@ -4284,14 +6924,52 @@ impl<'a> Interpreter<'a> {
                     len_slot_update!(slot, &place_desc);
                 }
                 Resolved::Alloc { id, projection } => {
-                    let mut store = self.allocs.borrow_mut();
-                    let slot = store
-                        .get_mut(id)
+                    if self.alloc_is_handle_held(*id) {
+                        let mut store = self.alloc_handles.borrow_mut();
+                        let slot = store
+                            .get_mut(id)
+                            .ok_or_else(|| self.missing_alloc(*id))?;
+                        let place_desc = format!("allocation #{id}");
+                        let slot = navigate_mut(
+                            slot,
+                            projection,
+                            "<allocation>",
+                            &place_desc,
+                        )?;
+                        len_slot_update!(slot, &place_desc);
+                    }
+                    // A memory-backed allocation's vector: the
+                    // length update runs over the loaded root
+                    // value and stores back (the generic
+                    // whole-value route the in-place update
+                    // exists to avoid for the element storage —
+                    // the vector value itself is the small
+                    // aggregate, never the elements).
+                    let mut root = self
+                        .alloc_value(*id)
                         .ok_or_else(|| self.missing_alloc(*id))?;
                     let place_desc = format!("allocation #{id}");
-                    let slot =
-                        navigate_mut(slot, projection, "<allocation>", &place_desc)?;
-                    len_slot_update!(slot, &place_desc);
+                    let result = {
+                        let slot = navigate_mut(
+                            &mut root,
+                            projection,
+                            "<allocation>",
+                            &place_desc,
+                        )?;
+                        let len = vec_value_len(slot).ok_or_else(|| {
+                            InterpError::type_mismatch(
+                                "vector length slot read-modify-write",
+                                "vector value",
+                                slot.kind_name(),
+                            )
+                        })?;
+                        let mut current = Value::Uint(len);
+                        let result = f(&mut current)?;
+                        assign_vec_len(slot, current, &place_desc)?;
+                        result
+                    };
+                    self.store_alloc_value(frames, *id, root);
+                    return Ok(result);
                 }
                 Resolved::Value(..) => {
                     unreachable!("length-slot heads are never constant aggregates")
@@ -4314,10 +6992,6 @@ impl<'a> Interpreter<'a> {
                 f(slot)
             }
             Resolved::Alloc { id, projection } => {
-                let mut store = self.allocs.borrow_mut();
-                let slot = store
-                    .get_mut(id)
-                    .ok_or_else(|| self.missing_alloc(*id))?;
                 let root_ty = self.alloc_ty(*id);
                 let root_ty = match root_ty {
                     Some(element_ty) if self.is_elem_block(*id) => {
@@ -4325,10 +6999,42 @@ impl<'a> Interpreter<'a> {
                     }
                     other => other,
                 };
-                grow_tuples_along(slot, projection, Some(self.program()), root_ty);
                 let place_desc = format!("allocation #{id}");
-                let slot = navigate_mut(slot, projection, "<allocation>", &place_desc)?;
-                f(slot)
+                if self.alloc_is_handle_held(*id) {
+                    let mut store = self.alloc_handles.borrow_mut();
+                    let slot = store
+                        .get_mut(id)
+                        .ok_or_else(|| self.missing_alloc(*id))?;
+                    grow_tuples_along(
+                        slot,
+                        projection,
+                        Some(self.program()),
+                        root_ty,
+                    );
+                    let slot =
+                        navigate_mut(slot, projection, "<allocation>", &place_desc)?;
+                    return f(slot);
+                }
+                let mut root = self
+                    .alloc_value(*id)
+                    .ok_or_else(|| self.missing_alloc(*id))?;
+                grow_tuples_along(
+                    &mut root,
+                    projection,
+                    Some(self.program()),
+                    root_ty,
+                );
+                let result = {
+                    let slot = navigate_mut(
+                        &mut root,
+                        projection,
+                        "<allocation>",
+                        &place_desc,
+                    )?;
+                    f(slot)?
+                };
+                self.store_alloc_value(frames, *id, root);
+                Ok(result)
             }
             Resolved::Place {
                 frame_pos,
@@ -5192,6 +7898,100 @@ mod write_bound_tests {
 }
 
 #[cfg(test)]
+mod alloc_root_value_tests {
+    use super::*;
+
+    /// A slice-rooted allocation keeps its value when its
+    /// root type is recorded: the codec can store a slice's
+    /// elements but can never load the value back (its
+    /// length lives only in the fat pointer that names it),
+    /// so promotion into the bytes must not drop the handle
+    /// entry -- a promoted slice read back as nothing, and
+    /// every later dereference answered "freed allocation".
+    #[test]
+    /// A pair written at a byte offset into an element
+    /// block (the raw hash table's bucket write) reads back
+    /// through a field step at the same offset, with the
+    /// leaf type supplied or with no type evidence: the
+    /// element type on record denominates the aggregate.
+    /// Regression: the denomination priced the position
+    /// with the shallow size walk, which declines
+    /// multi-field tuples, and the read fell back to a
+    /// single byte that could not take the field step.
+    #[test]
+    fn byteoffset_pair_write_reads_back_through_field() {
+        let program = Program::default();
+        let interp = Interpreter::new(&program);
+        let id = interp.alloc_insert_sized(84, 8, false).expect("alloc");
+        let pair_ty = Ty::Tuple(vec![
+            Ty::Uint(UintTy::Usize),
+            Ty::Uint(UintTy::Usize),
+        ]);
+        // ByteOffset write of a pair at byte 48, as the raw
+        // table's typed bucket write arrives.
+        let target = Resolved::Alloc {
+            id,
+            projection: vec![RefProj::ByteOffset(48)],
+        };
+        let mut frames: Vec<Frame> = Vec::new();
+        interp
+            .write_resolved_typed(
+                &mut frames,
+                &target,
+                Value::Tuple(vec![Value::Uint(4), Value::Uint(40)]),
+                Some(&pair_ty),
+            )
+            .expect("byteoffset pair write");
+        // Read back [ByteOffset(48), Field(1)] with the leaf
+        // type supplied, as the sum closure's read arrives.
+        let read_target = Resolved::Alloc {
+            id,
+            projection: vec![RefProj::ByteOffset(48), RefProj::Field(1)],
+        };
+        let got = interp.read_resolved_typed(
+            &frames,
+            &read_target,
+            Some(&Ty::Uint(UintTy::Usize)),
+        );
+        assert_eq!(got.expect("byteoffset field read"), Value::Uint(40));
+        // And with no type evidence.
+        let got = interp.read_resolved_typed(&frames, &read_target, None);
+        assert_eq!(got.expect("byteoffset field read untyped"), Value::Uint(40));
+    }
+
+    #[test]
+    fn slice_rooted_alloc_keeps_its_value() {
+        let program = Program::default();
+        let interp = Interpreter::new(&program);
+        let elements = Value::Tuple(vec![
+            Value::Int(1),
+            Value::Int(2),
+            Value::Int(3),
+        ]);
+        let id = interp.alloc_insert(elements.clone());
+        interp.record_alloc_ty(
+            id,
+            Ty::Slice(Box::new(Ty::Int(IntTy::I32))),
+        );
+        assert_eq!(interp.alloc_value(id), Some(elements));
+    }
+
+    /// The same for a str root: the bytes are storable, the
+    /// value is not loadable, so it stays handle-held.
+    #[test]
+    fn str_rooted_alloc_keeps_its_value() {
+        let program = Program::default();
+        let interp = Interpreter::new(&program);
+        let id = interp.alloc_insert(Value::Str("hello".to_string()));
+        interp.record_alloc_ty(id, Ty::Str);
+        assert_eq!(
+            interp.alloc_value(id),
+            Some(Value::Str("hello".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
 mod bytes_storage_splice_tests {
     use super::*;
 
@@ -5656,7 +8456,7 @@ impl<'a> Interpreter<'a> {
                     projection,
                 ),
                 Resolved::Alloc { id, projection } => (
-                    self.alloc_address(*id)?,
+                    self.alloc_addrs.borrow().get(id).copied()?,
                     self.alloc_ty(*id)?,
                     projection,
                 ),
@@ -5681,3 +8481,4 @@ impl<'a> Interpreter<'a> {
         let _ = codec.store(&mut mem, addr, ty, value);
     }
 }
+

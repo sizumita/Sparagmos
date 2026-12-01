@@ -1351,14 +1351,21 @@ fn pointer_address_of_bare_string_data_is_content_keyed() {
 fn pointer_address_moves_with_trailing_byte_displacement() {
     let program = Program::new();
     let interp = Interpreter::new(&program);
+    let id = interp.alloc_insert(Value::Tuple(vec![
+        Value::Uint(0),
+        Value::Uint(0),
+        Value::Uint(0),
+        Value::Uint(0),
+    ]));
+    interp.record_alloc_layout(id, 32, 8);
     let base = Value::Ref(RefTarget::Alloc {
-        id: 7,
+        id,
         projection: Vec::new(),
     });
     let base_addr = interp.pointer_address(&[], &base, None).expect("address");
     let displaced = |d: i128| {
         Value::Ref(RefTarget::Alloc {
-            id: 7,
+            id,
             projection: vec![RefProj::ByteOffset(d)],
         })
     };
@@ -1375,7 +1382,7 @@ fn pointer_address_moves_with_trailing_byte_displacement() {
     );
     // Consecutive trailing displacements accumulate.
     let twice = Value::Ref(RefTarget::Alloc {
-        id: 7,
+        id,
         projection: vec![RefProj::ByteOffset(3), RefProj::ByteOffset(4)],
     });
     assert_eq!(
@@ -1388,7 +1395,7 @@ fn pointer_address_moves_with_trailing_byte_displacement() {
     // the old hash model gave the position an identity slot
     // of its own, unrelated to the base.
     let middle = Value::Ref(RefTarget::Alloc {
-        id: 7,
+        id,
         projection: vec![RefProj::ByteOffset(1), RefProj::Field(0)],
     });
     assert_eq!(
@@ -3319,7 +3326,7 @@ impl<'a> Interpreter<'a> {
                 let offset = self
                     .projection_offset(root_ty.as_ref(), projection, leaf_ty)
                     .or_else(|| {
-                        let stored = self.allocs.borrow().get(id).cloned();
+                        let stored = self.alloc_value(*id);
                         self.hybrid_projection_offset(
                             root_ty.as_ref(),
                             stored.as_ref(),
@@ -3452,61 +3459,68 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The (size, align) an allocation was created with,
-    /// from whichever record covers it: the raw allocator
-    /// builtins' table, the box builtins' layout table, or
-    /// the recorded pointee type.
+    /// from whichever record in its GuestMemory table entry
+    /// covers it: the raw layout the allocator builtins
+    /// recorded, the box builtins' pointee layout, or the
+    /// recorded pointee type.
     pub(crate) fn alloc_layout(&self, id: u64) -> Option<(u64, u64)> {
-        if let Some(l) = self.alloc_layouts.borrow().get(&id) {
-            return Some(*l);
+        let info = self.alloc_entry(id)?;
+        if let Some(l) = info.layout {
+            return Some(l);
         }
-        if let Some((size, align)) = self.box_layouts.borrow().get(&id) {
-            return Some((
-                u64::try_from(*size).ok()?,
-                u64::try_from(*align).ok()?,
-            ));
+        if let Some(l) = info.box_layout {
+            return Some(l);
         }
-        let ty = self.alloc_ty(id)?;
+        let ty = info.ty?;
         Some((self.ty_size_full(&ty)?, self.ty_align(&ty)?))
     }
 
-    /// Record the layout a raw allocation was created with
-    /// (see the `alloc_layouts` field).
+    /// Record the layout a raw allocation was created with,
+    /// in its GuestMemory table entry. The record is the
+    /// creation's own size truth: when it exceeds the carve
+    /// and the allocation's address has not been exposed
+    /// yet, the carve grows to the recorded extent (a
+    /// creation that inserts a value first and records its
+    /// size afterwards — the flat byte inserts — must not
+    /// leave the storage smaller than the content).
     pub(crate) fn record_alloc_layout(&self, id: u64, size: u64, align: u64) {
-        self.alloc_layouts.borrow_mut().insert(id, (size, align));
+        let Some(addr) = self.alloc_addrs.borrow().get(&id).copied() else {
+            return;
+        };
+        self.memory
+            .borrow_mut()
+            .set_entry_layout(addr, Some((size, align)));
+        let needed = size.max(align).max(1);
+        let extent = self
+            .heap_ranges
+            .borrow()
+            .get(&addr)
+            .map(|&(_, e, _)| e)
+            .unwrap_or(0);
+        if needed != extent && !self.alloc_exposed.borrow().contains(&id) {
+            self.recarve_alloc(id, needed, align);
+        }
     }
 
     /// The real address of an allocation's base (see the
-    /// `alloc_addrs` field), carved from the heap region of
-    /// the guest address space on first demand through the
-    /// guest allocator: the allocation occupies its layout's
+    /// `alloc_addrs` field): the allocation was carved from
+    /// the heap region of the guest address space at
+    /// creation (see `alloc_insert`), occupying its layout's
     /// extent (at least its alignment's worth, so two live
     /// allocations never share an address), and a freed
     /// allocation's range returns to the allocator exactly
-    /// as a native free returns it. An allocation whose
-    /// layout is unknown reserves a nominal extent; only an
-    /// address comparison against an un-layouted allocation's
-    /// interior can observe the approximation. `None` only
-    /// when the address space itself is exhausted.
+    /// as a native free returns it. Demanding the address
+    /// marks the allocation exposed: its carve can no
+    /// longer move. `None` only when the id names no live
+    /// allocation.
     pub(crate) fn alloc_address(&self, id: u64) -> Option<u64> {
-        if let Some(a) = self.alloc_addrs.borrow().get(&id) {
-            return Some(*a);
+        if let Some(a) = self.alloc_addrs.borrow().get(&id).copied() {
+            self.alloc_exposed.borrow_mut().insert(id);
+            return Some(a);
         }
-        let (size, align) = self.alloc_layout(id).unwrap_or((4096, 8));
-        let extent = size.max(align).max(1);
-        let addr = self.memory.borrow().alloc(extent, align)?;
-        self.alloc_addrs.borrow_mut().insert(id, addr);
-        self.heap_ranges
-            .borrow_mut()
-            .insert(addr, (id, extent, align));
-        // Mirror the stored value into the allocation's
-        // memory, so the byte image agrees with the store
-        // from the moment the address exists (best effort:
-        // the codec covers the shapes it knows).
-        let stored = self.allocs.borrow().get(&id).cloned();
-        if let (Some(value), Some(ty)) = (stored, self.alloc_ty(id)) {
-            self.mirror_value_at(addr, &ty, &value);
-        }
-        Some(addr)
+        // Allocations are carved at creation; an id with no
+        // address names no live allocation.
+        None
     }
 
     /// The address of an element position in the data buffer
@@ -4810,7 +4824,7 @@ impl<'a> Interpreter<'a> {
 
     /// Absorb a pointer offset into an element index for an
     /// allocation whose declared type its creation point
-    /// recorded (see the `alloc_tys` field): the recorded type
+    /// recorded in the allocation table: the recorded type
     /// is a sequence (an array or a slice), so a byte
     /// displacement over the allocation is denominated by the
     /// sequence's element size, exactly as a static array's
@@ -4892,19 +4906,34 @@ impl<'a> Interpreter<'a> {
         if !self.is_elem_block(id) {
             return None;
         }
-        // Only the block's shape is judged here, so the store
-        // is borrowed for the check: cloning the block's whole
-        // contents (a raw table's bucket array, say) to learn
-        // that it is a tuple would price every pointer offset
-        // at the block's full size.
+        // Only the block's shape is judged here, so neither
+        // path reads the block's contents: reading them whole
+        // (a raw table's bucket array, say) to learn the shape
+        // would price every pointer offset at the block's
+        // full size.
         {
-            let store = self.allocs.borrow();
-            match store.get(&id) {
-                Some(Value::Tuple(_)) => {}
-                // A zeroed block holds bytes; only byte elements
-                // index it faithfully.
-                Some(Value::Bytes(_)) if size == 1 => {}
-                _ => return None,
+            let shape_ok = if self.alloc_is_handle_held(id) {
+                let store = self.alloc_handles.borrow();
+                match store.get(&id) {
+                    Some(Value::Tuple(_)) => true,
+                    // A byte block holds bytes; only byte
+                    // elements index it faithfully.
+                    Some(Value::Bytes(_)) if size == 1 => true,
+                    _ => false,
+                }
+            } else {
+                match self.alloc_entry(id) {
+                    // A flat byte block holds bytes; only
+                    // byte elements index it faithfully.
+                    Some(info) if info.flat_bytes => size == 1,
+                    // Any other element block's storage is
+                    // its element sequence in guest memory.
+                    Some(_) => true,
+                    None => false,
+                }
+            };
+            if !shape_ok {
+                return None;
             }
         }
         let disp = disp?;
@@ -4924,7 +4953,10 @@ impl<'a> Interpreter<'a> {
         // the byte-denominated bucket pointers of a raw table
         // versus its element-denominated ones. Byte offsets
         // resolve against the block's byte slots directly.
-        if base.is_empty() && matches!(projection.last(), Some(RefProj::ByteOffset(_))) {
+        if base.is_empty()
+            && (matches!(projection.last(), Some(RefProj::ByteOffset(_)))
+                || (size == 1 && projection.is_empty()))
+        {
             return Some(Ok(vec![RefProj::ByteOffset(total)]));
         }
         let size_i = i128::from(size);
@@ -5149,11 +5181,19 @@ impl<'a> Interpreter<'a> {
                     return Ok(RefTarget::Alloc { id, projection });
                 }
                 // The projection computation reads the block
-                // through a reference; the store is borrowed for
-                // the call rather than cloned (see
-                // `alloc_offset_absorb`).
-                let store = self.allocs.borrow();
-                let base = store.get(&id);
+                // through a reference: the block's value is
+                // loaded once for the call (see
+                // `alloc_offset_absorb`). The load is an owned
+                // copy, not a borrow of the handle table: the
+                // computation below can re-enter the allocator
+                // (a growth the offset's own evaluation
+                // triggers), and a live borrow across it
+                // panics the reallocation's handle move.
+                let owned;
+                let base = {
+                    owned = self.alloc_value(id);
+                    owned.as_ref()
+                };
                 let projection = self.offset_projection(
                     frames,
                     None,

@@ -330,7 +330,7 @@ impl<'a> Interpreter<'a> {
     /// with no structural decomposition, or a value whose form
     /// the shape does not describe); callers fall back to the
     /// behaviour the value model had before byte storage.
-    fn union_field_bytes(&self, value: &Value, shape: &ScalarShape) -> Option<Vec<Option<u8>>> {
+    pub(crate) fn union_field_bytes(&self, value: &Value, shape: &ScalarShape) -> Option<Vec<Option<u8>>> {
         let width = Self::union_shape_width(shape)?;
         if matches!(value, Value::Uninit) {
             return Some(vec![None; width]);
@@ -657,10 +657,6 @@ impl<'a> Interpreter<'a> {
             }
             Resolved::Alloc { id, .. } => {
                 let head = self.elem_block_projection(*id, head);
-                let mut store = self.allocs.borrow_mut();
-                let slot = store
-                    .get_mut(id)
-                    .ok_or_else(|| self.missing_alloc(*id))?;
                 let place_desc = format!("allocation #{id}");
                 let alloc_root = self.alloc_ty(*id);
                 let alloc_root = match alloc_root {
@@ -669,9 +665,32 @@ impl<'a> Interpreter<'a> {
                     }
                     other => other,
                 };
-                grow_tuples_along(slot, &head, Some(self.program()), alloc_root.clone());
-                assign_projected(
-                    slot,
+                if self.alloc_is_handle_held(*id) {
+                    let mut store = self.alloc_handles.borrow_mut();
+                    let slot = store
+                        .get_mut(id)
+                        .ok_or_else(|| self.missing_alloc(*id))?;
+                    grow_tuples_along(slot, &head, Some(self.program()), alloc_root.clone());
+                    return assign_projected(
+                        slot,
+                        &head,
+                        value,
+                        "<allocation>",
+                        &place_desc,
+                        true,
+                        Some(self.program()),
+                        alloc_root,
+                    );
+                }
+                // A memory-backed allocation: the assignment
+                // runs over the value its bytes load and the
+                // result becomes the allocation's content.
+                let mut root = self
+                    .alloc_value(*id)
+                    .ok_or_else(|| self.missing_alloc(*id))?;
+                grow_tuples_along(&mut root, &head, Some(self.program()), alloc_root.clone());
+                let assigned = assign_projected(
+                    &mut root,
                     &head,
                     value,
                     "<allocation>",
@@ -679,7 +698,11 @@ impl<'a> Interpreter<'a> {
                     true,
                     Some(self.program()),
                     alloc_root,
-                )
+                );
+                if assigned.is_ok() {
+                    self.store_alloc_value(frames, *id, root);
+                }
+                assigned
             }
             Resolved::Place {
                 frame_pos, local, ..
@@ -2700,6 +2723,8 @@ pub(crate) fn project_value_ev(
                     }
                 },
                 ref other => {
+                    if place.contains("allocation #1") {
+                    }
                     return Err(InterpError::type_mismatch(
                         format!("field projection on {place}"),
                         "tuple or ADT value",
@@ -4255,6 +4280,8 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     }
                     other => {
+                        if place.contains("allocation #1") {
+                        }
                         return Err(InterpError::type_mismatch(
                             format!("field projection on {place}"),
                             "tuple or ADT value",

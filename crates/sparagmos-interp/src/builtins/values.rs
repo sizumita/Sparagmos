@@ -872,6 +872,19 @@ pub(super) fn expect_index(value: &Value, name: &str) -> InterpResult<usize> {
         Value::Uint(v) => usize::try_from(*v).map_err(|_| {
             InterpError::panic(format!("index {v} does not fit in usize"))
         }),
+        // An index that travelled through an unrecorded
+        // (generic) word field comes back in the field's
+        // pointer form: the word was the index itself, and
+        // its address spelling is the same number (a range
+        // bound's `end` read out of a stored `RangeTo` is
+        // the standing example).
+        Value::Ref(RefTarget::Address(addr)) => {
+            usize::try_from(*addr).map_err(|_| {
+                InterpError::panic(format!(
+                    "index {addr} does not fit in usize"
+                ))
+            })
+        }
         Value::Int(v) if *v >= 0 => usize::try_from(*v).map_err(|_| {
             InterpError::panic(format!("index {v} does not fit in usize"))
         }),

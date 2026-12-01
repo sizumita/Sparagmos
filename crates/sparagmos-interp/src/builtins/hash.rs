@@ -30,8 +30,9 @@ impl<'a> Interpreter<'a> {
     /// empty/deleted sentinels). `None` when the value does not
     /// read as a hash collection in this model, so the caller
     /// keeps its existing behaviour. (The debugger's pretty
-    /// printers walk the same layout in `debug::printers`.)
-    pub(super) fn hash_map_entries(
+    /// printers in `debug::printers` read through this same
+    /// walk, so every reader of a table sees one entry set.)
+    pub(crate) fn hash_map_entries(
         &self,
         value: &Value,
         is_set: bool,
@@ -53,19 +54,87 @@ impl<'a> Interpreter<'a> {
         if size == 0 {
             return Some(Vec::new());
         }
-        let (id, projection) = hash_wrapped_alloc_ref(inner_fields.get(1)?)?;
-        let ctrl_index = projection.iter().rev().find_map(|step| match step {
-            RefProj::Index(i) => Some(*i as usize),
-            _ => None,
-        })?;
+        // The control position, in whichever form the
+        // control pointer travels: the allocation form
+        // (an allocation reference whose projection's
+        // last index step names the control slot), or the
+        // address form -- the bare guest address the
+        // pointer field holds when the collection
+        // aggregate was loaded out of memory bytes (a
+        // frame slot's codec load, which can only spell
+        // a pointer by its address), resolved to the
+        // allocation it lands in and its byte offset
+        // there (see `hash_ctrl_address`).
+        let (id, ctrl_index) = match hash_wrapped_alloc_ref(
+            inner_fields.get(1)?,
+        )
+        .and_then(|(id, projection)| {
+            projection
+                .iter()
+                .rev()
+                .find_map(|step| match step {
+                    RefProj::Index(i) => Some(*i as usize),
+                    _ => None,
+                })
+                .map(|index| (id, index))
+        }) {
+            Some(pair) => pair,
+            None => self.hash_ctrl_address(inner_fields.get(1)?)?,
+        };
         let num_buckets = usize::try_from(mask + 1).ok()?;
         if num_buckets == 0 {
             return None;
         }
-        let stored = self.alloc_base(id).ok()?;
-        let slots = match &stored {
-            Value::Tuple(items) => items,
-            _ => return None,
+        // The block's slot sequence: the handle-held form
+        // holds it as a tuple; a memory-resident raw table
+        // block's slots are read back from its bytes (the
+        // element values at their byte positions, the
+        // control region as raw bytes), the same sequence
+        // over the block's real contents.
+        // A handle-held table in the entry-tuple form: the
+        // fiction holds the table as the tuple of its
+        // pairs, with no control region at all (the form a
+        // modelled growth out of the empty singleton
+        // leaves). Its pairs are the entries when their
+        // count is the table's own item count.
+        if self.alloc_is_handle_held(id) {
+            if let Ok(stored) = self.alloc_base(id) {
+                if let Value::Tuple(items) = &stored {
+                    if items.len() as u128 == size
+                        && items.iter().all(|item| {
+                            matches!(
+                                item,
+                                Value::Tuple(pair) if pair.len() == 2
+                            )
+                        })
+                    {
+                        return Some(
+                            items
+                                .iter()
+                                .map(|item| {
+                                    let Value::Tuple(pair) = item
+                                    else {
+                                        unreachable!()
+                                    };
+                                    (pair[0].clone(), pair[1].clone())
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        let memory_slots;
+        let stored;
+        let slots: &[Value] = if self.alloc_is_handle_held(id) {
+            stored = self.alloc_base(id).ok()?;
+            match &stored {
+                Value::Tuple(items) => items,
+                _ => return None,
+            }
+        } else {
+            memory_slots = self.elem_block_slot_values(id, ctrl_index)?;
+            &memory_slots
         };
         // One walk at a candidate bucket width: the entries in
         // bucket order, when every live control byte's bucket
@@ -138,6 +207,34 @@ impl<'a> Interpreter<'a> {
             }
         }
         None
+    }
+}
+
+impl<'a> Interpreter<'a> {
+    /// The raw table's control position when the control
+    /// pointer travels as a raw guest address: the
+    /// allocation the address lands in and the control
+    /// bytes' offset within it. The block must be
+    /// memory-resident -- a handle-held block's control
+    /// pointer travels in the allocation form the walk
+    /// resolves directly, never as a bare address, and
+    /// its slot positions are not byte offsets.
+    fn hash_ctrl_address(&self, value: &Value) -> Option<(u64, usize)> {
+        let mut cur = value;
+        let addr = loop {
+            match cur {
+                Value::Ref(RefTarget::Address(addr)) => break *addr,
+                Value::Enum { fields, .. } if fields.len() == 1 => {
+                    cur = &fields[0];
+                }
+                _ => return None,
+            }
+        };
+        let (id, offset) = self.alloc_at_heap_address(addr)?;
+        if self.alloc_is_handle_held(id) {
+            return None;
+        }
+        Some((id, usize::try_from(offset).ok()?))
     }
 }
 

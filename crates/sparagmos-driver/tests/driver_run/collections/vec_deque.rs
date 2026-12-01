@@ -223,3 +223,86 @@ fn run_mode_vecdeque_drain_wrapped_and_adapters() {
         "before=[4, 5, 6, 7, 8, 9, 10]\ngot=[6, 7, 8] after=[4, 5, 9, 10] len=4\nhint=(4, Some(4)) len=4\nback=Some(10)\nhint=(3, Some(3))\nfront=Some(4) front=Some(5) back=Some(9) none=None\nfinal len=0\ndoubled=[4, 6, 8, 10] rest=[1, 6]\nrev=[5, 4, 3, 2, 1]\ns=30\ntotal=7 rest=[1, 2]\n"
     );
 }
+
+const VECDEQUE_WRAPPED_DEBUG_SRC: &str = r#"
+use std::collections::VecDeque;
+
+fn main() {
+    let mut d: VecDeque<i32> = VecDeque::new();
+    for i in 0..24 {
+        d.push_back(i);
+    }
+    for _ in 0..10 {
+        d.pop_front();
+    }
+    for i in 24..40 {
+        d.push_back(i);
+    }
+    println!("{:?}", d);
+    println!("len={} front={:?} back={:?}", d.len(), d.front(), d.back());
+}
+"#;
+
+#[test]
+fn run_mode_vecdeque_wrapped_debug_list() {
+    // Regression for the M1-4 VecDeque facet: the Debug
+    // list format loads the ring buffer whole through
+    // memory; a buffer that has wrapped (head displaced)
+    // and grown must still print in ring order.
+    let dir = temp_dir("vecdeque-wrapped-debug");
+    let src = fixture(&dir, "vecdeque_wrapped_debug.rs", VECDEQUE_WRAPPED_DEBUG_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]\nlen=30 front=Some(10) back=Some(39)\n"
+    );
+}
+
+const VECDEQUE_INSERT_WRAPPED_GROWTH_SRC: &str = r#"
+use std::collections::VecDeque;
+fn main() {
+    let mut d = VecDeque::from(vec![0]);
+    d.insert(0, 30);
+    d.insert(1, 31);
+    d.push_back(98);
+    d.push_back(99);
+    let v: Vec<i32> = d.iter().copied().collect();
+    assert_eq!(v, vec![30, 31, 0, 98, 99]);
+    let mut a = VecDeque::from(vec![]);
+    a.append(&mut d);
+    assert_eq!(a, VecDeque::from(vec![30, 31, 0, 98, 99]));
+    println!("insert wrapped growth ok {:?}", a);
+}
+"#;
+
+#[test]
+fn run_mode_vecdeque_insert_wrapped_growth() {
+    // Regression for the M1-4 round-3 facet: a deque built
+    // from a Vec and wrapped by head inserts reaches
+    // len == cap with its head displaced; the growth that
+    // follows reallocates the ring and copies its head
+    // segment within the buffer, starting from the head
+    // element's pointer -- a bare element index over the
+    // buffer block, whose recorded denomination is its
+    // element width, not a type. The sequence continuation
+    // of that copy priced the index as a byte slot (the
+    // block has no type on record), landing the second
+    // element in the spare capacity and failing the copy
+    // as an uninitialised read. The append that follows
+    // exercises the same continuation through `copy_slice`.
+    let dir = temp_dir("vecdeque-insert-wrapped-growth");
+    let src = fixture(
+        &dir,
+        "vecdeque_insert_wrapped_growth.rs",
+        VECDEQUE_INSERT_WRAPPED_GROWTH_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "insert wrapped growth ok [30, 31, 0, 98, 99]\n"
+    );
+}

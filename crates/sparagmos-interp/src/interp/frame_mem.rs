@@ -759,7 +759,7 @@ impl<'a> Interpreter<'a> {
     /// `None` when some leaf has no derivable address or the
     /// value's form carries identity bytes cannot hold; the
     /// caller then keeps the value in the handle table.
-    fn denominate_value(
+    pub(crate) fn denominate_value(
         &self,
         frames: &[Frame],
         value: &Value,

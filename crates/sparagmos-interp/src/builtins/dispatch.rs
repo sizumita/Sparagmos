@@ -6976,13 +6976,17 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Str(String::new()))
             }
             Builtin::StringWithCapacity => {
-                // The capacity argument is not represented, exactly
-                // as for `Vec::with_capacity`: the result is the
-                // empty string. A guest allocator still observes
-                // the buffer allocation the native call makes
-                // (the abstract string never reads the buffer;
-                // the matching deallocation runs through the
-                // string's drop glue as usual).
+                // The result is the empty string. Under a guest
+                // allocator the value takes the real aggregate
+                // form over the buffer the allocator handed out
+                // (the string's buffer is its first word, in the
+                // value itself -- no side registry names it):
+                // the matching deallocation runs when the
+                // string's drop glue finishes (see
+                // `note_string_buffer_free` in `interp::alloc`).
+                // Without a guest allocator the result is the
+                // abstract empty string, as for
+                // `Vec::with_capacity`.
                 arity(1)?;
                 let cap = match &vals[0] {
                     Value::Uint(n) => *n,
@@ -6991,8 +6995,15 @@ impl<'a> Interpreter<'a> {
                 };
                 if cap > 0 {
                     if let Some(ptr) = self.call_guest_alloc(frames, cap, 1)? {
-                        *self.pending_string_buffer.borrow_mut() =
-                            Some((ptr, cap));
+                        let buf = raw_vec_value(ptr, cap as usize);
+                        let vec = Value::Enum {
+                            variant: 0,
+                            fields: vec![buf, Value::Uint(0)],
+                        };
+                        return Ok(Value::Enum {
+                            variant: 0,
+                            fields: vec![vec],
+                        });
                     }
                 }
                 Ok(Value::Str(String::new()))
@@ -8425,7 +8436,21 @@ impl<'a> Interpreter<'a> {
                                 ));
                             }
                             let target = self.deref_value(frames, &ptr)?;
-                            self.write_resolved(frames, &target, v)?;
+                            // The write carries the pointee
+                            // type the builtin already knows:
+                            // untyped, an element write into
+                            // the fresh block prices the value
+                            // by its own shape alone (a small
+                            // scalar lands as a byte write),
+                            // and the block's bytes diverge
+                            // from the value the box must read
+                            // back.
+                            self.write_resolved_typed(
+                                frames,
+                                &target,
+                                v,
+                                pointee_ty.as_ref(),
+                            )?;
                             let boxed = Value::Enum {
                                 variant: 0,
                                 fields: vec![ptr],
@@ -11865,26 +11890,23 @@ impl<'a> Interpreter<'a> {
                 // extent, noted observationally only.
                 crate::interp::note_alloc_request(size);
                 let align = u128::from(alloc_align_arg(&vals[1]));
-                // The uninitialised form stores nothing per byte,
-                // so only the zeroed form has a materialisation
-                // limit; past it the shim's failure signal (the
-                // null pointer) is the faithful answer.
-                if zeroed && size > (1 << 28) {
+                // The block's storage is a real guest-memory
+                // carve from the substrate allocator (see
+                // `alloc_insert_sized` in `interp::alloc`):
+                // nothing is materialised per byte at any size,
+                // and a request the substrate cannot satisfy
+                // answers the shim's failure signal (the null
+                // pointer), so the guest's allocation-error
+                // path runs.
+                let Some(id) = u64::try_from(size).ok().and_then(|size| {
+                    self.alloc_insert_sized(
+                        size,
+                        u64::try_from(align).unwrap_or(u64::MAX),
+                        zeroed,
+                    )
+                }) else {
                     return Ok(Value::Ref(RefTarget::Null));
-                }
-                let content = if zeroed {
-                    Value::Bytes(vec![0u8; size as usize])
-                } else {
-                    // An element tuple that grows on write (see
-                    // the allocation arm of write_resolved): the
-                    // blocks elements have no value-level count
-                    // until they are written, and unwritten slots
-                    // read back as uninitialized.
-                    Value::Tuple(Vec::new())
                 };
-                let id = self.alloc_insert(content);
-                self.mark_elem_block(id);
-                self.record_alloc_layout(id, size as u64, align as u64);
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
@@ -11921,26 +11943,38 @@ impl<'a> Interpreter<'a> {
                 // A block-base pointer: the empty projection, or
                 // the element-0 form an elem block's base pointer
                 // also travels in (a `RawVec`'s stored pointer).
-                let content = match &ptr {
+                // The substrate moves the block (see
+                // `alloc_realloc` in `interp::alloc`); a request
+                // it cannot satisfy answers the null pointer and
+                // leaves the old block live, as a failed native
+                // realloc does. A pointer that names no block
+                // base gets a fresh block, as the model answered
+                // before.
+                let new_id = match &ptr {
                     Value::Ref(RefTarget::Alloc { id, projection })
                         if self.alloc_ptr_is_base(*id, projection) =>
                     {
-                        let old = self.alloc_base(*id)?;
-                        self.free_alloc(*id);
-                        old
+                        u64::try_from(new_size).ok().and_then(|new_size| {
+                            self.alloc_realloc(
+                                *id,
+                                new_size,
+                                u64::try_from(realloc_align)
+                                    .unwrap_or(u64::MAX),
+                            )
+                        })
                     }
-                    _ => {
-                        let _ = new_size;
-                        Value::Uninit
-                    }
+                    _ => u64::try_from(new_size).ok().and_then(|new_size| {
+                        self.alloc_insert_sized(
+                            new_size,
+                            u64::try_from(realloc_align)
+                                .unwrap_or(u64::MAX),
+                            false,
+                        )
+                    }),
                 };
-                let id = self.alloc_insert(content);
-                self.mark_elem_block(id);
-                self.record_alloc_layout(
-                    id,
-                    new_size as u64,
-                    realloc_align as u64,
-                );
+                let Some(id) = new_id else {
+                    return Ok(Value::Ref(RefTarget::Null));
+                };
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
@@ -11949,9 +11983,11 @@ impl<'a> Interpreter<'a> {
             Builtin::LibcMalloc => {
                 arity(1)?;
                 let size = alloc_size_arg(name, &vals[0])?;
-                let id = self.alloc_insert(Value::Tuple(Vec::new()));
-                self.mark_elem_block(id);
-                self.record_alloc_layout(id, size as u64, 16);
+                let Some(id) = u64::try_from(size).ok().and_then(|size| {
+                    self.alloc_insert_sized(size, 16, false)
+                }) else {
+                    return Ok(Value::Ref(RefTarget::Null));
+                };
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
@@ -11962,12 +11998,16 @@ impl<'a> Interpreter<'a> {
                 let count = alloc_size_arg(name, &vals[0])?;
                 let size = alloc_size_arg(name, &vals[1])?;
                 let total = count.saturating_mul(size);
-                if total > (1 << 28) {
+                // The block is a real zeroed carve (see
+                // `alloc_insert_sized`): no byte image is
+                // materialised at any size, and a request the
+                // substrate cannot satisfy answers the null
+                // pointer.
+                let Some(id) = u64::try_from(total).ok().and_then(|total| {
+                    self.alloc_insert_sized(total, 16, true)
+                }) else {
                     return Ok(Value::Ref(RefTarget::Null));
-                }
-                let id = self.alloc_insert(Value::Bytes(vec![0u8; total as usize]));
-                self.mark_elem_block(id);
-                self.record_alloc_layout(id, total as u64, 16);
+                };
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
@@ -11990,22 +12030,28 @@ impl<'a> Interpreter<'a> {
                 // A block-base pointer: the empty projection, or
                 // the element-0 form an elem block's base pointer
                 // also travels in (a `RawVec`'s stored pointer).
-                let content = match &ptr {
+                // The substrate moves the block (see
+                // `alloc_realloc` in `interp::alloc`); a request
+                // it cannot satisfy answers the null pointer and
+                // leaves the old block live, as a failed native
+                // realloc does. A pointer that names no block
+                // base gets a fresh block, as the model answered
+                // before.
+                let new_id = match &ptr {
                     Value::Ref(RefTarget::Alloc { id, projection })
                         if self.alloc_ptr_is_base(*id, projection) =>
                     {
-                        let old = self.alloc_base(*id)?;
-                        self.free_alloc(*id);
-                        old
+                        u64::try_from(new_size).ok().and_then(|new_size| {
+                            self.alloc_realloc(*id, new_size, 16)
+                        })
                     }
-                    _ => {
-                        let _ = new_size;
-                        Value::Uninit
-                    }
+                    _ => u64::try_from(new_size).ok().and_then(|new_size| {
+                        self.alloc_insert_sized(new_size, 16, false)
+                    }),
                 };
-                let id = self.alloc_insert(content);
-                self.mark_elem_block(id);
-                self.record_alloc_layout(id, new_size as u64, 16);
+                let Some(id) = new_id else {
+                    return Ok(Value::Ref(RefTarget::Null));
+                };
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
@@ -12015,10 +12061,20 @@ impl<'a> Interpreter<'a> {
                 arity(3)?;
                 let size = alloc_size_arg(name, &vals[2])?;
                 let align = alloc_size_arg(name, &vals[1])?;
-                let _ = size;
-                let id = self.alloc_insert(Value::Tuple(Vec::new()));
-                self.mark_elem_block(id);
-                self.record_alloc_layout(id, size as u64, align as u64);
+                // The alignment is real now: the block is a
+                // substrate carve at the requested alignment.
+                // A request the substrate cannot satisfy
+                // answers ENOMEM with no block written, as the
+                // native call does.
+                let Some(id) = u64::try_from(size).ok().and_then(|size| {
+                    self.alloc_insert_sized(
+                        size,
+                        u64::try_from(align).unwrap_or(u64::MAX),
+                        false,
+                    )
+                }) else {
+                    return Ok(Value::Int(12));
+                };
                 let block = Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),

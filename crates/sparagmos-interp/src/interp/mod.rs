@@ -584,6 +584,19 @@ pub(crate) enum DynBorrowSource {
 }
 
 /// The interpreter state for one program.
+/// A snapshot of the interpreter's whole allocation state
+/// (see [`Interpreter::allocs_snapshot`]): the handle-held
+/// allocation values, the guest heap (allocation table, free
+/// list, and the bytes under every entry's initialised
+/// ranges), the address indexes, and the id counter.
+pub(crate) struct AllocSnapshot {
+    handles: sparagmos_mir::FastMap<u64, Value>,
+    heap: crate::interp::guestmem::HeapSnapshot,
+    alloc_addrs: sparagmos_mir::FastMap<u64, u64>,
+    heap_ranges: std::collections::BTreeMap<u64, (u64, u64, u64)>,
+    next_alloc: u64,
+}
+
 pub struct Interpreter<'a> {
     program: &'a Program,
     config: InterpConfig,
@@ -620,28 +633,6 @@ pub struct Interpreter<'a> {
     coverage_split_pairs:
         sparagmos_mir::FastMap<usize, (usize, usize)>,
     next_frame_id: u64,
-    /// Buffers of abstract strings created by
-    /// `String::with_capacity` under a guest allocator, keyed by
-    /// the (frame, local) place the string was written to: the
-    /// allocation pointer and capacity the guest allocator
-    /// handed out, which the abstract string value does not
-    /// carry. The matching deallocation runs when that place's
-    /// drop glue finishes. A string that moves to another place
-    /// loses the association (its buffer then leaks in the
-    /// model, as abstract-string buffers did before).
-    string_buffers: std::cell::RefCell<
-        sparagmos_mir::FastMap<(u64, usize), (Value, u128)>,
-    >,
-    /// The buffer a `String::with_capacity` call just allocated
-    /// through the guest allocator, waiting for the call's
-    /// destination place to be recorded in `string_buffers`.
-    pub(crate) pending_string_buffer:
-        std::cell::RefCell<Option<(Value, u128)>>,
-    /// Pointee layouts of boxes the allocation builtins created,
-    /// by allocation id: a dropped box's storage is freed through
-    /// the guest deallocator with the pointee's layout, which the
-    /// box value itself does not carry.
-    box_layouts: std::cell::RefCell<sparagmos_mir::FastMap<u64, (u128, u128)>>,
     /// Stack frames of the address model: the frame's
     /// function name (the body its places resolve against)
     /// and the real stack address its slot area starts at,
@@ -711,9 +702,10 @@ pub struct Interpreter<'a> {
     /// when an address alone must resolve back to its static.
     static_ranges:
         std::cell::RefCell<std::collections::BTreeMap<u64, (String, u64)>>,
-    /// Real addresses of allocation-store allocations,
-    /// carved from the heap region on first demand (see
-    /// [`Self::alloc_address`]).
+    /// Real addresses of heap allocations, carved from the
+    /// heap region at creation (see [`Self::alloc_insert`]);
+    /// [`Self::alloc_address`] only reads this map (and carves
+    /// for the rare allocation that predates the carve).
     alloc_addrs: std::cell::RefCell<sparagmos_mir::FastMap<u64, u64>>,
     /// Address ranges of live heap allocations, by base
     /// address: (allocation id, carved size, alignment). The
@@ -776,12 +768,6 @@ pub struct Interpreter<'a> {
     /// query for the ordinary small integers a program
     /// mostly stores.
     stack_lo: std::cell::Cell<u64>,
-    /// Allocation layouts recorded by the raw allocator
-    /// builtins (`__rust_alloc` and the libc family): (size,
-    /// align) by allocation id. Typed creations are covered
-    /// by `alloc_tys` / `box_layouts` instead.
-    alloc_layouts:
-        std::cell::RefCell<sparagmos_mir::FastMap<u64, (u64, u64)>>,
     /// Whether the lazy stdout buffer allocation has been
     /// modelled (see `note_stdout_use`): std's stdout handle
     /// allocates its line buffer through the global allocator on
@@ -1192,29 +1178,26 @@ pub struct Interpreter<'a> {
     va_lists: std::cell::RefCell<sparagmos_mir::FastMap<u64, VaListState>>,
     /// The id the next created va list gets.
     next_va_list: std::cell::RefCell<u64>,
-    /// The program-level heap allocation store: one storage per
-    /// live `Box` allocation, keyed by the allocation id the box
-    /// value carries as its single field (see
-    /// [`RefTarget::Alloc`]). A box's pointee lives here, so the
-    /// box value itself is just the pointer: copying it copies the
-    /// id, and every copy denotes the same storage. An entry is
-    /// removed when the owning box's drop glue completes (a box
-    /// consumed by `Box::into_raw` is never dropped, so its entry
-    /// outlives the call, as a leaked allocation does). Interior-
-    /// mutable because most execution paths hold only `&self`.
-    allocs: std::cell::RefCell<sparagmos_mir::FastMap<u64, Value>>,
-    /// Allocations whose value a completed drop-glue session has
-    /// dropped through a pointer (see the session-completion
-    /// marking in `drop_glue`): the storage's value stays in
-    /// `allocs` -- a native drop leaves the bytes in place until
-    /// the free, and the owning box's destructor body still
-    /// reads the pointee's metadata (its `size_of_val`) on its
-    /// way to that free -- but drop glue reaching the same
-    /// allocation afterwards must find nothing left to drop a
-    /// second time, so glue reads (and only glue reads) treat a
-    /// recorded allocation as empty. Entries are removed when
-    /// the allocation is freed.
-    glue_dropped_allocs: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
+    /// Allocation values that have no byte image in guest
+    /// memory, keyed by allocation id: the heap counterpart of
+    /// the frame model's handle table (see `load_local` in
+    /// `frame_mem`). Every allocation owns a real
+    /// [`GuestMemory`] heap allocation from creation (see
+    /// `alloc_insert` in `alloc`); a value whose form the codec
+    /// cannot store at the allocation's recorded root type —
+    /// an aggregate carrying spelled pointer leaves, a sparse
+    /// or repeated form, a host handle — lives here instead,
+    /// and reads consult this table before the bytes. An
+    /// allocation with no entry here is read from its bytes
+    /// through the codec. Interior-mutable because most
+    /// execution paths hold only `&self`.
+    alloc_handles: std::cell::RefCell<sparagmos_mir::FastMap<u64, Value>>,
+    /// Allocations whose real address has been handed to a
+    /// computation that can observe it (an address demand
+    /// through [`Self::alloc_address`]): their carve can no
+    /// longer move, so a late size record or a promotion that
+    /// needs a larger extent must keep the carved range.
+    alloc_exposed: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
     /// The last-error code of the modelled Win32 `kernel32`
     /// pair (`SetLastError` / `GetLastError`, see
     /// `Builtin::Win32SetLastError`): one word per run. The
@@ -1229,25 +1212,6 @@ pub struct Interpreter<'a> {
     /// use. The handle the guest passes back is the block's
     /// address.
     pub(crate) win32_process_heap: std::cell::RefCell<Option<u64>>,
-    /// Allocations created by the raw allocator builtins
-    /// (`__rust_alloc` and friends): their content is an
-    /// element tuple (or a zeroed byte block), and a pointer
-    /// to the block denotes its first element. Every other
-    /// allocation holds one whole pointee value (a box's
-    /// contents, a materialised constant), where the same
-    /// pointer denotes the value itself.
-    elem_blocks: std::cell::RefCell<sparagmos_mir::FastSet<u64>>,
-    /// The element width (in bytes) that shaped and
-    /// element-typed accesses have denominated a raw element
-    /// block's elements in, per block (see
-    /// `record_elem_block_width`): the denomination a
-    /// byte-displaced access over the block prices its
-    /// elements by, when the block's own records corroborate
-    /// it. A block whose accesses denominated its elements
-    /// in two different widths records `None` (ambiguous) and
-    /// is never priced this way.
-    elem_block_widths:
-        std::cell::RefCell<sparagmos_mir::FastMap<u64, Option<u64>>>,
     /// Seeds of the functions' code images, keyed by body
     /// name (see [`Interpreter::fn_code_deref`]): the hash of
     /// a body's canonical form, from which the deterministic
@@ -1257,23 +1221,6 @@ pub struct Interpreter<'a> {
     /// run.
     code_seeds:
         std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
-    /// The declared type recorded for an allocation at its
-    /// creation point (see [`Interpreter::record_alloc_ty`]):
-    /// for an ordinary allocation, the pointee type it was
-    /// created to hold; for a raw element block, the element
-    /// type. A position inside an allocation has no declared
-    /// type of its own in this model (a projected place's type
-    /// chain stops at the pointer it came through), so this
-    /// record is what the `MaybeUninit` entry gate and the
-    /// byte-offset denomination consult for allocation
-    /// positions, exactly as a home local's declared type and
-    /// the program's static-type table serve the same
-    /// judgments for place and static positions. Allocations
-    /// whose creation point knows no type (the raw allocator
-    /// builtins hand out storage for a size, not a type) have
-    /// no entry, and their positions keep the value-shape
-    /// evidence they are judged by without one.
-    alloc_tys: std::cell::RefCell<sparagmos_mir::FastMap<u64, Ty>>,
     /// The id the next created allocation gets.
     next_alloc: std::cell::Cell<u64>,
     /// Pre-decoded bodies for the run loop (see [`crate::decode`]),
@@ -1975,11 +1922,6 @@ impl<'a> Interpreter<'a> {
                 pairs
             },
             next_frame_id: 0,
-            string_buffers: std::cell::RefCell::new(
-                sparagmos_mir::FastMap::default(),
-            ),
-            pending_string_buffer: std::cell::RefCell::new(None),
-            box_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             frame_info: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             body_slots: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             memory: std::cell::RefCell::new(
@@ -2016,7 +1958,6 @@ impl<'a> Interpreter<'a> {
                 std::collections::BTreeMap::new(),
             ),
             stack_lo: std::cell::Cell::new(u64::MAX),
-            alloc_layouts: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             stdout_buffer_modelled: std::cell::Cell::new(false),
             pre_exec_pid: std::cell::Cell::new(None),
             forked_child: std::cell::Cell::new(false),
@@ -2097,21 +2038,14 @@ impl<'a> Interpreter<'a> {
             next_fmt_builder: std::cell::RefCell::new(1),
             va_lists: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_va_list: std::cell::RefCell::new(1),
-            allocs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
-            glue_dropped_allocs: std::cell::RefCell::new(
-                sparagmos_mir::FastSet::default(),
-            ),
+            alloc_handles: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            alloc_exposed: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
             consumed_iter_final: std::cell::RefCell::new(None),
             win32_last_error: std::cell::Cell::new(0),
             win32_process_heap: std::cell::RefCell::new(None),
-            elem_blocks: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
-            elem_block_widths: std::cell::RefCell::new(
-                sparagmos_mir::FastMap::default(),
-            ),
             code_seeds: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),
-            alloc_tys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             next_alloc: std::cell::Cell::new(1),
             decoded: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             adt_instance_keys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
@@ -2240,7 +2174,7 @@ impl<'a> Interpreter<'a> {
                     .to_string(),
             });
         }
-        self.allocs.borrow_mut().insert(id, inner);
+        self.store_alloc_value(&[], id, inner);
         Ok(())
     }
 
@@ -2465,25 +2399,31 @@ impl<'a> Interpreter<'a> {
         (stdout, stderr)
     }
 
-    /// A snapshot of the allocation table, for a
+    /// A snapshot of the whole allocation state, for a
     /// `pre_exec` run to restore afterwards (see
     /// `run_pre_exec` in `builtins::process`): the child
     /// a closure prepares is a fork copy, so its writes
     /// to the guest's allocations must not reach the
-    /// parent's table.
-    pub(crate) fn allocs_snapshot(
-        &self,
-    ) -> sparagmos_mir::FastMap<u64, Value> {
-        self.allocs.borrow().clone()
+    /// parent's state — neither the handle-held values
+    /// nor the heap bytes and allocation table.
+    pub(crate) fn allocs_snapshot(&self) -> AllocSnapshot {
+        AllocSnapshot {
+            handles: self.alloc_handles.borrow().clone(),
+            heap: self.memory.borrow().snapshot_heap(),
+            alloc_addrs: self.alloc_addrs.borrow().clone(),
+            heap_ranges: self.heap_ranges.borrow().clone(),
+            next_alloc: self.next_alloc.get(),
+        }
     }
 
-    /// Restore the allocation table from a snapshot
+    /// Restore the allocation state from a snapshot
     /// (see [`Self::allocs_snapshot`]).
-    pub(crate) fn restore_allocs(
-        &self,
-        snapshot: sparagmos_mir::FastMap<u64, Value>,
-    ) {
-        *self.allocs.borrow_mut() = snapshot;
+    pub(crate) fn restore_allocs(&self, snapshot: AllocSnapshot) {
+        *self.alloc_handles.borrow_mut() = snapshot.handles;
+        self.memory.borrow_mut().restore_heap(snapshot.heap);
+        *self.alloc_addrs.borrow_mut() = snapshot.alloc_addrs;
+        *self.heap_ranges.borrow_mut() = snapshot.heap_ranges;
+        self.next_alloc.set(snapshot.next_alloc);
     }
 
     /// Write bytes to the guest's standard output: the

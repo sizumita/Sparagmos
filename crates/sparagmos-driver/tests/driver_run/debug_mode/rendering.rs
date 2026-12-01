@@ -427,3 +427,60 @@ fn debug_mode_box_str_lldb_provider_line() {
         "missing the box provider line in debug transcript: {stdout}"
     );
 }
+
+const DEBUG_PRETTY_HASH_CUSTOM_HASHER_SRC: &str = r#"use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
+#[derive(Default)]
+struct SimpleHasher { hash: u64 }
+impl Hasher for SimpleHasher {
+    fn finish(&self) -> u64 { self.hash }
+    fn write(&mut self, _bytes: &[u8]) {}
+    fn write_u64(&mut self, i: u64) { self.hash = i; }
+}
+fn main() {
+    let mut hash_map = HashMap::<u64, u64, BuildHasherDefault<SimpleHasher>>::default();
+    for i in 1..5 { hash_map.insert(i, i * 10); }
+    let mut hash_set = HashSet::<u64, BuildHasherDefault<SimpleHasher>>::default();
+    for i in 1..5 { hash_set.insert(i); }
+    zzz();
+    let _ = (&hash_map, &hash_set);
+}
+fn zzz() {}
+"#;
+
+#[test]
+fn debug_mode_pretty_hash_collections_custom_hasher() {
+    // Regression for the M1-4 round-3 facet (the
+    // pretty-std-collections shape): the guest's own
+    // hasher makes the collections execute hashbrown's
+    // MIR, so at the breakpoint the locals load out of
+    // frame memory with the tables' control pointers
+    // spelled as raw guest addresses. The gdb pretty
+    // printers share the collection builtins' entries
+    // walk, which now resolves that address form; before,
+    // the printers had their own walk, which resolved
+    // only the allocation form and fell back to the raw
+    // structural dump.
+    let dir = temp_dir("debug-pretty-hash-custom-hasher");
+    let src = fixture(
+        &dir,
+        "pretty_hash_custom_hasher.rs",
+        DEBUG_PRETTY_HASH_CUSTOM_HASHER_SRC,
+    );
+    let out = debug_driver(
+        &dir,
+        &src,
+        "pretty-printers\nbreak 15\nrun\nprint hash_map\nprint hash_set\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "debug session failed: {stdout}");
+    for want in [
+        "$1 = HashMap(size=4) = {[1] = 10, [2] = 20, [3] = 30, [4] = 40}",
+        "$2 = HashSet(size=4) = {1, 2, 3, 4}",
+    ] {
+        assert!(
+            stdout.contains(want),
+            "missing `{want}` in debug transcript: {stdout}"
+        );
+    }
+}
