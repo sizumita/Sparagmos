@@ -367,8 +367,7 @@ fn spawned_thread_panic_becomes_the_join_error() {
             // `Box<dyn Any>`: a `DynRef` whose base is the
             // aggregate box holding the payload value (here the
             // `&str` message), the shape a sized box value has.
-            Value::DynRef { base, concrete, .. } => {
-                assert_eq!(concrete, "&str");
+            Value::DynRef { base, .. } => {
                 match &**base {
                     Value::Enum { fields, .. } if fields.len() == 1 => {
                         match &fields[0] {

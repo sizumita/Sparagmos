@@ -27,6 +27,10 @@ pub(super) enum FnResolution {
 }
 
 pub(super) struct Converter<'a> {
+    /// The code-address table of the source program's instance
+    /// names (see `ir::Program::fn_addrs`): the addresses the
+    /// function-pointer values conversion synthesises carry.
+    pub(super) fn_addrs: sparagmos_mir::FastMap<String, u64>,
     /// Program key -> body, for callee argument typing.
     pub(super) bodies: sparagmos_mir::FastMap<String, &'a mir::Body>,
     /// `DefId` -> program key, for resolving `FnDef` call operands.
@@ -182,6 +186,7 @@ pub(super) struct Converter<'a> {
 
 impl<'a> Converter<'a> {
     pub(super) fn new(program: &'a MirProgram, keys: &[String]) -> Self {
+        let fn_addrs = crate::interp::code_address_table(keys);
         let mut bodies = sparagmos_mir::FastMap::default();
         let mut def_names = sparagmos_mir::FastMap::default();
         let mut adt_fields = AdtFieldTys::default();
@@ -262,6 +267,7 @@ impl<'a> Converter<'a> {
             adt_fields,
             discriminants: &program.adt_discriminants,
             adt_shapes: &program.adt_shapes,
+            fn_addrs,
             adt_instance_shapes: &program.adt_instance_shapes,
             adt_niches: &program.adt_niches,
             coroutine_layouts: &program.coroutine_layouts,
@@ -1441,7 +1447,17 @@ impl<'a> Converter<'a> {
                 if !spend_zst_nodes(budget, 1) {
                     return UniqueValue::Many;
                 }
-                UniqueValue::One(Value::FnPtr(self.body_key(def)))
+                // The unique value of a function-item type is
+                // the function's code address, from the same
+                // table the interpreter adopts. A definition the
+                // table does not cover (a body-less callee the
+                // collection never named) has no synthesised
+                // value here; the interpreter forms the pointer
+                // for a named `FnDef` constant itself.
+                match self.fn_addrs.get(&self.body_key(def)) {
+                    Some(addr) => UniqueValue::One(Value::FnPtr(*addr)),
+                    None => UniqueValue::Many,
+                }
             }
             _ => UniqueValue::Many,
         }

@@ -10,7 +10,7 @@ use crate::interp::{
     float_to_uint, rc_handle_id,
     round_to_f16,
     FmtBuilderKind, FmtBuilderState,
-    Frame, Interpreter, PanicOrigin, Resolved,
+    Frame, Interpreter, PanicOrigin, Resolved, VtableTemplate,
 };
 use crate::ir::{Body, Operand, Ty};
 use crate::value::{FmtArguments, FmtTrait, PanicPayload, RefProj, RefTarget, Value};
@@ -421,7 +421,7 @@ impl<'a> Interpreter<'a> {
                 arity(2)?;
                 match &vals[0] {
                     Value::FnPtr(target) => {
-                        let target = target.clone();
+                        let target = self.fn_name_or_display(*target);
                         let data = vals[1].clone();
                         self.call_sync(frames, &target, vec![data])
                     }
@@ -1158,16 +1158,17 @@ impl<'a> Interpreter<'a> {
                         ))
                     }
                 };
-                let Value::DynRef {
-                    base, concrete, ..
-                } = dyn_value
-                else {
+                let Value::DynRef { base, vtable } = dyn_value else {
                     return Err(InterpError::type_mismatch(
                         format!("builtin {name}"),
                         "&mut dyn Write value",
                         dyn_value.kind_name(),
                     ));
                 };
+                let concrete = self
+                    .vtable_template_at(vtable)
+                    .map(|t| t.concrete)
+                    .unwrap_or_default();
                 // A `Formatter`'s own `buf` trait object (the
                 // trait object the `Formatter` field projection
                 // in `project` synthesizes): the capture itself
@@ -1759,20 +1760,22 @@ impl<'a> Interpreter<'a> {
                     // the `Box<dyn Any + Send>` the guest
                     // downcasts, in the same shape the
                     // `catch_unwind` cleanup produces.
-                    Some(Err(payload)) => Ok(err_result(Value::DynRef {
-                        base: Box::new(Value::Enum {
+                    Some(Err(payload)) => Ok(err_result(self.dyn_ref_with(
+                        Value::Enum {
                             variant: 0,
                             fields: vec![(*payload.value).clone()],
-                        }),
-                        concrete: payload.ty.clone(),
-                        traits: vec![
-                            "std::any::Any".to_string(),
-                            "std::marker::Send".to_string(),
-                        ],
-                        drop_glue: None,
-                        type_id: payload.type_id,
-                        vtable_methods: Vec::new(),
-                    })),
+                        },
+                        VtableTemplate {
+                            concrete: payload.ty.clone(),
+                            traits: vec![
+                                "std::any::Any".to_string(),
+                                "std::marker::Send".to_string(),
+                            ],
+                            glue: None,
+                            type_id: payload.type_id,
+                            vtable_methods: Vec::new(),
+                        },
+                    ))),
                     // The joined thread is blocked and no
                     // scheduling round can unblock it: the join
                     // itself cannot complete (see
@@ -3671,7 +3674,7 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::IoGetOsFunctions => {
                 arity(0)?;
-                Ok(Value::Ref(RefTarget::value(os_functions_table())))
+                Ok(Value::Ref(RefTarget::value(os_functions_table(self))))
             }
             Builtin::IoSetOsFunctions => {
                 arity(1)?;
@@ -3781,8 +3784,8 @@ impl<'a> Interpreter<'a> {
                     fields: vec![
                         vals[0].clone(),
                         payload,
-                        Value::FnPtr(IO_ERROR_DROP_BOX_RAW_NAME.to_string()),
-                        Value::FnPtr(IO_ERROR_DROP_BOX_RAW_NAME.to_string()),
+                        Value::FnPtr(self.fn_address(IO_ERROR_DROP_BOX_RAW_NAME)),
+                        Value::FnPtr(self.fn_address(IO_ERROR_DROP_BOX_RAW_NAME)),
                     ],
                 };
                 // The payload lives in its own allocation (the
@@ -7652,7 +7655,7 @@ impl<'a> Interpreter<'a> {
                 Ok(match self.take_alloc_error_hook() {
                     Some(hook) => hook,
                     None => Value::FnPtr(
-                        "std::alloc::default_alloc_error_hook".to_string(),
+                        self.fn_address("std::alloc::default_alloc_error_hook"),
                     ),
                 })
             }
@@ -7910,8 +7913,8 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::CatchUnwind => {
                 arity(3)?;
-                let try_fn = expect_fn_ptr(&vals[0], name)?;
-                let catch_fn = expect_fn_ptr(&vals[2], name)?;
+                let try_fn = expect_fn_ptr(self, &vals[0], name)?;
+                let catch_fn = expect_fn_ptr(self, &vals[2], name)?;
                 let panicked =
                     self.exec_catch_unwind(frames, &try_fn, vals[1].clone(), &catch_fn)?;
                 Ok(Value::Bool(panicked))
@@ -7919,33 +7922,33 @@ impl<'a> Interpreter<'a> {
             Builtin::PanicCleanup => {
                 arity(1)?;
                 match &vals[0] {
-                    Value::PanicPayload(payload) => Ok(Value::DynRef {
+                    Value::PanicPayload(payload) => Ok(self.dyn_ref_with(
                         // The payload travels in the aggregate
                         // box shape a sized box value has, so the
                         // data pointer has the shape `Value::DynRef`
                         // documents for a `Box` coercion.
-                        base: Box::new(Value::Enum {
+                        Value::Enum {
                             variant: 0,
                             fields: vec![payload.value.as_ref().clone()],
-                        }),
-                        concrete: payload.ty.clone(),
-                        traits: vec![
-                            "std::any::Any".to_string(),
-                            "std::marker::Send".to_string(),
-                        ],
-                        // Fabricated by the interpreter, not
-                        // formed by an unsizing cast: the glue
-                        // it carries is the payload type's own,
-                        // from the program's payload table (see
-                        // `ir::Program::payload_drop_glues`); a
-                        // payload type with no entry keeps the
-                        // shape-judged drop (see `DropPlan::Dyn`).
-                        drop_glue: self
-                            .payload_drop_glue(&payload.ty)
-                            .map(Box::new),
-                        vtable_methods: Vec::new(),
-                        type_id: payload.type_id,
-                    }),
+                        },
+                        VtableTemplate {
+                            concrete: payload.ty.clone(),
+                            traits: vec![
+                                "std::any::Any".to_string(),
+                                "std::marker::Send".to_string(),
+                            ],
+                            // Fabricated by the interpreter, not
+                            // formed by an unsizing cast: the glue
+                            // it carries is the payload type's own,
+                            // from the program's payload table (see
+                            // `ir::Program::payload_drop_glues`); a
+                            // payload type with no entry keeps the
+                            // shape-judged drop (see `DropPlan::Dyn`).
+                            glue: self.payload_drop_glue(&payload.ty),
+                            vtable_methods: Vec::new(),
+                            type_id: payload.type_id,
+                        },
+                    )),
                     other => Err(InterpError::type_mismatch(
                         format!("builtin {name}"),
                         "a raw panic payload",
@@ -12716,23 +12719,14 @@ impl<'a> Interpreter<'a> {
                     _ => None,
                 },
             };
-            if let Some(Value::DynRef {
-                base,
-                concrete,
-                traits,
-                drop_glue,
-                type_id,
-                vtable_methods,
-            }) = dyn_source
-            {
+            if let Some(Value::DynRef { base, vtable }) = dyn_source {
+                // The handle carries the box's vtable address
+                // over: the identity record stays at that
+                // address, only the data pointer changes.
                 return Ok(match self.box_pointee(frames, &base) {
                     Some(pointee) => Some(Value::DynRef {
                         base: Box::new(self.rc_new_handle(pointee)),
-                        concrete,
-                        traits,
-                        drop_glue,
-                        type_id,
-                        vtable_methods,
+                        vtable,
                     }),
                     None => None,
                 });

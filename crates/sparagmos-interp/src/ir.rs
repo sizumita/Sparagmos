@@ -2737,6 +2737,17 @@ pub enum AsyncCapture {
 /// A whole program: a set of named function bodies in one module.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Program {
+    /// The code address of every function instance the
+    /// converter knew by name: the slot in the unmapped code
+    /// range a `Value::FnPtr` for that instance carries,
+    /// assigned over the sorted instance names by
+    /// `code_address_table`. Recorded at conversion so values
+    /// the converter itself synthesises (the unique value of a
+    /// `FnDef` type) carry the same address the interpreter
+    /// hands out for the name. Empty for hand-built programs:
+    /// the interpreter then assigns the same table over the
+    /// program's own function names.
+    pub fn_addrs: sparagmos_mir::FastMap<String, u64>,
     /// The program's source-file table: the file names the
     /// bodies' source lines ([`Body::source_lines`]) index into.
     /// Carried from the driver's table; empty for hand-built

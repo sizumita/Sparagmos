@@ -2188,7 +2188,7 @@ impl<'a> Interpreter<'a> {
                 if !proven && self.ty_size_full(ty) != Some(0) {
                     return None;
                 }
-                zst_value_of_ty(ty)
+                zst_value_of_ty(self, ty)
             }
         }
     }
@@ -4105,12 +4105,34 @@ impl<'a> Interpreter<'a> {
                 }
             }
             Resolved::Static { name, .. } => {
-                let store = self.statics.borrow();
-                match store.get(name) {
-                    Some(Value::Bytes(bytes)) if end <= bytes.len() => {
-                        bytes[pos..end].to_vec()
+                if self.static_is_handle_held(name) {
+                    let store = self.static_handles.borrow();
+                    match store.get(name) {
+                        Some(Value::Bytes(bytes)) if end <= bytes.len() => {
+                            bytes[pos..end].to_vec()
+                        }
+                        _ => return None,
                     }
-                    _ => return None,
+                } else {
+                    // A flat byte static's content is its
+                    // statics-region bytes (see `static_value`).
+                    let addr = self.static_address(name);
+                    let mem = self.memory.borrow();
+                    match mem.allocation_info(addr) {
+                        Some(info) if info.flat_bytes => {
+                            let len =
+                                info.layout.map(|(size, _)| size).unwrap_or(0) as usize;
+                            if end > len {
+                                return None;
+                            }
+                            let mut buf = vec![0u8; end - pos];
+                            match mem.read_bytes(addr + pos as u64, &mut buf) {
+                                Ok(()) => buf,
+                                Err(_) => return None,
+                            }
+                        }
+                        _ => return None,
+                    }
                 }
             }
             _ => unreachable!("the target kinds were matched above"),
@@ -4199,10 +4221,7 @@ impl<'a> Interpreter<'a> {
                 Ok(value)
             }
             Resolved::Static { name, projection } => {
-                let store = self.statics.borrow();
-                let base = store
-                    .get(name)
-                    .ok_or_else(|| self.missing_static(name))?;
+                let base = self.static_value(name)?;
                 let func = frames
                     .last()
                     .map(|f| f.func.clone())
@@ -4210,7 +4229,7 @@ impl<'a> Interpreter<'a> {
                 let place_desc = format!("static {name}");
                 let root_ty = self.program().static_tys.get(name).cloned();
                 let value =
-                    self.project_value_ref_t(base, projection, &func, &place_desc, root_ty)?;
+                    self.project_value_ref_t(&base, projection, &func, &place_desc, root_ty)?;
                 if value == Value::Uninit {
                     return self.uninit_read_value(ty, func, place_desc);
                 }
@@ -4493,7 +4512,7 @@ impl<'a> Interpreter<'a> {
         if let Some(Some(v)) = body.zst_locals.get(local) {
             return Some(v.clone());
         }
-        zst_value_of_ty(body.local_ty(Local(local))?)
+        zst_value_of_ty(self, body.local_ty(Local(local))?)
     }
 
     /// The value of a `MaybeUninit` local holding the bare
@@ -4612,7 +4631,7 @@ impl<'a> Interpreter<'a> {
     pub(crate) fn zst_glue_value(&self, frame: &Frame, local: usize) -> Option<Value> {
         let body = self.program.get(&frame.func)?;
         let ty = body.local_ty(Local(local))?;
-        Self::zst_value_of(ty)
+        self.zst_value_of(ty)
     }
 
     /// The unique value of an evidently zero-sized type, when the
@@ -4621,26 +4640,26 @@ impl<'a> Interpreter<'a> {
     /// structs; for payload-carrying types the fabrication is only
     /// a drop-glue gate — field glue beneath it reads as
     /// never-written and is skipped.
-    fn zst_value_of(ty: &Ty) -> Option<Value> {
+    fn zst_value_of(&self, ty: &Ty) -> Option<Value> {
         match ty {
             Ty::Unit => Some(Value::Unit),
             Ty::Tuple(tys) => tys
                 .iter()
-                .map(Self::zst_value_of)
+                .map(|t| self.zst_value_of(t))
                 .collect::<Option<Vec<_>>>()
                 .map(Value::Tuple),
             Ty::Array(elem, n) => {
                 if *n > 1_000_000 {
                     return None;
                 }
-                let elem = Self::zst_value_of(elem)?;
+                let elem = self.zst_value_of(elem)?;
                 Some(Value::Tuple(vec![elem; *n as usize]))
             }
             Ty::Closure(def, 0) => Some(Value::Closure {
                 def: def.clone(),
                 env: Vec::new(),
             }),
-            Ty::FnDef(name) => Some(Value::FnPtr(name.clone())),
+            Ty::FnDef(name) => Some(Value::FnPtr(self.fn_address(name))),
             Ty::Adt(_) => Some(Value::Enum {
                 variant: 0,
                 fields: Vec::new(),
@@ -4732,12 +4751,21 @@ impl<'a> Interpreter<'a> {
                 }
             }
             Resolved::Static { name, .. } => {
-                static_store = self.statics.borrow();
-                let stored = static_store.get(name)?;
-                if *stored == Value::Uninit {
-                    return None;
+                if self.static_is_handle_held(name) {
+                    static_store = self.static_handles.borrow();
+                    let stored = static_store.get(name)?;
+                    if *stored == Value::Uninit {
+                        return None;
+                    }
+                    stored
+                } else {
+                    let stored = self.static_value(name).ok()?;
+                    if stored == Value::Uninit {
+                        return None;
+                    }
+                    place_root = stored;
+                    &place_root
                 }
-                stored
             }
             Resolved::Alloc { id, .. } => {
                 if self.alloc_is_handle_held(*id) {
@@ -6104,17 +6132,50 @@ impl<'a> Interpreter<'a> {
                 Some(Ok(()))
             }
             Resolved::Static { name, .. } => {
-                let mut store = self.statics.borrow_mut();
-                let slot = store.get_mut(name)?;
-                let Value::Bytes(bytes) = slot else {
-                    return None;
-                };
-                if end > bytes.len() {
+                if self.static_is_handle_held(name) {
+                    let mut store = self.static_handles.borrow_mut();
+                    let slot = store.get_mut(name)?;
+                    let Value::Bytes(bytes) = slot else {
+                        return None;
+                    };
+                    if end > bytes.len() {
+                        return None;
+                    }
+                    for k in 0..width {
+                        bytes[pos + k] = ((bits >> (8 * k)) & 0xff) as u8;
+                    }
+                    return Some(Ok(()));
+                }
+                // A flat byte static's content is its
+                // statics-region bytes: the write lands there.
+                let addr = self.static_address(name);
+                let flat = self
+                    .memory
+                    .borrow()
+                    .allocation_info(addr)
+                    .map(|info| info.flat_bytes)
+                    .unwrap_or(false);
+                if !flat {
                     return None;
                 }
+                let len = self
+                    .memory
+                    .borrow()
+                    .allocation_info(addr)
+                    .and_then(|info| info.layout)
+                    .map(|(size, _)| size)
+                    .unwrap_or(0) as usize;
+                if end > len {
+                    return None;
+                }
+                let mut buf = [0u8; 16];
                 for k in 0..width {
-                    bytes[pos + k] = ((bits >> (8 * k)) & 0xff) as u8;
+                    buf[k] = ((bits >> (8 * k)) & 0xff) as u8;
                 }
+                self.memory
+                    .borrow_mut()
+                    .write_bytes(addr + pos as u64, &buf[..width])
+                    .ok()?;
                 Some(Ok(()))
             }
             _ => unreachable!("the target kinds were matched above"),
@@ -6267,18 +6328,37 @@ impl<'a> Interpreter<'a> {
                 "constant aggregate",
             )),
             Resolved::Static { name, projection } => {
-                let mut store = self.statics.borrow_mut();
-                let slot = store
-                    .get_mut(name)
-                    .ok_or_else(|| self.missing_static(name))?;
+                if self.static_is_handle_held(name) {
+                    let mut store = self.static_handles.borrow_mut();
+                    let slot = store
+                        .get_mut(name)
+                        .ok_or_else(|| self.missing_static(name))?;
+                    if projection.is_empty() {
+                        *slot = value;
+                        return Ok(());
+                    }
+                    let place_desc = format!("static {name}");
+                    let root_ty = self.program().static_tys.get(name).cloned();
+                    return assign_projected(
+                        slot,
+                        projection,
+                        value,
+                        "<static>",
+                        &place_desc,
+                        false,
+                        Some(self.program()),
+                        root_ty,
+                    );
+                }
                 if projection.is_empty() {
-                    *slot = value;
+                    self.store_static_value(name, value);
                     return Ok(());
                 }
+                let mut root = self.static_value(name)?;
                 let place_desc = format!("static {name}");
                 let root_ty = self.program().static_tys.get(name).cloned();
                 assign_projected(
-                    slot,
+                    &mut root,
                     projection,
                     value,
                     "<static>",
@@ -6286,7 +6366,9 @@ impl<'a> Interpreter<'a> {
                     false,
                     Some(self.program()),
                     root_ty,
-                )
+                )?;
+                self.store_static_value(name, root);
+                Ok(())
             }
             Resolved::Alloc { id, projection: raw_projection } => {
                 // The caller's type denominates the block
@@ -6915,13 +6997,31 @@ impl<'a> Interpreter<'a> {
                     return Ok(result);
                 }
                 Resolved::Static { name, projection } => {
-                    let mut store = self.statics.borrow_mut();
-                    let slot = store
-                        .get_mut(name)
-                        .ok_or_else(|| self.missing_static(name))?;
                     let place_desc = format!("static {name}");
-                    let slot = navigate_mut(slot, projection, "<static>", &place_desc)?;
-                    len_slot_update!(slot, &place_desc);
+                    if self.static_is_handle_held(name) {
+                        let mut store = self.static_handles.borrow_mut();
+                        let slot = store
+                            .get_mut(name)
+                            .ok_or_else(|| self.missing_static(name))?;
+                        let slot =
+                            navigate_mut(slot, projection, "<static>", &place_desc)?;
+                        len_slot_update!(slot, &place_desc);
+                    }
+                    let mut root = self.static_value(name)?;
+                    let slot =
+                        navigate_mut(&mut root, projection, "<static>", &place_desc)?;
+                    let len = vec_value_len(slot).ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "vector length slot read-modify-write",
+                            "vector value",
+                            slot.kind_name(),
+                        )
+                    })?;
+                    let mut current = Value::Uint(len);
+                    let result = f(&mut current)?;
+                    assign_vec_len(slot, current, &place_desc)?;
+                    self.store_static_value(name, root);
+                    return Ok(result);
                 }
                 Resolved::Alloc { id, projection } => {
                     if self.alloc_is_handle_held(*id) {
@@ -6983,13 +7083,20 @@ impl<'a> Interpreter<'a> {
                 "constant aggregate",
             )),
             Resolved::Static { name, projection } => {
-                let mut store = self.statics.borrow_mut();
-                let slot = store
-                    .get_mut(name)
-                    .ok_or_else(|| self.missing_static(name))?;
                 let place_desc = format!("static {name}");
-                let slot = navigate_mut(slot, projection, "<static>", &place_desc)?;
-                f(slot)
+                if self.static_is_handle_held(name) {
+                    let mut store = self.static_handles.borrow_mut();
+                    let slot = store
+                        .get_mut(name)
+                        .ok_or_else(|| self.missing_static(name))?;
+                    let slot = navigate_mut(slot, projection, "<static>", &place_desc)?;
+                    return f(slot);
+                }
+                let mut root = self.static_value(name)?;
+                let slot = navigate_mut(&mut root, projection, "<static>", &place_desc)?;
+                let result = f(slot)?;
+                self.store_static_value(name, root);
+                Ok(result)
             }
             Resolved::Alloc { id, projection } => {
                 let root_ty = self.alloc_ty(*id);
@@ -8153,10 +8260,11 @@ mod bytes_storage_splice_tests {
     fn bare_byte_write_splices_into_bytes_static() {
         let program = Program::default();
         let interp = Interpreter::new(&program);
+        interp.store_static_value("S", Value::Bytes(b"hello".to_vec()));
         interp
-            .statics
+            .statics_seeded
             .borrow_mut()
-            .insert("S".to_string(), Value::Bytes(b"hello".to_vec()));
+            .insert("S".to_string());
         let mut frames: Vec<Frame> = Vec::new();
         let target = Resolved::Static {
             name: "S".to_string(),
@@ -8166,7 +8274,7 @@ mod bytes_storage_splice_tests {
             .write_resolved(&mut frames, &target, Value::Int(90))
             .unwrap();
         assert_eq!(
-            interp.static_base("S").unwrap(),
+            interp.static_value("S").unwrap(),
             Value::Bytes(b"Zello".to_vec())
         );
     }
@@ -8294,10 +8402,11 @@ mod bytes_storage_read_tests {
     fn displaced_byte_read_serves_a_bytes_static() {
         let program = Program::default();
         let interp = Interpreter::new(&program);
+        interp.store_static_value("S", Value::Bytes(b"hello".to_vec()));
         interp
-            .statics
+            .statics_seeded
             .borrow_mut()
-            .insert("S".to_string(), Value::Bytes(b"hello".to_vec()));
+            .insert("S".to_string());
         let frames: Vec<Frame> = Vec::new();
         let target = Resolved::Static {
             name: "S".to_string(),

@@ -66,7 +66,7 @@ impl<'a> Converter<'a> {
                         .iter()
                         .map(|t| {
                             self.zst_value(t, 0)
-                                .and_then(|v| value_to_constant(&v))
+                                .and_then(|v| self.value_to_constant(&v))
                         })
                         .collect::<Option<Vec<_>>>(),
                     _ => None,
@@ -384,7 +384,7 @@ impl<'a> Converter<'a> {
                 // constant form would change existing handling.
                 match ctx.and_then(|ty| self.zst_value(ty, 0)) {
                     Some(v) if value_contains_callable(&v) => {
-                        match value_to_constant(&v) {
+                        match self.value_to_constant(&v) {
                             Some(k) => k,
                             None => ir::Constant::Unit,
                         }

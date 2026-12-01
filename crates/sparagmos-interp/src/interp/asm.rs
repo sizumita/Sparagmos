@@ -41,8 +41,8 @@ impl<'a> Interpreter<'a> {
                 Some(op) => {
                     let value = self.eval_operand(frames, body, op)?;
                     match &value {
-                        Value::FnPtr(name) => {
-                            fn_ptr = Some(name.clone());
+                        Value::FnPtr(addr) => {
+                            fn_ptr = Some(self.fn_name_or_display(*addr));
                             0
                         }
                         _ => asm_input_bits(&value, reg)?,
@@ -665,7 +665,7 @@ impl<'a> Interpreter<'a> {
         // the program never materialized through a
         // constant has no store entry yet, and the
         // write-back below hands out a reference to it.
-        self.ensure_static_seeded(&static_key)?;
+        self.seed_static_from_program(&static_key)?;
         let addr = self.static_address(&static_key);
         match dst {
             sparagmos_mir::AsmDst::Operand(idx, _) => {
@@ -755,7 +755,7 @@ impl<'a> Interpreter<'a> {
                     ),
                 });
             };
-            self.ensure_static(&key, seed)?;
+            self.seed_static(&key, seed)?;
             let bits = self.static_address(&key);
             (key, bits)
         } else {
@@ -766,7 +766,7 @@ impl<'a> Interpreter<'a> {
                     ),
                 });
             };
-            self.ensure_static_seeded(&key)?;
+            self.seed_static_from_program(&key)?;
             let bits = self.static_address(&key);
             (key, bits)
         };

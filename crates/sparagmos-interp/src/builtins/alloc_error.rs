@@ -328,7 +328,7 @@ impl<'a> Interpreter<'a> {
         {
             let result = self.call_callable_to_completion(
                 frames,
-                &Value::FnPtr(shim),
+                &Value::FnPtr(self.fn_address(&shim)),
                 vec![Value::Uint(size), Value::Uint(align)],
             );
             return match result {
@@ -376,7 +376,7 @@ impl<'a> Interpreter<'a> {
             let info = alloc_error_panic_info(&message);
             let result = self.call_callable_to_completion(
                 frames,
-                &Value::FnPtr(handler),
+                &Value::FnPtr(self.fn_address(&handler)),
                 vec![info],
             );
             return match result {

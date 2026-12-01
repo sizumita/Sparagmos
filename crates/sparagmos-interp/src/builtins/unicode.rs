@@ -83,8 +83,8 @@ impl<'a> Interpreter<'a> {
     /// seeding its storage from the program's seed table on
     /// first touch, like any other static's.
     fn unicode_table_static(&self, name: &str) -> InterpResult<Value> {
-        self.ensure_static_seeded(name)?;
-        self.static_base(name)
+        self.seed_static_from_program(name)?;
+        self.static_value(name)
     }
 }
 

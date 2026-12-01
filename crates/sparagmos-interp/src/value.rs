@@ -397,46 +397,24 @@ pub enum Value {
     /// A fat pointer (slice reference): base + element count.
     FatRef { base: Box<Value>, len: u128 },
     /// A fat pointer to a `dyn Trait` value: the data pointer plus
-    /// the vtable identity. The driver does not materialise vtables,
-    /// so the vtable is represented by what it is a table *for*: the
-    /// concrete type's name (matching the `Self` spelling of its
-    /// impl method names in the program) and the trait bounds the
-    /// pointer was formed for. `base` is the data pointer in the
-    /// shape the sized value had: a [`Value::Ref`] for a reference
-    /// coercion, a [`Value::FatRef`] for a slice pointee, the box
-    /// aggregate itself for a `Box` coercion.
+    /// the address of its vtable in the guest const region. The
+    /// vtable's identity — the concrete type's name (matching the
+    /// `Self` spelling of its impl method names in the program),
+    /// the trait bounds the pointer was formed for, the concrete
+    /// type's drop glue and `TypeId` segments, and the vtable's
+    /// method instance names — lives in the interpreter's vtable
+    /// side table keyed by that address (see
+    /// `Interpreter::vtable_template_at`), and the vtable's words
+    /// (drop function, size, align, method functions) are encoded
+    /// in the const region at the address itself. `base` is the
+    /// data pointer in the shape the sized value had: a
+    /// [`Value::Ref`] for a reference coercion, a [`Value::FatRef`]
+    /// for a slice pointee, the box aggregate itself for a `Box`
+    /// coercion.
     DynRef {
         base: Box<Value>,
-        concrete: String,
-        traits: Vec<String>,
-        /// The concrete type's drop glue, attached at the unsizing
-        /// cast that formed this value (the vtable's drop shim, in
-        /// this model). `None` when conversion could not account
-        /// for the concrete type's glue: dropping the value is then
-        /// an explicit error.
-        drop_glue: Option<Box<crate::ir::DropGlue>>,
-        /// The concrete type's `TypeId` segments, attached where
-        /// the value was formed (an unsizing cast, a decoded
-        /// constant, a vtable identity, a rebuilt panic payload):
-        /// `concrete` is the type's rendered tag, which erases
-        /// regions, so two region variants of one type share it;
-        /// the segments are the identity `TypeId::of` itself
-        /// compares, and a `dyn Any` downcast compares them when
-        /// the call site recorded the target type's segments too.
-        /// `None` when the forming site could not name them.
-        type_id: Option<(u64, u64)>,
-        /// The vtable's method instance names, attached where
-        /// the value was formed (an unsizing cast, a decoded
-        /// constant, a vtable identity): the compiler resolved
-        /// them for this pointer's own (concrete type, bounds)
-        /// pair, whose vtable they are the entries of. `concrete`
-        /// erases the regions that distinguish two impls of one
-        /// trait for a pair of region variants of one type, so
-        /// virtual dispatch consults these names before it
-        /// matches the erased tag against impl spellings.
-        /// Empty when the forming site could not resolve the
-        /// vtable (dispatch then matches spellings, as before).
-        vtable_methods: Vec<String>,
+        /// The vtable's address in the guest const region.
+        vtable: u64,
     },
     /// An ADT value: variant index + field values.
     Enum { variant: u32, fields: Vec<Value> },
@@ -522,7 +500,14 @@ pub enum Value {
     VaList(u64),
     /// A function item or function pointer value: the name of the
     /// target function in the program.
-    FnPtr(String),
+    /// A function pointer: the target's code address — a slot
+    /// in the unmapped code range (see `guestmem::CODE_BASE`)
+    /// that identifies the function instance. The interpreter's
+    /// `fn_by_addr` side table resolves the address back to the
+    /// instance name when a call (or a name-needing consumer)
+    /// goes through it; equality and ordering are over the
+    /// address itself, as on a real machine.
+    FnPtr(u64),
     /// A closure value: the closure body's name plus the captured
     /// environment, in the field order of the closure aggregate.
     Closure { def: String, env: Vec<Value> },
@@ -686,9 +671,9 @@ impl Value {
                 Value::FatRef { base: bb, len: lb },
             ) => la == lb && ba.bit_identical(bb),
             (
-                Value::DynRef { base: ba, concrete: ca, traits: ta, drop_glue: ga, type_id: ia, vtable_methods: ma },
-                Value::DynRef { base: bb, concrete: cb, traits: tb, drop_glue: gb, type_id: ib, vtable_methods: mb },
-            ) => ca == cb && ta == tb && ga == gb && ia == ib && ma == mb && ba.bit_identical(bb),
+                Value::DynRef { base: ba, vtable: va },
+                Value::DynRef { base: bb, vtable: vb },
+            ) => va == vb && ba.bit_identical(bb),
             (
                 Value::ErasedBlock { bytes: ba, relocs: ra },
                 Value::ErasedBlock { bytes: bb, relocs: rb },
@@ -928,8 +913,8 @@ impl fmt::Display for Value {
             }
             Value::Ref(target) => write!(f, "&({target})"),
             Value::FatRef { len, .. } => write!(f, "&[_; {len}]"),
-            Value::DynRef { traits, .. } => {
-                write!(f, "&dyn {}", traits.first().map(String::as_str).unwrap_or("?"))
+            Value::DynRef { vtable, .. } => {
+                write!(f, "&dyn <vtable at {vtable:#x}>")
             }
             Value::Enum { variant, fields } => {
                 write!(f, "variant {variant} (")?;
@@ -955,7 +940,7 @@ impl fmt::Display for Value {
             Value::Formatter(_) => write!(f, "<fmt::Formatter>"),
             Value::FmtBuilder(_) => write!(f, "<fmt builder>"),
             Value::VaList(_) => write!(f, "<va list>"),
-            Value::FnPtr(name) => write!(f, "<fn {name}>"),
+            Value::FnPtr(addr) => write!(f, "<fn @{addr:#x}>"),
             Value::Closure { def, env } => {
                 write!(f, "<closure {def} ({} captures)>", env.len())
             }

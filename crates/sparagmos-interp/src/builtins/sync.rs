@@ -1071,20 +1071,9 @@ pub(super) fn project_pointee_cell(pointer: Value) -> InterpResult<Value> {
             base: Box::new(project_pointee_cell(*base)?),
             len,
         },
-        Value::DynRef {
-            base,
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
-        } => Value::DynRef {
+        Value::DynRef { base, vtable } => Value::DynRef {
             base: Box::new(project_pointee_cell(*base)?),
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
+            vtable,
         },
         other => other,
     })

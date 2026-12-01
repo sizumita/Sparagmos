@@ -13,10 +13,15 @@ use crate::value::{FmtArguments, FmtTrait, PanicPayload, RefProj, RefTarget, Val
 use super::*;
 
 /// The function name a function-pointer argument denotes (the
-/// `catch_unwind` intrinsic's try/catch functions are fn items).
-pub(super) fn expect_fn_ptr(value: &Value, name: &str) -> InterpResult<String> {
+/// `catch_unwind` intrinsic's try/catch functions are fn items):
+/// the instance name the pointer's code address resolves to.
+pub(super) fn expect_fn_ptr(
+    interp: &Interpreter,
+    value: &Value,
+    name: &str,
+) -> InterpResult<String> {
     match value {
-        Value::FnPtr(func) => Ok(func.clone()),
+        Value::FnPtr(addr) => Ok(interp.fn_name_or_display(*addr)),
         other => Err(InterpError::type_mismatch(
             format!("builtin {name}"),
             "a function pointer",
@@ -71,12 +76,21 @@ pub(super) fn resolve_dyn_box(
     // and read the payload out of it.
     loop {
         match current {
-            Value::DynRef {
-                base,
-                concrete,
-                type_id,
-                ..
-            } => return Ok((concrete, type_id, (*base).clone(), original)),
+            Value::DynRef { base, vtable } => {
+                let template = interp.vtable_template_at(vtable).ok_or_else(|| {
+                    InterpError::type_mismatch(
+                        format!("builtin {name}"),
+                        "a `Box<dyn Any>` value with a registered vtable",
+                        format!("vtable address {vtable:#x}"),
+                    )
+                })?;
+                return Ok((
+                    template.concrete,
+                    template.type_id,
+                    (*base).clone(),
+                    original,
+                ));
+            }
             Value::Enum { fields, .. } if fields.len() == 1 => {
                 let field = fields.into_iter().next().expect("one field");
                 // A built box's field is its allocation pointer:
@@ -161,7 +175,7 @@ pub(super) fn dyn_box_pointee(
 /// (`ArgumentType::Count`) is the variant-1 single-field shape
 /// holding the count itself. Any other shape is not a raw
 /// argument.
-fn coerce_fmt_arg(value: &Value) -> Option<Value> {
+fn coerce_fmt_arg(interp: &Interpreter, value: &Value) -> Option<Value> {
     let mut current = value.clone();
     loop {
         // `ArgumentType::Count(n)`: checked at every level of
@@ -185,7 +199,7 @@ fn coerce_fmt_arg(value: &Value) -> Option<Value> {
             }
             Value::Enum { fields, .. } => {
                 let formatter = fields.iter().find_map(|f| match f {
-                    Value::FnPtr(name) => Some(name.clone()),
+                    Value::FnPtr(addr) => Some(interp.fn_name_or_display(*addr)),
                     _ => None,
                 })?;
                 let target = fields.iter().find_map(|f| match f {
@@ -238,7 +252,10 @@ fn coerce_fmt_arg(value: &Value) -> Option<Value> {
 /// performs, without the instance-name interpretation of the
 /// formatter (which is what states the trait and the Self type
 /// there). `None` for any other shape.
-fn raw_argument_parts(value: &Value) -> Option<(String, Value)> {
+fn raw_argument_parts(
+    interp: &Interpreter,
+    value: &Value,
+) -> Option<(String, Value)> {
     let mut current = value;
     loop {
         match current {
@@ -247,7 +264,7 @@ fn raw_argument_parts(value: &Value) -> Option<(String, Value)> {
             }
             Value::Enum { fields, .. } => {
                 let formatter = fields.iter().find_map(|f| match f {
-                    Value::FnPtr(name) => Some(name.clone()),
+                    Value::FnPtr(addr) => Some(interp.fn_name_or_display(*addr)),
                     _ => None,
                 })?;
                 let target = fields.iter().find_map(|f| match f {
@@ -629,7 +646,7 @@ impl<'a> Interpreter<'a> {
             // same count (see `coerce_fmt_arg`); the placeholder
             // path coerces its arguments on use, and the count
             // path does the same here.
-            Some(arg) => match coerce_fmt_arg(arg) {
+            Some(arg) => match coerce_fmt_arg(self, arg) {
                 Some(Value::FmtCount(n)) => Ok(n),
                 _ => Err(template_error(
                     "indirect width/precision does not name a count argument",
@@ -657,10 +674,10 @@ impl<'a> Interpreter<'a> {
     /// disambiguates from `char`): the argument then keeps the
     /// existing explicit error instead of a guessed rendering.
     fn coerce_raw_fmt_arg(&self, frames: &[Frame], value: &Value) -> Option<Value> {
-        if let Some(coerced) = coerce_fmt_arg(value) {
+        if let Some(coerced) = coerce_fmt_arg(self, value) {
             return Some(coerced);
         }
-        let (formatter, target) = raw_argument_parts(value)?;
+        let (formatter, target) = raw_argument_parts(self, value)?;
         let trait_ = bare_fmt_trait(&formatter)?;
         let ty = self.fmt_arg_target_ty(frames, &target)?;
         Some(Value::FmtArg {
@@ -2464,13 +2481,16 @@ impl<'a> Interpreter<'a> {
             let pointee = self.resolve_value(frames, value)?;
             return self.format_debug_seq(frames, &pointee, options, indent, '[', ']', elem);
         }
-        if let Value::DynRef {
-            base,
-            concrete,
-            traits,
-            ..
-        } = value
-        {
+        if let Value::DynRef { base, .. } = value {
+            let Some(template) = self.dyn_template(value) else {
+                return Err(InterpError::type_mismatch(
+                    "format a trait object",
+                    "a dyn value whose vtable address is registered",
+                    value.kind_name(),
+                ));
+            };
+            let concrete = &template.concrete;
+            let traits = &template.traits;
             // A trait object's fmt traits are its concrete
             // type's (that is the vtable entry, for the principal
             // trait and its supertraits alike), so format the
@@ -3060,7 +3080,10 @@ impl<'a> Interpreter<'a> {
         }
         let payload = fields[1].clone();
         let payload_ty = match &payload {
-            Value::DynRef { concrete, .. } => concrete.clone(),
+            Value::DynRef { .. } => self
+                .dyn_template(&payload)
+                .map(|t| t.concrete)
+                .unwrap_or_default(),
             _ => String::new(),
         };
         Ok(match trait_ {
@@ -3070,9 +3093,13 @@ impl<'a> Interpreter<'a> {
                 // the pointee under the concrete tag, shaping the
                 // box base the way the trait-object arm of
                 // `format_value` shapes it for `Debug`.
-                let Value::DynRef { base, concrete, .. } = &payload else {
+                let Value::DynRef { base, .. } = &payload else {
                     return Ok(None);
                 };
+                let concrete = self
+                    .dyn_template(&payload)
+                    .map(|t| t.concrete)
+                    .unwrap_or_default();
                 let pointee = self.resolve_value(frames, base)?;
                 let pointee = match &pointee {
                     Value::Enum { fields, .. }
@@ -3086,8 +3113,14 @@ impl<'a> Interpreter<'a> {
                     }
                     _ => pointee,
                 };
-                let text =
-                    self.format_value(frames, &pointee, trait_, concrete, options, indent)?;
+                let text = self.format_value(
+                    frames,
+                    &pointee,
+                    trait_,
+                    &concrete,
+                    options,
+                    indent,
+                )?;
                 // `io::Error`'s `Display` forwards the formatter
                 // to the payload's own `Display`, so the text
                 // `format_value` produced under those options is
@@ -3256,7 +3289,7 @@ impl<'a> Interpreter<'a> {
         if plain != "std::io::Error" && plain != "core::io::Error" {
             return None;
         }
-        if let Some((kind, message)) = io_error_simple_message(value) {
+        if let Some((kind, message)) = io_error_simple_message(self, value) {
             return match trait_ {
                 FmtTrait::Display => Some(pad_str(&message, options)),
                 FmtTrait::Debug => {

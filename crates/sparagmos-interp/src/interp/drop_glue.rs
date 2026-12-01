@@ -279,7 +279,7 @@ impl<'a> Interpreter<'a> {
             RefTarget::Value(v, projection) => ((**v).clone(), projection, None),
             RefTarget::Static { name, projection } => {
                 let root_ty = self.program().static_tys.get(name).cloned();
-                (self.static_base(name)?, projection, root_ty)
+                (self.static_value(name)?, projection, root_ty)
             }
             RefTarget::Alloc { id, projection } => {
                 // A freed allocation holds nothing to read glue
@@ -1206,8 +1206,8 @@ impl<'a> Interpreter<'a> {
                                     // exactly as an indirect closure
                                     // call passes it.
                                     let (drop_fn, call_args) = match &callable {
-                                        Value::FnPtr(name) => {
-                                            (name.clone(), vec![data])
+                                        Value::FnPtr(addr) => {
+                                            (self.fn_name_or_display(*addr), vec![data])
                                         }
                                         Value::Closure { def, .. } => {
                                             let env = if self
@@ -1496,7 +1496,9 @@ impl<'a> Interpreter<'a> {
                             }
                         };
                         let (drop_name, call_args) = match &drop_callable {
-                            Value::FnPtr(name) => (name.clone(), vec![data]),
+                            Value::FnPtr(addr) => {
+                                (self.fn_name_or_display(*addr), vec![data])
+                            }
                             Value::Closure { def, .. } => {
                                 let env = if self
                                     .closure_body_takes_env_by_value(def)
@@ -1654,11 +1656,7 @@ impl<'a> Interpreter<'a> {
                         // pointer are not on the pointer path — and
                         // judge the value found there.
                         let (_, bottom) = wrapper_chain_bottom(&value);
-                        let Value::DynRef {
-                            base,
-                            drop_glue,
-                            ..
-                        } = bottom.clone()
+                        let Value::DynRef { base, vtable } = bottom.clone()
                         else {
                             // Not a trait-object value at all: judge
                             // it by its shape, as the `Dynamic` plan
@@ -1666,7 +1664,10 @@ impl<'a> Interpreter<'a> {
                             drop_unaccounted_dyn(&value)?;
                             continue;
                         };
-                        let Some(glue) = drop_glue.map(|g| *g) else {
+                        let Some(glue) = self
+                            .vtable_template_at(vtable)
+                            .and_then(|t| t.glue)
+                        else {
                             // The value carries no accounted glue:
                             // it was fabricated by the interpreter
                             // itself (a caught panic's payload box, a

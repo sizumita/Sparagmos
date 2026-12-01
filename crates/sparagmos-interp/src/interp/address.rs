@@ -1529,7 +1529,9 @@ impl<'a> Interpreter<'a> {
                         split_trailing_byte_offsets(&target);
                     let base_addr = self
                         .target_address(frames, &target, leaf_ty)
-                        .or_else(|| self.intern_value_address(value))?;
+                        .or_else(|| {
+                        self.intern_value_address(value, self.demand_align(leaf_ty))
+                    })?;
                     displaced(base_addr, offset)
                 }
                 // Place, static and allocation roots price
@@ -1562,7 +1564,7 @@ impl<'a> Interpreter<'a> {
                 // this increment does.
                 _ => self
                     .target_address(frames, target, leaf_ty)
-                    .or_else(|| self.intern_value_address(value)),
+                    .or_else(|| self.intern_value_address(value, self.demand_align(leaf_ty))),
             }
             // A fat pointer's data address is its base's: the
             // metadata word is not part of the address.
@@ -1573,7 +1575,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let base = self.canonical_base_value(frames, base, elem);
                 self.pointer_address(frames, &base, leaf_ty)
-                    .or_else(|| self.intern_value_address(value))
+                    .or_else(|| self.intern_value_address(value, self.demand_align(leaf_ty)))
             }
             Value::DynRef { base, .. } => match base.as_ref() {
                 // A trait object's data pointer over a bare
@@ -1603,7 +1605,7 @@ impl<'a> Interpreter<'a> {
             Value::Tuple(items) if items.len() == 1 => {
                 self.pointer_address(frames, &items[0], leaf_ty)
             }
-            Value::FnPtr(name) => Some(self.fn_address(name)),
+            Value::FnPtr(addr) => Some(*addr),
             Value::Closure { def, env } if env.is_empty() => {
                 Some(self.fn_address(def))
             }
@@ -1618,7 +1620,7 @@ impl<'a> Interpreter<'a> {
             // constants share one address natively. A
             // capturing closure interns the same way.
             Value::Str(_) | Value::Bytes(_) | Value::Closure { .. } => {
-                self.intern_value_address(value)
+                self.intern_value_address(value, self.demand_align(leaf_ty))
             }
             _ => None,
         }
@@ -3293,8 +3295,7 @@ impl<'a> Interpreter<'a> {
                         self.projection_offset(None, projection, leaf_ty)
                     })
                     .or_else(|| {
-                        let stored =
-                            self.statics.borrow().get(name).cloned();
+                        let stored = self.static_value(name).ok();
                         self.hybrid_projection_offset(
                             root_ty,
                             stored.as_ref(),
@@ -3371,7 +3372,8 @@ impl<'a> Interpreter<'a> {
                 // does (its interned const-region address);
                 // the projection's displacement is arithmetic
                 // where derivable.
-                let root = self.intern_value_address(base)?;
+                let root =
+                    self.intern_value_address(base, self.demand_align(leaf_ty))?;
                 if projection.is_empty() {
                     return Some(root);
                 }
@@ -5070,23 +5072,12 @@ impl<'a> Interpreter<'a> {
                     other.kind_name(),
                 )),
             },
-            Value::DynRef {
-                base,
-                concrete,
-                traits,
-                drop_glue,
-                type_id,
-                vtable_methods,
-            } => match *base {
+            Value::DynRef { base, vtable } => match *base {
                 Value::Ref(_) => {
                     let base = self.ptr_offset_value(frames, *base, count, elem_size, wrapping)?;
                     Ok(Value::DynRef {
                         base: Box::new(base),
-                        concrete,
-                        traits,
-                        drop_glue,
-                        type_id,
-                        vtable_methods,
+                        vtable,
                     })
                 }
                 ref other => Err(InterpError::type_mismatch(
@@ -5150,7 +5141,7 @@ impl<'a> Interpreter<'a> {
                 // without a recorded type (a foreign item) carries
                 // the displacement unless the static value's own
                 // shape absorbs it.
-                let base = self.static_base(&name).ok();
+                let base = self.static_value(&name).ok();
                 let projection = self.offset_projection(
                     frames,
                     None,
@@ -7898,22 +7889,26 @@ mod ptr_equality_tests {
             id,
             projection: vec![],
         });
-        let d1 = Value::DynRef {
-            base: Box::new(base.clone()),
-            concrete: "probe::C".to_string(),
-            traits: vec!["probe::T1".to_string()],
-            drop_glue: None,
-            type_id: None,
-            vtable_methods: Vec::new(),
-        };
-        let d2 = Value::DynRef {
-            base: Box::new(base),
-            concrete: "probe::C".to_string(),
-            traits: vec!["probe::T2".to_string()],
-            drop_glue: None,
-            type_id: None,
-            vtable_methods: Vec::new(),
-        };
+        let d1 = interp.dyn_ref_with(
+            base.clone(),
+            VtableTemplate {
+                concrete: "probe::C".to_string(),
+                traits: vec!["probe::T1".to_string()],
+                glue: None,
+                type_id: None,
+                vtable_methods: Vec::new(),
+            },
+        );
+        let d2 = interp.dyn_ref_with(
+            base,
+            VtableTemplate {
+                concrete: "probe::C".to_string(),
+                traits: vec!["probe::T2".to_string()],
+                glue: None,
+                type_id: None,
+                vtable_methods: Vec::new(),
+            },
+        );
         let addr_of = |v: &Value| interp.pointer_address(&[], v, None).map(u128::from);
         let word_of = |v: &Value| interp.dyn_vtable_word(v);
         let eq = eval_binary(BinOp::Eq, &d1, &d2, None, false, &addr_of, &word_of)
@@ -8477,22 +8472,24 @@ impl<'a> Interpreter<'a> {
         // assignment is deterministic for a given program.
         // The slot stride leaves room for a function's code
         // image below the next function's slot (see
-        // `fn_code_deref` in `interp/memory.rs`).
-        let mut names: Vec<&String> = self.program().functions.keys().collect();
-        names.sort();
-        let slot: u64 =
-            if (names.len() as u64).saturating_mul(0x1_0000) <= crate::interp::guestmem::CODE_LEN {
-                0x1_0000
-            } else {
-                0x1000
-            };
+        // `fn_code_deref` in `interp/memory.rs`). A converted
+        // program carries the converter's own table (over the
+        // source program's instance names, so values the
+        // converter synthesised agree); a hand-built program
+        // gets the same table over its own function names.
         {
+            let table = if self.program().fn_addrs.is_empty() {
+                let names: Vec<String> =
+                    self.program().functions.keys().cloned().collect();
+                crate::interp::values::code_address_table(&names)
+            } else {
+                self.program().fn_addrs.clone()
+            };
             let mut addrs = self.fn_addrs.borrow_mut();
             let mut by_addr = self.fn_by_addr.borrow_mut();
-            for (i, name) in names.iter().enumerate() {
-                let addr = crate::interp::guestmem::CODE_BASE + (i as u64) * slot;
-                addrs.insert((*name).clone(), addr);
-                by_addr.insert(addr, (*name).clone());
+            for (name, addr) in table {
+                addrs.insert(name.clone(), addr);
+                by_addr.insert(addr, name);
             }
         }
         // Vtable identities: a word block per identity in
@@ -8526,10 +8523,56 @@ impl<'a> Interpreter<'a> {
     /// string's bytes are written into the region at intern
     /// time, so the address denotes readable storage from the
     /// moment it exists.
-    pub(crate) fn intern_value_address(&self, value: &Value) -> Option<u64> {
+    /// The alignment an address demand denominated by
+    /// `leaf_ty` requires of the carve it lands in: the
+    /// leaf type's own alignment, floored at the model's
+    /// standing 16 (see `intern_value_address`).
+    fn demand_align(&self, leaf_ty: Option<&Ty>) -> u64 {
+        leaf_ty.and_then(|t| self.ty_align(t)).unwrap_or(16).max(16)
+    }
+
+    pub(crate) fn intern_value_address(
+        &self,
+        value: &Value,
+        min_align: u64,
+    ) -> Option<u64> {
+        // A type-erased constant block's address is the
+        // address its interning carved (see
+        // `intern_erased_block`): the block value and the
+        // reference to its address are two spellings of one
+        // allocation, and they price alike.
+        if matches!(value, Value::ErasedBlock { .. }) {
+            if let Some(a) = self
+                .erased_value_addrs
+                .borrow()
+                .get(&format!("{value:?}"))
+            {
+                return Some(*a);
+            }
+        }
         let key = format!("{value:?}");
+        // The carve must satisfy the strongest alignment any
+        // position the address denotes can demand: a pointer
+        // into the value's storage (to an over-aligned field
+        // above all) reads its alignment off the address, so
+        // a carve aligned only for the value's scalar leaves
+        // hands the guest an address its own alignment check
+        // rejects. A demand stronger than the standing
+        // carve's re-carves the value at the stronger
+        // alignment and moves the memo; the earlier carve
+        // stays in `const_ranges`, so a pointer already
+        // formed at it still resolves to this value.
+        let want = min_align.max(16).min(1 << 20);
         if let Some(a) = self.const_addrs.borrow().get(&key) {
-            return Some(*a);
+            let have = self
+                .const_aligns
+                .borrow()
+                .get(&key)
+                .copied()
+                .unwrap_or(16);
+            if have >= want {
+                return Some(*a);
+            }
         }
         let size: u64 = match value {
             Value::Str(text) => (text.len() as u64).max(1),
@@ -8561,12 +8604,13 @@ impl<'a> Interpreter<'a> {
         };
         let addr = {
             let mut mem = self.memory.borrow_mut();
-            mem.alloc_const(carve, 16)
-                .or_else(|| mem.alloc(carve, 16))?
+            mem.alloc_const(carve, want)
+                .or_else(|| mem.alloc(carve, want))?
         };
         self.const_addrs
             .borrow_mut()
             .insert(key.clone(), addr);
+        self.const_aligns.borrow_mut().insert(key.clone(), want);
         self.const_values
             .borrow_mut()
             .insert(key.clone(), value.clone());
@@ -8586,6 +8630,121 @@ impl<'a> Interpreter<'a> {
             _ => {}
         }
         Some(addr)
+    }
+
+    /// Intern a type-erased constant block
+    /// (`Constant::ErasedAlloc`) into the const region: the
+    /// block's byte image — its verbatim bytes with each
+    /// provenance relocation patched to its target's address
+    /// (a static's region address, another interned block, a
+    /// function's code address, a vtable's address, an
+    /// interned constant's address) — is written at a fresh
+    /// const allocation, and the block's provenance record is
+    /// kept in the address-keyed side table for the
+    /// materialisation machinery. Interning is by content:
+    /// two occurrences of one constant allocation share the
+    /// address. This is the const encoder of design section
+    /// 5 for constant allocations; `Rvalue::Materialize` and
+    /// the block's other readers work from the address.
+    pub(crate) fn intern_erased_block(
+        &self,
+        bytes: &[Option<u8>],
+        relocs: &[(u32, crate::ir::Constant)],
+    ) -> InterpResult<u64> {
+        let key = format!("erased:{bytes:?}:{relocs:?}");
+        if let Some(a) = self.erased_block_addrs.borrow().get(&key) {
+            return Ok(*a);
+        }
+        // Evaluate the relocation values first: the side
+        // table records them, and a nested block among them
+        // interns itself (assigning its address) before this
+        // block's image patches its word in.
+        let mut values: Vec<(u32, Value)> = Vec::with_capacity(relocs.len());
+        for (off, target) in relocs {
+            values.push((*off, self.eval_constant(target)?));
+        }
+        let mut image: Vec<u8> = bytes.iter().map(|b| b.unwrap_or(0)).collect();
+        for (off, target) in relocs {
+            let word = self.erased_reloc_word(target)?;
+            let start = *off as usize;
+            if start + 8 <= image.len() {
+                image[start..start + 8].copy_from_slice(&word.to_le_bytes());
+            }
+        }
+        let size = (image.len() as u64).max(1);
+        // The block is the storage of the allocation it
+        // encodes, so its base must satisfy that
+        // allocation's alignment. No field's alignment can
+        // exceed it: a sized type's alignment never exceeds
+        // its size rounded up to a power of two. The carve
+        // takes that bound, floored at 8 (the word size
+        // every relocation assumes).
+        let align = size.next_power_of_two().clamp(8, 1 << 16);
+        let addr = {
+            let mut mem = self.memory.borrow_mut();
+            mem.alloc_const(size, align)
+                .or_else(|| mem.alloc(size, align))
+                .ok_or_else(|| InterpError::UnsupportedRvalue {
+                    kind: "guest address space exhausted for a constant block"
+                        .to_string(),
+                })?
+        };
+        if !image.is_empty() {
+            self.memory.borrow_mut().write_bytes(addr, &image)?;
+        }
+        self.erased_block_addrs
+            .borrow_mut()
+            .insert(key.clone(), addr);
+        self.const_blocks
+            .borrow_mut()
+            .insert(addr, (bytes.to_vec(), values.clone()));
+        self.const_ranges
+            .borrow_mut()
+            .insert(addr, (key.clone(), size));
+        let block_value = Value::ErasedBlock {
+            bytes: bytes.to_vec(),
+            relocs: values,
+        };
+        self.erased_value_addrs
+            .borrow_mut()
+            .insert(format!("{block_value:?}"), addr);
+        self.const_values.borrow_mut().insert(key, block_value);
+        Ok(addr)
+    }
+
+    /// The address a constant block's relocation target
+    /// denotes: the word the block's image carries at the
+    /// relocation.
+    fn erased_reloc_word(&self, target: &crate::ir::Constant) -> InterpResult<u64> {
+        use crate::ir::Constant;
+        match target {
+            Constant::ErasedAlloc { bytes, relocs } => {
+                self.intern_erased_block(bytes, relocs)
+            }
+            Constant::FnDef(name) => Ok(self.fn_address(name)),
+            Constant::VTablePtr(id) => Ok(self.vtable_address_for(*id)),
+            Constant::StaticRef { name, .. } => Ok(self.static_address(name)),
+            Constant::IntPtr(addr) => Ok(*addr),
+            Constant::NullPtr => Ok(0),
+            _ => {
+                let evaluated = self.eval_constant(target)?;
+                self.pointer_address(&[], &evaluated, None).ok_or_else(|| {
+                    InterpError::UnsupportedRvalue {
+                        kind: "constant block relocation target has no address"
+                            .to_string(),
+                    }
+                })
+            }
+        }
+    }
+
+    /// The recorded image and provenance of an interned
+    /// constant block at `addr`, when the address is one.
+    pub(crate) fn const_block_image(
+        &self,
+        addr: u64,
+    ) -> Option<(Vec<Option<u8>>, Vec<(u32, Value)>)> {
+        self.const_blocks.borrow().get(&addr).cloned()
     }
 
     /// Whether an address denotes storage in the guest
@@ -8830,5 +8989,196 @@ impl<'a> Interpreter<'a> {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod mig1_m5_tests {
+    use super::*;
+
+    fn return_block() -> BasicBlockData {
+        BasicBlockData::new(vec![], TerminatorKind::Return)
+    }
+
+    /// Function pointers are code addresses (M1-5 scope item
+    /// 4): distinct instances own distinct slots in the code
+    /// range, the side table resolves an address back to its
+    /// instance, equality is address equality, and a function
+    /// pointer formed at constant evaluation carries the same
+    /// address the name resolves to.
+    #[test]
+    fn fn_pointer_values_are_code_addresses() {
+        let mut program = Program::new();
+        program.add_function(Body::new(
+            "probe::f",
+            0,
+            vec![Ty::Unit],
+            vec![return_block()],
+        ));
+        program.add_function(Body::new(
+            "probe::g",
+            0,
+            vec![Ty::Unit],
+            vec![return_block()],
+        ));
+        let interp = Interpreter::new(&program);
+        interp.init_address_space();
+        let f = interp.fn_address("probe::f");
+        let g = interp.fn_address("probe::g");
+        assert_ne!(f, g);
+        assert!((CODE_BASE..CODE_BASE + CODE_LEN).contains(&f));
+        assert!((CODE_BASE..CODE_BASE + CODE_LEN).contains(&g));
+        assert_eq!(interp.fn_name_at(f).as_deref(), Some("probe::f"));
+        assert_eq!(interp.fn_name_at(g).as_deref(), Some("probe::g"));
+        // The pointer value's address is the code address
+        // itself, and equality compares addresses.
+        assert_eq!(
+            interp.pointer_address(&[], &Value::FnPtr(f), None),
+            Some(f)
+        );
+        assert_eq!(Value::FnPtr(f), Value::FnPtr(f));
+        assert_ne!(Value::FnPtr(f), Value::FnPtr(g));
+        // Constant evaluation mints the same address.
+        let formed = interp
+            .eval_constant(&Constant::FnDef("probe::g".to_string()))
+            .expect("fndef constant evaluates");
+        assert_eq!(formed, Value::FnPtr(g));
+    }
+
+    /// A `dyn` value's identity lives in the side table at its
+    /// vtable address, and the vtable's words live in guest
+    /// memory (M1-5 scope item 3): word 0 is the drop
+    /// function's code address and the method words are the
+    /// method instances' code addresses.
+    #[test]
+    fn vtable_words_and_identity_live_at_the_vtable_address() {
+        let program = Program::new();
+        let interp = Interpreter::new(&program);
+        interp.init_address_space();
+        let template = VtableTemplate {
+            concrete: "probe::C".to_string(),
+            traits: vec!["probe::T".to_string()],
+            glue: Some(DropGlue {
+                root: DropPlan::CallDtor {
+                    func: "probe::dtor".to_string(),
+                },
+                adts: Vec::new(),
+            }),
+            type_id: None,
+            vtable_methods: vec!["probe::m".to_string()],
+        };
+        let value = interp.dyn_ref_with(Value::Unit, template);
+        let Value::DynRef { vtable, .. } = value else {
+            panic!("expected a dyn value, got {value:?}");
+        };
+        assert_ne!(vtable, 0);
+        // The identity resolves through the side table.
+        let resolved = interp.dyn_template(&value).expect("side-table record");
+        assert_eq!(resolved.concrete, "probe::C");
+        assert_eq!(resolved.traits, vec!["probe::T".to_string()]);
+        // The words are bytes in guest memory at the address.
+        let mut buf = [0u8; 32];
+        interp
+            .memory
+            .borrow()
+            .read_bytes(vtable, &mut buf)
+            .expect("vtable bytes are readable storage");
+        let word = |i: usize| {
+            u64::from_le_bytes(buf[i * 8..i * 8 + 8].try_into().expect("word"))
+        };
+        assert_eq!(word(0), interp.fn_address("probe::dtor"));
+        assert_eq!(word(3), interp.fn_address("probe::m"));
+        // The same (concrete, traits) pair shares the address;
+        // a different pair gets its own.
+        let again = interp.dyn_ref_with(
+            Value::Unit,
+            VtableTemplate {
+                concrete: "probe::C".to_string(),
+                traits: vec!["probe::T".to_string()],
+                glue: None,
+                type_id: None,
+                vtable_methods: Vec::new(),
+            },
+        );
+        let Value::DynRef { vtable: again_addr, .. } = again else {
+            panic!("expected a dyn value");
+        };
+        assert_eq!(again_addr, vtable);
+        let other = interp.dyn_ref_with(
+            Value::Unit,
+            VtableTemplate {
+                concrete: "probe::C".to_string(),
+                traits: vec!["probe::U".to_string()],
+                glue: None,
+                type_id: None,
+                vtable_methods: Vec::new(),
+            },
+        );
+        let Value::DynRef { vtable: other_addr, .. } = other else {
+            panic!("expected a dyn value");
+        };
+        assert_ne!(other_addr, vtable);
+    }
+
+    /// Statics live in guest memory (M1-5 scope items 1-2):
+    /// the seed's bytes are written into the statics region at
+    /// load, reads decode from that memory, and a write lands
+    /// in the same bytes a later read observes.
+    #[test]
+    fn statics_live_in_guest_memory() {
+        let mut program = Program::new();
+        program
+            .static_tys
+            .insert("S".to_string(), Ty::Uint(UintTy::U32));
+        program
+            .static_seeds
+            .insert("S".to_string(), Constant::Uint(41));
+        let interp = Interpreter::new(&program);
+        interp.init_address_space();
+        interp.init_statics();
+        let addr = interp.static_address("S");
+        assert_ne!(addr, 0);
+        let read_u32 = |interp: &Interpreter| {
+            let mut buf = [0u8; 4];
+            interp
+                .memory
+                .borrow()
+                .read_bytes(addr, &mut buf)
+                .expect("static bytes are readable storage");
+            u32::from_le_bytes(buf)
+        };
+        assert_eq!(read_u32(&interp), 41);
+        assert_eq!(interp.static_value("S").expect("static reads"), Value::Uint(41));
+        interp.store_static_value("S", Value::Uint(42));
+        assert_eq!(read_u32(&interp), 42);
+        assert_eq!(interp.static_value("S").expect("static reads"), Value::Uint(42));
+    }
+
+    /// A type-erased constant block interns into the const
+    /// region (M1-5 scope item 1): two evaluations of one
+    /// block constant are the same address, and the block's
+    /// bytes are the memory at that address.
+    #[test]
+    fn erased_constant_blocks_intern_to_one_address() {
+        let program = Program::new();
+        let interp = Interpreter::new(&program);
+        interp.init_address_space();
+        let block = Constant::ErasedAlloc {
+            bytes: vec![Some(1), Some(2), None, Some(4)],
+            relocs: Vec::new(),
+        };
+        let a = interp.eval_constant(&block).expect("block evaluates");
+        let b = interp.eval_constant(&block).expect("block evaluates");
+        assert_eq!(a, b);
+        let Value::Ref(RefTarget::Address(addr)) = a else {
+            panic!("expected an address reference, got {a:?}");
+        };
+        let mut buf = [0u8; 4];
+        interp
+            .memory
+            .borrow()
+            .read_bytes(addr, &mut buf)
+            .expect("block bytes are readable storage");
+        assert_eq!(buf, [1, 2, 0, 4]);
     }
 }

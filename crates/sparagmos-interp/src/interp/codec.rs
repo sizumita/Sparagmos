@@ -1904,7 +1904,7 @@ mod tests {
             }),
         ));
         // A function item's name is not its address (M1-5).
-        assert!(!codec.encodable(&Ty::FnPtr, &Value::FnPtr("f".to_string())));
+        assert!(!codec.encodable(&Ty::FnPtr, &Value::FnPtr(0x1000)));
         // Sparse and repeated forms, closures: no byte image.
         assert!(!codec.encodable(
             &Ty::Array(Box::new(Ty::Uint(UintTy::U8)), 4),

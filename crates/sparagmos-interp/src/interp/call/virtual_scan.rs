@@ -413,8 +413,8 @@ impl<'a> Interpreter<'a> {
         let (callable, env_ref) = match kind {
             FnCallKind::CallOnce => match recv {
                 Value::DynRef { .. } => {
-                    if let Value::DynRef { concrete, .. } = &recv {
-                        dyn_concrete = Some(concrete.clone());
+                    if let Some(template) = self.dyn_template(&recv) {
+                        dyn_concrete = Some(template.concrete);
                     }
                     self.dyn_callable(frames, &recv).ok()?
                 }
@@ -440,8 +440,8 @@ impl<'a> Interpreter<'a> {
             },
             FnCallKind::Call | FnCallKind::CallMut => match recv {
                 Value::DynRef { .. } => {
-                    if let Value::DynRef { concrete, .. } = &recv {
-                        dyn_concrete = Some(concrete.clone());
+                    if let Some(template) = self.dyn_template(&recv) {
+                        dyn_concrete = Some(template.concrete);
                     }
                     self.dyn_callable(frames, &recv).ok()?
                 }
@@ -461,8 +461,8 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     if matches!(value, Value::DynRef { .. }) {
-                        if let Value::DynRef { concrete, .. } = &value {
-                            dyn_concrete = Some(concrete.clone());
+                        if let Some(template) = self.dyn_template(&value) {
+                            dyn_concrete = Some(template.concrete);
                         }
                         self.dyn_callable(frames, &value).ok()?
                     } else {
@@ -496,7 +496,8 @@ impl<'a> Interpreter<'a> {
                 full.extend(args);
                 Some(self.start_call(frames, &def, full, destination, target))
             }
-            Value::FnPtr(name) => {
+            Value::FnPtr(addr) => {
+                let name = self.fn_name_or_display(addr);
                 if plain_fn_trait_kind(&name).is_some() {
                     None
                 } else {
@@ -511,7 +512,8 @@ impl<'a> Interpreter<'a> {
                             full.extend(args);
                             Some(self.start_call(frames, &def, full, destination, target))
                         }
-                        Value::FnPtr(name) => {
+                        Value::FnPtr(addr) => {
+                            let name = self.fn_name_or_display(addr);
                             Some(self.start_call(frames, &name, args, destination, target))
                         }
                         _ => None,

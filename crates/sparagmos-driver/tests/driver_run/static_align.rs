@@ -74,3 +74,56 @@ fn run_mode_static_align_attribute_is_honoured() {
         "stdout mismatch; stderr={stderr}"
     );
 }
+
+
+/// An over-aligned value whose address is minted by
+/// interning the value in the const region (a capturing
+/// closure boxed as `dyn FnOnce`, read back through the
+/// trait object's self pointer): the carve must satisfy
+/// the alignment the value's type demands, not the
+/// standing word alignment -- at a non-base offset of the
+/// region (a vtable block is interned first here) an
+/// under-aligned carve hands the guest an address its own
+/// alignment assertion rejects. The shape of
+/// tests/ui/fn/dyn-fn-alignment.rs in the rustc suite.
+const DYN_FN_ALIGN_SRC: &str = r##"
+#[repr(align(256))]
+#[derive(Debug)]
+struct A(u32);
+
+fn capture() -> Box<dyn FnOnce() -> *const A> {
+    let a = A(123);
+    let f = move || -> *const A { &a };
+    Box::new(f)
+}
+
+fn main() {
+    let f = capture();
+    let p = f();
+    assert!((p as usize) % 256 == 0);
+    println!("dyn-fn-aligned");
+}
+"##;
+
+#[test]
+fn run_mode_dyn_fn_captured_value_keeps_its_alignment() {
+    let dir = temp_dir("dyn-fn-align");
+    let src = fixture(&dir, "dyn_fn_align.rs", DYN_FN_ALIGN_SRC);
+    let out = Command::new(env!("CARGO_BIN_EXE_sparagmos-driver"))
+        .arg("run")
+        .arg(&src)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .output()
+        .expect("failed to run sparagmos-driver");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dyn fn captured value must stay aligned; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "dyn-fn-aligned\n",
+        "stdout mismatch; stderr={stderr}"
+    );
+}

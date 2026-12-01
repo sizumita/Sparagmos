@@ -98,20 +98,14 @@ fn value_fingerprint(value: &Value) -> u64 {
                 mix(h, *len as u64);
                 walk(h, base);
             }
-            Value::DynRef {
-                base, concrete, ..
-            } => {
+            Value::DynRef { base, vtable } => {
                 mix(h, 11);
-                for b in concrete.as_bytes() {
-                    mix(h, *b as u64);
-                }
+                mix(h, *vtable);
                 walk(h, base);
             }
-            Value::FnPtr(name) => {
+            Value::FnPtr(addr) => {
                 mix(h, 12);
-                for b in name.as_bytes() {
-                    mix(h, *b as u64);
-                }
+                mix(h, *addr);
             }
             Value::Closure { def, .. } => {
                 mix(h, 13);

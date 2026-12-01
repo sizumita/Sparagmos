@@ -3033,28 +3033,18 @@ impl<'a> Interpreter<'a> {
         let principal = dest_traits.first()?;
         let names_principal = |traits: &[String]| traits.iter().any(|t| t == principal);
         if let Ok(v @ Value::DynRef { .. }) = self.read_resolved(frames, target) {
-            let Value::DynRef { traits, .. } = &v else {
-                unreachable!()
-            };
-            if names_principal(traits) {
+            let template = self.dyn_template(&v)?;
+            if names_principal(&template.traits) {
                 return Some(DynBorrowSource::Stored(v));
             }
         }
         if let Some(crossed) = self.crossed_dyn_ref(frames, body, place) {
-            let Value::DynRef {
-                concrete,
-                traits,
-                drop_glue,
-                ..
-            } = crossed
-            else {
-                unreachable!()
-            };
-            if names_principal(&traits) {
+            let template = self.dyn_template(&crossed)?;
+            if names_principal(&template.traits) {
                 return Some(DynBorrowSource::Crossed {
-                    concrete,
+                    concrete: template.concrete,
                     traits: dest_traits.to_vec(),
-                    drop_glue,
+                    drop_glue: template.glue.map(Box::new),
                 });
             }
         }
@@ -4142,13 +4132,9 @@ pub(crate) fn ptr_cast_units_value(
             base: Box::new(ptr_cast_units_value(*base, from_size, typed_alloc)),
             len,
         },
-        Value::DynRef { base, concrete, traits, drop_glue, type_id, vtable_methods } => Value::DynRef {
+        Value::DynRef { base, vtable } => Value::DynRef {
             base: Box::new(ptr_cast_units_value(*base, from_size, typed_alloc)),
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
+            vtable,
         },
         other => other,
     }

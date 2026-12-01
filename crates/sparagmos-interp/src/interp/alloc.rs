@@ -83,7 +83,7 @@ impl<'a> Interpreter<'a> {
         let shim = shim.clone();
         let _ = self.call_callable_to_completion(
             frames,
-            &Value::FnPtr(shim),
+            &Value::FnPtr(self.fn_address(&shim)),
             vec![ptr, Value::Uint(cap), alignment_value(1)],
         );
     }
@@ -193,7 +193,7 @@ impl<'a> Interpreter<'a> {
         };
         let _ = self.call_callable_to_completion(
             frames,
-            &Value::FnPtr(shim),
+            &Value::FnPtr(self.fn_address(&shim)),
             vec![ptr, Value::Uint(size), alignment_value(align)],
         );
     }
@@ -245,7 +245,7 @@ impl<'a> Interpreter<'a> {
         let align_arg = alignment_value(align);
         let ptr = self.call_callable_to_completion(
             frames,
-            &Value::FnPtr(shim),
+            &Value::FnPtr(self.fn_address(&shim)),
             vec![Value::Uint(size), align_arg],
         )?;
         Ok(Some(ptr))
@@ -290,14 +290,18 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Seed the storage of the static `name` from its initializer
-    /// constant `seed`, unless it is already seeded. A static
-    /// whose initializer mentions itself (or a cycle of statics)
-    /// through a reference does not recurse: the nested reference
-    /// evaluates to a pointer at the storage the outer seeding is
-    /// about to fill, exactly as the nested reference in a native
+    /// constant `seed`, unless it is already seeded: the seed's
+    /// value is stored as the storage's content through
+    /// [`Self::store_static_value`], which encodes it into the
+    /// static's span of the guest statics region when it has a
+    /// byte image at the recorded type. A static whose
+    /// initializer mentions itself (or a cycle of statics) through
+    /// a reference does not recurse: the nested reference
+    /// evaluates to a pointer at the static's pre-assigned
+    /// address, exactly as the nested reference in a native
     /// static initializer names the static's address.
-    pub(crate) fn ensure_static(&self, name: &str, seed: &Constant) -> InterpResult<()> {
-        if self.statics.borrow().contains_key(name) {
+    pub(crate) fn seed_static(&self, name: &str, seed: &Constant) -> InterpResult<()> {
+        if self.statics_seeded.borrow().contains(name) {
             return Ok(());
         }
         if !self.statics_seeding.borrow_mut().insert(name.to_string()) {
@@ -306,16 +310,8 @@ impl<'a> Interpreter<'a> {
         let value = self.eval_constant(seed);
         self.statics_seeding.borrow_mut().remove(name);
         let value = value?;
-        self.statics
-            .borrow_mut()
-            .insert(name.to_string(), value.clone());
-        // Mirror the seed into the static's memory (see
-        // `mirror_write`): the byte image agrees with the
-        // store from the moment the storage exists.
-        if let Some(ty) = self.program().static_tys.get(name).cloned() {
-            let addr = self.static_address(name);
-            self.mirror_value_at(addr, &ty, &value);
-        }
+        self.store_static_value(name, value);
+        self.statics_seeded.borrow_mut().insert(name.to_string());
         Ok(())
     }
 
@@ -327,8 +323,8 @@ impl<'a> Interpreter<'a> {
     /// with no recorded seed -- one no converted `StaticRef`
     /// named, as in a hand-built program -- is an explicit
     /// error, never a guessed value.
-    pub(crate) fn ensure_static_seeded(&self, name: &str) -> InterpResult<()> {
-        if self.statics.borrow().contains_key(name)
+    pub(crate) fn seed_static_from_program(&self, name: &str) -> InterpResult<()> {
+        if self.statics_seeded.borrow().contains(name)
             || self.statics_seeding.borrow().contains(name)
         {
             return Ok(());
@@ -341,7 +337,142 @@ impl<'a> Interpreter<'a> {
                 ),
             });
         };
-        self.ensure_static(name, seed)
+        self.seed_static(name, seed)
+    }
+
+    /// The const encoder's load pass: seed every static the
+    /// program's seed table names, so each static's storage
+    /// holds its initializer's byte image before any code runs
+    /// (addresses were assigned by `init_address_space`, so a
+    /// seed that mentions another static encodes its known
+    /// address). Best effort by design: a seed whose evaluation
+    /// fails here stays unseeded, and the failure surfaces at
+    /// the first touch that demands the storage, exactly as it
+    /// did when seeding was lazy.
+    pub(crate) fn init_statics(&self) {
+        let names: Vec<String> = self.program.static_seeds.keys().cloned().collect();
+        for name in &names {
+            let _ = self.seed_static_from_program(name);
+        }
+    }
+
+    /// The recorded type of the static `name`'s storage: the
+    /// type tables are keyed by the static's own name; a
+    /// thread-local storage's key names its owning thread first
+    /// (see `tls_store_key`), and its type is its base static's.
+    pub(crate) fn static_ty(&self, name: &str) -> Option<Ty> {
+        let base_name = name
+            .strip_prefix("\u{1}tls\u{1}")
+            .and_then(|rest| rest.split_once('\u{1}').map(|(_, n)| n))
+            .unwrap_or(name);
+        self.program().static_tys.get(base_name).cloned()
+    }
+
+    /// Whether the static `name`'s value lives in the handle
+    /// table (it has no byte image in the statics region).
+    pub(crate) fn static_is_handle_held(&self, name: &str) -> bool {
+        self.static_handles.borrow().contains_key(name)
+    }
+
+    /// Store `value` as the whole content of the static
+    /// `name`'s storage (a whole-root write): the value is
+    /// encoded into the static's span of the statics region
+    /// through the codec when it has a byte image at the
+    /// recorded type; any other value — a host handle, a bare
+    /// slice/str root, the uninitialised marker (a state, not a
+    /// byte image: the handle table answers it exactly), or a
+    /// shape the codec cannot encode — is held in the handle
+    /// table, and a later byte-form store replaces it there.
+    pub(crate) fn store_static_value(&self, name: &str, value: Value) {
+        // A reference to an interned constant block denotes
+        // the block's aggregate value (a constant aggregate
+        // used as a static's seed, or assigned to a mutable
+        // static): hold the block itself rather than storing
+        // the block's const-region address as the static's
+        // value. The collapse is the aggregate's own level
+        // only: when the static's type is itself a pointer,
+        // the static's value IS the reference and the block
+        // is its pointee, so the reference is stored as the
+        // pointer it is (the codec path below).
+        if let Value::Ref(RefTarget::Address(addr)) = &value {
+            let pointer_typed = matches!(
+                self.static_ty(name),
+                Some(Ty::Ref(..) | Ty::FnPtr)
+            );
+            if !pointer_typed {
+                if let Some((bytes, relocs)) = self.const_block_image(*addr) {
+                    self.static_handles.borrow_mut().insert(
+                        name.to_string(),
+                        Value::ErasedBlock { bytes, relocs },
+                    );
+                    return;
+                }
+            }
+        }
+        if value != Value::Uninit {
+            if let Some(ty) = self.static_ty(name) {
+                if !matches!(
+                    ty,
+                    Ty::Slice(_) | Ty::Str | Ty::Dynamic(_) | Ty::Foreign(_) | Ty::Never
+                ) {
+                    let codec = crate::interp::codec::Codec::new(&self.program());
+                    if codec.encodable(&ty, &value) {
+                        let addr = self.static_address(name);
+                        let stored = {
+                            let mut mem = self.memory.borrow_mut();
+                            codec.store(&mut mem, addr, &ty, &value).is_ok()
+                        };
+                        if stored {
+                            if matches!(value, Value::Bytes(_)) {
+                                self.memory
+                                    .borrow_mut()
+                                    .set_entry_flat_bytes(addr, true);
+                            }
+                            self.static_handles.borrow_mut().remove(name);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        self.static_handles
+            .borrow_mut()
+            .insert(name.to_string(), value);
+    }
+
+    /// The current value of the static `name`'s storage: the
+    /// handle table's value when the static is handle-held;
+    /// otherwise the value its statics-region bytes hold — a
+    /// flat byte static reads back as its bytes, and any other
+    /// static loads through the lenient codec at its recorded
+    /// type (uninitialised leaves decode as `Value::Uninit`, as
+    /// a frame slot's load answers). An unseeded static is
+    /// seeded from the program's seed table on demand; a static
+    /// with no seed and no storage is the missing-static error.
+    pub(crate) fn static_value(&self, name: &str) -> InterpResult<Value> {
+        if let Some(value) = self.static_handles.borrow().get(name) {
+            return Ok(value.clone());
+        }
+        if !self.statics_seeded.borrow().contains(name) {
+            self.seed_static_from_program(name)?;
+        }
+        let addr = self.static_address(name);
+        {
+            let mem = self.memory.borrow();
+            if let Some(info) = mem.allocation_info(addr) {
+                if info.flat_bytes {
+                    let len = info.layout.map(|(size, _)| size).unwrap_or(0);
+                    let mut bytes = vec![0u8; len as usize];
+                    mem.read_bytes(addr, &mut bytes)?;
+                    return Ok(Value::Bytes(bytes));
+                }
+            }
+        }
+        let Some(ty) = self.static_ty(name) else {
+            return Err(self.missing_static(name));
+        };
+        crate::interp::codec::Codec::lenient(&self.program())
+            .load(&self.memory.borrow(), addr, &ty)
     }
 
     /// The current value of the storage of the static whose
@@ -356,27 +487,24 @@ impl<'a> Interpreter<'a> {
     /// the `#DefId(..)` disambiguator suffix names the same
     /// item once the suffix is stripped.
     pub(crate) fn static_by_item_name(&self, item: &str) -> Option<Value> {
-        let store = self.statics.borrow();
-        let mut found: Option<&Value> = None;
-        for (key, value) in store.iter() {
+        let mut names: Vec<String> =
+            self.statics_seeded.borrow().iter().cloned().collect();
+        for key in self.static_handles.borrow().keys() {
+            if !names.contains(key) {
+                names.push(key.clone());
+            }
+        }
+        let mut found: Option<Value> = None;
+        for key in &names {
             let base = key.split('#').next().unwrap_or(key);
             if base == item || base.rsplit("::").next() == Some(item) {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(value);
+                found = Some(self.static_value(key).ok()?);
             }
         }
-        found.cloned()
-    }
-
-    /// The current value of the static `name`'s storage.
-    pub(crate) fn static_base(&self, name: &str) -> InterpResult<Value> {
-        self.statics
-            .borrow()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| self.missing_static(name))
+        found
     }
 
     /// The error for naming an allocation the store no longer

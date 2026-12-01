@@ -312,9 +312,10 @@ fn render_gdb_mode(
         Value::FatRef { base, len } => render_fat_ref_gdb(
             interp, frames, value, base, *len, desc, depth, pretty, elements,
         ),
-        Value::DynRef {
-            concrete, traits, ..
-        } => render_dyn_ref_gdb(interp, value, concrete, traits, desc),
+        Value::DynRef { .. } => {
+            let template = interp.dyn_template(value)?;
+            render_dyn_ref_gdb(interp, value, &template.concrete, &template.traits, desc)
+        }
         Value::Ref(_) | Value::FnPtr(_) => {
             // A raw pointer to a dynamically sized ADT prints
             // the pointee struct itself (see
@@ -916,30 +917,20 @@ fn render_dyn_ref_gdb(
     };
     match name {
         Some(name) => {
-            let (drop_glue, type_id, vtable_methods) = match value {
-                Value::DynRef {
-                    drop_glue,
-                    type_id,
-                    vtable_methods,
-                    ..
-                } => (
-                    drop_glue.as_deref().cloned(),
-                    *type_id,
-                    vtable_methods.clone(),
+            let vtable = match value {
+                Value::DynRef { vtable, .. } => *vtable,
+                _ => interp.vtable_address_for_pair(
+                    concrete,
+                    traits,
+                    crate::interp::VtableTemplate {
+                        concrete: concrete.to_string(),
+                        traits: traits.to_vec(),
+                        glue: None,
+                        type_id: None,
+                        vtable_methods: Vec::new(),
+                    },
                 ),
-                _ => (None, None, Vec::new()),
             };
-            let vtable = interp.vtable_address_for_pair(
-                concrete,
-                traits,
-                crate::interp::VtableTemplate {
-                    concrete: concrete.to_string(),
-                    traits: traits.to_vec(),
-                    glue: drop_glue,
-                    type_id,
-                    vtable_methods,
-                },
-            );
             Some(format!(
                 "{name} {{pointer: 0x{addr:x}, vtable: 0x{vtable:x}}}"
             ))
@@ -1285,30 +1276,12 @@ fn value_to_union_bytes(
                 out.extend_from_slice(&(*len as u64).to_le_bytes());
                 Some(out)
             }
-            Value::DynRef {
-                base,
-                concrete,
-                traits,
-                drop_glue,
-                type_id,
-                vtable_methods,
-            } => {
+            Value::DynRef { base, vtable } => {
                 let mut out = interp
                     .pointer_address(&[], base, None)?
                     .to_le_bytes()
                     .to_vec();
-                let word = interp.vtable_address_for_pair(
-                    concrete,
-                    traits,
-                    crate::interp::VtableTemplate {
-                        concrete: concrete.clone(),
-                        traits: traits.clone(),
-                        glue: drop_glue.as_deref().cloned(),
-                        type_id: *type_id,
-                        vtable_methods: vtable_methods.clone(),
-                    },
-                );
-                out.extend_from_slice(&word.to_le_bytes());
+                out.extend_from_slice(&vtable.to_le_bytes());
                 Some(out)
             }
             _ => None,

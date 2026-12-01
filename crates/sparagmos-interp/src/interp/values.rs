@@ -985,7 +985,7 @@ impl<'a> Interpreter<'a> {
                 // metadata is the unit value, read through a
                 // header pointer that aliases the value
                 // itself).
-                match zst_value_of_ty(expected) {
+                match zst_value_of_ty(self, expected) {
                     Some(single) => Ok(single),
                     None => {
                         Err(InterpError::type_mismatch(
@@ -1011,7 +1011,7 @@ impl<'a> Interpreter<'a> {
     fn fat_data_word(&self, base: &Value) -> u128 {
         let addr = self
             .pointer_address(&[], base, None)
-            .or_else(|| self.intern_value_address(base))
+            .or_else(|| self.intern_value_address(base, 16))
             .expect("fat pointer data word: guest address space exhausted");
         u128::from(addr)
     }
@@ -1261,28 +1261,8 @@ impl<'a> Interpreter<'a> {
                     }
                     (
                         crate::ir::FatMeta::Vtable,
-                        Value::DynRef {
-                            base,
-                            concrete,
-                            traits,
-                            drop_glue,
-                            type_id,
-                            vtable_methods,
-                        },
-                    ) => {
-                        let word = self.vtable_address_for_pair(
-                            concrete,
-                            traits,
-                            VtableTemplate {
-                                concrete: concrete.clone(),
-                                traits: traits.clone(),
-                                glue: drop_glue.as_deref().cloned(),
-                                type_id: *type_id,
-                                vtable_methods: vtable_methods.clone(),
-                            },
-                        );
-                        (self.fat_data_word(base), u128::from(word))
-                    }
+                        Value::DynRef { base, vtable },
+                    ) => (self.fat_data_word(base), u128::from(*vtable)),
                     (
                         crate::ir::FatMeta::Len,
                         Value::Ref(RefTarget::Alloc { id, projection }),
@@ -1714,15 +1694,11 @@ impl<'a> Interpreter<'a> {
                     crate::ir::FatMeta::Vtable => {
                         let word = (bits >> 64) as u64;
                         match self.vtable_template_at(word) {
-                            Some(t) => Ok(Value::DynRef {
+                            Some(_) => Ok(Value::DynRef {
                                 base: Box::new(
                                     self.ptr_from_address(&[], bits as u64),
                                 ),
-                                concrete: t.concrete,
-                                traits: t.traits,
-                                drop_glue: t.glue.map(Box::new),
-                                type_id: t.type_id,
-                                vtable_methods: t.vtable_methods,
+                                vtable: word,
                             }),
                             None => Err(InterpError::type_mismatch(
                                 "transmute to a dyn fat pointer",
@@ -1770,14 +1746,12 @@ impl<'a> Interpreter<'a> {
     /// `ir::Program::vtable_identities`): `None` when the
     /// identity is not one the driver recorded.
     pub(crate) fn dyn_ref_from_vtable(&self, id: u64, base: Value) -> Option<Value> {
-        let identity = self.program.vtable_identities.get(&id)?;
+        if !self.program.vtable_identities.contains_key(&id) {
+            return None;
+        }
         Some(Value::DynRef {
             base: Box::new(base),
-            concrete: identity.concrete.clone(),
-            traits: identity.traits.clone(),
-            drop_glue: identity.glue.clone().map(Box::new),
-            type_id: identity.type_id,
-            vtable_methods: identity.vtable_methods.clone(),
+            vtable: self.vtable_address_for(id),
         })
     }
 
@@ -1798,11 +1772,9 @@ impl<'a> Interpreter<'a> {
     /// vtable identity only when the table names it one.
     pub(crate) fn vtable_id_in_metadata(&self, value: &Value) -> Option<u64> {
         match value {
-            Value::Ref(RefTarget::Address(id)) => self
-                .program
-                .vtable_identities
-                .contains_key(id)
-                .then_some(*id),
+            Value::Ref(RefTarget::Address(addr)) => {
+                self.vtable_ids.borrow().get(addr).copied()
+            }
             Value::Enum { fields, .. } | Value::Tuple(fields) => {
                 fields.iter().find_map(|f| self.vtable_id_in_metadata(f))
             }
@@ -1819,20 +1791,9 @@ impl<'a> Interpreter<'a> {
     /// unit, or an unrecorded identity).
     pub(crate) fn dyn_ref_from_metadata(&self, meta: &Value, base: Value) -> Option<Value> {
         match meta {
-            Value::DynRef {
-                concrete,
-                traits,
-                drop_glue,
-                type_id,
-                vtable_methods,
-                ..
-            } => Some(Value::DynRef {
+            Value::DynRef { vtable, .. } => Some(Value::DynRef {
                 base: Box::new(base),
-                concrete: concrete.clone(),
-                traits: traits.clone(),
-                drop_glue: drop_glue.clone(),
-                type_id: *type_id,
-                vtable_methods: vtable_methods.clone(),
+                vtable: *vtable,
             }),
             _ => {
                 let id = self.vtable_id_in_metadata(meta)?;
@@ -2384,6 +2345,43 @@ pub(crate) fn value_fits_ty(value: &Value, ty: &Ty) -> bool {
 /// by address instead of by identity number, plus the
 /// records of (concrete, traits) pairs no conversion
 /// identity covers, registered when such a value flattens.
+/// The first destructor body a drop plan names, walking the
+/// plan's sequencing and projection structure: the function a
+/// vtable's drop word denotes. `None` when the plan names no
+/// destructor call (a trivial or purely structural plan).
+fn first_dtor_call(plan: &crate::ir::DropPlan) -> Option<&str> {
+    use crate::ir::DropPlan;
+    match plan {
+        DropPlan::CallDtor { func } | DropPlan::GuardDtor { func } => Some(func),
+        DropPlan::Seq(plans) => plans.iter().find_map(first_dtor_call),
+        DropPlan::At { plan, .. }
+        | DropPlan::AlignedTemp { plan }
+        | DropPlan::Each { elem: plan }
+        | DropPlan::OptionIntoIter { elem: plan } => first_dtor_call(plan),
+        _ => None,
+    }
+}
+
+/// The vtable address the default panic-hook marker carries:
+/// a sentinel no const-region carve can produce (the region
+/// bases sit far below the top of the address space), resolved
+/// to its identity record by `vtable_template_at`. The hook
+/// markers are interpreter fabrications with no guest vtable;
+/// the sentinel keeps them recognisable to the pure predicates
+/// that inspect hook values without an interpreter at hand.
+pub(crate) const DEFAULT_HOOK_VTABLE: u64 = u64::MAX - 15;
+
+/// The vtable address an `update_hook` marker carries; see
+/// [`DEFAULT_HOOK_VTABLE`].
+pub(crate) const UPDATED_HOOK_VTABLE: u64 = u64::MAX - 31;
+
+/// The vtable address of the trait object the `Formatter`
+/// field projection synthesises for a captured formatter's
+/// `buf` field: another interpreter fabrication with a fixed
+/// identity, resolved by `vtable_template_at` like the hook
+/// sentinels.
+pub(crate) const FORMATTER_VTABLE: u64 = u64::MAX - 47;
+
 #[derive(Clone)]
 pub(crate) struct VtableTemplate {
     pub concrete: String,
@@ -2391,6 +2389,72 @@ pub(crate) struct VtableTemplate {
     pub glue: Option<crate::ir::DropGlue>,
     pub type_id: Option<(u64, u64)>,
     pub vtable_methods: Vec<String>,
+}
+
+/// Whether a held vtable record can serve an incoming
+/// formation's template: the two records name the same
+/// vtable only when nothing they both name disagrees.
+/// The method table is the vtable — two different ones
+/// are two vtables, however the (concrete type, bounds)
+/// pair is spelled — while a side that names no methods
+/// (a formation site the driver resolved no vtable for)
+/// is compatible with either and merges into the held
+/// record (see `merge_vtable_template`). A `TypeId` both
+/// sides name must agree: it names the concrete type
+/// exactly, where the rendered tag erases regions.
+fn vtable_records_compatible(
+    held_type_id: Option<(u64, u64)>,
+    held_methods: &[String],
+    incoming: &VtableTemplate,
+) -> bool {
+    if let (Some(a), Some(b)) = (held_type_id, incoming.type_id) {
+        if a != b {
+            return false;
+        }
+    }
+    held_methods.is_empty()
+        || incoming.vtable_methods.is_empty()
+        || held_methods == incoming.vtable_methods.as_slice()
+}
+
+/// The stride between neighbouring function slots in the
+/// code range: wide enough to leave room for a function's
+/// code image below the next function's slot (see
+/// `fn_code_deref` in `interp/memory.rs`), narrowed when the
+/// name count would overflow the range.
+pub(crate) fn code_slot_stride(count: u64) -> u64 {
+    if count.saturating_mul(0x1_0000) <= crate::interp::guestmem::CODE_LEN {
+        0x1_0000
+    } else {
+        0x1000
+    }
+}
+
+/// The code-address table of a set of function names: each
+/// name's slot in the unmapped code range, assigned in sorted
+/// name order at [`code_slot_stride`] intervals from the code
+/// base. One assignment shared by the converter (over the
+/// source program's instance names, recorded on the converted
+/// program) and the interpreter (over a hand-built program's
+/// own function names), so a function pointer value denotes
+/// the same address whichever side formed it.
+pub(crate) fn code_address_table(
+    names: &[String],
+) -> sparagmos_mir::FastMap<String, u64> {
+    let mut sorted: Vec<&String> = names.iter().collect();
+    sorted.sort();
+    sorted.dedup();
+    let stride = code_slot_stride(sorted.len() as u64);
+    sorted
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            (
+                (*name).clone(),
+                crate::interp::guestmem::CODE_BASE + (i as u64) * stride,
+            )
+        })
+        .collect()
 }
 
 impl<'a> Interpreter<'a> {
@@ -2446,16 +2510,17 @@ impl<'a> Interpreter<'a> {
         self.vtable_addrs.borrow_mut().insert(id, addr);
         self.vtable_ids.borrow_mut().insert(addr, id);
         if let Some(i) = identity {
-            self.vtable_templates.borrow_mut().insert(
-                addr,
-                VtableTemplate {
-                    concrete: i.concrete,
-                    traits: i.traits,
-                    glue: i.glue,
-                    type_id: i.type_id,
-                    vtable_methods: i.vtable_methods,
-                },
-            );
+            let template = VtableTemplate {
+                concrete: i.concrete,
+                traits: i.traits,
+                glue: i.glue,
+                type_id: i.type_id,
+                vtable_methods: i.vtable_methods,
+            };
+            self.vtable_templates
+                .borrow_mut()
+                .insert(addr, template.clone());
+            self.fill_vtable_words(addr, &template);
         }
         addr
     }
@@ -2469,58 +2534,73 @@ impl<'a> Interpreter<'a> {
     /// `eval_binary` orders by. `None` for a value that is
     /// not a `dyn` pointer.
     pub(crate) fn dyn_vtable_word(&self, value: &Value) -> Option<u128> {
-        let Value::DynRef {
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
-            ..
-        } = value
-        else {
+        let Value::DynRef { vtable, .. } = value else {
             return None;
         };
-        let word = self.vtable_address_for_pair(
-            concrete,
-            traits,
-            VtableTemplate {
-                concrete: concrete.clone(),
-                traits: traits.clone(),
-                glue: drop_glue.as_deref().cloned(),
-                type_id: *type_id,
-                vtable_methods: vtable_methods.clone(),
-            },
-        );
-        Some(u128::from(word))
+        Some(u128::from(*vtable))
     }
 
     /// The const-region address of the vtable serving
     /// (`concrete`, `traits`): the recorded identity's
-    /// address when the conversion recorded one for the pair
-    /// (its record is authoritative), else the address a
-    /// previous flattening of the same pair carved, else a
-    /// fresh block whose identity record is the flattening
-    /// value's own.
+    /// address when the conversion recorded a compatible
+    /// one for the pair (its record is authoritative), else
+    /// the address a previous flattening of the same pair
+    /// carved, else a fresh block whose identity record is
+    /// the flattening value's own. The pair alone does not
+    /// identify a vtable — the rendered concrete tag
+    /// erases the regions distinguishing two impls of one
+    /// trait for region variants of one type — so a held
+    /// record serves a formation only when the two records
+    /// do not disagree on anything they both name (see
+    /// `vtable_records_compatible`).
     pub(crate) fn vtable_address_for_pair(
         &self,
         concrete: &str,
         traits: &[String],
         template: VtableTemplate,
     ) -> u64 {
-        let found = self
-            .program()
-            .vtable_identities
-            .iter()
-            .find(|(_, i)| i.concrete == concrete && i.traits == traits)
-            .map(|(id, _)| *id);
+        // Among the recorded identities for the pair, only
+        // a compatible one names this formation's vtable
+        // (see `vtable_records_compatible`): prefer one
+        // carrying a method table, else an unresolved one.
+        let found = {
+            let mut resolved: Option<u64> = None;
+            let mut unresolved: Option<u64> = None;
+            for (id, i) in self.program().vtable_identities.iter() {
+                if i.concrete != concrete || i.traits != traits {
+                    continue;
+                }
+                if !vtable_records_compatible(i.type_id, &i.vtable_methods, &template) {
+                    continue;
+                }
+                if i.vtable_methods.is_empty() {
+                    unresolved.get_or_insert(*id);
+                } else {
+                    resolved.get_or_insert(*id);
+                }
+            }
+            resolved.or(unresolved)
+        };
         if let Some(id) = found {
-            return self.vtable_address_for(id);
+            let addr = self.vtable_address_for(id);
+            self.merge_vtable_template(addr, &template);
+            return addr;
         }
         {
             let templates = self.vtable_templates.borrow();
             for (addr, t) in templates.iter() {
-                if t.concrete == concrete && t.traits == traits {
-                    return *addr;
+                if t.concrete == concrete
+                    && t.traits == traits
+                    && vtable_records_compatible(
+                        t.type_id,
+                        &t.vtable_methods,
+                        &template,
+                    )
+                {
+                    let addr = *addr;
+                    drop(templates);
+                    self.merge_vtable_template(addr, &template);
+                    return addr;
                 }
             }
         }
@@ -2533,13 +2613,139 @@ impl<'a> Interpreter<'a> {
         };
         self.vtable_templates
             .borrow_mut()
-            .insert(addr, template);
+            .insert(addr, template.clone());
+        self.fill_vtable_words(addr, &template);
         addr
     }
 
     /// The identity record a vtable address names, if any.
+    /// The two panic-hook sentinel addresses resolve to their
+    /// fabricated records.
     pub(crate) fn vtable_template_at(&self, addr: u64) -> Option<VtableTemplate> {
+        match addr {
+            DEFAULT_HOOK_VTABLE => {
+                return Some(VtableTemplate {
+                    concrete: "std::panic::default_hook".to_string(),
+                    traits: vec![
+                        "std::ops::Fn".to_string(),
+                        "std::marker::Send".to_string(),
+                        "std::marker::Sync".to_string(),
+                    ],
+                    glue: None,
+                    type_id: None,
+                    vtable_methods: Vec::new(),
+                });
+            }
+            FORMATTER_VTABLE => {
+                return Some(VtableTemplate {
+                    concrete: "core::fmt::Formatter".to_string(),
+                    traits: vec!["std::fmt::Write".to_string()],
+                    glue: None,
+                    type_id: None,
+                    vtable_methods: Vec::new(),
+                });
+            }
+            UPDATED_HOOK_VTABLE => {
+                return Some(VtableTemplate {
+                    concrete: super::call::UPDATED_HOOK_CONCRETE.to_string(),
+                    traits: vec![
+                        "std::ops::Fn".to_string(),
+                        "std::marker::Send".to_string(),
+                        "std::marker::Sync".to_string(),
+                    ],
+                    glue: None,
+                    type_id: None,
+                    vtable_methods: Vec::new(),
+                });
+            }
+            _ => {}
+        }
         self.vtable_templates.borrow().get(&addr).cloned()
+    }
+
+    /// The identity record of a `dyn` value's vtable, resolved
+    /// through the side table at the value's vtable address.
+    pub(crate) fn dyn_template(&self, value: &Value) -> Option<VtableTemplate> {
+        let Value::DynRef { vtable, .. } = value else {
+            return None;
+        };
+        self.vtable_template_at(*vtable)
+    }
+
+    /// A `dyn` value over `base` for the identity `template`
+    /// records: the value carries the address of the pair's
+    /// vtable block, and the record lives in the side table at
+    /// that address.
+    pub(crate) fn dyn_ref_with(&self, base: Value, template: VtableTemplate) -> Value {
+        let concrete = template.concrete.clone();
+        let traits = template.traits.clone();
+        let vtable = self.vtable_address_for_pair(&concrete, &traits, template);
+        Value::DynRef {
+            base: Box::new(base),
+            vtable,
+        }
+    }
+
+    /// Merge a formation site's identity record into the
+    /// record a vtable address already holds: a field the
+    /// held record could not name (a `TypeId` the recorded
+    /// identity lacks, a method list one site resolved and
+    /// another did not) is filled from the incoming record, so
+    /// the one vtable for a (concrete type, bounds) pair
+    /// carries the union of what its formation sites knew —
+    /// the fields are properties of the vtable, not of the
+    /// site that happened to form a pointer to it. The block's
+    /// words are rewritten from the merged record.
+    fn merge_vtable_template(&self, addr: u64, incoming: &VtableTemplate) {
+        let merged = {
+            let mut templates = self.vtable_templates.borrow_mut();
+            let Some(t) = templates.get_mut(&addr) else {
+                return;
+            };
+            if t.type_id.is_none() {
+                t.type_id = incoming.type_id;
+            }
+            if t.vtable_methods.is_empty() {
+                t.vtable_methods = incoming.vtable_methods.clone();
+            }
+            if t.glue.is_none() {
+                t.glue = incoming.glue.clone();
+            }
+            t.clone()
+        };
+        self.fill_vtable_words(addr, &merged);
+    }
+
+    /// Encode a vtable's words into its const-region block:
+    /// word 0 is the drop function's code address (the first
+    /// destructor call the identity's glue plan names, or zero
+    /// when the plan names none — the interpreter's own drop
+    /// path consults the side table's plan, never the word),
+    /// then the concrete type's size and alignment, then one
+    /// code address per method, in the platform's vtable
+    /// layout. The interpreter's dispatch decisions read the
+    /// side table; the words are what a guest that reads the
+    /// vtable (a `size_of_val` over the header, a transmuted
+    /// word) observes.
+    pub(crate) fn fill_vtable_words(&self, addr: u64, template: &VtableTemplate) {
+        let (size, align) = self
+            .layout_of(&template.concrete)
+            .map(|(s, a)| (s as u64, a as u64))
+            .unwrap_or((0, 0));
+        let mut words: Vec<u64> = vec![0, size, align];
+        if let Some(glue) = &template.glue {
+            if let Some(func) = first_dtor_call(&glue.root) {
+                words[0] = self.fn_address(func);
+            }
+        }
+        for method in &template.vtable_methods {
+            words.push(self.fn_address(method));
+        }
+        let mut bytes = Vec::with_capacity(words.len() * 8);
+        for w in &words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let _ = self.memory.borrow_mut().write_bytes(addr, &bytes);
     }
 
     /// The stride of the code-range slots
@@ -2547,13 +2753,29 @@ impl<'a> Interpreter<'a> {
     /// function's slot spans this many bytes, and a code
     /// address's in-slot displacement is below it.
     pub(crate) fn fn_slot_stride(&self) -> u64 {
-        if (self.program().functions.len() as u64).saturating_mul(0x1_0000)
-            <= crate::interp::guestmem::CODE_LEN
-        {
-            0x1_0000
+        let count = if self.program().fn_addrs.is_empty() {
+            self.program().functions.len()
         } else {
-            0x1000
-        }
+            self.program().fn_addrs.len()
+        };
+        code_slot_stride(count as u64)
+    }
+
+    /// The function instance name a code address denotes, when
+    /// the address is one the run has assigned (a program slot
+    /// or an appended slot for a name with no converted body).
+    pub(crate) fn fn_name_at(&self, addr: u64) -> Option<String> {
+        self.fn_by_addr.borrow().get(&addr).cloned()
+    }
+
+    /// The name a call through a code address resolves to: the
+    /// registered instance name, or the address's display form
+    /// when the address is not one the run assigned (a
+    /// guest-forged pointer: the call machinery then reports
+    /// that form as the unknown function it is).
+    pub(crate) fn fn_name_or_display(&self, addr: u64) -> String {
+        self.fn_name_at(addr)
+            .unwrap_or_else(|| format!("<fn @{addr:#x}>"))
     }
 
     /// The pointer value an integer address denotes: the
@@ -2575,8 +2797,12 @@ impl<'a> Interpreter<'a> {
     /// trip recovers the pointer into the same storage
     /// because the address never stopped denoting it.
     pub(crate) fn ptr_from_address(&self, frames: &[Frame], addr: u64) -> Value {
-        if let Some(id) = self.vtable_ids.borrow().get(&addr).copied() {
-            return Value::Ref(RefTarget::Address(id));
+        // A vtable address materialises as the address itself:
+        // the block it denotes is the vtable's const-region
+        // allocation, and the side table at that address holds
+        // its identity for the consumers that need it.
+        if self.vtable_ids.borrow().contains_key(&addr) {
+            return Value::Ref(RefTarget::Address(addr));
         }
         match self.resolve_address(frames, addr) {
             Some(Resolved::Place {

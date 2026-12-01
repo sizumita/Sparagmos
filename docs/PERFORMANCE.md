@@ -560,3 +560,42 @@ with the buffer in guest memory its cost is no longer
 the remaining cost sits in the per-push interpreter path
 (the modelled growth and element accesses themselves),
 which the heap increment does not shorten.
+
+## Update 2026-12-01 (gpu-3070): statics, constants, vtables and function pointers in guest memory (M1-5)
+
+The statics/constants increment completes the const
+encoder: static items and promoteds are seeded into the
+statics region through the codec at load, type-erased
+constant blocks intern into the const region with their
+relocations patched to the addresses they denote, the
+separate statics store and its `ensure_static` seeding
+path are deleted (statics read and write through
+memory/codec like everything else), a `dyn` value's
+metadata word is its vtable's guest address with the
+vtable's identity in a side table and its words in
+memory, and a function pointer is the function's code
+address in the unmapped code range. End-to-end driver
+runs (`sparagmos-driver run`, release, gpu-3070; large
+kernels median of 3, small median of 5), against the
+legacy-model driver (ea7df229, pre-migration) and the
+M1-4 pass:
+
+| kernel | legacy | M1-4 | M1-5 | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.394 s | 11.471 s | 1.92x |
+| fib_rec | 9.758 s | 16.468 s | 16.124 s | 1.65x |
+| matmul_kernel | 5.350 s | 10.253 s | 9.725 s | 1.82x |
+| loop_sum_s | 0.189 s | 0.321 s | 0.303 s | 1.60x |
+| fib_rec_s | 0.272 s | 0.418 s | 0.412 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.320 s | 0.304 s | 1.51x |
+| vec_push_sum_s | 0.279 s | 0.651 s | 0.640 s | 2.29x |
+| string_concat_s | 0.267 s | 0.292 s | 0.281 s | 1.05x |
+
+Seven of the eight kernels are within 2x of the legacy
+model; loop_sum returns inside the gate (2.07x at M1-4),
+as the load-time statics seeding and the address-form
+constants remove per-access work the value model paid on
+every constant touch. vec_push_sum_s remains above the
+gate at 2.29x, essentially unchanged from M1-4: as
+recorded there, its cost is the per-push interpreter
+path itself, which this increment does not shorten.
