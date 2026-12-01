@@ -3944,6 +3944,14 @@ impl<'a> Interpreter<'a> {
         // A byte-denominated allocation target (see
         // `elem_block_projection`) reads its elements at the
         // byte slot, as the plain read/write paths do.
+        // The untranslated projection is kept: which
+        // denomination a folded index carries is a fact
+        // about how the position was formed, and the fold
+        // erases it (see the single-index rule below).
+        let orig_projection: &[RefProj] = match target {
+            Resolved::Alloc { projection, .. } => projection,
+            _ => &[],
+        };
         let byte_translated = match target {
             Resolved::Alloc { id, projection } => Some(Resolved::Alloc {
                 id: *id,
@@ -3961,26 +3969,72 @@ impl<'a> Interpreter<'a> {
             if self.is_elem_block(*id) {
                 if let [RefProj::Index(a)] = projection.as_slice() {
                     // The step's denomination is the
-                    // block's: over a block with a type on
-                    // record (a sequence type, or the
-                    // element type the write side prices
-                    // positions by) the index names an
-                    // element, and the sequence advances by
-                    // elements; over a block with no type on
-                    // record the index names a byte slot
-                    // (the form `elem_block_projection`
-                    // makes of a byte displacement), and the
-                    // sequence advances by the copy's
-                    // element size in bytes -- advancing a
-                    // byte slot by the element count would
-                    // land each wider element one byte past
-                    // the previous one's start.
-                    let step = if self.alloc_ty(*id).is_some() {
+                    // position's own, decided where the
+                    // position was formed. A bare index step
+                    // denominates in elements: it is the
+                    // composition of element pointer
+                    // arithmetic, and the plain paths price
+                    // it by the block's element width (a
+                    // deque growth copying its ring from
+                    // the head element's pointer continues
+                    // at the next element, whatever type
+                    // the block has on record). An index
+                    // `elem_block_projection` folded out of
+                    // a byte displacement denominates in
+                    // bytes -- the sequence advances by the
+                    // copy's element size in bytes, since
+                    // advancing a byte slot by the element
+                    // count would land each wider element
+                    // one byte past the previous one's
+                    // start -- unless the fold itself
+                    // divided the displacement into an
+                    // element index (a sequence type on
+                    // record whose element size divides
+                    // the displacement, the fold's own
+                    // predicate). Any other shape keeps the
+                    // block's record as its denomination
+                    // evidence, as before.
+                    let elem_size = elem
+                        .and_then(|ty| self.ty_size(ty))
+                        .unwrap_or(1);
+                    let bare_index = matches!(
+                        orig_projection,
+                        [RefProj::Index(_)]
+                    );
+                    let folded = !bare_index
+                        && orig_projection.iter().any(|s| {
+                            matches!(s, RefProj::ByteOffset(_))
+                        });
+                    let folded_element = folded
+                        && match self.alloc_ty(*id) {
+                            Some(
+                                Ty::Array(elem_ty, _)
+                                | Ty::Slice(elem_ty),
+                            ) => orig_projection
+                                .iter()
+                                .find_map(|s| match s {
+                                    RefProj::ByteOffset(d) => {
+                                        usize::try_from(*d).ok()
+                                    }
+                                    _ => None,
+                                })
+                                .and_then(|i| {
+                                    self.ty_size_full(&elem_ty)
+                                        .filter(|size| {
+                                            *size > 0
+                                                && i as u64 % size
+                                                    == 0
+                                        })
+                                })
+                                .is_some(),
+                            _ => false,
+                        };
+                    let element_denominated = bare_index
+                        || folded_element
+                        || (!folded && self.alloc_ty(*id).is_some());
+                    let step = if element_denominated {
                         index
                     } else {
-                        let elem_size = elem
-                            .and_then(|ty| self.ty_size(ty))
-                            .unwrap_or(1);
                         index * elem_size as usize
                     };
                     return Ok(Some(Resolved::Alloc {

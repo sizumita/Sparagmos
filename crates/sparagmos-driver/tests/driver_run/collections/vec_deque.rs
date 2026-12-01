@@ -259,3 +259,50 @@ fn run_mode_vecdeque_wrapped_debug_list() {
         "[10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39]\nlen=30 front=Some(10) back=Some(39)\n"
     );
 }
+
+const VECDEQUE_INSERT_WRAPPED_GROWTH_SRC: &str = r#"
+use std::collections::VecDeque;
+fn main() {
+    let mut d = VecDeque::from(vec![0]);
+    d.insert(0, 30);
+    d.insert(1, 31);
+    d.push_back(98);
+    d.push_back(99);
+    let v: Vec<i32> = d.iter().copied().collect();
+    assert_eq!(v, vec![30, 31, 0, 98, 99]);
+    let mut a = VecDeque::from(vec![]);
+    a.append(&mut d);
+    assert_eq!(a, VecDeque::from(vec![30, 31, 0, 98, 99]));
+    println!("insert wrapped growth ok {:?}", a);
+}
+"#;
+
+#[test]
+fn run_mode_vecdeque_insert_wrapped_growth() {
+    // Regression for the M1-4 round-3 facet: a deque built
+    // from a Vec and wrapped by head inserts reaches
+    // len == cap with its head displaced; the growth that
+    // follows reallocates the ring and copies its head
+    // segment within the buffer, starting from the head
+    // element's pointer -- a bare element index over the
+    // buffer block, whose recorded denomination is its
+    // element width, not a type. The sequence continuation
+    // of that copy priced the index as a byte slot (the
+    // block has no type on record), landing the second
+    // element in the spare capacity and failing the copy
+    // as an uninitialised read. The append that follows
+    // exercises the same continuation through `copy_slice`.
+    let dir = temp_dir("vecdeque-insert-wrapped-growth");
+    let src = fixture(
+        &dir,
+        "vecdeque_insert_wrapped_growth.rs",
+        VECDEQUE_INSERT_WRAPPED_GROWTH_SRC,
+    );
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "insert wrapped growth ok [30, 31, 0, 98, 99]\n"
+    );
+}
