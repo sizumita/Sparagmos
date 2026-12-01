@@ -620,21 +620,36 @@ impl<'a> Interpreter<'a> {
         let Some(addr) = self.alloc_addrs.borrow().get(&id).copied() else {
             return;
         };
-        // The value's byte image must fit the carve; an
-        // unexposed carve grows to the type's size first (a
-        // big pointee created before its size was recorded).
+        // The value's byte image must fit the carve, and the
+        // carve must satisfy the type's alignment: an
+        // unexposed carve is re-carved to the type's layout
+        // first (a big or highly aligned pointee created
+        // before its layout was recorded -- the placeholder
+        // carve of `alloc_insert` carries neither the size
+        // nor the alignment the pointee's address must
+        // honour when the guest observes it).
         if let Some(size) = self.ty_size(&ty) {
-            let extent = self
+            let align = self.ty_align(&ty).unwrap_or(1).max(1);
+            let (extent, carve_align) = self
                 .heap_ranges
                 .borrow()
                 .get(&addr)
-                .map(|&(_, e, _)| e)
-                .unwrap_or(0);
-            if size > extent {
+                .map(|&(_, e, a)| (e, a))
+                .unwrap_or((0, 1));
+            let needed = size.max(align).max(1);
+            if needed > extent || align > carve_align {
                 if self.alloc_exposed.borrow().contains(&id) {
-                    return;
+                    // The address is already guest-visible and
+                    // can no longer move. A value that would
+                    // not fit stays unpromoted, as before; one
+                    // that fits but sits under-aligned keeps
+                    // the carve it has.
+                    if size > extent {
+                        return;
+                    }
+                } else {
+                    self.recarve_alloc(id, needed.max(extent), align);
                 }
-                self.recarve_alloc(id, size, 8);
             }
         }
         let Some(addr) = self.alloc_addrs.borrow().get(&id).copied() else {

@@ -1155,7 +1155,10 @@ impl GuestMemory {
     /// state, init map (clipped to the new size) — and its
     /// initialised, unshadowed bytes move with it, as a
     /// realloc's contents move. A same-size request keeps
-    /// the carve. `None` when the substrate cannot satisfy
+    /// the carve only when it already satisfies the
+    /// requested alignment: an under-aligned carve moves
+    /// even at the same size, so the returned base always
+    /// honours `new_align`. `None` when the substrate cannot satisfy
     /// the new carve, or `base` names no heap allocation.
     pub(crate) fn grow_entry(
         &mut self,
@@ -1164,10 +1167,10 @@ impl GuestMemory {
         new_align: u64,
     ) -> Option<u64> {
         let old = self.heap.borrow().table.get(&base).cloned()?;
-        if new_size == old.size {
+        let new_align = new_align.max(1);
+        if new_size == old.size && base % new_align == 0 {
             return Some(base);
         }
-        let new_align = new_align.max(1);
         let new_base = self.alloc(new_size, new_align)?;
         // Copy the old entry's observable bytes into the new
         // carve (the fresh entry there validates the spans).

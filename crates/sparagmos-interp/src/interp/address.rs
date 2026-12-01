@@ -1955,7 +1955,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// The alignment of a type, mirroring [`Self::ty_size`].
-    fn ty_align(&self, ty: &Ty) -> Option<u64> {
+    pub(crate) fn ty_align(&self, ty: &Ty) -> Option<u64> {
         Some(match ty {
             Ty::Unit => 1,
             Ty::Bool => 1,
@@ -3478,11 +3478,13 @@ impl<'a> Interpreter<'a> {
     /// Record the layout a raw allocation was created with,
     /// in its GuestMemory table entry. The record is the
     /// creation's own size truth: when it exceeds the carve
-    /// and the allocation's address has not been exposed
-    /// yet, the carve grows to the recorded extent (a
-    /// creation that inserts a value first and records its
-    /// size afterwards — the flat byte inserts — must not
-    /// leave the storage smaller than the content).
+    /// (in extent, or in the alignment the carve must
+    /// satisfy) and the allocation's address has not been
+    /// exposed yet, the carve is re-carved to the recorded
+    /// layout (a creation that inserts a value first and
+    /// records its size afterwards — the flat byte
+    /// inserts — must not leave the storage smaller than
+    /// the content, nor under-aligned for it).
     pub(crate) fn record_alloc_layout(&self, id: u64, size: u64, align: u64) {
         let Some(addr) = self.alloc_addrs.borrow().get(&id).copied() else {
             return;
@@ -3491,13 +3493,15 @@ impl<'a> Interpreter<'a> {
             .borrow_mut()
             .set_entry_layout(addr, Some((size, align)));
         let needed = size.max(align).max(1);
-        let extent = self
+        let (extent, carve_align) = self
             .heap_ranges
             .borrow()
             .get(&addr)
-            .map(|&(_, e, _)| e)
-            .unwrap_or(0);
-        if needed != extent && !self.alloc_exposed.borrow().contains(&id) {
+            .map(|&(_, e, a)| (e, a))
+            .unwrap_or((0, 1));
+        if (needed != extent || align > carve_align)
+            && !self.alloc_exposed.borrow().contains(&id)
+        {
             self.recarve_alloc(id, needed, align);
         }
     }
