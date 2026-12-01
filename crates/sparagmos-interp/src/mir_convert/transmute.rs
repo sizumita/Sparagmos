@@ -583,7 +583,7 @@ impl<'a> Converter<'a> {
                 mir::ConstKind::Value(mir::ConstValue::ZeroSized)
             ) {
                 if let Some(tv) = self.zst_value(target, 0) {
-                    if let Some(k) = value_to_constant(&tv) {
+                    if let Some(k) = self.value_to_constant(&tv) {
                         return ir::Rvalue::Use(ir::Operand::Constant(k));
                     }
                 }
@@ -1377,7 +1377,7 @@ let inner = match (&src, target) {
                         if i == entry {
                             operands.push(v.clone());
                         } else {
-                            let fill = self.zst_value(fty, 0).and_then(|zv| value_to_constant(&zv));
+                            let fill = self.zst_value(fty, 0).and_then(|zv| self.value_to_constant(&zv));
                             match fill {
                                 Some(c) => operands.push(ir::Operand::Constant(c)),
                                 None => return unsupported(),
@@ -1716,7 +1716,7 @@ let inner = match (&src, target) {
                             self.zst_value(target, 0),
                         ) {
                             (Some(_), Some(tv)) => {
-                                match value_to_constant(&tv) {
+                                match self.value_to_constant(&tv) {
                                     Some(c) => ir::Rvalue::Use(
                                         ir::Operand::Constant(c),
                                     ),
@@ -1779,7 +1779,7 @@ let inner = match (&src, target) {
             // with a unique value carries no other information).
             (Some(s), t) => {
                 match (self.zst_value(s, 0), self.zst_value(t, 0)) {
-                    (Some(_), Some(tv)) => match value_to_constant(&tv) {
+                    (Some(_), Some(tv)) => match self.value_to_constant(&tv) {
                         Some(c) => ir::Rvalue::Use(ir::Operand::Constant(c)),
                         None => unsupported(),
                     },
@@ -2217,7 +2217,7 @@ let inner = match (&src, target) {
                         }
                         _ => {
                             let zv = self.zst_value(fty, 0)?;
-                            fill.push((i as u32, value_to_constant(&zv)?));
+                            fill.push((i as u32, self.value_to_constant(&zv)?));
                         }
                     }
                 }
@@ -2514,7 +2514,7 @@ let inner = match (&src, target) {
                 }
                 Some(fs) if fs.bits() == 0 => {
                     let zv = self.zst_value(fty, 0)?;
-                    fill.push((i as u32, value_to_constant(&zv)?));
+                    fill.push((i as u32, self.value_to_constant(&zv)?));
                 }
                 _ => {}
             }
@@ -2567,7 +2567,7 @@ let inner = match (&src, target) {
                 }
                 Some(fs) if fs.bits() == 0 => {
                     let zv = self.zst_value(fty, 0)?;
-                    fill.push((i as u32, value_to_constant(&zv)?));
+                    fill.push((i as u32, self.value_to_constant(&zv)?));
                 }
                 _ => {}
             }
@@ -3399,7 +3399,7 @@ let inner = match (&src, target) {
                         }
                         _ => {
                             let zv = self.zst_value(fty, 0)?;
-                            fill.push((i as u32, value_to_constant(&zv)?));
+                            fill.push((i as u32, self.value_to_constant(&zv)?));
                         }
                     }
                 }
@@ -3619,7 +3619,7 @@ let inner = match (&src, target) {
             let (off, fsize) = vlayout[i];
             if fsize == 0 {
                 let zv = self.zst_value(fty, 0)?;
-                fill.push((i as u32, value_to_constant(&zv)?));
+                fill.push((i as u32, self.value_to_constant(&zv)?));
                 continue;
             }
             if off + fsize > size {
@@ -3769,7 +3769,7 @@ let inner = match (&src, target) {
             let (off, fsize) = vlayout[i];
             if fsize == 0 {
                 let zv = self.zst_value(fty, 0)?;
-                fill.push((i as u32, value_to_constant(&zv)?));
+                fill.push((i as u32, self.value_to_constant(&zv)?));
                 continue;
             }
             if off + fsize > size {
@@ -3847,7 +3847,7 @@ let inner = match (&src, target) {
                 let (off, fsize) = vlayout[i];
                 if fsize == 0 {
                     let zv = self.zst_value(fty, 0)?;
-                    fill.push((i as u32, value_to_constant(&zv)?));
+                    fill.push((i as u32, self.value_to_constant(&zv)?));
                     continue;
                 }
                 if off + fsize > size {
@@ -4091,7 +4091,7 @@ let inner = match (&src, target) {
                 }
                 payload = Some((i, fty.clone(), table));
             } else if let Some(zv) = self.zst_value(fty, 0) {
-                fill.push((i, value_to_constant(&zv)?));
+                fill.push((i, self.value_to_constant(&zv)?));
             } else {
                 return None;
             }
@@ -4128,7 +4128,7 @@ let inner = match (&src, target) {
                 }
                 payload = Some((i, fty.clone()));
             } else if let Some(zv) = self.zst_value(fty, 0) {
-                fill.push((i, value_to_constant(&zv)?));
+                fill.push((i, self.value_to_constant(&zv)?));
             } else {
                 return None;
             }

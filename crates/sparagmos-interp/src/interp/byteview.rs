@@ -1812,8 +1812,8 @@ impl<'a> Interpreter<'a> {
                 )
             }
             Resolved::Static { name, projection } => {
-                let static_store = self.statics.borrow();
-                let base = static_store.get(name)?;
+                let base_owned = self.static_value(name).ok()?;
+                let base = &base_owned;
                 let base_ty = self.program().static_tys.get(name)?.clone();
                 let func = frames
                     .last()
@@ -3220,9 +3220,17 @@ impl<'a> Interpreter<'a> {
                 verdict
             }
             Resolved::Static { name, .. } => {
-                let mut store = self.statics.borrow_mut();
-                let slot = store.get_mut(name)?;
-                self.splice_storage_byte(slot, &layout, pos, byte)?
+                if self.static_is_handle_held(name) {
+                    let mut store = self.static_handles.borrow_mut();
+                    let slot = store.get_mut(name)?;
+                    self.splice_storage_byte(slot, &layout, pos, byte)?
+                } else {
+                    let mut root = self.static_value(name).ok()?;
+                    let verdict =
+                        self.splice_storage_byte(&mut root, &layout, pos, byte)?;
+                    self.store_static_value(name, root);
+                    verdict
+                }
             }
             Resolved::Alloc { id, .. } => {
                 let mut root = self.alloc_value(*id)?;
@@ -5261,7 +5269,7 @@ impl<'a> Interpreter<'a> {
             Resolved::Place {
                 frame_pos, local, ..
             } => self.local_value_opt(frames.get(*frame_pos)?, *local),
-            Resolved::Static { name, .. } => self.static_base(name).ok(),
+            Resolved::Static { name, .. } => self.static_value(name).ok(),
             Resolved::Alloc { id, .. } => self.alloc_base(*id).ok(),
             Resolved::Value(..) => None,
         }
@@ -5284,9 +5292,10 @@ impl<'a> Interpreter<'a> {
                 Some(self.store_local(frames, frame, *local, value))
             }
             Resolved::Static { name, .. } => {
-                let mut store = self.statics.borrow_mut();
-                let slot = store.get_mut(name)?;
-                *slot = value;
+                if self.static_value(name).is_err() {
+                    return None;
+                }
+                self.store_static_value(name, value);
                 Some(Ok(()))
             }
             Resolved::Alloc { id, .. } => {
@@ -6834,26 +6843,26 @@ pub(crate) fn scalar_with_byte(value: &Value, index: usize, byte: u8) -> InterpR
 /// arrays, zero-capture closures, function items. ADT values need
 /// the driver's shape tables and are only synthesized at
 /// conversion time.
-pub(crate) fn zst_value_of_ty(ty: &Ty) -> Option<Value> {
+pub(crate) fn zst_value_of_ty(interp: &Interpreter, ty: &Ty) -> Option<Value> {
     match ty {
         Ty::Unit => Some(Value::Unit),
         Ty::Tuple(ts) => {
             let mut vals = Vec::with_capacity(ts.len());
             for t in ts {
-                vals.push(zst_value_of_ty(t)?);
+                vals.push(zst_value_of_ty(interp, t)?);
             }
             Some(Value::Tuple(vals))
         }
         Ty::Array(_, 0) => Some(Value::Tuple(Vec::new())),
         Ty::Array(elem, n) if *n <= 4096 => {
-            let v = zst_value_of_ty(elem)?;
+            let v = zst_value_of_ty(interp, elem)?;
             Some(Value::Tuple(vec![v; *n as usize]))
         }
         Ty::Closure(def, 0) => Some(Value::Closure {
             def: def.clone(),
             env: Vec::new(),
         }),
-        Ty::FnDef(name) => Some(Value::FnPtr(name.clone())),
+        Ty::FnDef(name) => Some(Value::FnPtr(interp.fn_address(name))),
         _ => None,
     }
 }

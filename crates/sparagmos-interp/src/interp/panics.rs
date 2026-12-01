@@ -535,11 +535,11 @@ impl<'a> Interpreter<'a> {
     /// panic precedes the first guest read.
     fn sync_global_panic_count(&self) {
         let name = GLOBAL_PANIC_COUNT_STATIC;
-        if !self.statics.borrow().contains_key(name) {
+        if !self.statics_seeded.borrow().contains(name) {
             if !self.program.static_seeds.contains_key(name) {
                 return;
             }
-            if self.ensure_static_seeded(name).is_err() {
+            if self.seed_static_from_program(name).is_err() {
                 return;
             }
         }
@@ -549,8 +549,16 @@ impl<'a> Interpreter<'a> {
             .values()
             .map(|n| *n as u128)
             .sum();
-        if let Some(stored) = self.statics.borrow_mut().get_mut(name) {
-            set_scalar_leaf(stored, total);
+        if self.static_is_handle_held(name) {
+            let mut store = self.static_handles.borrow_mut();
+            if let Some(stored) = store.get_mut(name) {
+                set_scalar_leaf(stored, total);
+            }
+            return;
+        }
+        if let Ok(mut stored) = self.static_value(name) {
+            set_scalar_leaf(&mut stored, total);
+            self.store_static_value(name, stored);
         }
     }
 
@@ -1149,20 +1157,22 @@ thread '{name}' ({tid}) panicked:
         let info = Value::Enum {
             variant: 0,
             fields: vec![
-                Value::DynRef {
-                    base: Box::new(Value::Enum {
+                self.dyn_ref_with(
+                    Value::Enum {
                         variant: 0,
                         fields: vec![(*payload.value).clone()],
-                    }),
-                    concrete: payload.ty.clone(),
-                    traits: vec![
-                        "std::any::Any".to_string(),
-                        "std::marker::Send".to_string(),
-                    ],
-                    drop_glue: None,
-                    type_id: payload.type_id,
-                    vtable_methods: Vec::new(),
-                },
+                    },
+                    VtableTemplate {
+                        concrete: payload.ty.clone(),
+                        traits: vec![
+                            "std::any::Any".to_string(),
+                            "std::marker::Send".to_string(),
+                        ],
+                        glue: None,
+                        type_id: payload.type_id,
+                        vtable_methods: Vec::new(),
+                    },
+                ),
                 location,
                 Value::Bool(can_unwind),
             ],

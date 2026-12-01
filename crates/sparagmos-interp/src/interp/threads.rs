@@ -624,8 +624,11 @@ impl<'a> Interpreter<'a> {
                 return Ok(());
             }
             for (data, dtor) in batch.into_iter().rev() {
-                if let Value::FnPtr(name) = &dtor {
-                    if self.program.get(name).is_none() {
+                if let Value::FnPtr(addr) = &dtor {
+                    let has_body = self
+                        .fn_name_at(*addr)
+                        .is_some_and(|n| self.program.get(&n).is_some());
+                    if !has_body {
                         continue;
                     }
                 }
@@ -755,8 +758,9 @@ impl<'a> Interpreter<'a> {
                 full.extend(args);
                 self.start_call(frames, def, full, &Place::local(Local::RETURN), None)?;
             }
-            Value::FnPtr(name) => {
-                self.start_call(frames, name, args, &Place::local(Local::RETURN), None)?;
+            Value::FnPtr(addr) => {
+                let name = self.fn_name_or_display(*addr);
+                self.start_call(frames, &name, args, &Place::local(Local::RETURN), None)?;
             }
             other => {
                 return Err(InterpError::type_mismatch(

@@ -730,6 +730,26 @@ pub struct Interpreter<'a> {
     const_values: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
     const_ranges:
         std::cell::RefCell<std::collections::BTreeMap<u64, (String, u64)>>,
+    /// Interned type-erased constant blocks (see
+    /// `Constant::ErasedAlloc`): `erased_block_addrs` maps a
+    /// block's content key (the debug rendering of its bytes
+    /// and relocation constants) to its const-region address,
+    /// so two occurrences of one constant allocation share the
+    /// address — the identity semantics the block's value form
+    /// documented, as address equality. `const_blocks` is the
+    /// address-keyed record the materialisation machinery
+    /// reads the block's provenance from: its byte image (with
+    /// `None` for the bytes the constant left uninitialised)
+    /// and its evaluated relocation values.
+    erased_block_addrs: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
+    const_blocks: std::cell::RefCell<
+        sparagmos_mir::FastMap<u64, (Vec<Option<u8>>, Vec<(u32, Value)>)>,
+    >,
+    /// The reverse of the const-block interning: the
+    /// rendered erased-block value -> its const-region
+    /// address, so a pointer denoting the block as a value
+    /// prices at the block's address.
+    erased_value_addrs: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
     /// Code addresses of the program's functions: every body
     /// owns a slot in the (unmapped) code range, assigned at
     /// load in name order (see [`Self::init_address_space`]).
@@ -964,13 +984,22 @@ pub struct Interpreter<'a> {
     /// for every ordinary run, which then never pays for it beyond
     /// the one check.
     pub(crate) debug_ctl: Option<crate::debug::DebugControl>,
-    /// The program-level statics store: one storage per `static`
-    /// item, keyed by the static's program key (see
-    /// [`crate::ir::Constant::StaticRef`]). A static's storage is
-    /// seeded lazily from the initializer constant its first
-    /// reference carries. Interior-mutable because most execution
-    /// paths hold only `&self`.
-    statics: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
+    /// Values of statics that have no byte image in the guest
+    /// statics region — host handles, and shapes the codec cannot
+    /// encode at the static's recorded type (a bare slice/str
+    /// root, whose length lives only in its fat pointers) — keyed
+    /// by the static's program key (see
+    /// [`crate::ir::Constant::StaticRef`]). Every other static's
+    /// storage is its span of the statics region: seeded by the
+    /// const encoder at load (see `init_statics` / `seed_static`
+    /// in `interp/alloc.rs`) and read and written through the
+    /// codec like any other guest memory. Interior-mutable
+    /// because most execution paths hold only `&self`.
+    static_handles: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
+    /// Statics whose storage has been seeded from their
+    /// initializer constant (at load by the const encoder, or on
+    /// first demand for a name the load pass could not seed).
+    statics_seeded: std::cell::RefCell<sparagmos_mir::FastSet<String>>,
     /// Statics whose seeding is already in flight further up the
     /// stack (an initializer that mentions its own static through
     /// a reference): a nested seeding request for one of these
@@ -1946,6 +1975,11 @@ impl<'a> Interpreter<'a> {
             const_ranges: std::cell::RefCell::new(
                 std::collections::BTreeMap::new(),
             ),
+            erased_block_addrs: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
+            const_blocks: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            erased_value_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             fn_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             fn_by_addr: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
@@ -1993,7 +2027,8 @@ impl<'a> Interpreter<'a> {
             last_panic_origin: std::cell::RefCell::new(None),
             thread_stack_base: std::cell::Cell::new(0),
             entry_frame_id: std::cell::Cell::new(None),
-            statics: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            static_handles: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            statics_seeded: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
             statics_seeding: std::cell::RefCell::new(sparagmos_mir::FastSet::default()),
             threads: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             frame_stack_sizes: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
@@ -2053,6 +2088,7 @@ impl<'a> Interpreter<'a> {
             debug_ctl: None,
         };
         interp.init_address_space();
+        interp.init_statics();
         interp
     }
 

@@ -329,15 +329,13 @@ impl<'a> Interpreter<'a> {
         func: &str,
         arg_values: &[Value],
     ) -> Option<(String, Vec<String>, Value)> {
-        let Value::DynRef {
-            base,
-            concrete,
-            traits,
-            ..
-        } = arg_values.first()?
-        else {
+        let first = arg_values.first()?;
+        let Value::DynRef { base, .. } = first else {
             return None;
         };
+        let template = self.dyn_template(first)?;
+        let concrete = &template.concrete;
+        let traits = &template.traits;
         let (trait_path, method) = func.rsplit_once("::")?;
         if trait_path.is_empty() || method.is_empty() {
             return None;
@@ -435,31 +433,16 @@ impl<'a> Interpreter<'a> {
         let Ok(head_value) = self.read_place(frames, body, &head) else {
             return;
         };
-        let Value::DynRef {
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
-            ..
-        } = head_value
-        else {
+        // The swap re-bases the same vtable identity on the
+        // loaded pointee: the record the head pointer's vtable
+        // address names carries over whole.
+        let Some(template) = self.dyn_template(&head_value) else {
             return;
         };
         let Some(loaded) = arg_values.first().cloned() else {
             return;
         };
-        let swapped = Value::DynRef {
-            base: Box::new(loaded),
-            concrete,
-            traits,
-            drop_glue,
-            // The swap re-bases the same concrete type on the
-            // loaded pointee: its TypeId segments carry over.
-            type_id,
-            // And its vtable method names.
-            vtable_methods,
-        };
+        let swapped = self.dyn_ref_with(loaded, template);
         let mut probe = arg_values.to_vec();
         probe[0] = swapped.clone();
         if matches!(self.virtual_call_target(func, &probe), Some(Ok(_))) {
@@ -505,16 +488,13 @@ impl<'a> Interpreter<'a> {
                 _ => break,
             }
         }
-        let Value::DynRef {
-            base,
-            concrete,
-            traits,
-            vtable_methods,
-            ..
-        } = cursor
-        else {
+        let Value::DynRef { base, .. } = cursor else {
             return None;
         };
+        let template = self.dyn_template(cursor)?;
+        let concrete = &template.concrete;
+        let traits = &template.traits;
+        let vtable_methods = &template.vtable_methods;
         // The receiver the impl body is handed: with no wrapper
         // layers, the fat pointer's data pointer as it stands.
         // With layers, the callee's self type is those same
@@ -1483,7 +1463,10 @@ impl<'a> Interpreter<'a> {
             });
         }
         match callable {
-            Value::FnPtr(name) => self.call_sync(frames, name, args),
+            Value::FnPtr(addr) => {
+                let name = self.fn_name_or_display(*addr);
+                self.call_sync(frames, &name, args)
+            }
             Value::Closure { def, .. } => {
                 let mut full = Vec::with_capacity(args.len() + 1);
                 if self.closure_body_takes_env_by_value(def) {
@@ -1702,7 +1685,8 @@ impl<'a> Interpreter<'a> {
                 full.extend(args);
                 self.start_call(frames, &def, full, &Place::local(Local::RETURN), None)?;
             }
-            Value::FnPtr(name) => {
+            Value::FnPtr(addr) => {
+                let name = self.fn_name_or_display(addr);
                 self.start_call(frames, &name, args, &Place::local(Local::RETURN), None)?;
             }
             other => {
@@ -1790,21 +1774,13 @@ fn value_holds_callable(v: &Value) -> bool {
 pub(crate) fn default_hook_value() -> Value {
     Value::DynRef {
         base: Box::new(Value::Unit),
-        concrete: "std::panic::default_hook".to_string(),
-        traits: vec![
-            "std::ops::Fn".to_string(),
-            "std::marker::Send".to_string(),
-            "std::marker::Sync".to_string(),
-        ],
-        drop_glue: None,
-        type_id: None,
-        vtable_methods: Vec::new(),
+        vtable: super::values::DEFAULT_HOOK_VTABLE,
     }
 }
 
 /// Whether a hook value is the default-hook marker.
 pub(crate) fn is_default_hook(value: &Value) -> bool {
-    matches!(value, Value::DynRef { concrete, .. } if concrete == "std::panic::default_hook")
+    matches!(value, Value::DynRef { vtable, .. } if *vtable == super::values::DEFAULT_HOOK_VTABLE)
 }
 
 /// The concrete tag of a panic hook produced by
@@ -1819,25 +1795,17 @@ pub(crate) const UPDATED_HOOK_CONCRETE: &str = "std::panic::updated_hook";
 pub(crate) fn updated_hook_value(update: Value, prev: Value) -> Value {
     Value::DynRef {
         base: Box::new(Value::Tuple(vec![update, prev])),
-        concrete: UPDATED_HOOK_CONCRETE.to_string(),
-        traits: vec![
-            "std::ops::Fn".to_string(),
-            "std::marker::Send".to_string(),
-            "std::marker::Sync".to_string(),
-        ],
-        drop_glue: None,
-        type_id: None,
-        vtable_methods: Vec::new(),
+        vtable: super::values::UPDATED_HOOK_VTABLE,
     }
 }
 
 /// The `(update closure, previous hook)` an updated-hook
 /// marker carries, when `value` is one.
 pub(crate) fn updated_hook_parts(value: &Value) -> Option<(Value, Value)> {
-    let Value::DynRef { base, concrete, .. } = value else {
+    let Value::DynRef { base, vtable } = value else {
         return None;
     };
-    if concrete != UPDATED_HOOK_CONCRETE {
+    if *vtable != super::values::UPDATED_HOOK_VTABLE {
         return None;
     }
     let Value::Tuple(items) = &**base else {

@@ -1364,13 +1364,13 @@ fn process_spawn_error(state: &crate::interp::CommandState) -> Option<Value> {
 /// The OS error function table the model answers for
 /// `get_os_functions`: std's unix entries, by name (all three
 /// entries are the builtins above).
-pub(super) fn os_functions_table() -> Value {
+pub(super) fn os_functions_table(interp: &Interpreter) -> Value {
     Value::Enum {
         variant: 0,
         fields: vec![
-            Value::FnPtr("std::sys::io::error::unix::format_error".to_string()),
-            Value::FnPtr("std::sys::io::error::unix::decode_error_kind".to_string()),
-            Value::FnPtr("std::sys::io::error::unix::is_interrupted".to_string()),
+            Value::FnPtr(interp.fn_address("std::sys::io::error::unix::format_error")),
+            Value::FnPtr(interp.fn_address("std::sys::io::error::unix::decode_error_kind")),
+            Value::FnPtr(interp.fn_address("std::sys::io::error::unix::is_interrupted")),
         ],
     }
 }

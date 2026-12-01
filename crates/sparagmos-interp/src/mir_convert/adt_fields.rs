@@ -4,7 +4,9 @@
 use sparagmos_mir as mir;
 
 use crate::ir;
-use crate::value::{Value};
+use crate::value::Value;
+
+use super::converter::Converter;
 
 
 
@@ -328,32 +330,40 @@ pub(super) fn ty_mentions_dyn(ty: &mir::Ty) -> bool {
 }
 
 /// The pointee type of a pointer or reference type.
-/// The constant form of a uniquely determined zero-sized value
-/// (the only values [`Converter::zst_value`] synthesizes), or
-/// `None` for a value kind with no constant form.
-pub(super) fn value_to_constant(v: &Value) -> Option<ir::Constant> {
-    match v {
-        Value::Unit => Some(ir::Constant::Unit),
-        Value::Tuple(items) => items
-            .iter()
-            .map(value_to_constant)
-            .collect::<Option<Vec<_>>>()
-            .map(ir::Constant::Tuple),
-        Value::Enum { variant, fields } => fields
-            .iter()
-            .map(value_to_constant)
-            .collect::<Option<Vec<_>>>()
-            .map(|fields| ir::Constant::Adt {
-                variant: *variant,
-                fields,
-            }),
-        Value::Closure { def, env } => env
-            .iter()
-            .map(value_to_constant)
-            .collect::<Option<Vec<_>>>()
-            .map(|env| ir::Constant::Closure(def.clone(), env)),
-        Value::FnPtr(name) => Some(ir::Constant::FnDef(name.clone())),
-        _ => None,
+impl<'a> Converter<'a> {
+    /// The constant form of a uniquely determined zero-sized value
+    /// (the only values [`Converter::zst_value`] synthesizes), or
+    /// `None` for a value kind with no constant form. A function
+    /// pointer's constant form names the instance its code
+    /// address denotes in the conversion address table.
+    pub(super) fn value_to_constant(&self, v: &Value) -> Option<ir::Constant> {
+        match v {
+            Value::Unit => Some(ir::Constant::Unit),
+            Value::Tuple(items) => items
+                .iter()
+                .map(|item| self.value_to_constant(item))
+                .collect::<Option<Vec<_>>>()
+                .map(ir::Constant::Tuple),
+            Value::Enum { variant, fields } => fields
+                .iter()
+                .map(|field| self.value_to_constant(field))
+                .collect::<Option<Vec<_>>>()
+                .map(|fields| ir::Constant::Adt {
+                    variant: *variant,
+                    fields,
+                }),
+            Value::Closure { def, env } => env
+                .iter()
+                .map(|c| self.value_to_constant(c))
+                .collect::<Option<Vec<_>>>()
+                .map(|env| ir::Constant::Closure(def.clone(), env)),
+            Value::FnPtr(addr) => self
+                .fn_addrs
+                .iter()
+                .find(|(_, a)| *a == addr)
+                .map(|(name, _)| ir::Constant::FnDef(name.clone())),
+            _ => None,
+        }
     }
 }
 

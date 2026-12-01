@@ -586,17 +586,9 @@ pub(crate) fn eval_binary(
                 // with the guest's own word comparison. Call sites
                 // with no interpreter to resolve the address fall
                 // back to the structural hash (`vtable_key`).
-                Value::DynRef {
-                    concrete, traits, ..
-                } => addr_of(v).map(|a| {
-                    (
-                        a,
-                        Some(
-                            vtable_word_of(v)
-                                .unwrap_or_else(|| vtable_key(concrete, traits)),
-                        ),
-                    )
-                }),
+                Value::DynRef { vtable, .. } => {
+                    addr_of(v).map(|a| (a, Some(u128::from(*vtable))))
+                }
                 Value::Ref(_) | Value::FnPtr(_) => addr_of(v).map(|a| (a, None)),
                 // A non-capturing closure value is a function
                 // pointer; it compares by its body identity.

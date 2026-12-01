@@ -638,14 +638,27 @@ impl<'a> Interpreter<'a> {
                 "constant aggregate",
             )),
             Resolved::Static { name, .. } => {
-                let mut store = self.statics.borrow_mut();
-                let slot = store
-                    .get_mut(name)
-                    .ok_or_else(|| self.missing_static(name))?;
                 let place_desc = format!("static {name}");
                 let root_ty = self.program().static_tys.get(name).cloned();
+                if self.static_is_handle_held(name) {
+                    let mut store = self.static_handles.borrow_mut();
+                    let slot = store
+                        .get_mut(name)
+                        .ok_or_else(|| self.missing_static(name))?;
+                    return assign_projected(
+                        slot,
+                        head,
+                        value,
+                        "<static>",
+                        &place_desc,
+                        false,
+                        Some(self.program()),
+                        root_ty,
+                    );
+                }
+                let mut root = self.static_value(name)?;
                 assign_projected(
-                    slot,
+                    &mut root,
                     head,
                     value,
                     "<static>",
@@ -653,7 +666,9 @@ impl<'a> Interpreter<'a> {
                     false,
                     Some(self.program()),
                     root_ty,
-                )
+                )?;
+                self.store_static_value(name, root);
+                Ok(())
             }
             Resolved::Alloc { id, .. } => {
                 let head = self.elem_block_projection(*id, head);
@@ -2697,11 +2712,7 @@ pub(crate) fn project_value_ev(
                     base: Box::new(Value::Ref(RefTarget::value(
                         Value::Formatter(id),
                     ))),
-                    concrete: "core::fmt::Formatter".to_string(),
-                    traits: vec!["std::fmt::Write".to_string()],
-                    drop_glue: None,
-                    type_id: None,
-                    vtable_methods: Vec::new(),
+                    vtable: super::values::FORMATTER_VTABLE,
                 },
                 Value::UnionBytes { ref bytes } => {
                     // A union in its byte form, reached by a

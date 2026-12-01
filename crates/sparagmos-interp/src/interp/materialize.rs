@@ -119,7 +119,9 @@ impl<'a> Interpreter<'a> {
             Constant::Uint(v) => Value::Uint(*v),
             Constant::Float(v, _) => Value::Float(*v),
             Constant::Float128(bits) => Value::Float128(*bits),
-            Constant::VTablePtr(id) => Value::Ref(RefTarget::Address(*id)),
+            Constant::VTablePtr(id) => {
+                Value::Ref(RefTarget::Address(self.vtable_address_for(*id)))
+            }
             Constant::FatPtr { addr, meta } => Value::FatRef {
                 base: Box::new(Value::Ref(RefTarget::Address(*addr))),
                 len: u128::from(*meta),
@@ -131,15 +133,17 @@ impl<'a> Interpreter<'a> {
                 glue,
                 type_id,
                 vtable_methods,
-            } => Value::DynRef {
-                base: Box::new(self.eval_constant(base)?),
-                concrete: concrete.clone(),
-                traits: traits.clone(),
-                drop_glue: glue.clone().map(Box::new),
-                type_id: *type_id,
-                vtable_methods: vtable_methods.clone(),
-            },
-            Constant::FnDef(name) => Value::FnPtr(name.clone()),
+            } => self.dyn_ref_with(
+                self.eval_constant(base)?,
+                VtableTemplate {
+                    concrete: concrete.clone(),
+                    traits: traits.clone(),
+                    glue: glue.clone(),
+                    type_id: *type_id,
+                    vtable_methods: vtable_methods.clone(),
+                },
+            ),
+            Constant::FnDef(name) => Value::FnPtr(self.fn_address(name)),
             Constant::Closure(def, env) => Value::Closure {
                 def: def.clone(),
                 env: env
@@ -163,17 +167,26 @@ impl<'a> Interpreter<'a> {
                     .collect::<InterpResult<Vec<_>>>()?,
             },
             Constant::Ref(inner) => {
-                Value::Ref(RefTarget::value(self.eval_constant(inner)?))
+                let inner = self.eval_constant(inner)?;
+                // A reference to an interned constant block is
+                // the block's address itself: the block is the
+                // pointee's storage, not a value to box.
+                if let Value::Ref(RefTarget::Address(addr)) = &inner {
+                    if self.const_block_image(*addr).is_some() {
+                        return Ok(inner);
+                    }
+                }
+                Value::Ref(RefTarget::value(inner))
             }
             Constant::ErasedAlloc { bytes, relocs } => {
-                let relocs = relocs
-                    .iter()
-                    .map(|(off, v)| Ok((*off, self.eval_constant(v)?)))
-                    .collect::<InterpResult<Vec<_>>>()?;
-                Value::ErasedBlock {
-                    bytes: bytes.clone(),
-                    relocs,
-                }
+                // The block is interned into the const region
+                // by the const encoder: the value is the
+                // reference to its address, and two references
+                // to the same constant block are the same
+                // address.
+                Value::Ref(RefTarget::Address(
+                    self.intern_erased_block(bytes, relocs)?,
+                ))
             }
             Constant::IntPtr(addr) => Value::Ref(RefTarget::Address(*addr)),
             Constant::NullPtr => Value::Ref(RefTarget::Null),
@@ -183,7 +196,7 @@ impl<'a> Interpreter<'a> {
                 projection,
                 len,
             } => {
-                self.ensure_static_seeded(name)?;
+                self.seed_static_from_program(name)?;
                 let base = Value::Ref(RefTarget::Static {
                     name: name.clone(),
                     projection: projection.clone(),
@@ -252,6 +265,24 @@ impl<'a> Interpreter<'a> {
         let Value::Ref(target) = &value else {
             return Ok(value);
         };
+        if let RefTarget::Address(addr) = target {
+            let Some((bytes, relocs)) = self.const_block_image(*addr) else {
+                return Ok(value);
+            };
+            let Some(plan) = self.program.mat_plans.get(plan) else {
+                return Err(InterpError::type_mismatch(
+                    "type-erased constant materialisation",
+                    "a recorded materialisation plan",
+                    "an out-of-range plan index",
+                ));
+            };
+            let materialised = self.materialize_value(&bytes, &relocs, plan, 0)?;
+            self.note_mat_origin(
+                &materialised,
+                &Value::ErasedBlock { bytes, relocs },
+            );
+            return Ok(Value::Ref(RefTarget::value(materialised)));
+        }
         let RefTarget::Value(pointee, projection) = target else {
             return Ok(value);
         };
@@ -566,10 +597,10 @@ impl<'a> Interpreter<'a> {
                     len,
                 });
             };
-            let (bbytes, brelocs) = Self::mat_target_block(target)?;
+            let (bbytes, brelocs) = self.mat_target_block(target)?;
             return match inner {
                 MatPlan::Str => {
-                    let raw = Self::mat_block_bytes(bbytes, 0, len)?;
+                    let raw = Self::mat_block_bytes(&bbytes, 0, len)?;
                     match String::from_utf8(raw) {
                         Ok(s) => Ok(Value::Str(s)),
                         Err(_) => Err(InterpError::type_mismatch(
@@ -581,7 +612,7 @@ impl<'a> Interpreter<'a> {
                 }
                 MatPlan::Slice(elem) => {
                     let elems =
-                        self.materialize_slice_elems(bbytes, brelocs, elem, 0, len)?;
+                        self.materialize_slice_elems(&bbytes, &brelocs, elem, 0, len)?;
                     Ok(Value::FatRef {
                         base: Box::new(Value::Tuple(elems)),
                         len,
@@ -596,19 +627,18 @@ impl<'a> Interpreter<'a> {
             // materialise it with the pointee plan, as the
             // typed decode of the same slot produces the
             // pointee's snapshot.
-            Some(Value::Ref(RefTarget::Value(v, projection)))
-                if matches!(v.as_ref(), Value::ErasedBlock { .. })
-                    && projection_is_base(projection) =>
+            Some(target)
+                if self.mat_target_block(target).is_ok()
+                    && match target {
+                        Value::Ref(RefTarget::Value(_, projection)) => {
+                            projection_is_base(projection)
+                        }
+                        _ => true,
+                    } =>
             {
-                let Value::ErasedBlock {
-                    bytes: bbytes,
-                    relocs: brelocs,
-                } = v.as_ref()
-                else {
-                    unreachable!()
-                };
-                let m = self.materialize_value(bbytes, brelocs, inner, 0)?;
-                self.note_mat_origin(&m, v.as_ref());
+                let (bbytes, brelocs) = self.mat_target_block(target)?;
+                let m = self.materialize_value(&bbytes, &brelocs, inner, 0)?;
+                self.note_mat_origin(&m, target);
                 Ok(Value::Ref(RefTarget::value(m)))
             }
             // A function value, an address-only pointer, a null
@@ -797,18 +827,35 @@ impl<'a> Interpreter<'a> {
             .map(|(_, v)| v)
     }
 
-    /// The erased block a relocation value denotes.
-    fn mat_target_block(target: &Value) -> InterpResult<(&[Option<u8>], &[(u32, Value)])> {
+    /// The erased block a relocation value denotes: its byte
+    /// image and provenance relocations, from the block value
+    /// itself or from the side-table record of its interned
+    /// const-region address.
+    fn mat_target_block(
+        &self,
+        target: &Value,
+    ) -> InterpResult<(Vec<Option<u8>>, Vec<(u32, Value)>)> {
         match target {
             Value::Ref(RefTarget::Value(v, projection)) if projection.is_empty() => {
                 match v.as_ref() {
-                    Value::ErasedBlock { bytes, relocs } => Ok((bytes, relocs)),
+                    Value::ErasedBlock { bytes, relocs } => {
+                        Ok((bytes.clone(), relocs.clone()))
+                    }
                     other => Err(InterpError::type_mismatch(
                         "type-erased constant materialisation",
                         "a reference to an erased constant block",
                         other.kind_name(),
                     )),
                 }
+            }
+            Value::Ref(RefTarget::Address(addr)) => {
+                self.const_block_image(*addr).ok_or_else(|| {
+                    InterpError::type_mismatch(
+                        "type-erased constant materialisation",
+                        "a reference to an interned constant block",
+                        target.kind_name(),
+                    )
+                })
             }
             other => Err(InterpError::type_mismatch(
                 "type-erased constant materialisation",

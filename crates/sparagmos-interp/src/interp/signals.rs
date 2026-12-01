@@ -144,10 +144,11 @@ impl<'a> Interpreter<'a> {
             Value::Uint(bits) => *bits as u64,
             _ => return None,
         };
-        self.fn_by_addr
-            .borrow()
-            .get(&bits)
-            .map(|name| Value::FnPtr(name.clone()))
+        if self.fn_by_addr.borrow().contains_key(&bits) {
+            Some(Value::FnPtr(bits))
+        } else {
+            None
+        }
     }
 
     /// Record an `atexit` registration: the handler
@@ -179,8 +180,11 @@ impl<'a> Interpreter<'a> {
                 return Ok(());
             }
             for handler in batch.into_iter().rev() {
-                if let Value::FnPtr(name) = &handler {
-                    if self.program.get(name).is_none() {
+                if let Value::FnPtr(addr) = &handler {
+                    let has_body = self
+                        .fn_name_at(*addr)
+                        .is_some_and(|n| self.program.get(&n).is_some());
+                    if !has_body {
                         continue;
                     }
                 }

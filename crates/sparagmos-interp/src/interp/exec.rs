@@ -324,7 +324,7 @@ impl<'a> Interpreter<'a> {
                 continue;
             };
             let args = self.init_ctor_args(body.arg_count);
-            let callable = Value::FnPtr(name.clone());
+            let callable = Value::FnPtr(self.fn_address(name));
             match self.call_callable_to_completion(&mut frames, &callable, args) {
                 Ok(_) => {}
                 Err(InterpError::Panic { message, .. }) => {
@@ -1037,7 +1037,8 @@ impl<'a> Interpreter<'a> {
                         arg_values.push(self.eval_operand(frames, body, arg)?);
                     }
                     match callee {
-                        Value::FnPtr(name) => {
+                        Value::FnPtr(addr) => {
+                            let name = self.fn_name_or_display(addr);
                             // A function value naming a trait
                             // method by its plain trait path has
                             // no body under that name; the builtin
@@ -1538,8 +1539,8 @@ impl<'a> Interpreter<'a> {
                             let (value, env_ref) = self.eval_callable(&frames, body, receiver)?;
                             let (value, env_ref) =
                                 if matches!(value, Value::DynRef { .. }) {
-                                    if let Value::DynRef { concrete, .. } = &value {
-                                        dyn_concrete = Some(concrete.clone());
+                                    if let Some(template) = self.dyn_template(&value) {
+                                        dyn_concrete = Some(template.concrete);
                                     }
                                     self.dyn_callable(&frames, &value)?
                                 } else {
@@ -1666,8 +1667,10 @@ impl<'a> Interpreter<'a> {
                                         value = next;
                                     }
                                     if matches!(value, Value::DynRef { .. }) {
-                                        if let Value::DynRef { concrete, .. } = &value {
-                                            dyn_concrete = Some(concrete.clone());
+                                        if let Some(template) =
+                                            self.dyn_template(&value)
+                                        {
+                                            dyn_concrete = Some(template.concrete);
                                         }
                                         self.dyn_callable(&frames, &value)?
                                     } else if unwrapped {
@@ -1688,8 +1691,8 @@ impl<'a> Interpreter<'a> {
                                     }
                                 }
                                 Value::DynRef { .. } => {
-                                    if let Value::DynRef { concrete, .. } = &recv {
-                                        dyn_concrete = Some(concrete.clone());
+                                    if let Some(template) = self.dyn_template(&recv) {
+                                        dyn_concrete = Some(template.concrete);
                                     }
                                     self.dyn_callable(&frames, &recv)?
                                 }
@@ -1787,7 +1790,8 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                         }
-                        Value::FnPtr(name) => {
+                        Value::FnPtr(addr) => {
+                            let name = self.fn_name_or_display(addr);
                             // As in the indirect-call arm: a
                             // trait method named by its plain
                             // trait path may be served by the
@@ -1835,7 +1839,8 @@ impl<'a> Interpreter<'a> {
                                         full.extend(arg_values);
                                         self.start_call(frames, &def, full, destination, *target)?;
                                     }
-                                    Value::FnPtr(name) => {
+                                    Value::FnPtr(addr) => {
+                                        let name = self.fn_name_or_display(addr);
                                         self.start_call_stamped(
                                             frames,
                                             &name,
@@ -2468,8 +2473,11 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let callable = self.exposed_callable(&Value::Uint(u128::from(addr)))?;
-        if let Value::FnPtr(name) = &callable {
-            if self.program.get(name).is_none() {
+        if let Value::FnPtr(addr) = &callable {
+            let has_body = self
+                .fn_name_at(*addr)
+                .is_some_and(|n| self.program.get(&n).is_some());
+            if !has_body {
                 return None;
             }
         } else {
@@ -2752,13 +2760,31 @@ impl<'a> Interpreter<'a> {
                         })
                     }
                     Resolved::Static { name, projection } => {
-                        let mut store = self.statics.borrow_mut();
-                        let slot = store
-                            .get_mut(&name)
-                            .ok_or_else(|| self.missing_static(&name))?;
                         let place_desc = format!("static {name}");
-                        let value = navigate_mut(slot, &projection, "<static>", &place_desc)?;
-                        Self::set_discriminant_value(value, *variant, place)
+                        if self.static_is_handle_held(&name) {
+                            let mut store = self.static_handles.borrow_mut();
+                            let slot = store
+                                .get_mut(&name)
+                                .ok_or_else(|| self.missing_static(&name))?;
+                            let value =
+                                navigate_mut(slot, &projection, "<static>", &place_desc)?;
+                            Self::set_discriminant_value(value, *variant, place)
+                        } else {
+                            let mut root = self.static_value(&name)?;
+                            let result = {
+                                let value = navigate_mut(
+                                    &mut root,
+                                    &projection,
+                                    "<static>",
+                                    &place_desc,
+                                )?;
+                                Self::set_discriminant_value(value, *variant, place)
+                            };
+                            if result.is_ok() {
+                                self.store_static_value(&name, root);
+                            }
+                            result
+                        }
                     }
                     Resolved::Alloc { id, projection } => {
                         let place_desc = format!("allocation #{id}");
@@ -4152,18 +4178,20 @@ impl<'a> Interpreter<'a> {
                         traits,
                         drop_glue,
                     }) => {
-                        return Ok(Value::DynRef {
-                            base: Box::new(thin),
-                            concrete,
-                            traits,
-                            drop_glue,
-                            // Runtime recovery has no conversion-time
-                            // segment source: tag comparison applies.
-                            type_id: None,
-                            // Nor a vtable resolution source:
-                            // dispatch matches spellings, as before.
-                            vtable_methods: Vec::new(),
-                        });
+                        return Ok(self.dyn_ref_with(
+                            thin,
+                            VtableTemplate {
+                                concrete,
+                                traits,
+                                glue: drop_glue.map(|g| *g),
+                                // Runtime recovery has no conversion-time
+                                // segment source: tag comparison applies.
+                                type_id: None,
+                                // Nor a vtable resolution source:
+                                // dispatch matches spellings, as before.
+                                vtable_methods: Vec::new(),
+                            },
+                        ));
                     }
                     None => {}
                 }
@@ -4268,7 +4296,7 @@ impl<'a> Interpreter<'a> {
                     });
                 };
                 let key = Self::tls_store_key(self.current_thread_id(), name);
-                self.ensure_static(&key, seed)?;
+                self.seed_static(&key, seed)?;
                 Ok(Value::Ref(RefTarget::Static {
                     name: key,
                     projection: Vec::new(),

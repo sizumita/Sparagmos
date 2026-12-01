@@ -3,6 +3,7 @@
 
 
 use super::*;
+use crate::interp::Interpreter;
 use crate::value::{RefTarget, Value};
 
 
@@ -119,9 +120,12 @@ pub(crate) fn io_error_tagged_word(value: &Value) -> Option<u64> {
 /// leaf is the message struct's allocation, preserved exactly by
 /// the driver (see `Value::ErasedBlock`). A tree with zero or
 /// several erased leaves is not this representation.
-pub(super) fn io_error_simple_message(value: &Value) -> Option<(u32, String)> {
-    let (bytes, relocs) = erased_constant_leaf(value)?;
-    decode_simple_message(bytes, relocs)
+pub(super) fn io_error_simple_message(
+    interp: &Interpreter,
+    value: &Value,
+) -> Option<(u32, String)> {
+    let (bytes, relocs) = erased_constant_leaf(interp, value)?;
+    decode_simple_message(interp, &bytes, &relocs)
 }
 
 /// The unique type-erased constant block at the bottom of a
@@ -129,16 +133,24 @@ pub(super) fn io_error_simple_message(value: &Value) -> Option<(u32, String)> {
 /// `io_error_tagged_word` applies to address leaves): the block
 /// a reference denotes when its declared pointee type was
 /// zero-sized and the driver preserved the allocation verbatim.
-fn erased_constant_leaf(value: &Value) -> Option<(&[Option<u8>], &[(u32, Value)])> {
+fn erased_constant_leaf(
+    interp: &Interpreter,
+    value: &Value,
+) -> Option<(Vec<Option<u8>>, Vec<(u32, Value)>)> {
     match value {
         Value::Ref(RefTarget::Value(inner, _)) => match inner.as_ref() {
-            Value::ErasedBlock { bytes, relocs } => Some((bytes, relocs)),
+            Value::ErasedBlock { bytes, relocs } => {
+                Some((bytes.clone(), relocs.clone()))
+            }
             _ => None,
         },
+        // The interned form: the block lives in the const
+        // region and its record is in the side table.
+        Value::Ref(RefTarget::Address(addr)) => interp.const_block_image(*addr),
         Value::Enum { fields, .. } | Value::Tuple(fields) => {
             let mut found = None;
             for field in fields {
-                if let Some(leaf) = erased_constant_leaf(field) {
+                if let Some(leaf) = erased_constant_leaf(interp, field) {
                     if found.is_some() {
                         return None;
                     }
@@ -161,7 +173,11 @@ fn erased_constant_leaf(value: &Value) -> Option<(&[Option<u8>], &[(u32, Value)]
 /// string block's byte count, the discriminant against the kind
 /// table, the bytes as UTF-8), so a block that is not a
 /// `SimpleMessage` in this layout does not decode.
-fn decode_simple_message(bytes: &[Option<u8>], relocs: &[(u32, Value)]) -> Option<(u32, String)> {
+fn decode_simple_message(
+    interp: &Interpreter,
+    bytes: &[Option<u8>],
+    relocs: &[(u32, Value)],
+) -> Option<(u32, String)> {
     if bytes.len() != 24 {
         return None;
     }
@@ -173,7 +189,7 @@ fn decode_simple_message(bytes: &[Option<u8>], relocs: &[(u32, Value)]) -> Optio
     let kind = bytes[16]? as u32;
     error_kind_name(kind)?;
     let (_, data_ref) = relocs.iter().find(|(offset, _)| *offset == 0)?;
-    let data = erased_constant_bytes(data_ref)?;
+    let data = erased_constant_bytes(interp, data_ref)?;
     if data.len() as u64 != len {
         return None;
     }
@@ -183,9 +199,16 @@ fn decode_simple_message(bytes: &[Option<u8>], relocs: &[(u32, Value)]) -> Optio
 /// The byte content a preserved-constant reference denotes: a
 /// fully-initialised erased block (the shape of a string
 /// literal's allocation), a byte string, or a string value.
-fn erased_constant_bytes(value: &Value) -> Option<Vec<u8>> {
+fn erased_constant_bytes(interp: &Interpreter, value: &Value) -> Option<Vec<u8>> {
     match value {
-        Value::Ref(RefTarget::Value(inner, _)) => erased_constant_bytes(inner),
+        Value::Ref(RefTarget::Value(inner, _)) => erased_constant_bytes(interp, inner),
+        Value::Ref(RefTarget::Address(addr)) => {
+            let (bytes, relocs) = interp.const_block_image(*addr)?;
+            if !relocs.is_empty() {
+                return None;
+            }
+            bytes.iter().copied().collect()
+        }
         Value::ErasedBlock { bytes, relocs } if relocs.is_empty() => {
             bytes.iter().copied().collect()
         }

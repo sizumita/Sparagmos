@@ -650,6 +650,7 @@ fn convert_all_with(
     let (mut out, mut failures) = convert_each(&conv, program, &keys);
     let mut all_static_seeds: sparagmos_mir::FastMap<String, (u8, ir::Constant)> = sparagmos_mir::FastMap::default();
     merge_static_seeds(&mut all_static_seeds, &conv);
+    out.fn_addrs = conv.fn_addrs.clone();
     out.union_tables = conv.union_tables.clone();
     out.async_closure_captures = conv.async_closure_captures.clone();
     out.mat_plans = conv.mat_table.clone();

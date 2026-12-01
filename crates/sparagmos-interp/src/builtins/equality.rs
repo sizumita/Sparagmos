@@ -746,30 +746,11 @@ impl<'a> Interpreter<'a> {
         layers: usize,
     ) -> Option<(u128, u128)> {
         let compared = self.raw_pointer_operand_compared(frames, value, layers)?;
-        let Value::DynRef {
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
-            ..
-        } = &compared
-        else {
+        let Value::DynRef { vtable, .. } = &compared else {
             return None;
         };
         let addr = self.pointer_address(frames, &compared, None)?;
-        let word = self.vtable_address_for_pair(
-            concrete,
-            traits,
-            crate::interp::VtableTemplate {
-                concrete: concrete.clone(),
-                traits: traits.clone(),
-                glue: drop_glue.as_deref().cloned(),
-                type_id: *type_id,
-                vtable_methods: vtable_methods.clone(),
-            },
-        );
-        Some((u128::from(addr), u128::from(word)))
+        Some((u128::from(addr), u128::from(*vtable)))
     }
 
     /// The comparison key of one operand of a slice
@@ -1356,12 +1337,16 @@ impl<'a> Interpreter<'a> {
         // the pointee against that side.
         if matches!(&*a, Value::DynRef { .. }) || matches!(&*b, Value::DynRef { .. }) {
             if let (
-                Value::DynRef { concrete: ca, .. },
-                Value::DynRef { concrete: cb, .. },
+                Value::DynRef { vtable: va, .. },
+                Value::DynRef { vtable: vb, .. },
             ) = (&*a, &*b)
             {
-                if ca != cb {
-                    return Ok(false);
+                let ca = self.vtable_template_at(*va).map(|t| t.concrete);
+                let cb = self.vtable_template_at(*vb).map(|t| t.concrete);
+                if let (Some(ca), Some(cb)) = (ca, cb) {
+                    if ca != cb {
+                        return Ok(false);
+                    }
                 }
             }
             let pa = self.dyn_pointee(frames, &a)?;
@@ -1927,27 +1912,9 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
         let pointer_key = |v: &Value| -> Option<(u128, Option<u128>)> {
             match v {
                 Value::Ref(RefTarget::Null) => Some((0, None)),
-                Value::DynRef {
-                    concrete,
-                    traits,
-                    drop_glue,
-                    type_id,
-                    vtable_methods,
-                    ..
-                } => self.pointer_address(frames, v, None).map(|addr| {
-                    let word = self.vtable_address_for_pair(
-                        concrete,
-                        traits,
-                        crate::interp::VtableTemplate {
-                            concrete: concrete.clone(),
-                            traits: traits.clone(),
-                            glue: drop_glue.as_deref().cloned(),
-                            type_id: *type_id,
-                            vtable_methods: vtable_methods.clone(),
-                        },
-                    );
-                    (u128::from(addr), Some(u128::from(word)))
-                }),
+                Value::DynRef { vtable, .. } => self
+                    .pointer_address(frames, v, None)
+                    .map(|addr| (u128::from(addr), Some(u128::from(*vtable)))),
                 Value::Ref(_) | Value::FnPtr(_) | Value::Closure { .. } => self
                     .pointer_address(frames, v, None)
                     .map(|addr| (u128::from(addr), None)),

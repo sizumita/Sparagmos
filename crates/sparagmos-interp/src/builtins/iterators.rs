@@ -2644,15 +2644,11 @@ impl<'a> Interpreter<'a> {
         // the wrapper holds a pointer to the concrete value,
         // functionally when it holds the value itself - and the
         // result is rewrapped in the same dyn reference.
-        if let Value::DynRef {
-            base,
-            concrete,
-            traits,
-            drop_glue,
-            type_id,
-            vtable_methods,
-        } = &state
-        {
+        if let Value::DynRef { base, vtable } = &state {
+            let concrete = self
+                .vtable_template_at(*vtable)
+                .map(|t| t.concrete)
+                .unwrap_or_default();
             // The pointer to the concrete value: the base
             // itself for a reference coercion, or the single
             // field of the box aggregate for a `Box` coercion.
@@ -2677,26 +2673,22 @@ impl<'a> Interpreter<'a> {
                 // state machines have no shape for it.
                 if matches!(inner, Value::Coroutine { .. }) {
                     if let Some(item) =
-                        self.coroutine_gen_next(frames, concrete, &target)?
+                        self.coroutine_gen_next(frames, &concrete, &target)?
                     {
                         return Ok((state, item));
                     }
                 }
                 let (new_inner, item) =
-                    self.iterator_next_state(frames, concrete, inner)?;
+                    self.iterator_next_state(frames, &concrete, inner)?;
                 self.write_resolved(frames, &target, new_inner)?;
                 return Ok((state, item));
             }
             let (new_base, item) =
-                self.iterator_next_state(frames, concrete, (**base).clone())?;
+                self.iterator_next_state(frames, &concrete, (**base).clone())?;
             return Ok((
                 Value::DynRef {
                     base: Box::new(new_base),
-                    concrete: concrete.clone(),
-                    traits: traits.clone(),
-                    drop_glue: drop_glue.clone(),
-                    type_id: *type_id,
-                    vtable_methods: vtable_methods.clone(),
+                    vtable: *vtable,
                 },
                 item,
             ));

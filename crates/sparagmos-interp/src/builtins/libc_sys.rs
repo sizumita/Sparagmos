@@ -317,7 +317,7 @@ impl<'a> Interpreter<'a> {
         let symbol = self.c_str_arg(frames, &vals[1])?;
         let symbol = symbol.to_string_lossy().into_owned();
         match self.program().link_exports.get(&symbol) {
-            Some(body) => Ok(Value::FnPtr(body.clone())),
+            Some(body) => Ok(Value::FnPtr(self.fn_address(body))),
             None => Ok(Value::Ref(RefTarget::Null)),
         }
     }
@@ -473,7 +473,7 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::Int(-1));
         }
         let target = match &vals[1] {
-            Value::FnPtr(target) => target.clone(),
+            Value::FnPtr(target) => self.fn_name_or_display(*target),
             Value::Closure { def, env } if env.is_empty() => def.clone(),
             other => {
                 return Err(InterpError::type_mismatch(

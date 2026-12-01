@@ -369,24 +369,12 @@ pub(super) fn refcell_guard(cell: &RefTarget) -> Value {
 /// receiver shape yields the plain guard.
 pub(super) fn refcell_guard_for(cell: &RefTarget, receiver: &Value) -> Value {
     let guard = refcell_guard(cell);
-    if let Value::DynRef {
-        concrete,
-        traits,
-        drop_glue,
-        type_id,
-        vtable_methods,
-        ..
-    } = receiver
-    {
+    if let Value::DynRef { vtable, .. } = receiver {
         if let Value::Enum { variant, fields } = &guard {
             let mut fields = fields.clone();
             fields[0] = Value::DynRef {
                 base: Box::new(fields[0].clone()),
-                concrete: concrete.clone(),
-                traits: traits.clone(),
-                drop_glue: drop_glue.clone(),
-                type_id: *type_id,
-                vtable_methods: vtable_methods.clone(),
+                vtable: *vtable,
             };
             return Value::Enum {
                 variant: *variant,

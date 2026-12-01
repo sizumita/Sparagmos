@@ -121,7 +121,9 @@ impl<'a> Interpreter<'a> {
                     // rebuilds the aggregate around the extra
                     // layer instead of forming the trait-object
                     // pointer at the top.
-                    if already_unsized_for(field, concrete, traits, type_id) {
+                    if already_unsized_for(field, concrete, traits, type_id, &|v| {
+                        self.dyn_template(v)
+                    }) {
                         continue;
                     }
                     let Ok(resized) = self.unsize_to_dyn(
@@ -159,31 +161,34 @@ impl<'a> Interpreter<'a> {
             // concrete type and its drop glue carry over;
             // only the bounds the pointer answers to
             // change.
-            Value::DynRef {
-                base,
-                concrete: existing,
-                drop_glue,
-                type_id: existing_id,
-                vtable_methods: existing_methods,
-                ..
-            } => Ok(Value::DynRef {
-                base,
-                concrete: existing,
-                traits: traits.to_vec(),
-                drop_glue,
-                type_id: existing_id,
-                vtable_methods: existing_methods,
-            }),
+            Value::DynRef { base, vtable } => {
+                let existing = self
+                    .vtable_template_at(vtable)
+                    .ok_or_else(|| InterpError::type_mismatch(
+                        "unsizing cast to dyn",
+                        "a dyn value whose vtable address is registered",
+                        format!("vtable address {vtable:#x}"),
+                    ))?;
+                Ok(self.dyn_ref_with(
+                    *base,
+                    VtableTemplate {
+                        traits: traits.to_vec(),
+                        ..existing
+                    },
+                ))
+            }
             Value::Ref(_) | Value::FatRef { .. } | Value::Enum { .. } => {
                 match concrete {
-                    Some(concrete) => Ok(Value::DynRef {
-                        base: Box::new(v),
-                        concrete: concrete.clone(),
-                        traits: traits.to_vec(),
-                        drop_glue: glue.clone().map(Box::new),
-                        type_id,
-                        vtable_methods: vtable_methods.to_vec(),
-                    }),
+                    Some(concrete) => Ok(self.dyn_ref_with(
+                        v,
+                        VtableTemplate {
+                            concrete: concrete.clone(),
+                            traits: traits.to_vec(),
+                            glue: glue.clone(),
+                            type_id,
+                            vtable_methods: vtable_methods.to_vec(),
+                        },
+                    )),
                     // A `dyn`-to-`dyn` coercion whose operand
                     // is a reference to a place holding a
                     // trait-object pointer (a `&mut
@@ -200,20 +205,24 @@ impl<'a> Interpreter<'a> {
                         let resolved = self.deref_value(frames, &v)?;
                         let stored = self.read_resolved(frames, &resolved)?;
                         match stored {
-                            Value::DynRef {
-                                base,
-                                concrete: stored_concrete,
-                                type_id: stored_id,
-                                vtable_methods: stored_methods,
-                                ..
-                            } => Ok(Value::DynRef {
-                                base,
-                                concrete: stored_concrete,
-                                traits: traits.to_vec(),
-                                drop_glue: None,
-                                type_id: stored_id,
-                                vtable_methods: stored_methods,
-                            }),
+                            Value::DynRef { base, vtable } => {
+                                let stored_template =
+                                    self.vtable_template_at(vtable).ok_or_else(|| {
+                                        InterpError::type_mismatch(
+                                            "unsizing cast to dyn",
+                                            "a stored dyn value whose vtable address                                              is registered",
+                                            format!("vtable address {vtable:#x}"),
+                                        )
+                                    })?;
+                                Ok(self.dyn_ref_with(
+                                    *base,
+                                    VtableTemplate {
+                                        traits: traits.to_vec(),
+                                        glue: None,
+                                        ..stored_template
+                                    },
+                                ))
+                            }
                             _ => Err(InterpError::UnsupportedRvalue {
                                 kind: "Unsize to dyn (no concrete type recorded)"
                                     .to_string(),
@@ -818,29 +827,28 @@ fn already_unsized_for(
     concrete: &Option<String>,
     traits: &[String],
     type_id: Option<(u64, u64)>,
+    template_of: &dyn Fn(&Value) -> Option<VtableTemplate>,
 ) -> bool {
     match value {
-        Value::DynRef {
-            concrete: existing,
-            traits: existing_traits,
-            type_id: existing_id,
-            ..
-        } => {
-            concrete.as_deref() == Some(existing.as_str())
-                && existing_traits.len() == traits.len()
-                && existing_traits.iter().all(|t| traits.contains(t))
+        Value::DynRef { .. } => {
+            let Some(existing) = template_of(value) else {
+                return false;
+            };
+            concrete.as_deref() == Some(existing.concrete.as_str())
+                && existing.traits.len() == traits.len()
+                && existing.traits.iter().all(|t| traits.contains(t))
                 && (type_id.is_none()
-                    || existing_id.is_none()
-                    || type_id == *existing_id)
+                    || existing.type_id.is_none()
+                    || type_id == existing.type_id)
         }
         Value::Enum { fields, .. } => fields
             .iter()
-            .any(|f| already_unsized_for(f, concrete, traits, type_id)),
+            .any(|f| already_unsized_for(f, concrete, traits, type_id, template_of)),
         Value::Tuple(items) => items
             .iter()
-            .any(|f| already_unsized_for(f, concrete, traits, type_id)),
+            .any(|f| already_unsized_for(f, concrete, traits, type_id, template_of)),
         Value::FatRef { base, .. } => {
-            already_unsized_for(base, concrete, traits, type_id)
+            already_unsized_for(base, concrete, traits, type_id, template_of)
         }
         _ => false,
     }

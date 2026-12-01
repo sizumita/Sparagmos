@@ -21,15 +21,15 @@ use super::fmt::pointee_tag;
 #[derive(Clone)]
 enum DstMeta {
     Len(u128),
-    Concrete(String),
+    /// The vtable address of a `dyn` value: its concrete type
+    /// is the side-table record at that address.
+    Concrete(u64),
 }
 
 fn dst_meta_of(value: &Value) -> Option<DstMeta> {
     match value {
         Value::FatRef { len, .. } => Some(DstMeta::Len(*len)),
-        Value::DynRef { concrete, .. } => {
-            Some(DstMeta::Concrete(concrete.clone()))
-        }
+        Value::DynRef { vtable, .. } => Some(DstMeta::Concrete(*vtable)),
         _ => None,
     }
 }
@@ -97,10 +97,8 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let resolved = self.resolve_value(frames, value).ok()?;
-        let Value::DynRef { concrete, .. } = resolved else {
-            return None;
-        };
-        self.layout_of(&concrete)
+        let template = self.dyn_template(&resolved)?;
+        self.layout_of(&template.concrete)
     }
 
     /// The `(size, align)` stored in the vtable a raw
@@ -120,8 +118,8 @@ impl<'a> Interpreter<'a> {
         value: &Value,
     ) -> Option<(u128, u128)> {
         let resolved = self.resolve_value(frames, value).ok()?;
-        if let Value::DynRef { concrete, .. } = &resolved {
-            return self.layout_of(concrete);
+        if let Some(template) = self.dyn_template(&resolved) {
+            return self.layout_of(&template.concrete);
         }
         if let Some(id) = self.vtable_id_in_metadata(&resolved) {
             let identity = self.program().vtable_identities.get(&id)?;
@@ -196,8 +194,9 @@ impl<'a> Interpreter<'a> {
             return Some((len.checked_mul(elem_size)?, elem_align));
         }
         if pointee_tag(tag).starts_with("dyn ") {
-            if let Some(DstMeta::Concrete(concrete)) = meta {
-                return self.layout_of(concrete);
+            if let Some(DstMeta::Concrete(vtable)) = meta {
+                let template = self.vtable_template_at(*vtable)?;
+                return self.layout_of(&template.concrete);
             }
             return self.dyn_layout_of(frames, carrier, tag);
         }
