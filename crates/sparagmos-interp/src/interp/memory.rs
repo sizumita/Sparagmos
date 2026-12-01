@@ -335,6 +335,13 @@ impl<'a> Interpreter<'a> {
         else {
             return None;
         };
+        // An empty destination denominates no slot: the
+        // width derivations below divide by the slot count.
+        // The transfer declines and the caller keeps the
+        // general paths.
+        if items.is_empty() {
+            return None;
+        }
         // The width of one destination slot: the sequence's
         // recorded element size when conversion recorded it,
         // otherwise the denoted type's size divided by the
