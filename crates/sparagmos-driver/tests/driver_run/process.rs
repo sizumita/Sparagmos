@@ -112,6 +112,54 @@ fn main() -> Result<(), std::io::Error> {
 }
 "#;
 
+const RESULT_OK_TAIL_U8_SRC: &str = r#"
+fn main() -> Result<(), u8> {
+    Ok(())
+}
+"#;
+
+const RESULT_OK_TAIL_IO_SRC: &str = r#"
+fn main() -> Result<(), std::io::Error> {
+    Ok(())
+}
+"#;
+
+const RESULT_OK_TAIL_NESTED_SRC: &str = r#"
+fn main() -> Result<Result<(), String>, String> {
+    Ok(Ok(()))
+}
+"#;
+
+#[test]
+fn run_mode_termination_result_ok_tail_only() {
+    // A tail-only `fn main() -> Result<(), E>` (the shape of
+    // the rfc-1937 termination-trait tests): the returned
+    // value reaches the driver through the interpreter's
+    // byte-model read of the return place, where the `Ok`
+    // payload `()` -- a zero-sized generic field of `Result`
+    // -- carries the codec's empty-aggregate spelling of the
+    // unique zero-sized value instead of the unit value the
+    // aggregate builders mint. The `Termination` walk reads
+    // the payload under its declared type and must accept
+    // that spelling, exactly as the interpreter's own
+    // equality machinery equates the two spellings;
+    // classifying it as a malformed Result misreports a
+    // successful program with exit code 2.
+    let dir = temp_dir("termination-result-tail");
+    let src = fixture(&dir, "ok_u8.rs", RESULT_OK_TAIL_U8_SRC);
+    let out = run_driver(&src);
+    assert_eq!(out.status.code(), Some(0), "Result::Ok (u8 tail)");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let src = fixture(&dir, "ok_io.rs", RESULT_OK_TAIL_IO_SRC);
+    let out = run_driver(&src);
+    assert_eq!(out.status.code(), Some(0), "Result::Ok (io tail)");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let src = fixture(&dir, "ok_nested.rs", RESULT_OK_TAIL_NESTED_SRC);
+    let out = run_driver(&src);
+    assert_eq!(out.status.code(), Some(0), "Result::Ok (nested tail)");
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}
+
 #[test]
 fn run_mode_termination_result_report() {
     // A `fn main() -> Result<_, _>` entry reports through

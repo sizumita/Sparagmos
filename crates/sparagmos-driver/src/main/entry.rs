@@ -305,6 +305,24 @@ pub(crate) fn result_report<'a>(
     }
 }
 
+/// Whether `value` is a spelling of the unique zero-sized
+/// value: the unit value, or the empty aggregate (variant 0,
+/// no fields) the interpreter's codec produces when it loads
+/// a zero-sized field whose generic type was erased at
+/// conversion. The two spellings are the same value in the
+/// interpreter's model (its `values_equal` equates them);
+/// which one a value carries depends only on whether it
+/// crossed guest memory on its way here.
+pub(crate) fn is_zero_sized_value(value: &sparagmos_interp::Value) -> bool {
+    match value {
+        sparagmos_interp::Value::Unit => true,
+        sparagmos_interp::Value::Enum { variant, fields } => {
+            *variant == 0 && fields.is_empty()
+        }
+        _ => false,
+    }
+}
+
 /// `Termination::report` for an `Ok` payload, delegated to the
 /// payload type's own `Termination` impl, as
 /// `Result<T, E>::report` delegates `Ok(value)` to
@@ -316,9 +334,22 @@ fn ok_payload_report<'a>(
     value: &'a sparagmos_interp::Value,
 ) -> Option<TerminationReport<'a>> {
     match ty {
-        // `()` reports success and prints nothing.
+        // `()` reports success and prints nothing. The
+        // payload value is read under its declared type, and
+        // the unique zero-sized value has two spellings in
+        // the interpreter's model -- the unit value the
+        // aggregate builders mint, and the empty aggregate
+        // the codec's erased-field load mints for a
+        // zero-sized generic field (the `Ok` payload of a
+        // `Result<(), E>` read back through guest memory is
+        // the standing example) -- which the interpreter's
+        // own equality machinery treats as one value. The
+        // walk accepts both spellings; accepting only the
+        // unit value misclassifies a returned `Ok(())` whose
+        // return place was read through the byte model as a
+        // malformed Result.
         sparagmos_mir::Ty::Tuple(ts) if ts.is_empty() => {
-            matches!(value, sparagmos_interp::Value::Unit).then_some(TerminationReport::Code(0))
+            is_zero_sized_value(value).then_some(TerminationReport::Code(0))
         }
         sparagmos_mir::Ty::Adt(def, _) => {
             let name = c.def_names.get(def.index as usize)?;
