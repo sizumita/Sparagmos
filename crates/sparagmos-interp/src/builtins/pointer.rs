@@ -175,36 +175,36 @@ fn value_fingerprint(value: &Value) -> u64 {
                     .collect::<Vec<_>>()
                     .join("/")
             };
-            // A trailing byte displacement is itself the
-            // position, in element units of the intrinsic's
-            // element type (the reading this split has always
-            // used).
-            if let Some((RefProj::ByteOffset(d), rest)) = projection.split_last() {
-                let size = elem_size.filter(|sz| *sz > 0)? as i128;
-                if d % size != 0 {
-                    return None;
-                }
-                // A byte displacement carried past an index
-                // step composes with it: the pair denotes the
-                // element the displacement lands on, under the
-                // same base key the plain index step denotes,
-                // so a byte-advanced pointer and the element
-                // pointer it lands on measure against each
-                // other (and against a plain index pointer).
-                if let Some((RefProj::Index(i), rest)) = rest.split_last() {
-                    return Some(vec![(
-                        format!("{base}|{}", key(rest)),
-                        *i as i128 + d / size,
-                    )]);
-                }
-                return Some(vec![(format!("{base}|{}", key(rest)), d / size)]);
+            // Trailing byte displacements are peeled first
+            // and composed with the position the remaining
+            // prefix denotes, below: a byte displacement is a
+            // displacement of the position, however the guest
+            // spelled the advance — one offset or several,
+            // carried directly past the element step or past
+            // a whole-value entry step that follows it (the
+            // buffer pointer an in-place collect advances is
+            // displaced after entering the pointer wrapper,
+            // not before). Peeling only the last offset and
+            // composing it with an immediately preceding
+            // index step left those spellings keyed by the
+            // full remaining path, so a byte-advanced pointer
+            // and the element pointer at the same position
+            // measured as unrelated allocations.
+            let mut prefix = projection;
+            let mut byte_disp: i128 = 0;
+            while let Some((RefProj::ByteOffset(d), rest)) =
+                prefix.split_last()
+            {
+                byte_disp += *d;
+                prefix = rest;
             }
-            // Otherwise the position is the projection's element
+            let projection = prefix;
+            // The position is the projection's element
             // step (see `element_position_step`): everything
             // before and after it — the base path and any wrapper
             // entry into the element itself — is the shared
             // identity the two pointers must agree on.
-            match element_position_step(projection) {
+            let mut candidates = match element_position_step(projection) {
                 Some((at, i)) => {
                     let mut steps: Vec<&RefProj> = projection[..at].iter().collect();
                     steps.extend(projection[at + 1..].iter());
@@ -300,7 +300,24 @@ fn value_fingerprint(value: &Value) -> u64 {
                     Some(candidates)
                 }
                 None => Some(vec![(format!("{base}|{}", key(projection)), 0)]),
+            }?;
+            // The peeled byte displacement composes with
+            // every candidate reading of the prefix position:
+            // the displacement is in bytes, denominated in
+            // element units of the intrinsic's element type
+            // (the reading this split has always used), and a
+            // displacement that does not land on an element
+            // boundary denotes no element position at all.
+            if byte_disp != 0 {
+                let size = elem_size.filter(|sz| *sz > 0)? as i128;
+                if byte_disp % size != 0 {
+                    return None;
+                }
+                for (_, pos) in &mut candidates {
+                    *pos += byte_disp / size;
+                }
             }
+            Some(candidates)
         };
         Ok(match (split(x), split(y)) {
             (Some(xs), Some(ys)) => xs.iter().find_map(|(bx, ix)| {

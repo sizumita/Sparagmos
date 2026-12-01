@@ -741,3 +741,49 @@ loop_sum stays marginally over the gate at 2.01x, the
 standing recorded state since the previous pass.
 vec_push_sum_s remains above the gate at 2.48x: the
 standing performance debt, unchanged in kind.
+## Update 2026-12-02 (gpu-3070): pointer positions denominate from the pointer, not the caller (phase 2, pointer-address canonicalisation)
+
+A value-rooted pointer's resolved address depended on the
+leaf type the asking call site declared: the backward walk
+denominated an index step from the caller's pointee type,
+so a byte position inside a constant block priced at the
+block root plus the byte displacement alone under the
+erased `*const ()` leaf the ub-check helpers pass, and at
+the displaced byte under the slice's own leaf — the split
+that aborted `slice::align_to`'s precondition on formatted
+output whose pieces live in a constant block. The price is
+now a function of the pointer: the value arm of the target
+walk denominates from the base value first (the hybrid
+walk, as every other root arm ends in), the hybrid walk
+keeps a byte-position denomination across a byte
+displacement into byte storage, and the fat-pointer
+canonicalisation denominates its trailing sequence step
+from the base value. The `ptr_offset_from` distance split
+composes trailing byte displacements with the element
+position the same way, and the byte-copy transfer declines
+an empty destination instead of dividing by its length.
+None of the three changes adds work to a pricing path the
+kernels exercise beyond one walk attempt that previously
+fell through, and the table shows no movement beyond host
+noise. End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small median
+of 5), against the legacy-model driver (ea7df229,
+pre-migration) and the phase-2 io pass:
+
+| kernel | legacy | io pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.032 s | 11.905 s | 1.99x |
+| fib_rec | 9.758 s | 16.383 s | 16.799 s | 1.72x |
+| matmul_kernel | 5.350 s | 10.061 s | 10.158 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.310 s | 0.313 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.417 s | 0.423 s | 1.55x |
+| matmul_kernel_s | 0.201 s | 0.316 s | 0.315 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.691 s | 0.688 s | 2.47x |
+| string_concat_s | 0.267 s | 0.283 s | 0.288 s | 1.08x |
+
+Every kernel is within noise of the io pass (the largest
+move is fib_rec, 16.383 s to 16.799 s). loop_sum is back
+under the 2x gate at 1.99x on this run; vec_push_sum_s
+remains above it at 2.47x, the standing performance debt,
+unchanged in kind — its cost is the per-push interpreter
+path itself, which this increment does not touch.
