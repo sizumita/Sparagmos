@@ -32,6 +32,7 @@ pub(crate) fn build_program(
     guest_args: &[Vec<u8>],
 ) -> Result<BuiltProgram, i32> {
     let mut program = sparagmos_interp::MirProgram::new();
+    program.mir_std = c.mir_std;
     for ((name, body), def_id) in c.bodies.iter().zip(c.body_def_ids.iter()) {
         program.functions.push(sparagmos_interp::MirFunction {
             name: name.clone(),

@@ -5021,6 +5021,33 @@ impl<'a> Interpreter<'a> {
         if count == 0 {
             return Ok(base);
         }
+        // A byte-string value in pointer position denotes its
+        // storage: a constant byte string's reference decodes
+        // to the block's bytes themselves (the driver's
+        // constant decode keeps the `Bytes` form for byte
+        // arrays), so a body that forms the block's address
+        // itself — the template walk of std's own `fmt::write`,
+        // which offsets the `Arguments` template pointer the
+        // guest's reference to the template block became — meets
+        // the block value where a native execution has its
+        // address. Intern the block as a constant block (the
+        // interning a constant block operand receives, so the
+        // two spellings of one block share the address) and
+        // offset into its memory.
+        let base = match &base {
+            Value::Bytes(bytes) => {
+                let image: Vec<Option<u8>> =
+                    bytes.iter().map(|b| Some(*b)).collect();
+                let addr = self.intern_erased_block(&image, &[])?;
+                Value::Ref(RefTarget::Address(addr))
+            }
+            Value::Str(text) => {
+                let image: Vec<Option<u8>> = text.bytes().map(Some).collect();
+                let addr = self.intern_erased_block(&image, &[])?;
+                Value::Ref(RefTarget::Address(addr))
+            }
+            _ => base,
+        };
         // The byte displacement, when the element size is known.
         // A displacement that overflows an i128 is not a position
         // in any allocation and has no honest rendering.

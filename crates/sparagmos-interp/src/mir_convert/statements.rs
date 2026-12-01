@@ -308,8 +308,12 @@ impl<'a> Converter<'a> {
         // the value model does not reproduce. The call falls
         // through to the external/builtin conversion, whose
         // structural fmt engine is the faithful execution for
-        // those types (see `fmt_call_self`).
-        if self.fmt_foreign_self(&name, func) {
+        // those types (see `fmt_call_self`). A program
+        // converted against a MIR sysroot is the exception:
+        // its `fmt` bodies are std's own MIR running on the
+        // real-address memory model, which does reproduce the
+        // layout, so the bodies bind like any other callee's.
+        if !self.mir_std && self.fmt_foreign_self(&name, func) {
             return None;
         }
         // The in-place collect entry point (`std::vec::
@@ -1144,7 +1148,7 @@ impl<'a> Converter<'a> {
         // resolved to its collected impl body either, for the
         // reason `fmt_call_self` documents: the structural fmt
         // engine serves the call instead.
-        if method == "fmt" && self.fmt_foreign_self(&name, func) {
+        if method == "fmt" && !self.mir_std && self.fmt_foreign_self(&name, func) {
             return None;
         }
         self.find_impl_key_for(trait_path, method, &raw_generic_args)
@@ -2958,6 +2962,23 @@ impl<'a> Converter<'a> {
                         // concrete value, exactly as it does for
                         // a `dyn` argument.
                         .or_else(|| {
+                            // Under the MIR sysroot the fmt
+                            // traits execute from std's own
+                            // MIR: a call on a trait object
+                            // dispatches through its vtable
+                            // to the concrete impl body (the
+                            // dispatch branch below), never to
+                            // the structural engine, whose
+                            // captured-Formatter model the
+                            // real Formatter value cannot
+                            // serve.
+                            if self.mir_std
+                                && raw_generic_args
+                                    .first()
+                                    .is_some_and(|ty| dyn_traits_in(ty).is_some())
+                            {
+                                return None;
+                            }
                             if raw_generic_args.first().is_some() {
                                 crate::builtins::fmt_trait_method(&canonical)
                             } else {

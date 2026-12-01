@@ -640,6 +640,19 @@ static EXECUTION_FIRST_MODE: std::sync::atomic::AtomicBool =
 static COMPILE_VERDICT_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether this process converts against a MIR sysroot (the
+/// `--mir-sysroot` option or the `SPARAGMOS_MIR_SYSROOT`
+/// environment variable), set once from the parsed arguments
+/// before the compiler runs and read by `collect` (which the
+/// compiler callback reaches without the arguments at hand).
+/// A MIR sysroot's std was rebuilt with MIR for every function
+/// (Issue #1161); under it the print/`fmt` entry family's
+/// builtin claims retire and the family's bodies are
+/// collected from std's own MIR (see
+/// `sparagmos_interp::builtins::mir_std_retires_claim`).
+static MIR_STD_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The doctest presentation of this process's compilation, when
 /// the caller named one (`--doc-test-path` / `--doc-test-line`):
 /// the input file's source is handed to the compiler as a
@@ -1042,6 +1055,7 @@ fn driver_main_inner() {
     let mut guest_exe_path: Option<String> = None;
     let mut edition = "2021".to_string();
     let mut sysroot: Option<String> = None;
+    let mut mir_sysroot: Option<String> = None;
     let mut rustc_args: Vec<String> = Vec::new();
     let mut guest_args: Vec<Vec<u8>> = Vec::new();
     let mut guest_args_file: Option<String> = None;
@@ -1256,8 +1270,15 @@ fn driver_main_inner() {
                     exit_process(2);
                 }));
             }
+            "--mir-sysroot" => {
+                i += 1;
+                mir_sysroot = Some(argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--mir-sysroot needs a path");
+                    exit_process(2);
+                }));
+            }
             "-h" | "--help" => {
-    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
+    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
                 return;
             }
             other if input.is_none() && !other.starts_with('-') => {
@@ -1284,7 +1305,19 @@ fn driver_main_inner() {
     sparagmos_driver::mono_check::set_check_mode(
         compiletest_check_mode && mode.is_compile_verdict(),
     );
-    let sysroot = sysroot
+    // A MIR sysroot (the `--mir-sysroot` option or the
+    // `SPARAGMOS_MIR_SYSROOT` environment variable) serves as
+    // this run's sysroot: the conversion reads std's bodies
+    // from it, and its presence is what retires the print/`fmt`
+    // builtin claims (see `MIR_STD_MODE`).
+    let mir_sysroot =
+        mir_sysroot.or_else(|| std::env::var("SPARAGMOS_MIR_SYSROOT").ok());
+    MIR_STD_MODE.store(
+        mir_sysroot.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    let sysroot = mir_sysroot
+        .or(sysroot)
         .or_else(|| std::env::var("SPARAGMOS_SYSROOT").ok())
         .unwrap_or_else(|| env!("SPARAGMOS_BUILD_SYSROOT").to_string());
 

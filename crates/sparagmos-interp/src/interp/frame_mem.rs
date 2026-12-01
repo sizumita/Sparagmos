@@ -613,8 +613,42 @@ impl<'a> Interpreter<'a> {
             }
             _ => false,
         } || value_words_in_frames(&value, self, 0);
+        // The value the byte-image attempt below denominates:
+        // at a thin-pointer position, an aggregate whose only
+        // pointer leaf is its payload (a `NonNull` chain and
+        // its kin) denotes that payload — the two spellings
+        // share the one word the slot holds. The shape arises
+        // where a callee declares the bare pointer and the
+        // caller holds the wrapper: a call through a function
+        // pointer is the canonical case (the `fmt` argument's
+        // formatter is a `fn(&T, _)` reached with the
+        // argument's `NonNull<()>`), which no conversion can
+        // see across. Denominating the aggregate itself would
+        // refuse (its spelled leaves block aggregate
+        // denomination by design), so the payload is picked
+        // here and denominated at the root instead; the
+        // handle-table fallback below keeps the value as
+        // written whenever this candidate does not store.
+        let store_value = match slot4 {
+            Some((_, ty, size, _))
+                if size > 0
+                    && matches!(
+                        ty,
+                        Ty::Ref(pointee)
+                            if !matches!(
+                                &**pointee,
+                                Ty::Slice(_) | Ty::Str | Ty::Dynamic(_)
+                            )
+                    ) =>
+            {
+                aggregate_payload_pointer(&value).unwrap_or_else(|| value.clone())
+            }
+            _ => value.clone(),
+        };
         if let Some(denominated) = (!self_hit)
-            .then(|| self.denominate_value(frames, &value, Some((frame.id, local))))
+            .then(|| {
+                self.denominate_value(frames, &store_value, Some((frame.id, local)))
+            })
             .flatten()
         {
             if let Some((addr, ty, size, shared)) = slot4 {

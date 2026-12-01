@@ -27,6 +27,9 @@ pub(super) enum FnResolution {
 }
 
 pub(super) struct Converter<'a> {
+    /// Whether the source program was converted against a MIR
+    /// sysroot (see `MirProgram::mir_std`).
+    pub(super) mir_std: bool,
     /// The code-address table of the source program's instance
     /// names (see `ir::Program::fn_addrs`): the addresses the
     /// function-pointer values conversion synthesises carry.
@@ -259,6 +262,7 @@ impl<'a> Converter<'a> {
             .filter_map(|(symbol, key)| key.map(|key| (symbol, key)))
             .collect();
         let mut conv = Converter {
+            mir_std: program.mir_std,
             bodies,
             def_names,
             names: &program.fn_names,

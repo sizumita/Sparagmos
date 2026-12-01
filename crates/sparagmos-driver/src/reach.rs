@@ -31,8 +31,14 @@
 //!   modelled implementation owns those definition names, and the
 //!   interpreter prefers converted bodies over builtins, so a
 //!   collected body would shadow the model. The exclusion is per
-//!   definition, matching the builtin registry's granularity. The
-//!   one exception is a definition demanded *as a value* of a
+//!   definition, matching the builtin registry's granularity. One
+//!   family is excepted under the driver's MIR-sysroot
+//!   configuration (`--mir-sysroot`): the print/`fmt` entry
+//!   family's claims retire (see
+//!   `sparagmos_interp::builtins::mir_std_retires_claim`), and
+//!   its bodies are collected from std's own MIR like any other
+//!   definition's.
+//!   The one exception is a definition demanded *as a value* of a
 //!   kind the value-demand exception covers (see
 //!   `value_demand_needs_body`): a call through the value names
 //!   the plain definition with no call site for conversion to
@@ -679,6 +685,8 @@ pub fn collect_reachable(
             // definition name, so this check is per definition.
             let canonical = sparagmos_interp::builtins::canonical_name(&def_name);
             if sparagmos_interp::builtins::lookup_qualified(&canonical).is_some()
+                && !(conv.mir_std
+                    && sparagmos_interp::builtins::mir_std_retires_claim(&canonical))
                 && !consumer_instance_needs_body(&def, &canonical, &args)
                 && !partial_eq_ref_instance_needs_body(&canonical, &args)
                 && !partial_eq_adt_instance_needs_body(&canonical, &args)

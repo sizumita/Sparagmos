@@ -888,6 +888,69 @@ pub fn lookup_qualified(canonical: &str) -> Option<Builtin> {
     None
 }
 
+/// Whether the builtin claim on `canonical` belongs to the
+/// print/`fmt` entry family that phase 2 of the execution-model
+/// migration (Issue #1163) retires when the driver converts
+/// against a MIR sysroot (the driver's `--mir-sysroot`): the
+/// print entry points (`std::io::_print` / `_eprint` and the
+/// panic path's `attempt_print_to_*`), `core::fmt`'s entry
+/// points (`fmt::write`, `fmt::format`, the `Arguments`
+/// constructors, the integer digit writers), the `Formatter`
+/// surface those entry points run against, and the `Debug`
+/// builders that surface serves. Under that configuration the
+/// family's bodies are collected from std's own MIR and
+/// executed like any other body; the claims stay in the
+/// registry because every other configuration still serves
+/// these calls with the models — retirement is a property of
+/// the conversion configuration, not of the name. The family
+/// is judged by the claimed [`Builtin`] kind, so a name
+/// enters or leaves the family only by changing which model
+/// claims it.
+pub fn mir_std_retires_claim(canonical: &str) -> bool {
+    matches!(lookup_qualified(canonical), Some(kind) if mir_std_fmt_kind(kind))
+}
+
+/// The [`Builtin`] kinds of the print/`fmt` entry family (see
+/// [`mir_std_retires_claim`]).
+fn mir_std_fmt_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::Print
+            | Builtin::Eprint
+            | Builtin::AttemptPrint
+            | Builtin::AttemptEprint
+            | Builtin::WriteFmt
+            | Builtin::FmtWrite
+            | Builtin::Format
+            | Builtin::FmtNumFmt
+            | Builtin::FmtNumFormatInto { .. }
+            | Builtin::ArgumentsFromStr
+            | Builtin::ArgumentsNew
+            | Builtin::ArgumentNew(_)
+            | Builtin::ArgumentFromUsize
+            | Builtin::FormatterWriteStr
+            | Builtin::FormatterWriteChar
+            | Builtin::FormatterPad
+            | Builtin::FormatterWriteFmt
+            | Builtin::FormatterAlternate
+            | Builtin::FormatterWidth
+            | Builtin::FormatterPrecision
+            | Builtin::FormatterFill
+            | Builtin::FormatterSignPlus
+            | Builtin::FormatterSignAwareZeroPad
+            | Builtin::DebugStructFinish { .. }
+            | Builtin::DebugTupleFinish { .. }
+            | Builtin::DebugStructFieldsFinish
+            | Builtin::DebugTupleFieldsFinish
+            | Builtin::FmtBuilderNew(_)
+            | Builtin::FmtBuilderEntry
+            | Builtin::FmtBuilderMapEntry
+            | Builtin::FmtBuilderStructField
+            | Builtin::FmtBuilderTupleField
+            | Builtin::FmtBuilderFinish { .. }
+    )
+}
+
 /// Resolve a `core::unicode::unicode_data` skiplist lookup
 /// callee (`<module>::lookup_slow`) to its builtin. The
 /// property modules are core's generated tables; only the
