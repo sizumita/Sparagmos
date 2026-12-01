@@ -51,9 +51,7 @@
 //! model's `SparseVec` / `Repeated` forms exist to fake. (On
 //! Windows the heap is reserved with `MEM_RESERVE` and each
 //! carve commits its exact range, so an astronomical
-//! allocation can fail there where it succeeds on Unix; the
-//! R1 census in [`super::census`] is the evidence that decides
-//! whether that difference matters.)
+//! allocation can fail there where it succeeds on Unix.)
 
 use std::alloc::{AllocError, Allocator, Layout};
 use std::cell::{Cell, RefCell};
@@ -1717,30 +1715,6 @@ impl GuestMemory {
             range_remove(std::rc::Rc::make_mut(&mut entry.uninit), off, off + len);
             range_insert(std::rc::Rc::make_mut(&mut entry.init), off, off + len);
         });
-    }
-
-    /// Read a scalar word of `size` bytes (at most 16) at
-    /// `addr` with the init map folded in: `Ok(None)` when no
-    /// byte of the word is initialised; otherwise the word's
-    /// little-endian bits, with uninitialised bytes read as
-    /// zero — a partially written word (the stack-smash shape)
-    /// reads as the bytes that are there.
-    pub(crate) fn read_word_init(&self, addr: u64, size: u64) -> InterpResult<Option<u128>> {
-        match self.init_span(addr, size) {
-            None => Err(InterpError::type_mismatch(
-                "guest memory access",
-                "an address inside a live allocation",
-                format!("{addr:#x} (+{size} bytes)"),
-            )),
-            Some(InitSpan::AllUninit) => Ok(None),
-            Some(_) => {
-                let mut bits: u128 = 0;
-                for (i, byte) in self.read_bytes_maybe(addr, size)?.into_iter().enumerate() {
-                    bits |= (byte.unwrap_or(0) as u128) << (8 * i);
-                }
-                Ok(Some(bits))
-            }
-        }
     }
 
     /// Apply `f` to the entry at exact base `base`, whichever

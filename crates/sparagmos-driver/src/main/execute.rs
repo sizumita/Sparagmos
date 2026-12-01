@@ -63,7 +63,6 @@ pub(crate) fn execute(
     stack_protector: bool,
     sigpipe: sparagmos_interp::SigpipeInit,
     entry_shim_visible: bool,
-    memory_model: sparagmos_interp::MemoryModel,
     tool_programs: &[String],
     guest_stderr_file: Option<&str>,
     guest_stdout_passthrough: bool,
@@ -155,7 +154,6 @@ pub(crate) fn execute(
         stack_protector,
         sigpipe,
         entry_shim_visible,
-        memory_model,
         // Real child processes coexist with tool
         // interception in any run that configured a host:
         // the interception is consulted first (the named
@@ -511,7 +509,6 @@ pub(crate) fn execute_debug(
     stack_protector: bool,
     sigpipe: sparagmos_interp::SigpipeInit,
     entry_shim_visible: bool,
-    memory_model: sparagmos_interp::MemoryModel,
     script_path: Option<&str>,
     dialect_name: &str,
     hide_locals: bool,
@@ -557,7 +554,6 @@ pub(crate) fn execute_debug(
         stack_protector,
         sigpipe,
         entry_shim_visible,
-        memory_model,
         ..sparagmos_interp::InterpConfig::default()
     };
     let mut session = match sparagmos_interp::debug_mir(

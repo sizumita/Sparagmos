@@ -9728,10 +9728,6 @@ fn self_ty_is_str_chars(self_ty: &str) -> bool {
     self_ty_is(self_ty, "std::str::Chars") || self_ty_is(self_ty, "core::str::Chars")
 }
 
-fn self_ty_is_str_bytes(self_ty: &str) -> bool {
-    self_ty_is(self_ty, "std::str::Bytes") || self_ty_is(self_ty, "core::str::Bytes")
-}
-
 /// The byte-slice iterator state a `str::Chars` / `str::Bytes`
 /// state wraps: one wrapper layer down for `Chars` (its field
 /// is the byte-slice iterator itself), two for `Bytes` (through

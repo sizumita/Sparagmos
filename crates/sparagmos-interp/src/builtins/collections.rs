@@ -448,12 +448,6 @@ pub(crate) fn vec_with_len(
             cap,
         }
     };
-    // R1 census (issue #1162): a sparse vector's declared
-    // extent vs. its materialised elements, noted
-    // observationally only.
-    if let Value::SparseVec { elems, len, cap } = &value {
-        crate::interp::note_sparse(*len, *cap, elems.len() as u128);
-    }
     value
 }
 
@@ -536,11 +530,6 @@ fn vec_grow_storage(slot: &mut Value, target: usize, uninit_elem: &Value) {
             }
         }
         _ => {}
-    }
-    // R1 census (issue #1162): the sparse extent this growth
-    // leaves in the slot, noted observationally only.
-    if let Value::SparseVec { elems, len, cap } = slot {
-        crate::interp::note_sparse(*len, *cap, elems.len() as u128);
     }
 }
 

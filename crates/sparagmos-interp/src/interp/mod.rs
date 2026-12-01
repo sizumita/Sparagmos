@@ -45,7 +45,6 @@ mod asm;
 mod byteview;
 mod call;
 mod cast;
-mod census;
 // The byte-model substrate (issue #1162): the codec is the
 // one Value <-> bytes path of the address model.
 mod codec;
@@ -69,7 +68,6 @@ pub use host::{
     ProcessSpawned, ProcessStdio, StdoutSink, ToolInterception, ToolRunOutcome, ToolRunRequest,
     ToolRunner,
 };
-pub use census::{census_snapshot, print_census_report_if_enabled, CensusSnapshot};
 pub use state::FmtBuilderKind;
 pub(crate) use signals::{SignalAction, SIGPIPE};
 
@@ -79,7 +77,6 @@ pub(crate) use asm::*;
 pub(crate) use byteview::*;
 pub(crate) use call::*;
 pub(crate) use cast::*;
-pub(crate) use census::{note_alloc_request, note_repeated, note_sparse};
 // The codec is substrate in this increment (its call
 // sites land with the M1-2+ migrations), so nothing
 // consumes the re-export yet.
@@ -166,27 +163,6 @@ impl SigpipeInit {
     pub(crate) fn on_broken_pipe_used(self) -> bool {
         self != SigpipeInit::Default
     }
-}
-
-/// The memory model a run executes under (migration
-/// phase 1, issue #1162): the legacy value-tree model, or
-/// the byte-addressable guest-memory model. Since M1-3 the
-/// default is the byte model and frame locals live in the
-/// guest stack region under either selection (the legacy
-/// local store no longer exists); the remaining value
-/// stores (heap allocations, statics) retire in M1-4 and
-/// M1-5, and the switch itself is deleted at M1-6:
-/// migration scaffolding, not a permanent dual path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MemoryModel {
-    /// The legacy model: storage is a tree of abstract
-    /// values, and a pointer is a target plus a projection.
-    Legacy,
-    /// The byte model: one byte-addressable guest memory,
-    /// and a pointer is the real address of its byte (see
-    /// [`GuestMemory`]).
-    #[default]
-    Bytes,
 }
 
 /// Interpreter limits / configuration.
@@ -344,10 +320,6 @@ pub struct InterpConfig {
     /// may already have closed the pipe (the guest then
     /// observes the broken pipe, as it would natively).
     pub stdout_sink: Option<StdoutSink>,
-    /// The memory model this run executes under (see
-    /// [`MemoryModel`]); migration scaffolding (issue
-    /// #1162), deleted at M1-6.
-    pub memory_model: MemoryModel,
 }
 
 impl Default for InterpConfig {
@@ -369,7 +341,6 @@ impl Default for InterpConfig {
             tool_interception: None,
             process_host: None,
             stdout_sink: None,
-            memory_model: MemoryModel::Bytes,
         }
     }
 }

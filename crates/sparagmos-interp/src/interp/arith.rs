@@ -191,29 +191,6 @@ fn structural_ptr_order(lhs: &Value, rhs: &Value) -> Option<std::cmp::Ordering> 
     Some(pos_a.0.cmp(&pos_b.0))
 }
 
-/// The fallback comparison discriminator of a vtable: a
-/// structural hash of the (concrete type, trait set) pair a
-/// `dyn` value carries. Two values of the same pair share
-/// the key and two of different pairs (barring a hash
-/// collision) do not. The wide-pointer comparison in
-/// `eval_binary` orders by the vtable *address* word the
-/// pointer flattens to (see `dyn_vtable_word` on the
-/// interpreter); this hash is only the discriminator for
-/// call sites that have no interpreter to resolve the
-/// address with (unit tests of the arithmetic itself).
-pub(crate) fn vtable_key(concrete: &str, traits: &[String]) -> u128 {
-    fn fnv1a(bytes: &[u8]) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        h
-    }
-    let key = format!("vtable:{concrete}:{}", traits.join("+"));
-    u128::from(fnv1a(key.as_bytes()))
-}
-
 pub(crate) fn eval_binary(
     op: BinOp,
     lhs: &Value,
@@ -583,9 +560,7 @@ pub(crate) fn eval_binary(
                 // orders differently (a structural hash of the
                 // pair, as this used before M1-2 made the words
                 // real addresses) makes `<` on pointers disagree
-                // with the guest's own word comparison. Call sites
-                // with no interpreter to resolve the address fall
-                // back to the structural hash (`vtable_key`).
+                // with the guest's own word comparison.
                 Value::DynRef { vtable, .. } => {
                     addr_of(v).map(|a| (a, Some(u128::from(*vtable))))
                 }

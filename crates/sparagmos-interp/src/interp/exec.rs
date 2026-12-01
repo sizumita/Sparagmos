@@ -3240,9 +3240,6 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(Value::Tuple(items))            }
             Rvalue::Repeat(operand, count) => {
-                // R1 census (issue #1162): the declared
-                // repeat count, noted observationally only.
-                note_repeated(u128::from(*count));
                 let elem = self.eval_operand(frames, body, operand)?;
                 Ok(Value::Repeated {
                     elem: Box::new(elem),
