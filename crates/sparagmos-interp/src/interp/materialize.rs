@@ -167,15 +167,22 @@ impl<'a> Interpreter<'a> {
                     .collect::<InterpResult<Vec<_>>>()?,
             },
             Constant::Ref(inner) => {
-                let inner = self.eval_constant(inner)?;
-                // A reference to an interned constant block is
-                // the block's address itself: the block is the
-                // pointee's storage, not a value to box.
-                if let Value::Ref(RefTarget::Address(addr)) = &inner {
-                    if self.const_block_image(*addr).is_some() {
-                        return Ok(inner);
-                    }
+                // A reference whose pointee is a constant
+                // block itself is the block's address: the
+                // block is the pointee's storage, not a value
+                // to box. The collapse is the block's own
+                // level only. A reference to any other
+                // constant — a reference to a reference above
+                // all — keeps the value form, its pointee
+                // being the inner value: collapsing through
+                // it would equate a `&&T` constant with the
+                // `&T` it points at, and a deref of the outer
+                // pointer would then read the block where
+                // the inner reference belongs.
+                if matches!(**inner, Constant::ErasedAlloc { .. }) {
+                    return self.eval_constant(inner);
                 }
+                let inner = self.eval_constant(inner)?;
                 Value::Ref(RefTarget::value(inner))
             }
             Constant::ErasedAlloc { bytes, relocs } => {

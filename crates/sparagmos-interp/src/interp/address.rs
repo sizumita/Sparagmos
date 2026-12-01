@@ -1529,7 +1529,9 @@ impl<'a> Interpreter<'a> {
                         split_trailing_byte_offsets(&target);
                     let base_addr = self
                         .target_address(frames, &target, leaf_ty)
-                        .or_else(|| self.intern_value_address(value))?;
+                        .or_else(|| {
+                        self.intern_value_address(value, self.demand_align(leaf_ty))
+                    })?;
                     displaced(base_addr, offset)
                 }
                 // Place, static and allocation roots price
@@ -1562,7 +1564,7 @@ impl<'a> Interpreter<'a> {
                 // this increment does.
                 _ => self
                     .target_address(frames, target, leaf_ty)
-                    .or_else(|| self.intern_value_address(value)),
+                    .or_else(|| self.intern_value_address(value, self.demand_align(leaf_ty))),
             }
             // A fat pointer's data address is its base's: the
             // metadata word is not part of the address.
@@ -1573,7 +1575,7 @@ impl<'a> Interpreter<'a> {
                 };
                 let base = self.canonical_base_value(frames, base, elem);
                 self.pointer_address(frames, &base, leaf_ty)
-                    .or_else(|| self.intern_value_address(value))
+                    .or_else(|| self.intern_value_address(value, self.demand_align(leaf_ty)))
             }
             Value::DynRef { base, .. } => match base.as_ref() {
                 // A trait object's data pointer over a bare
@@ -1618,7 +1620,7 @@ impl<'a> Interpreter<'a> {
             // constants share one address natively. A
             // capturing closure interns the same way.
             Value::Str(_) | Value::Bytes(_) | Value::Closure { .. } => {
-                self.intern_value_address(value)
+                self.intern_value_address(value, self.demand_align(leaf_ty))
             }
             _ => None,
         }
@@ -3370,7 +3372,8 @@ impl<'a> Interpreter<'a> {
                 // does (its interned const-region address);
                 // the projection's displacement is arithmetic
                 // where derivable.
-                let root = self.intern_value_address(base)?;
+                let root =
+                    self.intern_value_address(base, self.demand_align(leaf_ty))?;
                 if projection.is_empty() {
                     return Some(root);
                 }
@@ -8520,7 +8523,19 @@ impl<'a> Interpreter<'a> {
     /// string's bytes are written into the region at intern
     /// time, so the address denotes readable storage from the
     /// moment it exists.
-    pub(crate) fn intern_value_address(&self, value: &Value) -> Option<u64> {
+    /// The alignment an address demand denominated by
+    /// `leaf_ty` requires of the carve it lands in: the
+    /// leaf type's own alignment, floored at the model's
+    /// standing 16 (see `intern_value_address`).
+    fn demand_align(&self, leaf_ty: Option<&Ty>) -> u64 {
+        leaf_ty.and_then(|t| self.ty_align(t)).unwrap_or(16).max(16)
+    }
+
+    pub(crate) fn intern_value_address(
+        &self,
+        value: &Value,
+        min_align: u64,
+    ) -> Option<u64> {
         // A type-erased constant block's address is the
         // address its interning carved (see
         // `intern_erased_block`): the block value and the
@@ -8536,8 +8551,28 @@ impl<'a> Interpreter<'a> {
             }
         }
         let key = format!("{value:?}");
+        // The carve must satisfy the strongest alignment any
+        // position the address denotes can demand: a pointer
+        // into the value's storage (to an over-aligned field
+        // above all) reads its alignment off the address, so
+        // a carve aligned only for the value's scalar leaves
+        // hands the guest an address its own alignment check
+        // rejects. A demand stronger than the standing
+        // carve's re-carves the value at the stronger
+        // alignment and moves the memo; the earlier carve
+        // stays in `const_ranges`, so a pointer already
+        // formed at it still resolves to this value.
+        let want = min_align.max(16).min(1 << 20);
         if let Some(a) = self.const_addrs.borrow().get(&key) {
-            return Some(*a);
+            let have = self
+                .const_aligns
+                .borrow()
+                .get(&key)
+                .copied()
+                .unwrap_or(16);
+            if have >= want {
+                return Some(*a);
+            }
         }
         let size: u64 = match value {
             Value::Str(text) => (text.len() as u64).max(1),
@@ -8569,12 +8604,13 @@ impl<'a> Interpreter<'a> {
         };
         let addr = {
             let mut mem = self.memory.borrow_mut();
-            mem.alloc_const(carve, 16)
-                .or_else(|| mem.alloc(carve, 16))?
+            mem.alloc_const(carve, want)
+                .or_else(|| mem.alloc(carve, want))?
         };
         self.const_addrs
             .borrow_mut()
             .insert(key.clone(), addr);
+        self.const_aligns.borrow_mut().insert(key.clone(), want);
         self.const_values
             .borrow_mut()
             .insert(key.clone(), value.clone());
@@ -8636,10 +8672,18 @@ impl<'a> Interpreter<'a> {
             }
         }
         let size = (image.len() as u64).max(1);
+        // The block is the storage of the allocation it
+        // encodes, so its base must satisfy that
+        // allocation's alignment. No field's alignment can
+        // exceed it: a sized type's alignment never exceeds
+        // its size rounded up to a power of two. The carve
+        // takes that bound, floored at 8 (the word size
+        // every relocation assumes).
+        let align = size.next_power_of_two().clamp(8, 1 << 16);
         let addr = {
             let mut mem = self.memory.borrow_mut();
-            mem.alloc_const(size, 8)
-                .or_else(|| mem.alloc(size, 8))
+            mem.alloc_const(size, align)
+                .or_else(|| mem.alloc(size, align))
                 .ok_or_else(|| InterpError::UnsupportedRvalue {
                     kind: "guest address space exhausted for a constant block"
                         .to_string(),

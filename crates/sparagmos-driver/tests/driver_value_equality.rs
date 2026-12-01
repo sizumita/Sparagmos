@@ -661,3 +661,32 @@ fn main() {
         "const-subslice-zst-eq ok",
     );
 }
+
+#[test]
+fn static_ref_to_const_block_keeps_the_reference() {
+    // A top-level static whose type is a reference, seeded
+    // by a reference into a constant block: the static's
+    // value is the reference itself and the block is its
+    // pointee. Storing the seed must not collapse the
+    // reference into the pointee (the block in place of the
+    // `&[N; 0]`), and reading the static back must compare
+    // by the pointee, as the constant form does.
+    assert_runs(
+        "static-ref-const-block",
+        r#"
+#[derive(PartialEq, Debug)]
+pub struct N(pub u8);
+static EMPTY: &[N; 0] = { let [_, _, ref x @ .., _, _] = [N(1), N(2), N(3), N(4)]; x };
+static PAIR: &[N; 2] = { let [_, ref x @ .., _] = [N(1), N(2), N(3), N(4)]; x };
+fn main() {
+    let runtime_empty: &[N; 0] = &[];
+    assert_eq!(EMPTY, runtime_empty);
+    assert_eq!(*EMPTY, []);
+    let runtime_pair: [N; 2] = [N(2), N(3)];
+    assert_eq!(*PAIR, runtime_pair);
+    println!("static-ref-const-block ok");
+}
+"#,
+        "static-ref-const-block ok",
+    );
+}

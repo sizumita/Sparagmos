@@ -730,6 +730,12 @@ pub struct Interpreter<'a> {
     const_values: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
     const_ranges:
         std::cell::RefCell<std::collections::BTreeMap<u64, (String, u64)>>,
+    /// The alignment each interned value's carve was made
+    /// at, keyed as `const_addrs` is: a later address demand
+    /// stronger than the carve's alignment re-carves the
+    /// value at the stronger alignment (see
+    /// `intern_value_address`).
+    const_aligns: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
     /// Interned type-erased constant blocks (see
     /// `Constant::ErasedAlloc`): `erased_block_addrs` maps a
     /// block's content key (the debug rendering of its bytes
@@ -1975,6 +1981,7 @@ impl<'a> Interpreter<'a> {
             const_ranges: std::cell::RefCell::new(
                 std::collections::BTreeMap::new(),
             ),
+            const_aligns: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             erased_block_addrs: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),

@@ -389,14 +389,24 @@ impl<'a> Interpreter<'a> {
         // used as a static's seed, or assigned to a mutable
         // static): hold the block itself rather than storing
         // the block's const-region address as the static's
-        // value.
+        // value. The collapse is the aggregate's own level
+        // only: when the static's type is itself a pointer,
+        // the static's value IS the reference and the block
+        // is its pointee, so the reference is stored as the
+        // pointer it is (the codec path below).
         if let Value::Ref(RefTarget::Address(addr)) = &value {
-            if let Some((bytes, relocs)) = self.const_block_image(*addr) {
-                self.static_handles.borrow_mut().insert(
-                    name.to_string(),
-                    Value::ErasedBlock { bytes, relocs },
-                );
-                return;
+            let pointer_typed = matches!(
+                self.static_ty(name),
+                Some(Ty::Ref(..) | Ty::FnPtr)
+            );
+            if !pointer_typed {
+                if let Some((bytes, relocs)) = self.const_block_image(*addr) {
+                    self.static_handles.borrow_mut().insert(
+                        name.to_string(),
+                        Value::ErasedBlock { bytes, relocs },
+                    );
+                    return;
+                }
             }
         }
         if value != Value::Uninit {

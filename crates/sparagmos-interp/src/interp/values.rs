@@ -1011,7 +1011,7 @@ impl<'a> Interpreter<'a> {
     fn fat_data_word(&self, base: &Value) -> u128 {
         let addr = self
             .pointer_address(&[], base, None)
-            .or_else(|| self.intern_value_address(base))
+            .or_else(|| self.intern_value_address(base, 16))
             .expect("fat pointer data word: guest address space exhausted");
         u128::from(addr)
     }
@@ -2391,6 +2391,32 @@ pub(crate) struct VtableTemplate {
     pub vtable_methods: Vec<String>,
 }
 
+/// Whether a held vtable record can serve an incoming
+/// formation's template: the two records name the same
+/// vtable only when nothing they both name disagrees.
+/// The method table is the vtable — two different ones
+/// are two vtables, however the (concrete type, bounds)
+/// pair is spelled — while a side that names no methods
+/// (a formation site the driver resolved no vtable for)
+/// is compatible with either and merges into the held
+/// record (see `merge_vtable_template`). A `TypeId` both
+/// sides name must agree: it names the concrete type
+/// exactly, where the rendered tag erases regions.
+fn vtable_records_compatible(
+    held_type_id: Option<(u64, u64)>,
+    held_methods: &[String],
+    incoming: &VtableTemplate,
+) -> bool {
+    if let (Some(a), Some(b)) = (held_type_id, incoming.type_id) {
+        if a != b {
+            return false;
+        }
+    }
+    held_methods.is_empty()
+        || incoming.vtable_methods.is_empty()
+        || held_methods == incoming.vtable_methods.as_slice()
+}
+
 /// The stride between neighbouring function slots in the
 /// code range: wide enough to leave room for a function's
 /// code image below the next function's slot (see
@@ -2516,23 +2542,45 @@ impl<'a> Interpreter<'a> {
 
     /// The const-region address of the vtable serving
     /// (`concrete`, `traits`): the recorded identity's
-    /// address when the conversion recorded one for the pair
-    /// (its record is authoritative), else the address a
-    /// previous flattening of the same pair carved, else a
-    /// fresh block whose identity record is the flattening
-    /// value's own.
+    /// address when the conversion recorded a compatible
+    /// one for the pair (its record is authoritative), else
+    /// the address a previous flattening of the same pair
+    /// carved, else a fresh block whose identity record is
+    /// the flattening value's own. The pair alone does not
+    /// identify a vtable — the rendered concrete tag
+    /// erases the regions distinguishing two impls of one
+    /// trait for region variants of one type — so a held
+    /// record serves a formation only when the two records
+    /// do not disagree on anything they both name (see
+    /// `vtable_records_compatible`).
     pub(crate) fn vtable_address_for_pair(
         &self,
         concrete: &str,
         traits: &[String],
         template: VtableTemplate,
     ) -> u64 {
-        let found = self
-            .program()
-            .vtable_identities
-            .iter()
-            .find(|(_, i)| i.concrete == concrete && i.traits == traits)
-            .map(|(id, _)| *id);
+        // Among the recorded identities for the pair, only
+        // a compatible one names this formation's vtable
+        // (see `vtable_records_compatible`): prefer one
+        // carrying a method table, else an unresolved one.
+        let found = {
+            let mut resolved: Option<u64> = None;
+            let mut unresolved: Option<u64> = None;
+            for (id, i) in self.program().vtable_identities.iter() {
+                if i.concrete != concrete || i.traits != traits {
+                    continue;
+                }
+                if !vtable_records_compatible(i.type_id, &i.vtable_methods, &template) {
+                    continue;
+                }
+                if i.vtable_methods.is_empty() {
+                    unresolved.get_or_insert(*id);
+                } else {
+                    resolved.get_or_insert(*id);
+                }
+            }
+            resolved.or(unresolved)
+        };
         if let Some(id) = found {
             let addr = self.vtable_address_for(id);
             self.merge_vtable_template(addr, &template);
@@ -2541,7 +2589,14 @@ impl<'a> Interpreter<'a> {
         {
             let templates = self.vtable_templates.borrow();
             for (addr, t) in templates.iter() {
-                if t.concrete == concrete && t.traits == traits {
+                if t.concrete == concrete
+                    && t.traits == traits
+                    && vtable_records_compatible(
+                        t.type_id,
+                        &t.vtable_methods,
+                        &template,
+                    )
+                {
                     let addr = *addr;
                     drop(templates);
                     self.merge_vtable_template(addr, &template);

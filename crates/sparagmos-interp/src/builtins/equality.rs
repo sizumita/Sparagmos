@@ -1213,10 +1213,22 @@ impl<'a> Interpreter<'a> {
         // there is no pointee to resolve to: it compares by
         // address against the other side's synthetic address,
         // the identity every pointer value carries in this
-        // model.
-        if matches!(a, Value::Ref(RefTarget::Address(_)))
-            || matches!(b, Value::Ref(RefTarget::Address(_)))
-        {
+        // model. An address that names storage in the guest
+        // address space is not address-only: the reference
+        // denotes that storage's value (an interned constant
+        // block, a static, an allocation), so the comparison
+        // is the pointee comparison the resolution below
+        // performs -- the same rule `resolve_ref` follows
+        // addresses by.
+        let address_only = |v: &Value| -> bool {
+            match v {
+                Value::Ref(RefTarget::Address(addr)) => {
+                    self.resolve_address(frames, *addr).is_none()
+                }
+                _ => false,
+            }
+        };
+        if address_only(a) || address_only(b) {
             if let (Some(x), Some(y)) = (
                 self.pointer_address(frames, a, None),
                 self.pointer_address(frames, b, None),
