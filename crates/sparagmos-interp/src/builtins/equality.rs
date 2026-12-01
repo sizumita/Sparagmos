@@ -1389,12 +1389,29 @@ impl<'a> Interpreter<'a> {
         // A `String` in its real aggregate form denotes the
         // string its buffer holds (see
         // `string_from_real_aggregate`): against a string side
-        // it compares as that string.
+        // it compares as that string. The partner may denote
+        // its string in the same aggregate form -- the shape a
+        // string loaded out of stored storage takes, a hash
+        // table's bucket above all -- or in the element form:
+        // the pair then compares as the two texts, as the
+        // element-form arm below does for its pairs. A partner
+        // that yields no string denotation is no string, and
+        // the pair is unequal, as before.
         for (side, other) in [(&*a, &*b), (&*b, &*a)] {
             if let Some(text) = self.string_from_real_aggregate(frames, side)? {
                 return Ok(match other {
                     Value::Str(y) => text == *y,
                     Value::Bytes(y) => text.as_bytes() == y.as_slice(),
+                    Value::Enum { .. } => {
+                        match self
+                            .string_from_real_aggregate(frames, other)?
+                            .or_else(|| {
+                                self.string_from_element_form(other)
+                            }) {
+                            Some(other_text) => text == other_text,
+                            None => false,
+                        }
+                    }
                     _ => false,
                 });
             }
@@ -1475,6 +1492,41 @@ impl<'a> Interpreter<'a> {
             };
             if let Some(other_bytes) = other_bytes {
                 return Ok(bare == other_bytes);
+            }
+        }
+        // A vector in its real aggregate form denotes its
+        // element sequence (see `real_vec_sequence`): two
+        // vectors compare by their sequences, as the type's
+        // own `PartialEq` does -- the buffer pointer's
+        // identity, the capacity and the storage's physical
+        // arrangement are not part of the value's identity, so
+        // a vector loaded out of stored storage (a hash
+        // table's bucket, above all) is equal to the same
+        // vector held in any other allocation, where the
+        // structural comparison below would compare the two
+        // buffer pointers and disagree. The partner's sequence
+        // is read in whichever form it takes: the real form
+        // again, or a self-contained form (`value_elements`:
+        // the element form, a sparse vector, a tuple, or a
+        // byte or string value's bytes). A partner that yields
+        // no sequence decides nothing, and the pair keeps the
+        // structural comparison below.
+        let real_a = self.real_vec_sequence(frames, &a)?;
+        let real_b = self.real_vec_sequence(frames, &b)?;
+        if real_a.is_some() || real_b.is_some() {
+            let ea = match real_a {
+                Some(elems) => Some(elems),
+                None => value_elements(&a).ok(),
+            };
+            let eb = match real_b {
+                Some(elems) => Some(elems),
+                None => value_elements(&b).ok(),
+            };
+            if let (Some(ea), Some(eb)) = (ea, eb) {
+                return Ok(
+                    ea.len() == eb.len()
+                        && self.seq_equal(frames, &ea, &eb)?,
+                );
             }
         }
         // A scalar in its byte form against the same scalar in
@@ -1707,6 +1759,72 @@ impl<'a> Interpreter<'a> {
             }
             other => Ok(other.clone()),
         }
+    }
+
+    /// The element sequence a vector value in its real
+    /// aggregate form denotes: the declared length's elements
+    /// behind its buffer pointer, read through the pointer
+    /// model like any other bulk-memory source (the reading
+    /// `string_from_real_aggregate` performs for a string's
+    /// bytes). The one-field wrapper a `String` value in the
+    /// same form takes around its vector denotes the vector's
+    /// sequence, as the unwrapped value does. `None` when the
+    /// value does not have the real aggregate shape, or its
+    /// buffer pointer does not travel as a reference value.
+    fn real_vec_sequence(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+    ) -> InterpResult<Option<Vec<Value>>> {
+        let inner = match value {
+            Value::Enum {
+                variant: 0, fields, ..
+            } if fields.len() == 1 => &fields[0],
+            _ => value,
+        };
+        let Some((buf, len)) = vec_real_aggregate_parts(inner) else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        // The buffer value is the `RawVec` aggregate: its
+        // first field is the `RawVecInner` triple, whose first
+        // field is the one-field `NonNull` wrapper around the
+        // data pointer (the navigation
+        // `string_from_real_aggregate` performs).
+        let Value::Enum {
+            fields: buf_fields, ..
+        } = &buf
+        else {
+            return Ok(None);
+        };
+        let Some(Value::Enum {
+            fields: inner_fields,
+            ..
+        }) = buf_fields.first()
+        else {
+            return Ok(None);
+        };
+        let Some(Value::Enum {
+            fields: ptr_fields, ..
+        }) = inner_fields.first()
+        else {
+            return Ok(None);
+        };
+        if ptr_fields.len() != 1 {
+            return Ok(None);
+        }
+        let ptr = &ptr_fields[0];
+        if !matches!(ptr, Value::Ref(_)) {
+            return Ok(None);
+        }
+        let target = self.deref_value(frames, ptr)?;
+        let mut elems = Vec::with_capacity(len);
+        for i in 0..len {
+            elems.push(self.read_seq_at(frames, &target, i)?);
+        }
+        Ok(Some(elems))
     }
 
     fn seq_equal(&self, frames: &[Frame], a: &[Value], b: &[Value]) -> InterpResult<bool> {
