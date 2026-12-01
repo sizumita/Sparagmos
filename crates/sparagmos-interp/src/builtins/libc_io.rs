@@ -507,6 +507,16 @@ impl<'a> Interpreter<'a> {
     /// preserving its shape; a thin pointer to an element
     /// position inside a sequence goes through the
     /// sequence access, byte by byte.
+    ///
+    /// A destination whose current bytes were never
+    /// written -- the spare capacity of a reader's buffer,
+    /// the shape std's `BorrowedBuf` read paths hand a
+    /// descriptor read under a MIR sysroot -- has no value
+    /// to rebuild: the read of it reports the place
+    /// uninitialised, and the store goes through the
+    /// sequence access directly, which writes each byte
+    /// without consulting the old ones. Any other read
+    /// failure stands.
     pub(super) fn write_read_bytes(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -517,9 +527,15 @@ impl<'a> Interpreter<'a> {
             return self.write_bytes_into_slice(frames, ptr, 0, bytes);
         }
         let target = self.deref_value(frames, ptr)?;
-        let current = self.read_resolved(frames, &target)?;
-        if let Some(new) = replace_slice_bytes(&current, 0, bytes) {
-            return self.write_resolved(frames, &target, new);
+        let current = match self.read_resolved(frames, &target) {
+            Ok(current) => Some(current),
+            Err(crate::error::InterpError::UninitializedRead { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(current) = &current {
+            if let Some(new) = replace_slice_bytes(current, 0, bytes) {
+                return self.write_resolved(frames, &target, new);
+            }
         }
         // The pointer denotes an element position inside a
         // sequence rather than the sequence itself (an

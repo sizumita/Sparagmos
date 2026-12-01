@@ -1077,6 +1077,91 @@ fn speculative_drop_shim_body(ty: Ty) -> Option<rustc_public::mir::Body> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Demand the body of std's runtime cleanup under a MIR
+/// sysroot (phase 2 of the execution-model migration):
+/// `lang_start` runs `std::rt::cleanup` after the entry's
+/// Termination report -- it flushes the stdout line writer
+/// and disables its buffering -- and the interpreter's
+/// exit sequence calls the collected body at that point
+/// (see `run_mir_std_cleanup` in the interpreter). No
+/// guest body calls it (only `lang_start` and
+/// `process::exit` do, and the entry is the guest's
+/// `main`, not `lang_start`), so without this demand the
+/// body is never collected and the buffered tail of a
+/// guest's output would never flush. The default
+/// configuration demands nothing: its modelled stdio
+/// never buffers guest output.
+pub(crate) fn demand_mir_std_cleanup(
+    conv: &mut Converter,
+    report: &mut ConversionReport,
+    bodies: &mut Vec<(String, Body)>,
+    body_def_ids: &mut Vec<sparagmos_mir::DefId>,
+    body_def_names: &mut Vec<String>,
+    seed_bodies: &mut Vec<rustc_public::mir::Body>,
+) {
+    if !conv.mir_std {
+        return;
+    }
+    let mut cleanup_def = None;
+    for krate in rustc_public::external_crates() {
+        if krate.is_local {
+            continue;
+        }
+        for def in foreign_fn_defs(&krate) {
+            if def.name() == "std::rt::cleanup" {
+                cleanup_def = Some(def);
+                break;
+            }
+        }
+        if cleanup_def.is_some() {
+            break;
+        }
+    }
+    let Some(def) = cleanup_def else {
+        return;
+    };
+    let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sparagmos_driver::convert::resolve_instance_guarded(
+            def,
+            &rustc_public::ty::GenericArgs(vec![]),
+        )
+        .filter(|inst| inst.has_body())
+        .and_then(|inst| {
+            sparagmos_driver::convert::with_body_materialization(&inst.name(), || {
+                inst.body()
+            })
+            .map(|body| (inst, body))
+        })
+    }));
+    let Ok(Some((inst, sm_body))) = resolved else {
+        return;
+    };
+    // Identity, not spelling (see `demand_drop_instances`):
+    // an already-converted instance is not registered twice.
+    let def_id = conv.instance_def_id(inst.def.def_id(), &inst);
+    if body_def_ids.contains(&def_id) {
+        return;
+    }
+    let name = inst.name().to_string();
+    if bodies.iter().any(|(n, _)| n == &name) {
+        return;
+    }
+    let before = bodies.len();
+    convert_item(
+        conv,
+        report,
+        bodies,
+        body_def_ids,
+        body_def_names,
+        name,
+        def_id,
+        Ok(Some(sm_body.clone())),
+    );
+    if bodies.len() > before {
+        seed_bodies.push(sm_body);
+    }
+}
+
 pub(crate) fn demand_drop_instances(
     conv: &mut Converter,
     report: &mut ConversionReport,

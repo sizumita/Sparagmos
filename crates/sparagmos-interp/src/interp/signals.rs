@@ -169,6 +169,36 @@ impl<'a> Interpreter<'a> {
     /// constant, which the driver's demand pass collects,
     /// so a missing body means the handler belongs to a
     /// part of std the model never collected.
+    /// Run std's own runtime cleanup (`std::rt::cleanup`)
+    /// at the point `lang_start` runs it in the entry's
+    /// exit sequence: after the Termination report, ahead
+    /// of the exit handlers and the TLS teardown (see
+    /// `Interpreter::run_with_report`). The cleanup
+    /// flushes the stdout line writer the real stdio
+    /// bodies buffer into and disables its buffering. It
+    /// runs only under a MIR sysroot (phase 2 of the
+    /// execution-model migration), whose conversion
+    /// demands the body (see `demand_mir_std_cleanup` in
+    /// the driver); the default configuration's modelled
+    /// stdio never buffers, so there is nothing to flush
+    /// and no body to run. The body guards itself with a
+    /// `Once`, so the call `process::exit`'s own body
+    /// already made is not repeated.
+    pub(crate) fn run_mir_std_cleanup(
+        &mut self,
+        frames: &mut Vec<Frame>,
+    ) -> InterpResult<()> {
+        if !self.program.mir_std {
+            return Ok(());
+        }
+        if self.program.get("std::rt::cleanup").is_none() {
+            return Ok(());
+        }
+        let cleanup = Value::FnPtr(self.fn_address("std::rt::cleanup"));
+        self.call_callable_to_completion(frames, &cleanup, Vec::new())?;
+        Ok(())
+    }
+
     pub(crate) fn run_exit_handlers(
         &mut self,
         frames: &mut Vec<Frame>,

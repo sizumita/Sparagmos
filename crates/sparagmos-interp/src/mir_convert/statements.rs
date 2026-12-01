@@ -1777,6 +1777,16 @@ impl<'a> Converter<'a> {
             "std::fs::File::set_len",
             "std::io::Stdin::read_line",
         ];
+        // Under a MIR sysroot (phase 2, Issue #1163) the io
+        // family's leaf calls on the standard streams are not
+        // diverted either: the concrete std bodies behind them
+        // are collected and executed, bottoming out in the
+        // libc layer, which stays modelled at the shim
+        // boundary. The `File` / child-pipe / `Vec<u8>`
+        // receivers keep their diversion in every
+        // configuration (other families, other lanes).
+        let stdio_undiverted = self.mir_std
+            && crate::builtins::mir_std_stdio_io_call(&canonical, &generic_args);
         let diverted = if TRAIT_METHODS.contains(&canonical.as_str()) {
             let self_ty = generic_args.first().map(String::as_str).unwrap_or("");
             let self_ty = self_ty
@@ -1827,6 +1837,7 @@ impl<'a> Converter<'a> {
         } else {
             INHERENT_METHODS.contains(&canonical.as_str())
         };
+        let diverted = diverted && !stdio_undiverted;
         if !diverted {
             return Ok(None);
         }

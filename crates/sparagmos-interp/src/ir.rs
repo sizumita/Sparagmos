@@ -2737,6 +2737,15 @@ pub enum AsyncCapture {
 /// A whole program: a set of named function bodies in one module.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Program {
+    /// Whether this program was converted against a MIR
+    /// sysroot with the retired families' builtin claims
+    /// withdrawn (see `crate::builtins::mir_std_retires_claim`):
+    /// execution-side dispatch consults it so a retired
+    /// family's call is served by the collected std body or
+    /// fails, never silently re-modelled by a fallback path.
+    /// False for hand-built programs and every default
+    /// conversion.
+    pub mir_std: bool,
     /// The code address of every function instance the
     /// converter knew by name: the slot in the unmapped code
     /// range a `Value::FnPtr` for that instance carries,

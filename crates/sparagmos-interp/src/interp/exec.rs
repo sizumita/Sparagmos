@@ -143,6 +143,16 @@ impl<'a> Interpreter<'a> {
             },
             Err(e) => Err(e),
         };
+        // Under a MIR sysroot, std's own runtime cleanup
+        // runs where `lang_start` runs it: after the entry's
+        // Termination report, ahead of the platform exit
+        // handlers (see `run_mir_std_cleanup`). Its failure
+        // replaces the entry's outcome, as an exit
+        // handler's does below.
+        let result = match self.run_mir_std_cleanup(&mut frames) {
+            Ok(()) => result,
+            Err(e) => Err(e),
+        };
         // Program exit first runs the guest's registered
         // `atexit` handlers (see `run_exit_handlers`): the
         // platform runs them as `main` returns, ahead of the
