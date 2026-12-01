@@ -2361,6 +2361,33 @@ impl<'a> Interpreter<'a> {
                     _ => unreachable!("field shape checked by the guard"),
                 }
             }
+            // A pointer-wrapper aggregate in dereference
+            // position (a `NonNull` chain and its kin) is the
+            // pointer it wraps: the wrapper's bytes are the
+            // pointer's word, the transparency
+            // `pointer_address` already prices. The shape
+            // reaches a dereference where a callee declares
+            // the bare pointer and the caller holds the
+            // wrapper — a call through a function pointer,
+            // where no conversion can spell the equivalence
+            // (the `fmt` argument's formatter is a `fn(&T, _)`
+            // reached with the argument's `NonNull<()>`).
+            // The payload search requires the aggregate's
+            // only pointer leaf to be its payload, so an
+            // aggregate with data of its own beside the
+            // pointer keeps the shape error below.
+            value
+                if matches!(value, Value::Enum { .. } | Value::Tuple(_)) =>
+            {
+                match aggregate_payload_pointer(value) {
+                    Some(ptr) => self.deref_value(frames, &ptr),
+                    None => Err(InterpError::type_mismatch(
+                        "dereference",
+                        "reference",
+                        value.kind_name(),
+                    )),
+                }
+            }
             other => Err(InterpError::type_mismatch(
                 "dereference",
                 "reference",

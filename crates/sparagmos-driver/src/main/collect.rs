@@ -219,6 +219,7 @@ fn collect_with_tcx(tcx: rustc_middle::ty::TyCtxt) -> ControlFlow<()> {
 fn collect() -> ControlFlow<()> {
     note_library_conversion();
     let mut conv = Converter::new();
+    conv.mir_std = MIR_STD_MODE.load(std::sync::atomic::Ordering::Relaxed);
     let mut report = ConversionReport::default();
     let mut bodies: Vec<(String, Body)> = Vec::new();
     let mut body_def_ids: Vec<sparagmos_mir::DefId> = Vec::new();
@@ -2078,6 +2079,7 @@ fn collect() -> ControlFlow<()> {
     let needs_drop_verdicts = certify_needs_drop(&mut conv, &alias_sources);
 
     stash(Collected {
+        mir_std: conv.mir_std,
         report,
         bodies,
         body_def_ids,

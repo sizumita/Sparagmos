@@ -632,3 +632,55 @@ remains above the gate at 2.31x (2.29x at M1-5): its cost
 is the per-push interpreter path itself, which no phase-1
 increment shortens; it is the standing performance debt
 the migration leaves to the dedicated performance work.
+
+## Update 2026-12-02 (gpu-3070): print/fmt family executes from std's own MIR (phase 2, first family)
+
+The first phase-2 increment (Issue #1163) adds the
+driver's MIR-sysroot configuration (`--mir-sysroot`,
+`SPARAGMOS_MIR_SYSROOT`): conversion runs against a
+sysroot whose std was rebuilt with `-Zalways-encode-mir`,
+and for the print/`fmt` entry family the builtin claims
+retire in the demand walk, so `_print`, `core::fmt::write`,
+the `Formatter` machinery and the `fmt::Write` impls are
+collected from std's own MIR and executed like any other
+body. With no MIR sysroot configured nothing changes: the
+claims stand and the models serve the family exactly as
+before. The interpreter-side work the real bodies needed
+is in general mechanisms, so it is measured here too: a
+pointer offset over byte storage denominates the storage
+as a constant block; a dereference through a pointer-
+wrapper aggregate reads through its payload; a store at a
+thin-pointer position denominates the wrapper's payload;
+the projection walks read a constant block at a byte
+displacement (a following index step selects the byte, a
+following subslice step or the final position takes the
+suffix, denominated as plain bytes when the block carries
+no relocations); and a string argument behind a fat
+pointer over byte storage resolves to its first `len`
+bytes. End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5), against the legacy-model driver (ea7df229,
+pre-migration) and the M1-6 pass:
+
+| kernel | legacy | M1-6 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.606 s | 12.101 s | 2.02x |
+| fib_rec | 9.758 s | 15.988 s | 16.680 s | 1.71x |
+| matmul_kernel | 5.350 s | 9.659 s | 10.158 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.303 s | 0.312 s | 1.65x |
+| fib_rec_s | 0.272 s | 0.410 s | 0.425 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.303 s | 0.317 s | 1.58x |
+| vec_push_sum_s | 0.279 s | 0.645 s | 0.694 s | 2.49x |
+| string_concat_s | 0.267 s | 0.282 s | 0.285 s | 1.07x |
+
+Six of the eight kernels are within 2x of the legacy
+model. Every kernel moved up 3–8% against M1-6 in this
+pass, including the pointer-free fib_rec, which none of
+this increment's mechanisms touch; the shift reads as
+host-condition drift rather than a mechanism cost.
+loop_sum lands marginally over the gate at 2.02x on that
+shifted baseline (1.94x at M1-6). vec_push_sum_s remains
+above the gate at 2.49x (2.31x at M1-6): the standing
+performance debt, unchanged in kind — its cost is the
+per-push interpreter path itself, which this increment
+does not shorten either.

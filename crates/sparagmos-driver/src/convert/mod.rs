@@ -86,6 +86,14 @@ pub use self::helpers::*;
 
 /// Per-run converter state (DefId assignment) plus per-function error bag.
 pub struct Converter {
+    /// Whether this conversion runs against a MIR sysroot with
+    /// the print/`fmt` builtin claims retired (the driver's
+    /// `--mir-sysroot` configuration; see
+    /// `sparagmos_interp::builtins::mir_std_retires_claim`):
+    /// the reachability collection then collects the family's
+    /// bodies from std's own MIR like any other body. False in
+    /// every other configuration.
+    pub mir_std: bool,
     def_ids: sparagmos_mir::FastMap<rustc_public::DefId, u32>,
     /// Sparagmos ids of resolved function *instances*, keyed by the
     /// referenced definition together with the instance it resolves

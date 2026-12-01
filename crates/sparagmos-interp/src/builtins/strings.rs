@@ -580,6 +580,35 @@ impl<'a> Interpreter<'a> {
     }
 
     pub(super) fn resolve_string(&self, frames: &[Frame], value: &Value) -> InterpResult<String> {
+        // A fat pointer over byte storage denotes the string
+        // of its first `len` bytes: the storage may run past
+        // the denoted string (a constant block's suffix, cut
+        // by a pointer offset, is the measured case — std's
+        // own fmt machinery hands its template pieces to the
+        // string models in this shape, where the plain
+        // resolution below drops the length and lands on the
+        // storage value itself).
+        if let Value::FatRef { base, len } = value {
+            if let Ok(storage) = self.resolve_value(frames, base) {
+                let bytes: Option<Vec<u8>> = match &storage {
+                    Value::Bytes(b) => Some(b.clone()),
+                    Value::ErasedBlock { bytes, .. } => {
+                        bytes.iter().copied().collect()
+                    }
+                    _ => None,
+                };
+                if let Some(bytes) = bytes {
+                    let n = usize::try_from(*len).unwrap_or(usize::MAX);
+                    if n <= bytes.len() {
+                        if let Ok(text) =
+                            String::from_utf8(bytes[..n].to_vec())
+                        {
+                            return Ok(text);
+                        }
+                    }
+                }
+            }
+        }
         let resolved = self.resolve_value(frames, value)?;
         match resolved {
             Value::Str(s) => Ok(s),

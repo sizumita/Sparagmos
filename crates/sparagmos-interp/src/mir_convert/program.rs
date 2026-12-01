@@ -265,6 +265,15 @@ pub struct MirProgram {
     /// abort); one without std falls back to alloc's `__rdl`
     /// panic when it defines no handler of its own.
     pub links_std: bool,
+    /// Whether the driver converted this program against a
+    /// MIR sysroot with the print/`fmt` builtin claims retired
+    /// (see `crate::builtins::mir_std_retires_claim`): the
+    /// program's `fmt` machinery is std's own MIR, and
+    /// conversion binds `fmt` trait calls to the collected
+    /// bodies instead of withholding them for the structural
+    /// fmt engine. Set only by the driver's `--mir-sysroot`
+    /// configuration; false for every other program.
+    pub mir_std: bool,
 }
 
 /// Widen an `f16` bit pattern to `f64`. The conversion is exact:

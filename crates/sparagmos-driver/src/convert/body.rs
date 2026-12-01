@@ -9,6 +9,7 @@ impl Converter {
         TRAITS_WITH_IMPLS.with(|cache| *cache.borrow_mut() = None);
         crate::reach::clear_expanded_size_cache();
         Self {
+            mir_std: false,
             def_ids: sparagmos_mir::FastMap::default(),
             instance_ids: sparagmos_mir::FastMap::default(),
             def_names: Vec::new(),

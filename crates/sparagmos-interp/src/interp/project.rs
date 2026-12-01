@@ -2302,6 +2302,75 @@ fn byte_string_byte(bytes: &[u8], idx: usize) -> Option<u8> {
     }
 }
 
+/// The value a byte-displaced step into a constant block
+/// denotes (see the `ByteOffset` arm of `project_value_ev`):
+/// the block's bytes are the storage itself — the reading
+/// the byte view gives the same target — so an index step
+/// that follows selects the byte at the combined offset
+/// (a byte the block left uninitialised reads as the
+/// indeterminate value), and a final step denotes the
+/// block's storage from the displacement: the suffix block,
+/// its relocations shifted onto it. A block holding nothing
+/// but initialised bytes (no relocations in it, no
+/// uninitialised byte in the suffix) denotes its suffix as
+/// the plain byte value instead — the form every byte
+/// consumer reads — while a block with provenance keeps
+/// the block form, whose readers materialise from it. The
+/// pair's flag says the index step was consumed. `None`
+/// when the value is not a constant block, or when the
+/// displacement has no suffix spelling (a relocation whose
+/// word starts before the cut, or a step that is not the
+/// index step follows), which the caller's ordinary
+/// refusal covers.
+fn erased_block_displaced(
+    value: &Value,
+    disp: i128,
+    next: Option<&RefProj>,
+) -> Option<InterpResult<(Value, bool)>> {
+    let Value::ErasedBlock { bytes, relocs } = value else {
+        return None;
+    };
+    let d = usize::try_from(disp).ok()?;
+    match next {
+        Some(RefProj::Index(k)) => {
+            let at = d + k;
+            match bytes.get(at) {
+                Some(Some(byte)) => {
+                    Some(Ok((Value::Uint(u128::from(*byte)), true)))
+                }
+                Some(None) => Some(Ok((Value::Uninit, true))),
+                None => Some(Err(index_oob(bytes.len(), at))),
+            }
+        }
+        Some(_) if !matches!(next, Some(RefProj::Subslice { .. })) => None,
+        _ => {
+            if d > bytes.len()
+                || relocs.iter().any(|(off, _)| (*off as usize) < d)
+            {
+                return None;
+            }
+            let suffix = &bytes[d..];
+            if relocs.is_empty()
+                && suffix.iter().all(|b| b.is_some())
+            {
+                let bytes: Vec<u8> =
+                    suffix.iter().map(|b| b.unwrap_or(0)).collect();
+                return Some(Ok((Value::Bytes(bytes), false)));
+            }
+            Some(Ok((
+                Value::ErasedBlock {
+                    bytes: suffix.to_vec(),
+                    relocs: relocs
+                        .iter()
+                        .map(|(off, v)| (off - d as u32, v.clone()))
+                        .collect(),
+                },
+                false,
+            )))
+        }
+    }
+}
+
 pub(crate) fn project_value(
     value: Value,
     projection: &[RefProj],
@@ -3118,7 +3187,17 @@ pub(crate) fn project_value_ev(
                     } else {
                         None
                     };
-                    if let Some(elem) = elem_block_value {
+                    if let Some(erased) = erased_block_displaced(
+                        &value,
+                        *disp,
+                        projection.get(step_idx),
+                    ) {
+                        let (v, consumed) = erased?;
+                        if consumed {
+                            step_idx += 1;
+                        }
+                        v
+                    } else if let Some(elem) = elem_block_value {
                         elem
                     } else {
                         let kind = byte_scalar_of_ty(step_base_ty.as_ref());
@@ -4651,6 +4730,44 @@ pub(crate) fn project_value_ref_ev<'a>(
                     // the index step that follows selects the byte
                     // at the combined offset.
                     if *disp >= 0 {
+                        // A constant block's displaced position,
+                        // as in `project_value`: the block's
+                        // bytes are the storage itself, so an
+                        // index step that follows selects the
+                        // byte at the combined offset, and a
+                        // final step denotes the block's storage
+                        // from the displacement (its suffix
+                        // block).
+                        if let Value::ErasedBlock { bytes, .. } = cur {
+                            if let Some(&RefProj::Index(k)) = rest.first() {
+                                let at = *disp as usize + k;
+                                let v = match bytes.get(at) {
+                                    Some(Some(byte)) => {
+                                        Value::Uint(u128::from(*byte))
+                                    }
+                                    Some(None) => Value::Uninit,
+                                    None => {
+                                        return Err(index_oob(
+                                            bytes.len(),
+                                            at,
+                                        ))
+                                    }
+                                };
+                                return Ok(Cow::Owned(project_value(
+                                    v,
+                                    &rest[1..],
+                                    func,
+                                    place,
+                                )?));
+                            }
+                            if let Some(Ok((suffix, _))) =
+                                erased_block_displaced(cur, *disp, rest.first())
+                            {
+                                return Ok(Cow::Owned(project_value(
+                                    suffix, rest, func, place,
+                                )?));
+                            }
+                        }
                         let kind = byte_scalar_of_ty(step_base_ty.as_ref());
                         if let (Some(len), Some(&RefProj::Index(k))) =
                             (scalar_storage_len_as(cur, kind), rest.first())
