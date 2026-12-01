@@ -967,3 +967,110 @@ fn run_mode_hashmap_rehash_survives_growth_and_churn() {
         "rehash ok len=40 sum=1274\n"
     );
 }
+
+const HASHSET_STORED_KEY_SRC: &str = r#"
+use std::collections::HashSet;
+
+fn main() {
+    // One set built line by line out of a text buffer, the
+    // other collected from an iterator over literals: the two
+    // construction paths the run-make recipes use.
+    let text = "cfg(unix, values(none()))\ncfg(miri, values(none()))\ncfg(target_os, values(\"linux\"))\ncfg(target_arch, values(\"x86_64\"))\n";
+    let mut found = HashSet::<String>::new();
+    for l in text.lines() {
+        found.insert(l.to_string());
+    }
+    let expected = ["cfg(unix, values(none()))", "cfg(miri, values(none()))"];
+    let should_found =
+        HashSet::<String>::from_iter(expected.iter().map(|s| s.to_string()));
+    let diff: Vec<_> = should_found.difference(&found).collect();
+    println!("diff={}", diff.len());
+    let inter: Vec<_> = should_found.intersection(&found).collect();
+    println!("inter={}", inter.len());
+    let back: Vec<_> = found.difference(&should_found).collect();
+    println!("back={}", back.len());
+    let mut misses = 0;
+    for elt in &found {
+        if !found.contains(elt) {
+            misses += 1;
+        }
+    }
+    for elt in &should_found {
+        if !found.contains(elt) {
+            misses += 1;
+        }
+    }
+    println!("stored-key misses={}", misses);
+    let g = found.get("cfg(miri, values(none()))").unwrap();
+    println!("get-probe={}", found.contains(g));
+    let mut other = HashSet::<String>::new();
+    other.insert("cfg(unix, values(none()))".to_string());
+    let b = other.iter().next().unwrap();
+    println!("cross-set any-eq={}", should_found.iter().any(|x| x == b));
+    let a = should_found.iter().next().unwrap();
+    println!("self eq={}", a == a);
+}
+"#;
+
+#[test]
+fn run_mode_hashset_difference_with_stored_keys() {
+    // Regression for the M1-4 stored-key equality gap: a key
+    // loaded out of a memory-resident table's storage (the
+    // shape a `difference` / `intersection` iterator hands
+    // the probe, an iterated element, a reference `get`
+    // returns) did not compare equal to the same key stored
+    // in another table, so set algebra over two independently
+    // built sets reported every shared element as missing
+    // (the failure `tests/run-make/print-check-cfg` showed).
+    // Probing with stored keys must agree with probing with
+    // fresh keys, in both directions.
+    run_ok(
+        "hashset-stored-key",
+        HASHSET_STORED_KEY_SRC,
+        "diff=0\ninter=2\nback=2\nstored-key misses=0\nget-probe=true\ncross-set any-eq=true\nself eq=true\n",
+    );
+}
+
+const HASHMAP_STORED_KEY_SRC: &str = r#"
+use std::collections::HashMap;
+
+fn main() {
+    let mut m1 = HashMap::<String, i32>::new();
+    m1.insert("alpha".to_string(), 1);
+    m1.insert("beta".to_string(), 2);
+    let mut m2 = HashMap::<String, i32>::new();
+    m2.insert("alpha".to_string(), 10);
+    m2.insert("beta".to_string(), 20);
+    let mut total = 0;
+    for k in m1.keys() {
+        total += m2.get(k).copied().unwrap_or(-1);
+    }
+    println!("string cross-map total={}", total);
+    let mut n1 = HashMap::<Vec<u8>, i32>::new();
+    n1.insert(vec![9u8, 9], 1);
+    n1.insert(vec![7u8], 2);
+    let mut n2 = HashMap::<Vec<u8>, i32>::new();
+    n2.insert(vec![9u8, 9], 100);
+    n2.insert(vec![7u8], 200);
+    let mut vtotal = 0;
+    for k in n1.keys() {
+        vtotal += n2.get(k).copied().unwrap_or(-1);
+    }
+    println!("vec cross-map total={}", vtotal);
+}
+"#;
+
+#[test]
+fn run_mode_hashmap_get_with_stored_keys() {
+    // The same stored-key gap from the map side: a key
+    // iterated out of one map's storage must find its entry
+    // in another map, for `String` keys (whose stored form
+    // is the real aggregate around its buffer) and for
+    // `Vec<u8>` keys (whose stored form is the real
+    // aggregate itself, buffer pointer included).
+    run_ok(
+        "hashmap-stored-key",
+        HASHMAP_STORED_KEY_SRC,
+        "string cross-map total=30\nvec cross-map total=300\n",
+    );
+}
