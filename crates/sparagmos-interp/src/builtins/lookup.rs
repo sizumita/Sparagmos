@@ -888,26 +888,121 @@ pub fn lookup_qualified(canonical: &str) -> Option<Builtin> {
     None
 }
 
-/// Whether the builtin claim on `canonical` belongs to the
-/// print/`fmt` entry family that phase 2 of the execution-model
-/// migration (Issue #1163) retires when the driver converts
-/// against a MIR sysroot (the driver's `--mir-sysroot`): the
-/// print entry points (`std::io::_print` / `_eprint` and the
-/// panic path's `attempt_print_to_*`), `core::fmt`'s entry
-/// points (`fmt::write`, `fmt::format`, the `Arguments`
-/// constructors, the integer digit writers), the `Formatter`
-/// surface those entry points run against, and the `Debug`
-/// builders that surface serves. Under that configuration the
-/// family's bodies are collected from std's own MIR and
-/// executed like any other body; the claims stay in the
-/// registry because every other configuration still serves
-/// these calls with the models — retirement is a property of
-/// the conversion configuration, not of the name. The family
-/// is judged by the claimed [`Builtin`] kind, so a name
-/// enters or leaves the family only by changing which model
-/// claims it.
+/// Whether the builtin claim on `canonical` belongs to one
+/// of the families phase 2 of the execution-model migration
+/// (Issue #1163) has retired when the driver converts against
+/// a MIR sysroot (the driver's `--mir-sysroot`):
+///
+/// - the print/`fmt` entry family: the print entry points
+///   (`std::io::_print` / `_eprint` and the panic path's
+///   `attempt_print_to_*`), `core::fmt`'s entry points
+///   (`fmt::write`, `fmt::format`, the `Arguments`
+///   constructors, the integer digit writers), the
+///   `Formatter` surface those entry points run against, and
+///   the `Debug` builders that surface serves;
+/// - the io / process-lifecycle family below that surface:
+///   the process exit and abort entry points, the standard
+///   stream constructors and their locks, and the output
+///   capture plumbing `print_to` consults. What those bodies
+///   bottom out in — the libc read/write/exit layer — stays
+///   claimed at the shim boundary in every configuration.
+///
+/// Under that configuration the family's bodies are collected
+/// from std's own MIR and executed like any other body; the
+/// claims stay in the registry because every other
+/// configuration still serves these calls with the models —
+/// retirement is a property of the conversion configuration,
+/// not of the name. The family is judged by the claimed
+/// [`Builtin`] kind, so a name enters or leaves the family
+/// only by changing which model claims it.
 pub fn mir_std_retires_claim(canonical: &str) -> bool {
-    matches!(lookup_qualified(canonical), Some(kind) if mir_std_fmt_kind(kind))
+    matches!(lookup_qualified(canonical), Some(kind) if mir_std_fmt_kind(kind) || mir_std_io_kind(kind))
+}
+
+/// The [`Builtin`] kinds of the io / process-lifecycle family
+/// (see [`mir_std_retires_claim`]): the process exit/abort
+/// entry points and the standard-stream surface below the
+/// `fmt` layer — the stream constructors, their locks, and
+/// the output-capture plumbing.
+fn mir_std_io_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::ProcessExit
+            | Builtin::ProcessAbort
+            | Builtin::Stdout
+            | Builtin::Stdin
+            | Builtin::StdStreamLock
+            | Builtin::IoSetOutputCapture
+    )
+}
+
+/// Whether a `Write` method's `Self` type names one of the
+/// standard-stream receivers proper: the public `std::io`
+/// stream handles and their locks, and the `std::sys` stdio
+/// handles the panic runtime writes through directly. (The
+/// wider [`stream_write_receiver`] additionally names
+/// `Vec<u8>`, whose writes stay modelled in every
+/// configuration: it is not a stdio handle.)
+pub(crate) fn stdio_write_receiver(self_ty: &str) -> bool {
+    let self_ty = crate::builtins::self_ty_key(self_ty);
+    matches!(
+        self_ty,
+        "std::io::Stdout"
+            | "std::io::StdoutLock"
+            | "std::io::Stderr"
+            | "std::io::StderrLock"
+            | "std::sys::stdio::unix::Stdout"
+            | "std::sys::stdio::unix::Stderr"
+    )
+}
+
+/// Whether a `Read` / `BufRead` method's `Self` type names
+/// the standard input handle or its lock.
+pub(crate) fn stdio_read_receiver(self_ty: &str) -> bool {
+    let self_ty = crate::builtins::self_ty_key(self_ty);
+    matches!(self_ty, "std::io::Stdin" | "std::io::StdinLock")
+}
+
+/// Whether this call is one of the stdio `Read` / `Write` /
+/// `BufRead` calls the io family's phase-2 retirement covers
+/// (see [`mir_std_retires_claim`]): a trait leaf method whose
+/// `Self` is a standard-stream receiver, or `Stdin`'s
+/// inherent `read_line`. Conversion emits no builtin node for
+/// these calls under a MIR sysroot (see `file_io_terminator`
+/// in mir_convert), and the execution-side file-io paths gate
+/// on the same predicate, so a call in that configuration is
+/// served by the collected std body or fails — never silently
+/// re-modelled.
+pub(crate) fn mir_std_stdio_io_call(name: &str, generic_args: &[String]) -> bool {
+    let name_cow = crate::builtins::io_spelling(name);
+    let name = &*name_cow;
+    if name == "std::io::Stdin::read_line" {
+        return true;
+    }
+    let self_ty = generic_args
+        .first()
+        .map(|tag| {
+            crate::builtins::self_ty_key(
+                tag.trim_start_matches("&mut ")
+                    .trim_start_matches('&')
+                    .trim(),
+            )
+        })
+        .unwrap_or("");
+    match name {
+        "std::io::Write::write" | "std::io::Write::write_all" | "std::io::Write::flush" => {
+            stdio_write_receiver(self_ty)
+        }
+        "std::io::Read::read"
+        | "std::io::Read::read_exact"
+        | "std::io::Read::read_to_end"
+        | "std::io::Read::read_to_string"
+        | "std::io::Read::read_buf"
+        | "std::io::Read::read_buf_exact"
+        | "std::io::BufRead::read_line"
+        | "std::io::BufRead::read_until" => stdio_read_receiver(self_ty),
+        _ => false,
+    }
 }
 
 /// The [`Builtin`] kinds of the print/`fmt` entry family (see

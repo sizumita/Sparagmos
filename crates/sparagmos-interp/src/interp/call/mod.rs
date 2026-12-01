@@ -88,6 +88,15 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let canonical = crate::builtins::canonical_name(func);
+        // Under a MIR sysroot (phase 2, Issue #1163) a retired
+        // family's claim is not re-served by the name fallback
+        // either: a body-less call to a family member is the
+        // defect it appears to be, not a cue to model it.
+        if self.program.mir_std
+            && crate::builtins::mir_std_retires_claim(&canonical)
+        {
+            return None;
+        }
         if let Some(kind) = crate::builtins::lookup_qualified(&canonical) {
             if crate::builtins::runtime_name_fallback(kind) {
                 return self.fallback_generic_args(kind, &canonical)
@@ -353,7 +362,10 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let generic_args = vec![concrete.clone()];
-        if !crate::builtins::is_file_io_call(func, &generic_args) {
+        if !crate::builtins::is_file_io_call(func, &generic_args)
+            || (self.program.mir_std
+                && crate::builtins::mir_std_stdio_io_call(func, &generic_args))
+        {
             return None;
         }
         Some((func.to_string(), generic_args, (**base).clone()))

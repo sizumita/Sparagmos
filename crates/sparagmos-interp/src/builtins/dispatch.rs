@@ -148,7 +148,10 @@ impl<'a> Interpreter<'a> {
         // driver's reach pass still collects the other
         // receivers' bodies (a `&[u8]` reader's `read` among
         // them).
-        if is_file_io_call(name, generic_args) {
+        if is_file_io_call(name, generic_args)
+            && !(self.program().mir_std
+                && mir_std_stdio_io_call(name, generic_args))
+        {
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {
                 vals.push(self.eval_operand(frames, body, arg)?);
@@ -979,7 +982,7 @@ impl<'a> Interpreter<'a> {
                 let code = as_i128(&vals[0], name)? as i32;
                 Err(InterpError::ProcessExit { code })
             }
-            Builtin::IntrinsicsAbort => {
+            Builtin::IntrinsicsAbort | Builtin::ProcessAbort => {
                 arity(0)?;
                 Err(InterpError::Abort {
                     message: "explicit abort".to_string(),

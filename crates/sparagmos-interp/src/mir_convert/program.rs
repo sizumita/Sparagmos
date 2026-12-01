@@ -266,9 +266,9 @@ pub struct MirProgram {
     /// panic when it defines no handler of its own.
     pub links_std: bool,
     /// Whether the driver converted this program against a
-    /// MIR sysroot with the print/`fmt` builtin claims retired
-    /// (see `crate::builtins::mir_std_retires_claim`): the
-    /// program's `fmt` machinery is std's own MIR, and
+    /// MIR sysroot with the retired families' builtin claims
+    /// withdrawn (see `crate::builtins::mir_std_retires_claim`):
+    /// the program's `fmt` machinery is std's own MIR, and
     /// conversion binds `fmt` trait calls to the collected
     /// bodies instead of withholding them for the structural
     /// fmt engine. Set only by the driver's `--mir-sysroot`

@@ -684,3 +684,60 @@ above the gate at 2.49x (2.31x at M1-6): the standing
 performance debt, unchanged in kind — its cost is the
 per-push interpreter path itself, which this increment
 does not shorten either.
+
+## Update 2026-12-02 (gpu-3070): io / process-lifecycle family executes from std's own MIR (phase 2, second family)
+
+The second phase-2 increment (Issue #1163) retires, under
+the same MIR-sysroot configuration, the builtin claims of
+the io / process-lifecycle family below the `fmt` layer:
+`std::process::exit` and `process::abort` (the latter's
+claim is its own registry kind now, split from the
+`core::intrinsics::abort` it shared a model with — the
+intrinsic stays claimed), the `std::io::stdout` / `stdin`
+constructors, the stdio stream locks, and the
+output-capture setter `print_to` consults. The stdio
+`Read` / `Write` / `BufRead` trait calls on the standard
+streams are likewise no longer diverted to the file-io
+model in that configuration, at conversion or at
+execution, and the name fallback never re-claims a
+retired name whose body failed to collect. What the real
+bodies needed from the interpreter is in general
+mechanisms: `FileDesc::from_raw_fd` and
+`OwnedFd::from_raw_fd` build the handle values std's own
+stdio construction asks for (the file counter starts at
+3, so a stdio descriptor's drop plan never closes a
+table entry); the exit sequence runs std's own
+`std::rt::cleanup` where `lang_start` runs it — after
+the Termination report, ahead of the exit handlers —
+with the conversion demanding that body, so buffered
+output flushes at exit as it does natively; and the libc
+read store no longer read-modify-writes a destination
+whose bytes were never written (a reader's spare
+capacity, the shape std's `BorrowedBuf` read paths hand
+it), storing through the sequence access instead. With
+no MIR sysroot configured nothing changes: the claims
+stand and the models serve the family exactly as before.
+End-to-end driver runs (`sparagmos-driver run`, release,
+gpu-3070; large kernels median of 3, small median of 5),
+against the legacy-model driver (ea7df229, pre-migration)
+and the phase-2 first-family pass:
+
+| kernel | legacy | phase 2 fmt | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.101 s | 12.032 s | 2.01x |
+| fib_rec | 9.758 s | 16.680 s | 16.383 s | 1.68x |
+| matmul_kernel | 5.350 s | 10.158 s | 10.061 s | 1.88x |
+| loop_sum_s | 0.189 s | 0.312 s | 0.310 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.425 s | 0.417 s | 1.53x |
+| matmul_kernel_s | 0.201 s | 0.317 s | 0.316 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.694 s | 0.691 s | 2.48x |
+| string_concat_s | 0.267 s | 0.285 s | 0.283 s | 1.06x |
+
+Six of the eight kernels are within 2x of the legacy
+model, and every kernel is within noise of the previous
+pass (this increment's mechanisms are on the stdio and
+exit paths, which none of the kernels exercise).
+loop_sum stays marginally over the gate at 2.01x, the
+standing recorded state since the previous pass.
+vec_push_sum_s remains above the gate at 2.48x: the
+standing performance debt, unchanged in kind.

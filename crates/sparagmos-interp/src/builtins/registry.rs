@@ -223,6 +223,15 @@ pub enum Builtin {
     /// `std::process::exit(code)`: end the run with the given
     /// exit code (see `InterpError::ProcessExit`).
     ProcessExit,
+    /// `std::process::abort()`: end the run as an abort (see
+    /// `InterpError::Abort`). A kind of its own, distinct from
+    /// `IntrinsicsAbort`, so the phase-2 claim retirement
+    /// (Issue #1163) can retire this name's claim under a MIR
+    /// sysroot without touching the intrinsic's: the intrinsic
+    /// has no MIR body anywhere and stays at the shim boundary,
+    /// while `std::process::abort` has a body in the MIR
+    /// sysroot that bottoms out in that same intrinsic.
+    ProcessAbort,
     /// `core::intrinsics::abort()` / `std::process::abort()`:
     /// end the run as an abort (see `InterpError::Abort`), the
     /// guest-side equivalent of dying on `SIGABRT`.

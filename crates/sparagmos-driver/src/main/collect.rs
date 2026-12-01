@@ -912,6 +912,18 @@ fn collect() -> ControlFlow<()> {
         &mut seed_bodies,
     );
 
+    // Under a MIR sysroot, demand std's runtime cleanup
+    // body: the interpreter's exit sequence runs it where
+    // `lang_start` does (see `demand_mir_std_cleanup`).
+    demand_mir_std_cleanup(
+        &mut conv,
+        &mut report,
+        &mut bodies,
+        &mut body_def_ids,
+        &mut body_def_names,
+        &mut seed_bodies,
+    );
+
     // Demand the `Iterator::next` instances of the
     // guest-stepped iterators the converted bodies hand to a
     // modelled consumer or step through a direct `next` call:

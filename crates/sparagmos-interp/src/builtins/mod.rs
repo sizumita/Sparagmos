@@ -132,7 +132,9 @@ pub use self::lookup::{
     consumes_caller_location, fmt_trait_method, foreign_helper_lookup, intrinsic_lookup, lookup,
     lookup_qualified, mir_std_retires_claim, net_trait_method, runtime_name_fallback,
 };
-pub(crate) use self::lookup::is_file_io_call;
+pub(crate) use self::lookup::{
+    is_file_io_call, mir_std_stdio_io_call, stdio_read_receiver, stdio_write_receiver,
+};
 pub use self::names::{canonical_name, ty_tag, ty_tag_full};
 pub use self::registry::{
     BitOp, Builtin, FastFloatOp, FetchOp, FloatOp, FsSysOp, PathPart, RangeContainsKind, RelOp,

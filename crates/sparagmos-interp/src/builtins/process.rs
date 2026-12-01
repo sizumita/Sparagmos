@@ -2127,7 +2127,7 @@ pub(crate) fn env_lookup(canonical: &str) -> Option<Builtin> {
 pub(crate) fn process_exit_lookup(canonical: &str) -> Option<Builtin> {
     Some(match canonical {
         "std::process::exit" => Builtin::ProcessExit,
-        "std::process::abort" => Builtin::IntrinsicsAbort,
+        "std::process::abort" => Builtin::ProcessAbort,
         "std::intrinsics::abort" | "core::intrinsics::abort" => {
             Builtin::IntrinsicsAbort
         }
@@ -2245,8 +2245,20 @@ impl<'a> Interpreter<'a> {
     /// file-handle chain over the number and a `Stdio`
     /// is the file-form configuration wrapping that
     /// chain — the shapes the file and stdio models
-    /// already read back. A socket `Self` has a
-    /// different value shape and is declined.
+    /// already read back. The two bottom layers of the
+    /// chain are served on their own as well: std's own
+    /// stdio construction (executed from its MIR under a
+    /// MIR sysroot, phase 2) builds its raw handles
+    /// through `FileDesc::from_raw_fd`, and the value is
+    /// the same descriptor word under the layer's own
+    /// one-field wrappers — the shape the collected
+    /// `FileDesc` method bodies project back out, and
+    /// whose drop plan is a no-op for the standard
+    /// descriptors (the file counter starts at 3, so
+    /// descriptors 0–2 never name a table entry a drop
+    /// could close; descriptor 0's entry re-registers on
+    /// demand). A socket `Self` has a different value
+    /// shape and is declined.
     pub(super) fn exec_from_raw_fd(
         &mut self,
         _frames: &mut Vec<Frame>,
@@ -2272,6 +2284,21 @@ impl<'a> Interpreter<'a> {
         }
         if self_ty == "std::fs::File" || self_ty.is_empty() {
             return Ok(file_value(fd as u64));
+        }
+        if self_ty == "std::os::fd::OwnedFd" {
+            return Ok(Value::Enum {
+                variant: 0,
+                fields: vec![Value::Int(fd)],
+            });
+        }
+        if self_ty == "std::sys::fd::unix::FileDesc" {
+            return Ok(Value::Enum {
+                variant: 0,
+                fields: vec![Value::Enum {
+                    variant: 0,
+                    fields: vec![Value::Int(fd)],
+                }],
+            });
         }
         Err(unsupported(format!(
             "call to {name}: from_raw_fd for {self_ty} is not modelled"
