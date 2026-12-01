@@ -908,3 +908,62 @@ fn run_mode_osstring_key_collections_cross_form() {
         "osstring key collections ok\n"
     );
 }
+
+const HASHMAP_REHASH_SURVIVAL_SRC: &str = r#"
+use std::collections::HashMap;
+
+fn main() {
+    // String keys across several growth rehashes.
+    let mut m: HashMap<String, i32> = HashMap::new();
+    for i in 0..40 {
+        m.insert(format!("key-{:02}", i), i * 3 + 1);
+    }
+    assert_eq!(m.len(), 40);
+    for i in 0..40 {
+        let k = format!("key-{:02}", i);
+        assert_eq!(m.get(&k), Some(&(i * 3 + 1)), "string key {}", i);
+    }
+    // i32 pair keys across several growth rehashes.
+    let mut p: HashMap<(i32, i32), i32> = HashMap::new();
+    for i in 0..40 {
+        p.insert((i, i * 2), i + 100);
+    }
+    assert_eq!(p.len(), 40);
+    for i in 0..40 {
+        assert_eq!(p.get(&(i, i * 2)), Some(&(i + 100)), "pair key {}", i);
+    }
+    // Removal + reinsertion churn keeps the survivors.
+    for i in (0..40).step_by(3) {
+        m.remove(&format!("key-{:02}", i));
+    }
+    for i in (0..40).step_by(3) {
+        m.insert(format!("key-{:02}", i), -i);
+    }
+    for i in 0..40 {
+        let k = format!("key-{:02}", i);
+        let want = if i % 3 == 0 { -i } else { i * 3 + 1 };
+        assert_eq!(m.get(&k), Some(&want), "churned key {}", i);
+    }
+    let sum: i32 = m.values().sum();
+    println!("rehash ok len={} sum={}", m.len(), sum);
+}
+"#;
+
+#[test]
+fn run_mode_hashmap_rehash_survives_growth_and_churn() {
+    // Regression for the M1-4 rehash residue: a rehash
+    // copies the bucket block through memory, and every
+    // entry must survive it under any hash seed (the guest
+    // was verified over repeated runs before landing).
+    // String keys and i32-pair keys both cross several
+    // growth rehashes, then a remove/reinsert churn.
+    let dir = temp_dir("hashmap-rehash-survival");
+    let src = fixture(&dir, "hashmap_rehash_survival.rs", HASHMAP_REHASH_SURVIVAL_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "rehash ok len=40 sum=1274\n"
+    );
+}

@@ -1243,6 +1243,22 @@ impl<'a> Interpreter<'a> {
                 return Ok(x == y);
             }
         }
+        // The two spellings of the unique zero-sized
+        // value: a `()` the aggregate builders produce as
+        // the unit value, and a zero-sized ADT value the
+        // codec's erased-field load produces as the empty
+        // aggregate. They are the same value (a generic
+        // field's byte image cannot spell which one its
+        // instantiation means), so they compare equal.
+        match (a, b) {
+            (Value::Unit, Value::Enum { variant: 0, fields })
+            | (Value::Enum { variant: 0, fields }, Value::Unit)
+                if fields.is_empty() =>
+            {
+                return Ok(true)
+            }
+            _ => {}
+        }
         let a_byte_tail = is_byte_tail_ref(a);
         let b_byte_tail = is_byte_tail_ref(b);
         let a = self.resolve_ref(frames, a)?;

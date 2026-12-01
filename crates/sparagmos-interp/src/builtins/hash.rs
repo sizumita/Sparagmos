@@ -53,19 +53,69 @@ impl<'a> Interpreter<'a> {
         if size == 0 {
             return Some(Vec::new());
         }
-        let (id, projection) = hash_wrapped_alloc_ref(inner_fields.get(1)?)?;
-        let ctrl_index = projection.iter().rev().find_map(|step| match step {
-            RefProj::Index(i) => Some(*i as usize),
-            _ => None,
-        })?;
+        let (id, projection) =
+            hash_wrapped_alloc_ref(inner_fields.get(1)?)?;
+        let ctrl_index = projection
+            .iter()
+            .rev()
+            .find_map(|step| match step {
+                RefProj::Index(i) => Some(*i as usize),
+                _ => None,
+            })?;
         let num_buckets = usize::try_from(mask + 1).ok()?;
         if num_buckets == 0 {
             return None;
         }
-        let stored = self.alloc_base(id).ok()?;
-        let slots = match &stored {
-            Value::Tuple(items) => items,
-            _ => return None,
+        // The block's slot sequence: the handle-held form
+        // holds it as a tuple; a memory-resident raw table
+        // block's slots are read back from its bytes (the
+        // element values at their byte positions, the
+        // control region as raw bytes), the same sequence
+        // over the block's real contents.
+        // A handle-held table in the entry-tuple form: the
+        // fiction holds the table as the tuple of its
+        // pairs, with no control region at all (the form a
+        // modelled growth out of the empty singleton
+        // leaves). Its pairs are the entries when their
+        // count is the table's own item count.
+        if self.alloc_is_handle_held(id) {
+            if let Ok(stored) = self.alloc_base(id) {
+                if let Value::Tuple(items) = &stored {
+                    if items.len() as u128 == size
+                        && items.iter().all(|item| {
+                            matches!(
+                                item,
+                                Value::Tuple(pair) if pair.len() == 2
+                            )
+                        })
+                    {
+                        return Some(
+                            items
+                                .iter()
+                                .map(|item| {
+                                    let Value::Tuple(pair) = item
+                                    else {
+                                        unreachable!()
+                                    };
+                                    (pair[0].clone(), pair[1].clone())
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+        let memory_slots;
+        let stored;
+        let slots: &[Value] = if self.alloc_is_handle_held(id) {
+            stored = self.alloc_base(id).ok()?;
+            match &stored {
+                Value::Tuple(items) => items,
+                _ => return None,
+            }
+        } else {
+            memory_slots = self.elem_block_slot_values(id, ctrl_index)?;
+            &memory_slots
         };
         // One walk at a candidate bucket width: the entries in
         // bucket order, when every live control byte's bucket

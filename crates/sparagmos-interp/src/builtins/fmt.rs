@@ -6,7 +6,7 @@ use crate::error::{InterpError, InterpResult};
 use crate::interp::{
     rc_handle_id,
     FmtBuilderKind, FmtCapture,
-    Frame, Interpreter, PanicOrigin,
+    Frame, Interpreter, PanicOrigin, Resolved,
 };
 use crate::value::{FmtArguments, FmtTrait, PanicPayload, RefProj, RefTarget, Value};
 
@@ -2434,6 +2434,31 @@ impl<'a> Interpreter<'a> {
                     return self.format_debug_seq(
                         frames, value, options, indent, '[', ']', elem,
                     );
+                }
+                // A base at an element block's own base
+                // position denotes the block's element
+                // sequence from its first element: keep the
+                // fat pointer itself, as for an element
+                // span -- resolving it would read the
+                // block's whole value, which prices as its
+                // first element (the block's recorded type
+                // is its element type) and loses the
+                // sequence the length counts.
+                if let Resolved::Alloc { id, projection } = &resolved {
+                    if self.is_elem_block(*id)
+                        && projection.iter().all(|step| {
+                            matches!(
+                                step,
+                                RefProj::Index(0)
+                                    | RefProj::ByteOffset(0)
+                                    | RefProj::Field(0)
+                            )
+                        })
+                    {
+                        return self.format_debug_seq(
+                            frames, value, options, indent, '[', ']', elem,
+                        );
+                    }
                 }
             }
             let pointee = self.resolve_value(frames, value)?;

@@ -2906,6 +2906,40 @@ impl<'a> Interpreter<'a> {
 
 
 
+    /// The length a `Len` rvalue denotes from the place's
+    /// declared type alone, when the walk ends at an array:
+    /// the count is part of the type, so neither a fat
+    /// pointer the place's storage travelled in (an
+    /// allocation's byte-size metadata, the form an
+    /// allocator's byte-slice return takes) nor the
+    /// storage's materialised byte form may answer for it.
+    pub(crate) fn declared_array_len(
+        &self,
+        body: &Body,
+        place: &Place,
+    ) -> Option<u128> {
+        let mut ty = body.local_ty(place.local)?.clone();
+        for step in &place.projection {
+            match step {
+                ProjectionElem::Deref => {
+                    ty = match ty {
+                        Ty::Ref(inner) => (*inner).clone(),
+                        _ => return None,
+                    };
+                }
+                ProjectionElem::Field(i) => {
+                    ty = self.adt_field_ty(&ty, 0, *i as usize)?;
+                }
+                ProjectionElem::Downcast(_) => {}
+                _ => return None,
+            }
+        }
+        match ty {
+            Ty::Array(_, n) => Some(u128::from(n)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn fat_deref_len(
         &self,
         frames: &[Frame],
@@ -3116,9 +3150,25 @@ impl<'a> Interpreter<'a> {
         if !matches!(place.projection.last(), Some(ProjectionElem::Field(_))) {
             return None;
         }
+        // Strip every trailing field step, not just the
+        // last: an unsized tail can sit behind a chain of
+        // single-field wrappers (an `OsStr`'s tail slice
+        // behind its `Slice` newtype, a `CStr`'s behind its
+        // own), and every step of the chain denotes the
+        // same tail, whose metadata is the enclosing
+        // pointer's. A sized field in the chain reports
+        // its own length through the value read before this
+        // fallback is consulted, so the strip only ever
+        // prices the tail it names.
+        let mut end = place.projection.len();
+        while end > 0
+            && matches!(place.projection[end - 1], ProjectionElem::Field(_))
+        {
+            end -= 1;
+        }
         let stripped = Place {
             local: place.local,
-            projection: place.projection[..place.projection.len() - 1].to_vec(),
+            projection: place.projection[..end].to_vec(),
         };
         if let Some(len) = self.fat_deref_len(frames, body, &stripped) {
             return Some(len);

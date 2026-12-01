@@ -116,8 +116,8 @@ impl<'p> Codec<'p> {
                     )
                 })?;
                 let mut items = Vec::with_capacity(ts.len());
-                for (t, &(off, _)) in ts.iter().zip(offsets.iter()) {
-                    items.push(self.load(mem, addr + off, t)?);
+                for (t, &(off, size)) in ts.iter().zip(offsets.iter()) {
+                    items.push(self.load_sized(mem, addr + off, t, Some(size))?);
                 }
                 Ok(Value::Tuple(items))
             }
@@ -199,7 +199,7 @@ impl<'p> Codec<'p> {
                 }
                 Ok(Value::Tuple(items))
             }
-            Ty::Adt(name) => self.load_adt(mem, addr, name),
+            Ty::Adt(name) => self.load_adt(mem, addr, name, None),
             Ty::Ref(pointee) => self.load_ref(mem, addr, pointee),
             Ty::FnPtr => match self.read_word(mem, addr) {
                 Ok(w) => Ok(ptr_value(w)),
@@ -256,11 +256,34 @@ impl<'p> Codec<'p> {
         }
     }
 
-    fn load_adt(&self, mem: &GuestMemory, addr: u64, name: &str) -> InterpResult<Value> {
+    /// A load of `ty` at a position whose layout size
+    /// is known (an aggregate field row or a tuple
+    /// field): the size selects among same-base-name
+    /// ADT instances (see `layout_key_sized`).
+    fn load_sized(
+        &self,
+        mem: &GuestMemory,
+        addr: u64,
+        ty: &Ty,
+        size: Option<u64>,
+    ) -> InterpResult<Value> {
+        match ty {
+            Ty::Adt(name) => self.load_adt(mem, addr, name, size),
+            _ => self.load(mem, addr, ty),
+        }
+    }
+
+    fn load_adt(
+        &self,
+        mem: &GuestMemory,
+        addr: u64,
+        name: &str,
+        size: Option<u64>,
+    ) -> InterpResult<Value> {
         if self.is_union(name) {
             return self.load_union(mem, addr, name);
         }
-        let key = self.layout_key(name).ok_or_else(|| {
+        let key = self.layout_key_sized(name, size).ok_or_else(|| {
             InterpError::type_mismatch(
                 "codec load",
                 "an ADT with a recorded layout",
@@ -337,15 +360,56 @@ impl<'p> Codec<'p> {
                 )
             })?;
         let mut fields = Vec::with_capacity(rows.len());
-        for (i, &(off, _size)) in rows.iter().enumerate() {
-            let fty = tys.get(i).and_then(|t| t.as_ref()).ok_or_else(|| {
-                InterpError::type_mismatch(
+        for (i, &(off, size)) in rows.iter().enumerate() {
+            let Some(fty) = tys.get(i).and_then(|t| t.as_ref()) else {
+                // A field whose type the conversion did not
+                // record (a generic parameter): its layout
+                // size is all the byte image there is. A
+                // zero-sized field carries no bytes -- an
+                // erased zero-sized marker (the allocator
+                // parameter of the raw-vector types is the
+                // standing example) -- and loads as the
+                // empty aggregate, the form its values take
+                // everywhere else in the model. A word-sized
+                // field is a word: the parameter stood for
+                // a pointer-shaped type (the pointee of
+                // `NonNull<T>` is the standing example) and
+                // loads as the pointer value of the word,
+                // the inverse of the store side's word.
+                if size == 0 {
+                    // The erased field's own value in
+                    // the model is the empty aggregate:
+                    // a zero-sized parameter's value has
+                    // no bytes, and the aggregate form is
+                    // the one the builders produce for a
+                    // zero-sized ADT. A `()` parameter's
+                    // builders produce the unit value
+                    // instead; the two spellings of the
+                    // unique zero-sized value are the
+                    // same value to the equality
+                    // machinery (see `values_equal`).
+                    fields.push(Value::Enum {
+                        variant: 0,
+                        fields: Vec::new(),
+                    });
+                    continue;
+                }
+                if size == 8 {
+                    match self.read_word(mem, addr + off) {
+                        Ok(w) => {
+                            fields.push(ptr_value(w));
+                            continue;
+                        }
+                        Err(e) => return self.uninit_or(e),
+                    }
+                }
+                return Err(InterpError::type_mismatch(
                     "codec load",
                     "a recorded (non-generic) field type",
                     format!("{name} variant {variant} field {i}"),
-                )
-            })?;
-            fields.push(self.load(mem, addr + off, fty)?);
+                ));
+            };
+            fields.push(self.load_sized(mem, addr + off, fty, Some(size))?);
         }
         Ok(Value::Enum {
             variant,
@@ -419,8 +483,8 @@ impl<'p> Codec<'p> {
                         format!("{ty:?}"),
                     )
                 })?;
-                for ((t, item), &(off, _)) in ts.iter().zip(items.iter()).zip(offsets.iter()) {
-                    self.store(mem, addr + off, t, item)?;
+                for ((t, item), &(off, size)) in ts.iter().zip(items.iter()).zip(offsets.iter()) {
+                    self.store_sized(mem, addr + off, t, item, Some(size))?;
                 }
                 Ok(())
             }
@@ -489,7 +553,7 @@ impl<'p> Codec<'p> {
                 }
                 Ok(())
             }
-            Ty::Adt(name) => self.store_adt(mem, addr, name, value),
+            Ty::Adt(name) => self.store_adt(mem, addr, name, value, None),
             Ty::Ref(pointee) => self.store_ref(mem, addr, pointee, value),
             Ty::FnPtr => {
                 let word = word_of(value)?;
@@ -562,12 +626,17 @@ impl<'p> Codec<'p> {
                 let Value::Tuple(items) = value else {
                     return false;
                 };
+                let Some((offsets, _)) = self.tuple_layout(ts) else {
+                    return false;
+                };
                 items.len() == ts.len()
-                    && self.tuple_layout(ts).is_some()
                     && ts
                         .iter()
                         .zip(items.iter())
-                        .all(|(t, item)| self.encodable(t, item))
+                        .zip(offsets.iter())
+                        .all(|((t, item), &(_, size))| {
+                            self.encodable_sized(t, item, Some(size))
+                        })
             }
             Ty::Array(elem, n) => {
                 if let (Ty::Uint(crate::ir::UintTy::U8), Value::Bytes(b)) = (&**elem, value) {
@@ -580,7 +649,7 @@ impl<'p> Codec<'p> {
                     && self.ty_size(elem).is_some()
                     && items.iter().all(|item| self.encodable(elem, item))
             }
-            Ty::Adt(name) => self.encodable_adt(name, value),
+            Ty::Adt(name) => self.encodable_adt(name, value, None),
             Ty::Ref(pointee) => match &**pointee {
                 Ty::Slice(_) | Ty::Str => match value {
                     Value::FatRef { base, len } => {
@@ -605,8 +674,18 @@ impl<'p> Codec<'p> {
         }
     }
 
-    fn encodable_adt(&self, name: &str, value: &Value) -> bool {
-        let Some(key) = self.layout_key(name) else {
+    /// Encodability of `value` at type `ty` at a
+    /// position whose layout size is known (see
+    /// `load_sized`).
+    fn encodable_sized(&self, ty: &Ty, value: &Value, size: Option<u64>) -> bool {
+        match ty {
+            Ty::Adt(name) => self.encodable_adt(name, value, size),
+            _ => self.encodable(ty, value),
+        }
+    }
+
+    fn encodable_adt(&self, name: &str, value: &Value, size: Option<u64>) -> bool {
+        let Some(key) = self.layout_key_sized(name, size) else {
             return false;
         };
         if self.is_union(name) {
@@ -648,12 +727,35 @@ impl<'p> Codec<'p> {
         else {
             return false;
         };
-        fields.len() == rows.len()
+        let ok = fields.len() == rows.len()
             && fields.len() == tys.len()
             && fields
                 .iter()
                 .zip(tys.iter())
-                .all(|(f, t)| t.as_ref().is_some_and(|t| self.encodable(t, f)))
+                .zip(rows.iter())
+                .all(|((f, t), &(_, size))| match t {
+                    Some(t) => self.encodable_sized(t, f, Some(size)),
+                    // The erased zero-sized marker (see
+                    // `load_adt`): encodable exactly in its
+                    // marker forms.
+                    None => {
+                        // The unrecorded field (see
+                        // `load_adt`): a zero-sized marker
+                        // in its marker forms, or a
+                        // word-sized field holding a value
+                        // with a word image.
+                        (size == 0
+                            && match f {
+                                Value::Unit | Value::Uninit => true,
+                                Value::Enum { fields, .. } => {
+                                    fields.is_empty()
+                                }
+                                _ => false,
+                            })
+                            || (size == 8 && word_of(f).is_ok())
+                    }
+                });
+        ok
     }
 
     fn store_ref(
@@ -695,12 +797,29 @@ impl<'p> Codec<'p> {
         }
     }
 
+    /// A store of `value` at type `ty` at a position
+    /// whose layout size is known (see `load_sized`).
+    fn store_sized(
+        &self,
+        mem: &mut GuestMemory,
+        addr: u64,
+        ty: &Ty,
+        value: &Value,
+        size: Option<u64>,
+    ) -> InterpResult<()> {
+        match ty {
+            Ty::Adt(name) => self.store_adt(mem, addr, name, value, size),
+            _ => self.store(mem, addr, ty, value),
+        }
+    }
+
     fn store_adt(
         &self,
         mem: &mut GuestMemory,
         addr: u64,
         name: &str,
         value: &Value,
+        size: Option<u64>,
     ) -> InterpResult<()> {
         if self.is_union(name) {
             return self.store_union(mem, addr, name, value);
@@ -712,7 +831,7 @@ impl<'p> Codec<'p> {
                 value.kind_name(),
             ));
         };
-        let key = self.layout_key(name).ok_or_else(|| {
+        let key = self.layout_key_sized(name, size).ok_or_else(|| {
             InterpError::type_mismatch("codec store", "an ADT with a recorded layout", name.to_string())
         })?;
         let rows = self
@@ -744,17 +863,33 @@ impl<'p> Codec<'p> {
             ));
         }
         for (i, (field, &(off, size))) in fields.iter().zip(rows.iter()).enumerate() {
-            let fty = tys.get(i).and_then(|t| t.as_ref()).ok_or_else(|| {
-                InterpError::type_mismatch(
+            let Some(fty) = tys.get(i).and_then(|t| t.as_ref()) else {
+                // The load side's unrecorded field (see
+                // `load_adt`): a zero-sized marker writes
+                // nothing; a word-sized field writes the
+                // value's word.
+                if size == 0 {
+                    continue;
+                }
+                if matches!(field, Value::Uninit) {
+                    mem.mark_uninit(addr + off, size)?;
+                    continue;
+                }
+                if size == 8 {
+                    let word = word_of(field)?;
+                    self.write_word(mem, addr + off, word)?;
+                    continue;
+                }
+                return Err(InterpError::type_mismatch(
                     "codec store",
                     "a recorded (non-generic) field type",
                     format!("{name} variant {variant} field {i}"),
-                )
-            })?;
+                ));
+            };
             if matches!(field, Value::Uninit) {
                 mem.mark_uninit(addr + off, size)?;
             } else {
-                self.store(mem, addr + off, fty, field)?;
+                self.store_sized(mem, addr + off, fty, field, Some(size))?;
             }
         }
         // The discriminant: a direct tag is its own span; a
@@ -960,28 +1095,62 @@ impl<'p> Codec<'p> {
     /// itself when the tables hold it, else the unique
     /// instance key whose base name it is (the rule
     /// `adt_instance_key` applies, without its cache).
-    fn layout_key(&self, name: &str) -> Option<String> {
+    fn layout_key_sized(&self, name: &str, size: Option<u64>) -> Option<String> {
         let program = self.program;
         if program.adt_layouts.contains_key(name) || program.adt_debug_shapes.contains_key(name) {
             return Some(name.to_string());
         }
-        let mut found: Option<String> = None;
-        let mut ambiguous = false;
+        let mut candidates: Vec<&String> = Vec::new();
         for key in program.adt_layouts.keys().chain(program.adt_debug_shapes.keys()) {
             let base = key.split('<').next().unwrap_or(key.as_str());
-            if base == name {
-                match &found {
-                    None => found = Some(key.clone()),
-                    Some(prev) if *prev != *key => ambiguous = true,
-                    _ => {}
+            if base == name && !candidates.contains(&key) {
+                candidates.push(key);
+            }
+        }
+        if let Some(size) = size {
+            let sized: Vec<&String> = candidates
+                .iter()
+                .copied()
+                .filter(|key| {
+                    program
+                        .adt_layouts
+                        .get(*key)
+                        .is_some_and(|&(s, _)| s == size)
+                })
+                .collect();
+            if !sized.is_empty() {
+                candidates = sized;
+            }
+        }
+        match candidates.len() {
+            0 => None,
+            1 => Some(candidates[0].clone()),
+            _ => {
+                let first = candidates[0];
+                let agree = |pick: &dyn Fn(&Program, &str) -> Option<String>| {
+                    let want = pick(program, first);
+                    candidates.iter().all(|key| pick(program, key) == want)
+                };
+                let layouts_agree = agree(&|p, k| {
+                    p.adt_layouts.get(k).map(|&(s, a)| format!("{s}/{a}"))
+                }) && agree(&|p, k| {
+                    p.adt_field_layouts.get(k).map(|rows| format!("{rows:?}"))
+                }) && agree(&|p, k| {
+                    p.adt_tag_layouts.get(k).map(|t| format!("{t:?}"))
+                }) && agree(&|p, k| {
+                    p.adt_niches.get(k).map(|n| format!("{n:?}"))
+                });
+                if layouts_agree {
+                    Some(first.clone())
+                } else {
+                    None
                 }
             }
         }
-        if ambiguous {
-            None
-        } else {
-            found
-        }
+    }
+
+    fn layout_key(&self, name: &str) -> Option<String> {
+        self.layout_key_sized(name, None)
     }
 
     /// The debug shape of an ADT definition (the lookup rule

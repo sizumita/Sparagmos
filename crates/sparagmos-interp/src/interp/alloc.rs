@@ -50,12 +50,33 @@ impl<'a> Interpreter<'a> {
         // The buffer may already be freed (the glue's own
         // walk, above): only a live allocation is this
         // note's to free.
-        let Value::Ref(RefTarget::Alloc { id, projection }) = &ptr else {
-            return;
+        // The buffer pointer travels in the allocation form
+        // or, since pointers became addresses, in the address
+        // form: either names this note's allocation when it
+        // is the block's base and the block is still live.
+        let live = match &ptr {
+            Value::Ref(RefTarget::Alloc { id, projection }) => {
+                self.alloc_ptr_is_base(*id, projection)
+                    && self.alloc_addrs.borrow().contains_key(id)
+            }
+            Value::Ref(RefTarget::Address(addr)) => {
+                matches!(self.alloc_at_heap_address(*addr), Some((_, 0)))
+            }
+            _ => return,
         };
-        if !projection.is_empty() || !self.alloc_addrs.borrow().contains_key(id) {
+        if !live {
             return;
         }
+        // The shim receives the block's base pointer: an
+        // element block's base also travels in the element-0
+        // form, which the deallocation path does not price.
+        let ptr = match ptr {
+            Value::Ref(RefTarget::Alloc { id, .. }) => Value::Ref(RefTarget::Alloc {
+                id,
+                projection: Vec::new(),
+            }),
+            other => other,
+        };
         let Some(shim) = self.program().alloc_shims.get("__rust_dealloc") else {
             return;
         };
@@ -228,6 +249,21 @@ impl<'a> Interpreter<'a> {
             vec![Value::Uint(size), align_arg],
         )?;
         Ok(Some(ptr))
+    }
+}
+
+/// Whether a decoded element value is uninitialised in
+/// every leaf: the lenient load of a position nothing
+/// was stored at. Aggregates are uninitialised when all
+/// their fields are; every other form is a stored value.
+fn value_wholly_uninit(value: &Value) -> bool {
+    match value {
+        Value::Uninit => true,
+        Value::Tuple(items) => items.iter().all(value_wholly_uninit),
+        Value::Enum { fields, .. } => {
+            fields.iter().all(value_wholly_uninit)
+        }
+        _ => false,
     }
 }
 
@@ -530,6 +566,24 @@ impl<'a> Interpreter<'a> {
         if exposed {
             self.alloc_exposed.borrow_mut().insert(new_id);
         }
+        // A sequence type on record counts the block's
+        // elements at the old extent: a reallocation that
+        // lands on a whole number of elements re-counts it,
+        // so element positions keep denominating in the
+        // element type rather than in a stale one-element
+        // array (whose loads return each element wrapped in
+        // the array's own one-field shape).
+        if let Some(Ty::Array(elem, _)) = self.alloc_ty(new_id) {
+            if let Some(elem_size) = self.ty_size_full(&elem) {
+                if elem_size > 0 && new_size % elem_size == 0 {
+                    let count = new_size / elem_size;
+                    self.record_alloc_ty(
+                        new_id,
+                        Ty::Array(elem, count),
+                    );
+                }
+            }
+        }
         Some(new_id)
     }
 
@@ -688,11 +742,44 @@ impl<'a> Interpreter<'a> {
             self.memory.borrow().read_bytes(addr, &mut bytes).ok()?;
             return Some(Value::Bytes(bytes));
         }
-        if let Some(ty) = info.ty {
-            if let Ok(value) = crate::interp::codec::Codec::lenient(&self.program())
-                .load(&self.memory.borrow(), addr, &ty)
-            {
-                return Some(value);
+        if info.elem_block {
+            // An element block's recorded type is its
+            // ELEMENT type, not a root type: loading the
+            // block whole at it would return its first
+            // element as the block's value, and every
+            // consumer that resolves the block whole (a
+            // slice's base value, a debug formatter's
+            // argument) would see one element where the
+            // sequence stands. The block's whole value is
+            // its element sequence, loaded element by
+            // element through the codec.
+            if let Some(elems) = self.elem_block_elements(id) {
+                // Only a fully initialised sequence is a
+                // whole value: a block with an unwritten
+                // tail (a buffer's spare capacity) has no
+                // whole value, and its consumers judge it
+                // through the element paths, which carry
+                // the length the block itself does not
+                // know.
+                if !elems.iter().any(value_wholly_uninit) {
+                    return Some(Value::Tuple(elems));
+                }
+            }
+        }
+        // An element block never loads whole at its recorded
+        // type: the record denominates the block's elements,
+        // so a whole load at it would return the first
+        // element as the block's value (and a subslice
+        // window over that scalar then judges against a
+        // one-element length). Its whole value is the
+        // element sequence above, or the byte string below.
+        if !info.elem_block {
+            if let Some(ty) = info.ty {
+                if let Ok(value) = crate::interp::codec::Codec::lenient(&self.program())
+                    .load(&self.memory.borrow(), addr, &ty)
+                {
+                    return Some(value);
+                }
             }
         }
         // A raw element block whose bytes are all
@@ -801,6 +888,152 @@ impl<'a> Interpreter<'a> {
             .ok_or_else(|| self.missing_alloc(id))
     }
 
+    /// The slot sequence of a memory-resident raw element
+    /// block, in the form the storage walks consume: one
+    /// slot per byte position of the block, holding the
+    /// element value that starts at that position in the
+    /// bucket region (positions before `ctrl_offset`, at
+    /// element starts, decoded by the codec's lenient
+    /// load -- an element's padding bytes stay
+    /// uninitialised by construction, so no whole-span
+    /// initialisation is demanded) and the raw byte at
+    /// every position from
+    /// `ctrl_offset` on. Positions holding no value stay
+    /// the uninitialised value. The block's bytes are the
+    /// only source: the walk over them sees exactly the
+    /// entries the block's memory holds, where the
+    /// handle-held form of the same block held them as a
+    /// slot tuple built by projected writes. `None` when
+    /// the block is handle-held, is not a raw element
+    /// block, or has no element type on record to decode
+    /// the bucket region with.
+    pub(crate) fn elem_block_slot_values(
+        &self,
+        id: u64,
+        ctrl_offset: usize,
+    ) -> Option<Vec<Value>> {
+        if self.alloc_is_handle_held(id) {
+            return None;
+        }
+        let info = self.alloc_entry(id)?;
+        if !info.elem_block {
+            return None;
+        }
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        let extent = info.size as usize;
+        if ctrl_offset > extent {
+            return None;
+        }
+        let elem_ty = self.alloc_ty(id)?;
+        let elem_size = usize::try_from(self.ty_size_full(&elem_ty)?).ok()?;
+        if elem_size == 0 {
+            return None;
+        }
+        let codec = crate::interp::codec::Codec::lenient(&self.program());
+        let mem = self.memory.borrow();
+        let mut slots = vec![Value::Uninit; extent];
+        let mut pos = 0usize;
+        while pos + elem_size <= ctrl_offset {
+            // The element's value is the lenient load at
+            // its position -- not a whole-span initialised
+            // check: an element's byte image includes its
+            // type's padding, which no store initialises,
+            // so a span test would refuse every padded
+            // element. A position nothing was stored at
+            // loads as the wholly-uninitialised value and
+            // keeps the uninitialised slot.
+            if let Ok(value) = codec.load(&mem, addr + pos as u64, &elem_ty) {
+                if !value_wholly_uninit(&value) {
+                    slots[pos] = value;
+                }
+            }
+            pos += elem_size;
+        }
+        if ctrl_offset < extent {
+            let bytes = mem
+                .read_bytes_maybe(
+                    addr + ctrl_offset as u64,
+                    (extent - ctrl_offset) as u64,
+                )
+                .ok()?;
+            for (i, byte) in bytes.into_iter().enumerate() {
+                slots[ctrl_offset + i] = match byte {
+                    Some(byte) => Value::Uint(byte as u128),
+                    None => Value::Uninit,
+                };
+            }
+        }
+        Some(slots)
+    }
+
+    /// The elements of a memory-resident raw element
+    /// block, one per element position of the block's
+    /// extent, decoded by the codec's lenient load at the
+    /// element type on record: the whole-load a consumer
+    /// of the block's sequence performs (a ring buffer's
+    /// slots for `vec_deque_elements`), where the
+    /// handle-held form of the same block held the
+    /// sequence as a tuple. A position nothing was stored
+    /// at reads as the uninitialised value (an element's
+    /// padding stays uninitialised by construction, so no
+    /// whole-span initialisation is demanded -- see
+    /// `elem_block_slot_values`). `None` when the block
+    /// is handle-held, is not a raw element block, or has
+    /// no element type on record to decode with.
+    pub(crate) fn elem_block_elements(
+        &self,
+        id: u64,
+    ) -> Option<Vec<Value>> {
+        if self.alloc_is_handle_held(id) {
+            return None;
+        }
+        let info = self.alloc_entry(id)?;
+        if !info.elem_block {
+            return None;
+        }
+        let addr = self.alloc_addrs.borrow().get(&id).copied()?;
+        let elem_ty = self.alloc_ty(id)?;
+        let elem_size =
+            usize::try_from(self.ty_size_full(&elem_ty)?).ok()?;
+        if elem_size == 0 {
+            return None;
+        }
+        let count = info.size as usize / elem_size;
+        let codec = crate::interp::codec::Codec::lenient(&self.program());
+        let mem = self.memory.borrow();
+        let mut out = Vec::with_capacity(count);
+        for k in 0..count {
+            let at = addr + (k * elem_size) as u64;
+            match codec.load(&mem, at, &elem_ty) {
+                Ok(value) if !value_wholly_uninit(&value) => {
+                    out.push(value)
+                }
+                _ => out.push(Value::Uninit),
+            }
+        }
+        Some(out)
+    }
+
+    /// The heap allocation whose range contains `addr`,
+    /// with the address's offset inside it: the heap half
+    /// of `resolve_address`, for consumers that hold a
+    /// bare address (an aggregate's buffer pointer in its
+    /// address form) and no frames to resolve through.
+    pub(crate) fn alloc_at_heap_address(
+        &self,
+        addr: u64,
+    ) -> Option<(u64, u64)> {
+        let ranges = self.heap_ranges.borrow();
+        let (base, (id, size, _)) =
+            ranges.range(..=addr).next_back()?;
+        let (base, id, size) = (*base, *id, *size);
+        if addr < base + size || addr == base {
+            Some((id, addr - base))
+        } else {
+            None
+        }
+    }
+
 
 
 
@@ -833,6 +1066,54 @@ impl<'a> Interpreter<'a> {
                     let mut out = vec![RefProj::Index(i)];
                     out.extend_from_slice(&projection[1..]);
                     return out;
+                }
+            }
+            // A byte displacement behind leading element
+            // steps that all denote the block's first
+            // element (a buffer pointer formed as the
+            // block's element 0, then offset in bytes by a
+            // raw-pointer add -- the shape a vector's
+            // `as_mut_ptr().add(len)` takes at O3): the
+            // steps before the displacement contribute
+            // position zero, so the whole prefix is the
+            // displacement's own byte position.
+            if let Some(at) = projection
+                .iter()
+                .position(|s| matches!(s, RefProj::ByteOffset(_)))
+            {
+                if at > 0
+                    && projection[..at]
+                        .iter()
+                        .all(|s| matches!(s, RefProj::Index(0)))
+                {
+                    if let RefProj::ByteOffset(d) = projection[at] {
+                        if let Ok(i) = usize::try_from(d) {
+                            // Over a block whose recorded
+                            // type is a sequence, positions
+                            // denominate in elements, so the
+                            // displacement folds to the
+                            // element index it names; over a
+                            // byte-denominated block it folds
+                            // to the byte slot itself.
+                            let folded = match self.alloc_ty(id) {
+                                Some(
+                                    Ty::Array(elem, _)
+                                    | Ty::Slice(elem),
+                                ) => self
+                                    .ty_size_full(&elem)
+                                    .filter(|size| {
+                                        *size > 0 && i as u64 % size == 0
+                                    })
+                                    .map(|size| i as u64 / size),
+                                _ => None,
+                            };
+                            let mut out = vec![RefProj::Index(
+                                folded.unwrap_or(i as u64) as usize,
+                            )];
+                            out.extend_from_slice(&projection[at + 1..]);
+                            return out;
+                        }
+                    }
                 }
             }
             // A field-first projection addresses the pointee's

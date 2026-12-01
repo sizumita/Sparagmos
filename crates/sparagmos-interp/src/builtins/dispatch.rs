@@ -8436,7 +8436,21 @@ impl<'a> Interpreter<'a> {
                                 ));
                             }
                             let target = self.deref_value(frames, &ptr)?;
-                            self.write_resolved(frames, &target, v)?;
+                            // The write carries the pointee
+                            // type the builtin already knows:
+                            // untyped, an element write into
+                            // the fresh block prices the value
+                            // by its own shape alone (a small
+                            // scalar lands as a byte write),
+                            // and the block's bytes diverge
+                            // from the value the box must read
+                            // back.
+                            self.write_resolved_typed(
+                                frames,
+                                &target,
+                                v,
+                                pointee_ty.as_ref(),
+                            )?;
                             let boxed = Value::Enum {
                                 variant: 0,
                                 fields: vec![ptr],

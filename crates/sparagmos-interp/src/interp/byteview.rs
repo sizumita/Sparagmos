@@ -1530,10 +1530,12 @@ impl<'a> Interpreter<'a> {
     ) -> InterpError {
         let verb = if read { "read" } else { "write" };
         match verdict {
-            ByteVerdict::Uninit => InterpError::UninitializedRead {
-                func: func.to_string(),
-                place: place.to_string(),
-            },
+            ByteVerdict::Uninit => {
+                InterpError::UninitializedRead {
+                    func: func.to_string(),
+                    place: place.to_string(),
+                }
+            }
             ByteVerdict::Outside(pos) => InterpError::UnsupportedProjection {
                 kind: format!(
                     "{verb} through a byte pointer at position {pos}, \
@@ -2488,7 +2490,7 @@ impl<'a> Interpreter<'a> {
             match self.byte_view_position(&base_ty, projection, 0)? {
                 Ok(p) => p,
                 Err(neg) => {
-                    return Some(Err(InterpError::UnsupportedProjection {
+                return Some(Err(InterpError::UnsupportedProjection {
                         kind: format!(
                             "write through a pointer displaced {neg} bytes from a value boundary"
                         ),
@@ -3890,6 +3892,24 @@ impl<'a> Interpreter<'a> {
         index: usize,
         elem: Option<&Ty>,
     ) -> InterpResult<Option<Resolved>> {
+        // A block-base target (the empty projection a raw
+        // allocation pointer carries): the sequence runs
+        // over the block's own flat element sequence from
+        // its first slot. Without this the sequence write
+        // falls to the scalar byte-patch fallback, which
+        // reads the fresh block's storage as a word and
+        // writes the word back with one byte replaced --
+        // a multi-element copy into a fresh allocation
+        // (an `alloc` block filled by `copy_nonoverlapping`)
+        // stored arena garbage beside the first element.
+        if let Resolved::Alloc { id, projection } = target {
+            if projection.is_empty() && self.is_elem_block(*id) {
+                return Ok(Some(Resolved::Alloc {
+                    id: *id,
+                    projection: vec![RefProj::Index(index)],
+                }));
+            }
+        }
         // A byte-displaced allocation target: the position
         // denominates in bytes, so the sequence's elements
         // advance from it by their byte size. The flat index
@@ -3940,9 +3960,32 @@ impl<'a> Interpreter<'a> {
         if let Resolved::Alloc { id, projection } = target {
             if self.is_elem_block(*id) {
                 if let [RefProj::Index(a)] = projection.as_slice() {
+                    // The step's denomination is the
+                    // block's: over a block with a type on
+                    // record (a sequence type, or the
+                    // element type the write side prices
+                    // positions by) the index names an
+                    // element, and the sequence advances by
+                    // elements; over a block with no type on
+                    // record the index names a byte slot
+                    // (the form `elem_block_projection`
+                    // makes of a byte displacement), and the
+                    // sequence advances by the copy's
+                    // element size in bytes -- advancing a
+                    // byte slot by the element count would
+                    // land each wider element one byte past
+                    // the previous one's start.
+                    let step = if self.alloc_ty(*id).is_some() {
+                        index
+                    } else {
+                        let elem_size = elem
+                            .and_then(|ty| self.ty_size(ty))
+                            .unwrap_or(1);
+                        index * elem_size as usize
+                    };
                     return Ok(Some(Resolved::Alloc {
                         id: *id,
-                        projection: vec![RefProj::Index(a + index)],
+                        projection: vec![RefProj::Index(a + step)],
                     }));
                 }
             }

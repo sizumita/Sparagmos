@@ -876,7 +876,9 @@ impl<'a> Interpreter<'a> {
                         self.extern_type_size_align_abort(frames, &name)
                     );
                 }
-                self.exec_dstmt(frames, body, dstmt)?;
+                if let Err(e) = self.exec_dstmt(frames, body, dstmt) {
+                    return Err(e);
+                }
                 continue;
             }
 
@@ -4175,7 +4177,9 @@ impl<'a> Interpreter<'a> {
             }
             Rvalue::Len(place) => {
                 let value = self.read_place(frames, body, place)?;
-                let len = self.fat_deref_len(frames, body, place);
+                let len = self
+                    .declared_array_len(body, place)
+                    .or_else(|| self.fat_deref_len(frames, body, place));
                 let len = match len {
                     Some(len) => Some(len),
                     None => value
