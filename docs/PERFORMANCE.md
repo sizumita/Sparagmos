@@ -599,3 +599,36 @@ every constant touch. vec_push_sum_s remains above the
 gate at 2.29x, essentially unchanged from M1-4: as
 recorded there, its cost is the per-push interpreter
 path itself, which this increment does not shorten.
+## Update 2026-12-01 (gpu-3070): legacy model and migration scaffolding deleted (M1-6)
+
+The final phase-1 increment deletes the migration
+scaffolding: the `--memory-model` driver switch and the
+`MemoryModel` selection it fed (never read by any execution
+path since the M1-3 default flip — the stores it selected
+between retired in M1-3/M1-4/M1-5), the R1 census
+instrumentation whose substrate evidence M1-1 gathered,
+and the dead code the compiler flags with no call sites.
+The byte model is now the only model, unconditionally; no
+execution path changes. End-to-end driver runs
+(`sparagmos-driver run`, release, gpu-3070; large kernels
+median of 3, small median of 5), against the legacy-model
+driver (ea7df229, pre-migration) and the M1-5 pass:
+
+| kernel | legacy | M1-5 | M1-6 | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.471 s | 11.606 s | 1.94x |
+| fib_rec | 9.758 s | 16.124 s | 15.988 s | 1.64x |
+| matmul_kernel | 5.350 s | 9.725 s | 9.659 s | 1.81x |
+| loop_sum_s | 0.189 s | 0.303 s | 0.303 s | 1.60x |
+| fib_rec_s | 0.272 s | 0.412 s | 0.410 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.304 s | 0.303 s | 1.51x |
+| vec_push_sum_s | 0.279 s | 0.640 s | 0.645 s | 2.31x |
+| string_concat_s | 0.267 s | 0.281 s | 0.282 s | 1.06x |
+
+Seven of the eight kernels are within 2x of the legacy
+model, unchanged from M1-5 within measurement noise, as
+expected of a deletion-only increment. vec_push_sum_s
+remains above the gate at 2.31x (2.29x at M1-5): its cost
+is the per-push interpreter path itself, which no phase-1
+increment shortens; it is the standing performance debt
+the migration leaves to the dedicated performance work.

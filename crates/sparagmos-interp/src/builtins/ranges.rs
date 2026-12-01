@@ -518,18 +518,6 @@ pub(super) fn uint_arg_bits(value: &Value, name: &str) -> InterpResult<u64> {
     }
 }
 
-/// A `u64`/`u32` argument of a time constructor.
-fn uint_arg(value: &Value, name: &str) -> InterpResult<u64> {
-    match value {
-        Value::Uint(n) => Ok(*n as u64),
-        other => Err(InterpError::type_mismatch(
-            format!("builtin {name}"),
-            "an unsigned integer",
-            other.kind_name(),
-        )),
-    }
-}
-
 /// Registration fragment of the builtin name registry: the
 /// range `contains` surface.
 ///

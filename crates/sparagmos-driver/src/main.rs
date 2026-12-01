@@ -1036,7 +1036,6 @@ fn driver_main_inner() {
     let mut compiler_stdout: Option<String> = None;
     let mut guest_stderr_file: Option<String> = None;
     let mut guest_stdout_passthrough = false;
-    let mut memory_model = sparagmos_interp::MemoryModel::Bytes;
     let mut guest_env_file: Option<String> = None;
     let mut guest_cwd: Option<String> = None;
     let mut guest_program_name: Option<String> = None;
@@ -1072,21 +1071,6 @@ fn driver_main_inner() {
             }
             "--guest-stdout-passthrough" => {
                 guest_stdout_passthrough = true;
-            }
-            "--memory-model" => {
-                i += 1;
-                let value = argv.get(i).cloned().unwrap_or_else(|| {
-                    eprintln!("--memory-model needs a value (legacy|bytes)");
-                    exit_process(2);
-                });
-                memory_model = match value.as_str() {
-                    "legacy" => sparagmos_interp::MemoryModel::Legacy,
-                    "bytes" => sparagmos_interp::MemoryModel::Bytes,
-                    _ => {
-                        eprintln!("--memory-model: unknown model {value:?} (legacy|bytes)");
-                        exit_process(2);
-                    }
-                };
             }
             "--guest-env-file" => {
                 i += 1;
@@ -1273,7 +1257,7 @@ fn driver_main_inner() {
                 }));
             }
             "-h" | "--help" => {
-    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--memory-model <legacy|bytes>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
+    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
                 return;
             }
             other if input.is_none() && !other.starts_with('-') => {
@@ -1287,7 +1271,7 @@ fn driver_main_inner() {
         i += 1;
     }
     let Some(input) = input else {
-        eprintln!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--memory-model <legacy|bytes>] [--dump <path>]");
+        eprintln!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--dump <path>]");
         exit_process(2);
     };
     // A compiletest check compilation (`--emit=metadata`)
@@ -1843,7 +1827,6 @@ fn driver_main_inner() {
                     stack_protector,
                     sigpipe,
                     entry_shim_visible,
-                    memory_model,
                     debug_script.as_deref(),
                     &debug_dialect,
                     hide_locals,
@@ -1920,7 +1903,6 @@ fn driver_main_inner() {
                     stack_protector,
                     sigpipe,
                     entry_shim_visible,
-                    memory_model,
                     &tool_programs,
                     guest_stderr_file.as_deref(),
                     guest_stdout_passthrough,
@@ -1932,9 +1914,6 @@ fn driver_main_inner() {
                     coverage_color,
                     coverage_counts_out.as_deref(),
                 );
-                // The R1 census report (issue #1162),
-                // printed only when SPARAGMOS_CENSUS is set.
-                sparagmos_interp::print_census_report_if_enabled();
                 exit_process(run_code);
             }
             print_convert_report(&c, &input);

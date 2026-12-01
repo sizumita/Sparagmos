@@ -374,15 +374,6 @@ pub(crate) enum SocketEntry {
 }
 
 impl SocketEntry {
-    /// The guest-selected nonblocking mode of the entry.
-    pub(crate) fn nonblocking(&self) -> bool {
-        match self {
-            SocketEntry::Listener { nonblocking, .. }
-            | SocketEntry::Stream { nonblocking, .. }
-            | SocketEntry::Udp { nonblocking, .. } => *nonblocking,
-        }
-    }
-
     /// Record the guest-selected nonblocking mode.
     pub(crate) fn set_nonblocking(&mut self, value: bool) {
         match self {

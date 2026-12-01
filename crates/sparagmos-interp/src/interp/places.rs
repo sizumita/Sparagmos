@@ -3505,17 +3505,6 @@ pub(crate) fn fat_slice_elem_is_string_carrier(ty: &Ty) -> Option<bool> {
     }
 }
 
-/// Whether a bulk sequence's element type is a string carrier
-/// (see `fat_slice_elem_is_string_carrier`): an element whose
-/// stored value is the string data itself.
-fn elem_is_string_carrier(elem: &Ty) -> bool {
-    match elem {
-        Ty::Adt(name) => is_string_adt_name(name),
-        Ty::Ref(pointee) => matches!(&**pointee, Ty::Str),
-        _ => false,
-    }
-}
-
 /// Whether a value is a leaf-data aggregate: an aggregate
 /// whose fields are all scalars — a byte buffer's stored
 /// form, a scalar array's. Such a value is data, not a

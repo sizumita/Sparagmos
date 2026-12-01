@@ -3,7 +3,7 @@
 
 use sparagmos_interp::ir::*;
 use sparagmos_interp::{
-    interpret, InterpConfig, InterpError, Interpreter, MemoryModel, SigpipeInit, Value,
+    interpret, InterpConfig, InterpError, Interpreter, SigpipeInit, Value,
 };
 
 fn bb(statements: Vec<Statement>, terminator: TerminatorKind) -> BasicBlockData {
@@ -539,7 +539,6 @@ fn step_limit_stops_infinite_loop() {
             thread_quantum: 8192,
             stdout_sink: None,
             sigpipe: SigpipeInit::Default,
-            memory_model: MemoryModel::Legacy,
         },
     );
     let err = interp.run("forever", vec![]).unwrap_err();
@@ -673,7 +672,6 @@ fn call_depth_limit_stops_unbounded_recursion() {
             thread_quantum: 8192,
             stdout_sink: None,
             sigpipe: SigpipeInit::Default,
-            memory_model: MemoryModel::Legacy,
         },
     );
     let err = interp.run("f", vec![]).unwrap_err();
