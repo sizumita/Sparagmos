@@ -876,3 +876,46 @@ a host shared with unrelated work). loop_sum reads
 previous pass. vec_push_sum_s remains above the gate
 at 2.47x, the standing performance debt, unchanged in
 kind.
+
+
+## Update 2026-12-02 (gpu-3070): inherent-method spellings reach the module claim (phase 2, str claims)
+
+A caller naming a library item by its inherent-method
+spelling now reaches the builtin claim registered under
+the module spelling: the qualified name lookup retries a
+name carrying an inherent impl segment with the segment
+removed, so `core::str::<impl str>::from_utf8` is served
+by the `StrFromUtf8` model its module twin
+`core::str::from_utf8` was already claimed under -- the
+call the buffered readers' `read_line` tail makes, which
+previously had no claim and no collectable body in the
+default configuration. Under a MIR sysroot the claim
+retires for both spellings, so both bodies are collected
+from std's own MIR there, as the method spelling's
+always was. The change is in name resolution only: no
+execution path gains work beyond one failed lookup retry
+for names no spelling claims, and no kernel path
+consults a library name at run time at all. End-to-end
+driver runs (`sparagmos-driver run`, release, gpu-3070;
+large kernels median of 3, small median of 5), against
+the legacy-model driver (ea7df229, pre-migration) and
+the io read path pass:
+
+| kernel | legacy | io-read pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.092 s | 11.742 s | 1.96x |
+| fib_rec | 9.758 s | 16.451 s | 16.643 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.248 s | 9.998 s | 1.87x |
+| loop_sum_s | 0.189 s | 0.317 s | 0.311 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.421 s | 0.423 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.321 s | 0.316 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.690 s | 0.698 s | 2.50x |
+| string_concat_s | 0.267 s | 0.287 s | 0.286 s | 1.07x |
+
+Every kernel is within noise of the io read path pass
+(the largest moves are loop_sum, 12.092 s to 11.742 s,
+and matmul_kernel, 10.248 s to 9.998 s, both downward).
+loop_sum reads 1.96x on this run, inside the same noise
+band around the 2x gate as the previous passes.
+vec_push_sum_s remains above the gate at 2.50x, the
+standing performance debt, unchanged in kind.
