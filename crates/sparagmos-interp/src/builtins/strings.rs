@@ -11,6 +11,24 @@ use crate::value::{FmtArguments, RefProj, RefTarget, Value};
 
 use super::*;
 
+/// Whether a value denotes a vector's element sequence, in
+/// any of the forms the model holds a vector in: the real
+/// aggregate (its bookkeeping fields, the buffer behind its
+/// pointer), the element aggregate (a byte vector's elements
+/// as scalar fields), or the sparse element form.
+fn vec_sequence_value(value: &Value) -> bool {
+    match value {
+        Value::SparseVec { .. } => true,
+        Value::Enum { fields, .. } => {
+            crate::builtins::vec_real_aggregate_parts(value).is_some()
+                || fields
+                    .iter()
+                    .all(|f| matches!(f, Value::Uint(_) | Value::Int(_)))
+        }
+        _ => false,
+    }
+}
+
 impl<'a> Interpreter<'a> {
     /// Validate a `strto*` call and read its operands: the
     /// string argument as a host C string and the `base`
@@ -308,8 +326,8 @@ impl<'a> Interpreter<'a> {
         let s = self.resolve_string(frames, receiver)?;
         let len = s.len() as u128;
         let base = match receiver {
-            Value::Ref(_) => receiver.clone(),
-            Value::FatRef { base, .. } => (**base).clone(),
+            Value::Ref(_) => self.string_data_base(frames, receiver),
+            Value::FatRef { base, .. } => self.string_data_base(frames, base),
             _ => Value::Tuple(
                 s.as_bytes()
                     .iter()
@@ -321,6 +339,42 @@ impl<'a> Interpreter<'a> {
             base: Box::new(base),
             len,
         })
+    }
+
+    /// The base a byte view of a string denotes. A string the
+    /// model holds as its abstract text (or in its byte-vector
+    /// element form) denotes its bytes at the base itself, and
+    /// the base stands. A string in its aggregate form -- the
+    /// `String` value an executed body builds by wrapping its
+    /// vector (`String { vec }`, the shape
+    /// `String::from_utf8_unchecked`'s body leaves) -- denotes
+    /// its bytes one field in: the byte sequence is the
+    /// vector field's element sequence, not the aggregate's
+    /// field list. A base left denoting the aggregate itself
+    /// is read element-wise as that field list (element 0 the
+    /// vector value, the rest out of range), so for that form
+    /// the base is the same reference projected into field 0,
+    /// where the element machinery already reads a vector's
+    /// elements in either of the vector's own forms.
+    fn string_data_base(&self, frames: &[Frame], base: &Value) -> Value {
+        let Value::Ref(target) = base else {
+            return base.clone();
+        };
+        let Ok(resolved) = self.deref_value(frames, base) else {
+            return base.clone();
+        };
+        let Ok(pointee) = self.read_resolved(frames, &resolved) else {
+            return base.clone();
+        };
+        let Value::Enum { fields, .. } = &pointee else {
+            return base.clone();
+        };
+        if fields.len() == 1 && vec_sequence_value(&fields[0]) {
+            if let Some(projected) = target.projected(RefProj::Field(0)) {
+                return Value::Ref(projected);
+            }
+        }
+        base.clone()
     }
 
     /// The string data a value denotes: the value itself, or the
