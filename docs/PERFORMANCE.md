@@ -957,3 +957,37 @@ the str claims pass:
 Every kernel is within noise of the str claims pass.
 vec_push_sum_s remains above the gate at 2.52x, the
 standing performance debt, unchanged in kind.
+
+## Update 2026-12-03 (gpu-3070): range windows over a bare sequence value keep the parent's address (phase 2, gw3b family)
+
+A range window over an aggregate the modelled `Index`
+claim hands over as the bare value itself -- a byte-array
+constant materialises as its byte value, with no
+reference form around it -- is now built over the value
+entered by the subslice step, the same root the whole
+value's data pointer prices from, instead of falling
+back to a snapshot of the window's elements. The counted
+`Rc`/`Arc` slice conversion takes its element sequence
+through the shared element extraction, so a byte window
+resolved to its byte value converts like any other
+element sequence. The added work on execution paths is
+one form check per range-window base resolution.
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5), against the legacy-model driver
+(ea7df229, pre-migration) and the gw3 pass:
+
+| kernel | legacy | gw3 pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.169 s | 12.239 s | 2.05x |
+| fib_rec | 9.758 s | 16.704 s | 16.379 s | 1.68x |
+| matmul_kernel | 5.350 s | 10.203 s | 10.217 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.315 s | 0.314 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.425 s | 0.419 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.322 s | 0.320 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.703 s | 0.707 s | 2.53x |
+| string_concat_s | 0.267 s | 0.292 s | 0.286 s | 1.07x |
+
+Every kernel is within noise of the gw3 pass.
+vec_push_sum_s remains above the gate at 2.53x, the
+standing performance debt, unchanged in kind.

@@ -10,6 +10,17 @@
 //! native run fixes at the element offsets; the driver
 //! must print the same differences.
 //!
+//! A range window over an array constant is the same
+//! family one form over: a byte-array constant
+//! materialises as its bare `Bytes` value, and the
+//! modelled `Index` claim hands that value over with no
+//! reference form around it, so the window's base is the
+//! value itself entered by the subslice step. The
+//! element-reference spellings over a slice constant
+//! formed through std's real `Index` body under the MIR
+//! sysroot belong here too: they price through the same
+//! address resolution the claim path uses.
+//!
 //! The second surface is a byte-string constant reaching
 //! an operation in its bare `Bytes` form: `read_line`
 //! over a `BufReader<Cursor<&[u8]>>` whose cursor type is
@@ -192,6 +203,23 @@ fn main() {
 
 const ARRAY_STDOUT: &str = "aelem0=0\naelem7=7\n";
 
+/// The range-window spellings over an array constant:
+/// every window's data pointer against the whole
+/// constant's, plus the window's bytes read back through
+/// the view. The constant materialises as its bare byte
+/// value, so the window's base is that value itself.
+const ARRAY_SUBSLICE_GUEST: &str = r#"const A: [u8; 16] = *b"0123456789abcdef";
+fn main() {
+    let w = A.as_ptr() as i64;
+    println!("full={}", A[0..16].as_ptr() as i64 - w);
+    println!("from0={}", A[0..9].as_ptr() as i64 - w);
+    println!("sub={}", A[7..9].as_ptr() as i64 - w);
+    println!("bytes={:?}", &A[7..9]);
+}
+"#;
+
+const ARRAY_SUBSLICE_STDOUT: &str = "full=0\nfrom0=0\nsub=7\nbytes=[55, 56]\n";
+
 /// The annotated-cursor `read_line`: the byte-string
 /// constant reaches the read machinery as a bare byte
 /// value whose metadata the run needs before any claim.
@@ -223,6 +251,33 @@ fn const_subslice_addresses_mir_sysroot() {
 #[test]
 fn const_element_addresses_default_config() {
     assert_default_run("element-default", ELEMENT_GUEST, 0, ELEMENT_STDOUT, "");
+}
+
+#[test]
+fn const_element_addresses_mir_sysroot() {
+    assert_mir_run("element-mir", ELEMENT_GUEST, 0, ELEMENT_STDOUT, "");
+}
+
+#[test]
+fn const_array_subslice_addresses_default_config() {
+    assert_default_run(
+        "array-subslice-default",
+        ARRAY_SUBSLICE_GUEST,
+        0,
+        ARRAY_SUBSLICE_STDOUT,
+        "",
+    );
+}
+
+#[test]
+fn const_array_subslice_addresses_mir_sysroot() {
+    assert_mir_run(
+        "array-subslice-mir",
+        ARRAY_SUBSLICE_GUEST,
+        0,
+        ARRAY_SUBSLICE_STDOUT,
+        "",
+    );
 }
 
 #[test]
