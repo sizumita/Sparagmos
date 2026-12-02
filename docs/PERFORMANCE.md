@@ -991,3 +991,48 @@ median of 5), against the legacy-model driver
 Every kernel is within noise of the gw3 pass.
 vec_push_sum_s remains above the gate at 2.53x, the
 standing performance debt, unchanged in kind.
+
+## Update 2026-12-03 (gpu-3070): string formation over a slice cast from an enum array (phase 2, enum-str family)
+
+A byte slice cast from a `#[repr(u8)]` enum array holds
+its elements in their stored enum form; the formations
+and byte-denominated readings over such a slice now
+take each element as the byte its discriminant denotes
+at its storage position, judged from the position's own
+evidence (a union field's recorded scalar shape, or the
+declared-type walk to the enum's tag table, across
+sub-slice windows and denomination steps). The judgement
+is shared by the string formation (`BytesToStr`), the
+`Write` sink's buffer reading, the FFI byte arguments,
+the path bytes, the fat-reference byte reading, the
+byte-range scan behind the slice comparisons, the
+C-string scan, the `memchr` scan, and the
+byte-denominated copies out of the slice (`to_vec`,
+`extend_from_slice`), which convert at the copy, before
+the positions the evidence lives in are gone. Element
+positions inside such a slice compose through the
+projection algebra for a union-field array base and a
+window base, and a trailing denomination step peels as
+an entry step. The added work on execution paths is one
+stored-form check per element in those funnels (a plain
+byte element answers immediately) and the evidence walk
+only for an element actually in the enum form.
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5), against the legacy-model driver
+(ea7df229, pre-migration) and the gw3b pass:
+
+| kernel | legacy | gw3b pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.239 s | 11.902 s | 1.99x |
+| fib_rec | 9.758 s | 16.379 s | 16.790 s | 1.72x |
+| matmul_kernel | 5.350 s | 10.217 s | 10.193 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.314 s | 0.312 s | 1.65x |
+| fib_rec_s | 0.272 s | 0.419 s | 0.425 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.320 s | 0.320 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.707 s | 0.702 s | 2.52x |
+| string_concat_s | 0.267 s | 0.286 s | 0.292 s | 1.09x |
+
+Every kernel is within noise of the gw3b pass.
+vec_push_sum_s remains above the gate at 2.52x, the
+standing performance debt, unchanged in kind.

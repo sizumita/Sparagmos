@@ -174,15 +174,11 @@ impl<'a> Interpreter<'a> {
             // byte its discriminant denotes, judged from the
             // element position's own storage evidence; any
             // other element keeps the plain integer reading.
-            if let Value::Enum { variant, fields } = &item {
-                if fields.is_empty() {
-                    if let Some(byte) = self.slice_enum_element_byte(
-                        frames, value, index, *variant,
-                    ) {
-                        out.push(byte);
-                        continue;
-                    }
-                }
+            if let Some(byte) =
+                self.enum_slice_element_byte(frames, value, index, &item)
+            {
+                out.push(byte);
+                continue;
             }
             out.push(as_u128(&item, name)? as u8);
         }

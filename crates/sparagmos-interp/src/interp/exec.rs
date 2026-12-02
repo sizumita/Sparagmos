@@ -3127,11 +3127,14 @@ impl<'a> Interpreter<'a> {
     /// The string data value a byte-string value denotes
     /// (see [`Rvalue::BytesToStr`]): the value itself when it
     /// already is string data; otherwise the text its bytes
-    /// form. A value whose bytes the model cannot read, or
-    /// whose bytes are not valid UTF-8 (undefined behaviour
-    /// in the guest), is returned unchanged, keeping the
-    /// behaviour such a value has today at the string
-    /// consumers that meet it.
+    /// form -- an element in a stored form that is not a byte
+    /// (a fieldless enum element of a slice cast from an enum
+    /// array) contributing the byte its discriminant denotes
+    /// at its storage position. A value whose bytes the model
+    /// cannot read, or whose bytes are not valid UTF-8
+    /// (undefined behaviour in the guest), is returned
+    /// unchanged, keeping the behaviour such a value has
+    /// today at the string consumers that meet it.
     fn bytes_as_str(&self, frames: &[Frame], value: &Value) -> Value {
         if let Value::Str(_) = value {
             return value.clone();
@@ -3140,13 +3143,23 @@ impl<'a> Interpreter<'a> {
             return value.clone();
         };
         let mut bytes = Vec::with_capacity(elems.len());
-        for elem in &elems {
+        for (index, elem) in elems.iter().enumerate() {
             match elem {
                 Value::Uint(b) => bytes.push(*b as u8),
                 Value::Int(b) if (0..=255).contains(b) => {
                     bytes.push(*b as u8)
                 }
-                _ => return value.clone(),
+                // A fieldless enum element (a byte slice cast
+                // from an enum array -- std's escape
+                // formatting hands exactly such a slice to
+                // `from_utf8_unchecked`) contributes the byte
+                // its discriminant denotes at its storage
+                // position; an element no evidence covers
+                // keeps the unchanged-value fallback above.
+                _ => match self.enum_slice_element_byte(frames, value, index, elem) {
+                    Some(b) => bytes.push(b),
+                    None => return value.clone(),
+                },
             }
         }
         match String::from_utf8(bytes) {

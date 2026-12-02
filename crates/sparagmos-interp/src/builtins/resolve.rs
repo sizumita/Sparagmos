@@ -546,7 +546,29 @@ impl<'a> Interpreter<'a> {
         }
         let mut out = Vec::new();
         loop {
-            match self.read_seq_at(frames, &target, out.len())? {
+            let elem = self.read_seq_at(frames, &target, out.len())?;
+            // A fieldless enum element (a byte slice cast
+            // from an enum array) contributes the byte its
+            // discriminant denotes at its storage position,
+            // judged from the position itself, as in
+            // `read_byte_range`; an element no evidence
+            // covers keeps the stored form and meets the
+            // mismatch below.
+            let elem = match &elem {
+                Value::Enum { variant, fields } if fields.is_empty() => {
+                    match self.resolved_enum_element_byte(
+                        frames,
+                        &target,
+                        out.len(),
+                        *variant,
+                    ) {
+                        Some(b) => Value::Uint(b as u128),
+                        None => elem,
+                    }
+                }
+                _ => elem,
+            };
+            match elem {
                 Value::Uint(0) => return Ok(out),
                 Value::Uint(b) => out.push(b as u8),
                 // A signed byte element (an `i8` holding a byte
