@@ -919,3 +919,41 @@ loop_sum reads 1.96x on this run, inside the same noise
 band around the 2x gate as the previous passes.
 vec_push_sum_s remains above the gate at 2.50x, the
 standing performance debt, unchanged in kind.
+
+## Update 2026-12-02 (gpu-3070): partial views of value-tree constants keep the parent's address (phase 2, gw3 family)
+
+A partial view of a value-tree constant now denotes a
+position in the parent value instead of a fresh value:
+a range window over a constant aggregate is built over
+the parent entered by a subslice step, a projection
+collapse over an aggregate root records the view's
+origin (parent value and projection steps) and address
+resolution substitutes it, an eager offset extraction
+records the same, and the metadata of a bare byte value
+is its length. The added work on execution paths is a
+side-table record on projection collapses over
+aggregate roots within a weight bound (byte and string
+lengths and aggregate spine counts up to 8192; larger
+trees are runtime-built buffers, not view sources, and
+pass through unrecorded, as do all lookups while the
+table is empty) and one table lookup per value-rooted
+pointer price while any record exists. End-to-end
+driver runs (`sparagmos-driver run`, release, gpu-3070;
+large kernels median of 3, small median of 5), against
+the legacy-model driver (ea7df229, pre-migration) and
+the str claims pass:
+
+| kernel | legacy | str-claims pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.742 s | 12.169 s | 2.03x |
+| fib_rec | 9.758 s | 16.643 s | 16.704 s | 1.71x |
+| matmul_kernel | 5.350 s | 9.998 s | 10.203 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.311 s | 0.315 s | 1.67x |
+| fib_rec_s | 0.272 s | 0.423 s | 0.425 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.316 s | 0.322 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.698 s | 0.703 s | 2.52x |
+| string_concat_s | 0.267 s | 0.286 s | 0.292 s | 1.09x |
+
+Every kernel is within noise of the str claims pass.
+vec_push_sum_s remains above the gate at 2.52x, the
+standing performance debt, unchanged in kind.

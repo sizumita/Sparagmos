@@ -1255,6 +1255,18 @@ pub struct Interpreter<'a> {
     /// denotes a pointer to a view by its block, so a
     /// materialising cast preserves the pointer's identity.
     mat_origins: std::cell::RefCell<sparagmos_mir::FastMap<String, Value>>,
+    /// The origins of materialised views of value trees,
+    /// keyed by the view's rendering and mapping to the
+    /// parent value and the projection steps the view
+    /// denotes in it (see
+    /// [`Interpreter::note_value_origin`]): address
+    /// resolution denotes a pointer to a view by the
+    /// position it denotes in its parent, so a partial
+    /// view of a constant aggregate shares the parent's
+    /// allocation instead of interning as a fresh one.
+    value_origins: std::cell::RefCell<
+        sparagmos_mir::FastMap<String, (Value, Vec<crate::value::RefProj>)>,
+    >,
 }
 
 /// How an assignment's rvalue treats an operand that carries
@@ -2063,6 +2075,7 @@ impl<'a> Interpreter<'a> {
             decoded: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             adt_instance_keys: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             mat_origins: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            value_origins: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             debug_ctl: None,
         };
         interp.init_address_space();

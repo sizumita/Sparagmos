@@ -163,6 +163,24 @@ impl<'a> Interpreter<'a> {
                     .first()
                     .and_then(storage_stride)
                     .or(leaf_denom),
+                // A fat pointer's elements are its base's:
+                // a sequence step over the fat value
+                // denominates as the same step over the
+                // aggregate it points at (a window over a
+                // slice constant's root is the shape a
+                // subslice of the constant takes).
+                Value::FatRef { base, .. } => match &**base {
+                    Value::Bytes(_) | Value::Str(_) => Some(1),
+                    Value::Tuple(items) => items
+                        .first()
+                        .and_then(storage_stride)
+                        .or(leaf_denom),
+                    Value::SparseVec { elems, .. } => elems
+                        .first()
+                        .and_then(storage_stride)
+                        .or(leaf_denom),
+                    _ => leaf_denom,
+                },
                 _ => None,
             }
         };
@@ -184,6 +202,41 @@ impl<'a> Interpreter<'a> {
                     elems.get(idx).or_else(|| elems.first()).cloned()
                 }
                 _ => None,
+            }
+        }
+        // The window a `Subslice` step denotes in a
+        // materialised sequence value: the sub-sequence
+        // itself, so a step that follows the window -- a
+        // second `Subslice` nested by a windowed base's
+        // entry suffix, or an `Index` into the window --
+        // denominates over the window's elements. The
+        // window's first element alone cannot serve: it
+        // sizes a following index step but not a following
+        // window step over scalar elements. Forms with no
+        // materialised window (a fat pointer's pointee is
+        // not the value's own elements) keep the
+        // first-element oracle.
+        fn window_at(value: &Value, start: usize, len: usize) -> Option<Value> {
+            let end = start.checked_add(len)?;
+            match value {
+                Value::Tuple(items) => items
+                    .get(start..end)
+                    .map(|s| Value::Tuple(s.to_vec())),
+                Value::Bytes(b) => b
+                    .get(start..end)
+                    .map(|s| Value::Bytes(s.to_vec())),
+                Value::Str(t) => t
+                    .as_bytes()
+                    .get(start..end)
+                    .map(|s| Value::Bytes(s.to_vec())),
+                Value::SparseVec { elems, .. } => elems
+                    .get(start..end)
+                    .map(|s| Value::SparseVec {
+                        elems: s.to_vec(),
+                        len: len as u128,
+                        cap: len as u128,
+                    }),
+                _ => element_at(value, start),
             }
         }
         fn field_at(value: &Value, idx: usize) -> Option<Value> {
@@ -327,7 +380,7 @@ impl<'a> Interpreter<'a> {
                 }
                 RefProj::Subslice {
                     offset: start,
-                    ..
+                    len: sub_len,
                 } => {
                     let ty_step = ty_cur
                         .as_ref()
@@ -362,11 +415,12 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    // The window's first element is the shape
-                    // oracle for the steps that follow.
+                    // The window itself is the shape oracle
+                    // for the steps that follow (see
+                    // `window_at`).
                     val_cur = val_cur
                         .as_ref()
-                        .and_then(|v| element_at(v, *start));
+                        .and_then(|v| window_at(v, *start, *sub_len));
                 }
                 RefProj::Downcast(v) => {
                     variant = *v;
@@ -1732,6 +1786,21 @@ impl<'a> Interpreter<'a> {
             // A fat pointer's data address is its base's: the
             // metadata word is not part of the address.
             Value::FatRef { base, .. } => {
+                // A materialised view in fat form (see
+                // `note_value_origin`): its data address is
+                // the position it denotes in its parent, not
+                // a fresh carve for the view value.
+                if self.has_value_origin(value) {
+                    let target = RefTarget::Value(
+                        Box::new(value.clone()),
+                        Vec::new(),
+                    );
+                    if let Some(addr) =
+                        self.target_address(frames, &target, leaf_ty)
+                    {
+                        return Some(addr);
+                    }
+                }
                 let elem = match leaf_ty {
                     Some(Ty::Slice(elem)) => Some(&**elem),
                     _ => None,
@@ -3501,6 +3570,16 @@ impl<'a> Interpreter<'a> {
                 displaced(self.alloc_address(*id)?, offset)
             }
             RefTarget::Value(base, projection) => {
+                // A materialised view of a value tree (see
+                // `note_value_origin`) prices as the position
+                // it denotes in its parent, not as the fresh
+                // value it was materialised as: substitute the
+                // parent, with the recorded steps prepended to
+                // the target's own projection.
+                let (base_owned, projection_owned) =
+                    self.denominated_value_target(base, projection);
+                let base = &base_owned;
+                let projection = &projection_owned;
                 // An empty fat pointer's element-0 position is
                 // its base pointer itself (see the FatRef arm of
                 // `project_value`): the position addresses as
@@ -3511,7 +3590,7 @@ impl<'a> Interpreter<'a> {
                 if let Value::FatRef {
                     base: inner,
                     len: 0,
-                } = base.as_ref()
+                } = base
                 {
                     if matches!(projection.as_slice(), [RefProj::Index(0)]) {
                         return self.pointer_address(frames, inner, leaf_ty);
@@ -4586,6 +4665,147 @@ impl<'a> Interpreter<'a> {
     /// and constant aggregates record no root type). A step the
     /// walk cannot price keeps its index: the normalisation only
     /// ever merges positions the types prove share one address.
+    /// Record that `view` is a materialised partial view of
+    /// the value tree `origin`: the value a projection
+    /// collapse (see `project_step`) or an eager offset
+    /// extraction produced for the position `steps` denotes
+    /// in `origin`. Address resolution denotes a pointer to
+    /// the view by that position (see
+    /// [`Self::denominated_value_target`]), so the view and
+    /// the position in the parent price alike -- the
+    /// materialisation recovers a position of the parent's
+    /// allocation, it does not create a new allocation. The
+    /// first origin recorded for a view wins, as for
+    /// [`Self::note_mat_origin`]: address identity in this
+    /// model is content-based, so either origin names the
+    /// view's identity as faithfully.
+    /// The weight bound for view-origin records (see
+    /// [`Self::note_value_origin`]): the shallow size of a
+    /// value tree -- byte counts for byte and string
+    /// leaves, element counts along the aggregate spine.
+    /// Origins are recorded for constants, whose trees are
+    /// small; a runtime-built buffer's tree is not a view
+    /// source, and weighing, cloning and keying it per
+    /// projection step would tax every element access to
+    /// a large buffer for a record that cannot serve.
+    pub(crate) fn value_origin_weight(value: &Value) -> usize {
+        const LIMIT: usize = 8192;
+        fn go(value: &Value, acc: &mut usize) {
+            if *acc > LIMIT {
+                return;
+            }
+            match value {
+                Value::Bytes(b) => *acc += b.len(),
+                Value::Str(s) => *acc += s.len(),
+                Value::Tuple(items) => {
+                    *acc += 1;
+                    for item in items {
+                        go(item, acc);
+                    }
+                }
+                Value::Enum { fields, .. } => {
+                    *acc += 1;
+                    for item in fields {
+                        go(item, acc);
+                    }
+                }
+                Value::FatRef { base, .. } => {
+                    *acc += 1;
+                    go(base, acc);
+                }
+                Value::SparseVec { elems, .. } => {
+                    *acc += 1;
+                    for item in elems {
+                        go(item, acc);
+                    }
+                }
+                Value::ErasedBlock { bytes, .. } => *acc += bytes.len(),
+                _ => *acc += 1,
+            }
+        }
+        let mut acc = 0;
+        go(value, &mut acc);
+        acc
+    }
+
+    pub(crate) fn note_value_origin(
+        &self,
+        view: &Value,
+        origin: &Value,
+        steps: &[RefProj],
+    ) {
+        if steps.is_empty()
+            || Self::value_origin_weight(origin) > 8192
+            || view == origin
+        {
+            return;
+        }
+        self.value_origins
+            .borrow_mut()
+            .entry(format!("{view:?}"))
+            .or_insert_with(|| (origin.clone(), steps.to_vec()));
+    }
+
+    /// Whether a materialised-view origin is recorded for
+    /// `value` (see [`Self::note_value_origin`]).
+    fn has_value_origin(&self, value: &Value) -> bool {
+        let origins = self.value_origins.borrow();
+        // The table is empty until a projection collapse
+        // over an aggregate root records a view: the key's
+        // rendering is only paid when a record can exist.
+        // A recorded view is within the weight bound (see
+        // `note_value_origin`), so an over-bound value is
+        // answered without the rendering too.
+        !origins.is_empty()
+            && Self::value_origin_weight(value) <= 8192
+            && origins.contains_key(&format!("{value:?}"))
+    }
+
+    /// The target a value root denotes once its recorded
+    /// view origins are substituted: a base value that is a
+    /// materialised view is replaced by its parent, with
+    /// the recorded steps prepended to the target's own
+    /// projection, until the base is a value no view record
+    /// names (a view of a view resolves through both). A
+    /// base with no record passes through unchanged.
+    fn denominated_value_target(
+        &self,
+        base: &Value,
+        projection: &[RefProj],
+    ) -> (Value, Vec<RefProj>) {
+        // The table is empty until a projection collapse
+        // over an aggregate root records a view (the common
+        // case: no constant view was ever materialised):
+        // pass the target through without paying the key
+        // rendering for a lookup that cannot hit.
+        if self.value_origins.borrow().is_empty()
+            || Self::value_origin_weight(base) > 8192
+        {
+            // An over-bound base was never recorded as a
+            // view either (a view's tree is no heavier than
+            // its origin's), so the pass-through is exact,
+            // not a shortcut.
+            return (base.clone(), projection.to_vec());
+        }
+        let mut base = base.clone();
+        let mut projection = projection.to_vec();
+        for _ in 0..8 {
+            let record = self
+                .value_origins
+                .borrow()
+                .get(&format!("{base:?}"))
+                .cloned();
+            let Some((origin, steps)) = record else {
+                break;
+            };
+            let mut combined = steps;
+            combined.extend_from_slice(&projection);
+            base = origin;
+            projection = combined;
+        }
+        (base, projection)
+    }
+
     fn canonical_target(
         &self,
         frames: &[Frame],
@@ -4664,6 +4884,16 @@ impl<'a> Interpreter<'a> {
                 },
             },
             RefTarget::Value(base, projection) => {
+                // A materialised view of a value tree (see
+                // `note_value_origin`) canonicalises as the
+                // position it denotes in its parent, as it
+                // prices (see `target_address`): substitute
+                // the parent before the denomination walks
+                // below judge the steps.
+                let (base_owned, projection_owned) =
+                    self.denominated_value_target(base, projection);
+                let base = &base_owned;
+                let projection = &projection_owned;
                 // The base value denominates its own
                 // trailing sequence step where it can (a
                 // byte string's elements are bytes, whatever
@@ -4698,7 +4928,7 @@ impl<'a> Interpreter<'a> {
                 // block does (see [`Self::note_mat_origin`]).
                 let base = match self.mat_origins.borrow().get(&format!("{base:?}")) {
                     Some(origin) => Box::new(origin.clone()),
-                    None => base.clone(),
+                    None => Box::new(base.clone()),
                 };
                 RefTarget::Value(base, projection)
             }
@@ -5418,9 +5648,26 @@ impl<'a> Interpreter<'a> {
                 }
                 Value::Tuple(elems) => {
                     // A self-contained slice constant: the offset
-                    // data pointer denotes the suffix starting at
-                    // the count, with the length metadata unchanged
-                    // (exactly what offsetting a fat pointer does).
+                    // data pointer denotes a position in the
+                    // constant's own aggregate, not a new
+                    // aggregate holding the suffix. The base is
+                    // the parent value entered at the count --
+                    // the spelling an offset over any other root
+                    // produces (see `offset_target`) -- with the
+                    // length metadata unchanged (exactly what
+                    // offsetting a fat pointer does). The
+                    // position prices as the parent's interned
+                    // address plus the displacement, and reads
+                    // through it continue into the parent's
+                    // elements from that position (the sibling
+                    // walk of `slice_elements_ref`, the composed
+                    // index runs of `compose_projection`), so a
+                    // slice formed by offsetting a constant and
+                    // the constant itself share one allocation,
+                    // as they do natively. Extracting the suffix
+                    // as a fresh value instead interned it at an
+                    // unrelated carve: the part and the whole
+                    // priced as different allocations.
                     let n = usize::try_from(count).map_err(|_| {
                         InterpError::UnsupportedRvalue {
                             kind: "pointer offset: negative offset of a slice constant"
@@ -5434,7 +5681,10 @@ impl<'a> Interpreter<'a> {
                         });
                     }
                     Ok(Value::FatRef {
-                        base: Box::new(Value::Tuple(elems[n..].to_vec())),
+                        base: Box::new(Value::Ref(RefTarget::Value(
+                            Box::new(Value::Tuple(elems)),
+                            vec![RefProj::Index(n)],
+                        ))),
                         len,
                     })
                 }
@@ -5617,9 +5867,27 @@ impl<'a> Interpreter<'a> {
                                     vec![RefProj::Index(len)],
                                 ))
                             } else {
-                                Ok(RefTarget::value(self.offset_value_target(
-                                    *v, count, elem_size,
-                                )?))
+                                let extracted = self.offset_value_target(
+                                    (*v).clone(),
+                                    count,
+                                    elem_size,
+                                )?;
+                                // The extracted element is a
+                                // materialised view of the
+                                // constant at the count's
+                                // position (see
+                                // `note_value_origin`): a
+                                // pointer to it prices as that
+                                // position of the parent, not
+                                // as the element value itself.
+                                if let Ok(n) = usize::try_from(count) {
+                                    self.note_value_origin(
+                                        &extracted,
+                                        &v,
+                                        &[RefProj::Index(n)],
+                                    );
+                                }
+                                Ok(RefTarget::value(extracted))
                             }
                         }
                         _ => {

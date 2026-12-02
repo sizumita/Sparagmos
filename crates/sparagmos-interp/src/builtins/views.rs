@@ -2,6 +2,25 @@
 
 use std::borrow::Cow;
 
+/// Whether `value` is a self-contained sequence value a
+/// range window can be denominated over (see
+/// `Interpreter::range_view_base`): the aggregate forms
+/// `project_value`'s `Subslice` arms window in place, so a
+/// window over the value reads the parent's elements
+/// without materialising a copy.
+fn sequence_view_value(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Tuple(_)
+            | Value::Bytes(_)
+            | Value::Str(_)
+            | Value::SparseVec { .. }
+            | Value::Repeated { .. }
+            | Value::Enum { .. }
+            | Value::FatRef { .. }
+    )
+}
+
 
 use crate::error::{InterpError, InterpResult};
 use crate::ir::Ty;
@@ -1253,6 +1272,11 @@ impl<'a> Interpreter<'a> {
             Value::FatRef { base, .. } if matches!(&**base, Value::Ref(_)) => {
                 base.as_ref()
             }
+            // A fat receiver whose base is the aggregate
+            // itself (a slice constant's form): no reference
+            // base exists, and the value-rooted window below
+            // is formed over the receiver itself.
+            Value::FatRef { .. } => receiver,
             _ => return Ok(None),
         };
         let live = matches!(
@@ -1263,17 +1287,53 @@ impl<'a> Interpreter<'a> {
                     | RefTarget::Alloc { .. }
             )
         );
-        if !live {
-            return Ok(None);
+        if live {
+            return Ok(Some(self.windowed_base(
+                frames,
+                base,
+                start,
+                sub_len,
+                receiver_len,
+                name,
+            )?));
         }
-        Ok(Some(self.windowed_base(
-            frames,
-            base,
-            start,
-            sub_len,
-            receiver_len,
-            name,
-        )?))
+        // A receiver rooted in a value tree (a fat base that
+        // is the aggregate itself, or a reference to a
+        // constant aggregate) has no live storage to alias,
+        // but the window still denotes a position in the
+        // parent value: the base is the parent entered by
+        // the subslice step, the spelling `subslice_ref`
+        // gives a `Value` target, so reads through the
+        // window read the parent's elements at the offset,
+        // writes through it are refused as for any
+        // constant, and the window prices as the parent's
+        // address plus the displacement. Materialising a
+        // copy of the window's elements instead priced the
+        // part and the whole as unrelated allocations.
+        if let Value::Ref(RefTarget::Value(parent, _)) = base {
+            if sequence_view_value(parent) {
+                return Ok(Some(self.windowed_base(
+                    frames,
+                    base,
+                    start,
+                    sub_len,
+                    receiver_len,
+                    name,
+                )?));
+            }
+        }
+        if let Value::FatRef { base: fat_base, .. } = receiver {
+            if sequence_view_value(fat_base) {
+                // The window's root is the fat value itself,
+                // not its aggregate base: the whole slice's
+                // data address is the fat value's carve, and
+                // the window must denominate over the same
+                // root the whole prices from.
+                let root = Value::Ref(RefTarget::value(receiver.clone()));
+                return Ok(Some(subslice_ref(&root, start, sub_len, name)?));
+            }
+        }
+        Ok(None)
     }
 
     /// `IndexMut::index_mut` with a range argument: the mutable
