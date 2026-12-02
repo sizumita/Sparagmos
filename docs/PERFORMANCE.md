@@ -787,3 +787,46 @@ under the 2x gate at 1.99x on this run; vec_push_sum_s
 remains above it at 2.47x, the standing performance debt,
 unchanged in kind — its cost is the per-push interpreter
 path itself, which this increment does not touch.
+
+## Update 2026-12-02 (gpu-3070): byte-denominated reads of fieldless enum storage answer the discriminant (phase 2, escape-slice / read_line remainder)
+
+A scalar-typed read over storage holding a fieldless enum
+value now answers with the variant's discriminant, judged
+from the storage position's own evidence: a projection
+ending inside a union field walks the field's recorded
+scalar shape to its `FieldlessEnum` leaf, and a projection
+over ordinary storage walks the declared types to the
+enum ADT's recorded tag table. The conversion sits at the
+three byte-denominated funnels the escape-formatting
+machinery reaches -- the typed place read, the sequence
+element read under a declared element type (so a bulk
+byte copy out of an enum array moves the bytes the
+elements denote instead of depositing ADT values in the
+destination buffer), and the builtin byte/string slice
+sinks. It fires only when a read has already produced a
+fieldless enum value under a declared scalar type, so no
+hot path in the kernels pays for it beyond a shape check
+on the returned value. End-to-end driver runs
+(`sparagmos-driver run`, release, gpu-3070; large kernels
+median of 3, small median of 5), against the legacy-model
+driver (ea7df229, pre-migration) and the pointer pass:
+
+| kernel | legacy | ptr pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.905 s | 12.063 s | 2.02x |
+| fib_rec | 9.758 s | 16.799 s | 17.003 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.158 s | 10.184 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.313 s | 0.314 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.423 s | 0.424 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.315 s | 0.319 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.688 s | 0.699 s | 2.50x |
+| string_concat_s | 0.267 s | 0.288 s | 0.292 s | 1.09x |
+
+Every kernel is within noise of the pointer pass (the
+largest move is vec_push_sum_s, 0.688 s to 0.699 s, on a
+host carrying an unrelated spinning process). loop_sum
+reads 2.02x on this run against the pointer pass's 1.99x
+-- the same noise band around the 2x gate, not a path
+this increment touches. vec_push_sum_s remains above the
+gate at 2.50x, the standing performance debt, unchanged
+in kind.

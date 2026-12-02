@@ -167,7 +167,23 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Vec<u8>> {
         let (items, _) = self.slice_elements(frames, value)?;
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
+            // A fieldless enum element in a byte slice (the
+            // escape-formatting machinery hands a byte sink a
+            // slice cast from an enum array) contributes the
+            // byte its discriminant denotes, judged from the
+            // element position's own storage evidence; any
+            // other element keeps the plain integer reading.
+            if let Value::Enum { variant, fields } = &item {
+                if fields.is_empty() {
+                    if let Some(byte) = self.slice_enum_element_byte(
+                        frames, value, index, *variant,
+                    ) {
+                        out.push(byte);
+                        continue;
+                    }
+                }
+            }
             out.push(as_u128(&item, name)? as u8);
         }
         Ok(out)

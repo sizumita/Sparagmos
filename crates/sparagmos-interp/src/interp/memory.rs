@@ -4197,6 +4197,220 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         ty: Option<&Ty>,
     ) -> InterpResult<Value> {
+        let r = self.read_resolved_typed_impl(frames, target, ty);
+        // A scalar-typed read over storage holding a fieldless
+        // enum value: the storage's bytes ARE the discriminant
+        // (an element of a `#[repr(u8)]` enum array read
+        // through the `*const u8` the guest cast from the enum
+        // slice, above all -- std's escape formatting hands
+        // exactly such a slice to its sinks), so the read
+        // answers with the discriminant in the declared scalar
+        // type, exactly as the same position loads through the
+        // codec when the storage lives in guest memory. The
+        // conversion is judged from the storage position's own
+        // declared type (the enum the projection ends at),
+        // which keys the tag table; any shape that evidence
+        // does not cover keeps the stored form, as before.
+        if let (Ok(v), Some(t)) = (&r, ty) {
+            if let Value::Enum { variant, fields } = v {
+                if fields.is_empty()
+                    && matches!(t, Ty::Uint(_) | Ty::Int(_) | Ty::Bool)
+                {
+                    if let Some(converted) =
+                        self.fieldless_enum_scalar(frames, target, *variant, t)
+                    {
+                        return Ok(converted);
+                    }
+                }
+            }
+        }
+        r
+    }
+
+    /// The scalar a fieldless enum value stored at `target`
+    /// denotes under the declared scalar type `ty`: the
+    /// variant's discriminant, wrapped to the scalar's width.
+    /// The discriminant table comes from the storage
+    /// position's own evidence: a projection ending inside a
+    /// union field walks the field's recorded scalar shape
+    /// (whose `FieldlessEnum` leaf carries the discriminants),
+    /// and a projection over ordinary storage walks the
+    /// declared types to the enum ADT, whose recorded tag
+    /// table carries them (as the tag scalar's bit pattern,
+    /// already sign-extended for a signed tag). `None` when
+    /// neither evidence covers the position -- a second union
+    /// step, a shape the walk cannot step, a niche-encoded or
+    /// single-variant enum (which stores no tag of its own):
+    /// the stored form stands, as before.
+    fn fieldless_enum_scalar(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        variant: u32,
+        ty: &Ty,
+    ) -> Option<Value> {
+        let (root_ty, projection): (Option<Ty>, &[RefProj]) = match target {
+            Resolved::Place {
+                frame_pos,
+                local,
+                projection,
+            } => {
+                let frame = frames.get(*frame_pos)?;
+                let root = self
+                    .program()
+                    .get(&frame.func)
+                    .and_then(|body| body.local_ty(Local(*local)))
+                    .cloned();
+                (root, projection)
+            }
+            Resolved::Static { name, projection } => {
+                (self.static_ty(name), projection)
+            }
+            Resolved::Alloc { id, projection } => (self.alloc_ty(*id), projection),
+            Resolved::Value(..) => return None,
+        };
+        let bits: i128 = match projection
+            .iter()
+            .position(|s| matches!(s, RefProj::UnionField { .. }))
+        {
+            Some(pos) => {
+                let RefProj::UnionField { idx, table } = projection[pos] else {
+                    unreachable!("the position names a union field step");
+                };
+                let mut shape = self
+                    .program()
+                    .union_tables
+                    .get(table)?
+                    .get(idx)?
+                    .clone()?;
+                for step in &projection[pos + 1..] {
+                    shape = Self::shape_step(&shape, step)?;
+                }
+                let crate::ir::ScalarShape::FieldlessEnum {
+                    discriminants, ..
+                } = &shape
+                else {
+                    return None;
+                };
+                *discriminants.get(variant as usize)?
+            }
+            None => {
+                let storage_ty =
+                    step_ty_across(Some(self.program()), root_ty, projection)?;
+                let Ty::Adt(name) = &storage_ty else {
+                    return None;
+                };
+                let tag = self.tag_layout_for(name)?;
+                *tag.discriminants.get(variant as usize)? as i128
+            }
+        };
+        Some(match ty {
+            Ty::Uint(ut) => Value::Uint(wrap_unsigned(bits as u128, ut.bits())),
+            Ty::Int(it) => Value::Int(wrap_signed(bits, it.bits())),
+            Ty::Bool => Value::Bool(bits != 0),
+            _ => return None,
+        })
+    }
+
+    /// The byte a fieldless enum element of the sequence
+    /// `fat` denotes at position `index` (see
+    /// [`Self::fieldless_enum_scalar`]): the byte-slice
+    /// reading the builtin boundary performs (a `Write`
+    /// sink's buffer) over storage whose elements are
+    /// fieldless enum values -- the escape-formatting slice
+    /// handed to a `Vec<u8>` sink is the canonical shape.
+    /// `None` when the position's storage evidence does not
+    /// cover it; the caller keeps its stored-form reading.
+    pub(crate) fn slice_enum_element_byte(
+        &self,
+        frames: &[Frame],
+        fat: &Value,
+        index: usize,
+        variant: u32,
+    ) -> Option<u8> {
+        let followed;
+        let base = match fat {
+            Value::FatRef { base, .. } => base,
+            Value::Ref(_) => {
+                let target = self.deref_value(frames, fat).ok()?;
+                followed = match self.read_resolved(frames, &target).ok()? {
+                    f @ Value::FatRef { .. } => f,
+                    _ => return None,
+                };
+                let Value::FatRef { base, .. } = &followed else {
+                    unreachable!("matched a fat reference above")
+                };
+                base
+            }
+            _ => return None,
+        };
+        let target = self.deref_value(frames, base).ok()?;
+        let elem = Ty::Uint(crate::ir::UintTy::U8);
+        let elem_target =
+            self.seq_element_target(frames, &target, index, Some(&elem)).ok()??;
+        match self.fieldless_enum_scalar(frames, &elem_target, variant, &elem) {
+            Some(Value::Uint(b)) => u8::try_from(b).ok(),
+            _ => None,
+        }
+    }
+
+    /// One step of a projection inside a union field's scalar
+    /// shape (see [`Self::fieldless_enum_scalar`]): an array
+    /// index descends to the element shape, a field step to
+    /// the field's shape in the ADT shapes, and a denomination
+    /// step does not move the position. Anything else (a
+    /// second union step above all) declines.
+    fn shape_step(
+        shape: &crate::ir::ScalarShape,
+        step: &RefProj,
+    ) -> Option<crate::ir::ScalarShape> {
+        use crate::ir::ScalarShape;
+        Some(match (shape, step) {
+            (ScalarShape::Array(elem, _), RefProj::Index(_)) => (**elem).clone(),
+            (
+                ScalarShape::AdtField { index, inner, .. },
+                RefProj::Field(k),
+            ) if *k as u32 == *index => (**inner).clone(),
+            (ScalarShape::AdtFields { fields, .. }, RefProj::Field(k)) => fields
+                .iter()
+                .find(|(index, _, _)| *index as usize == *k)?
+                .2
+                .clone(),
+            (ScalarShape::Fields { fields, .. }, RefProj::Field(k)) => {
+                fields.get(*k)?.1.clone()
+            }
+            (shape, RefProj::View(_)) => shape.clone(),
+            _ => return None,
+        })
+    }
+
+    /// The recorded direct-tag layout of the ADT `name`: the
+    /// entry under the name itself, or the single entry whose
+    /// generic-instance key renders from it. More than one
+    /// candidate is ambiguous evidence and answers `None`.
+    fn tag_layout_for(&self, name: &str) -> Option<sparagmos_mir::EnumTag> {
+        let layouts = &self.program().adt_tag_layouts;
+        if let Some(tag) = layouts.get(name) {
+            return Some(tag.clone());
+        }
+        let mut found: Option<&sparagmos_mir::EnumTag> = None;
+        for (key, tag) in layouts.iter() {
+            if key.split('<').next().unwrap_or(key.as_str()) == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(tag);
+            }
+        }
+        found.cloned()
+    }
+
+    fn read_resolved_typed_impl(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        ty: Option<&Ty>,
+    ) -> InterpResult<Value> {
         // A target carrying a recorded denomination (see
         // `RefProj::View`): the byte view prices its steps
         // through the recorded view where it can judge them
@@ -7397,7 +7611,41 @@ impl<'a> Interpreter<'a> {
             }
         }
         match self.seq_element_target(frames, target, index, elem)? {
-            Some(target) => self.read_resolved(frames, &target),
+            Some(target) => {
+                let value = self.read_resolved(frames, &target)?;
+                // An element read under a declared scalar
+                // element type over storage holding a fieldless
+                // enum value answers with the discriminant, as
+                // a typed place read does (see
+                // `read_resolved_typed`): a bulk copy of bytes
+                // out of an enum array (the escape-formatting
+                // slice copied into a writer's buffer) must move
+                // the bytes the elements denote, not the enum
+                // values themselves, or the destination holds
+                // ADT values where its own readers expect bytes.
+                if let Some(ty) = elem {
+                    if let Value::Enum { variant, fields } = &value {
+                        if fields.is_empty()
+                            && matches!(
+                                ty,
+                                Ty::Uint(_) | Ty::Int(_) | Ty::Bool
+                            )
+                        {
+                            if let Some(converted) = self
+                                .fieldless_enum_scalar(
+                                    frames,
+                                    &target,
+                                    *variant,
+                                    ty,
+                                )
+                            {
+                                return Ok(converted);
+                            }
+                        }
+                    }
+                }
+                Ok(value)
+            }
             None => {
                 if let Some(scalar) = self.seq_scalar(frames, target)? {
                     return Ok(Value::Uint(scalar_byte(&scalar, index)? as u128));
