@@ -830,3 +830,49 @@ reads 2.02x on this run against the pointer pass's 1.99x
 this increment touches. vec_push_sum_s remains above the
 gate at 2.50x, the standing performance debt, unchanged
 in kind.
+
+
+## Update 2026-12-02 (gpu-3070): buffered reads stop reading never-written buffer bytes (phase 2, io read path)
+
+Three read-side fixes land together: asking for the
+elements of a zero-length slice no longer resolves the
+slice's base value (the read an end-of-file `memchr`
+over a buffered reader's empty window was made to
+perform on never-written storage); the file-io
+`read_buf` leaf decodes the borrowed cursor through
+the current layout (the `BorrowedBuf` pointer is the
+cursor's second field, and the buffer's initialised
+flag is a flag, not a count); and the byte store a
+`read` performs stores element-at-a-time when the
+destination's current content cannot be read back,
+instead of rebuilding the whole sequence from bytes it
+was about to overwrite. None of the three touches a
+kernel path: the first only skips work, the second is
+bookkeeping inside a leaf, and the third fires only
+where the whole-value rebuild already could not
+proceed. End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels median of 3,
+small median of 5), against the legacy-model driver
+(ea7df229, pre-migration) and the escape-slice pass.
+The bench stage helper does not currently build
+against the migrated `InterpConfig` (pre-existing on
+main), so no stage split is reported for this pass.
+
+| kernel | legacy | esc pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.063 s | 12.092 s | 2.02x |
+| fib_rec | 9.758 s | 17.003 s | 16.451 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.184 s | 10.248 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.314 s | 0.317 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.424 s | 0.421 s | 1.55x |
+| matmul_kernel_s | 0.201 s | 0.319 s | 0.321 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.699 s | 0.690 s | 2.47x |
+| string_concat_s | 0.267 s | 0.292 s | 0.287 s | 1.08x |
+
+Every kernel is within noise of the escape-slice pass
+(the largest move is fib_rec, 17.003 s to 16.451 s, on
+a host shared with unrelated work). loop_sum reads
+2.02x, the same noise band around the 2x gate as the
+previous pass. vec_push_sum_s remains above the gate
+at 2.47x, the standing performance debt, unchanged in
+kind.

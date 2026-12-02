@@ -191,10 +191,14 @@ impl<'a> Interpreter<'a> {
 
     /// Write `bytes` into the byte-slice value `fat` starting at
     /// element `offset` (the write a `Read::read` performs into
-    /// its caller's buffer): the pointee's element sequence is
-    /// rebuilt with the new bytes in place and stored back
-    /// through the pointer's target, preserving the container's
-    /// shape (array tuple, vector element list, sparse vector).
+    /// its caller's buffer): where the pointee's current
+    /// element sequence can be read back, it is rebuilt with
+    /// the new bytes in place and stored back through the
+    /// pointer's target, preserving the container's shape
+    /// (array tuple, vector element list, sparse vector);
+    /// where it cannot -- a fresh buffer's never-written
+    /// bytes above all -- the bytes are stored one element
+    /// at a time, as a store into the region behaves.
     pub(super) fn write_bytes_into_slice(
         &self,
         frames: &mut Vec<Frame>,
@@ -216,14 +220,36 @@ impl<'a> Interpreter<'a> {
             )));
         }
         let target = self.deref_value(frames, base)?;
-        let current = self.read_resolved(frames, &target)?;
-        let new = replace_slice_bytes(&current, offset, bytes).ok_or_else(|| {
-            unsupported(format!(
-                "file read into a {} buffer is not modelled",
-                current.kind_name()
-            ))
-        })?;
-        self.write_resolved(frames, &target, new)
+        // The whole-value rebuild below needs the buffer's
+        // current content, but a store never reads the bytes
+        // it overwrites: a fresh reader's buffer has never
+        // been written, and reading it back whole to splice
+        // the new bytes in judges those unwritten bytes as
+        // an uninitialised read. When the current content
+        // cannot be read (or does not hold the slice's shape
+        // at this target), the bytes land one element at a
+        // time at their own positions instead -- the same
+        // discipline the libc read store follows (see
+        // `write_read_bytes`).
+        let current = match self.read_resolved(frames, &target) {
+            Ok(current) => Some(current),
+            Err(InterpError::UninitializedRead { .. }) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(current) = &current {
+            if let Some(new) = replace_slice_bytes(current, offset, bytes) {
+                return self.write_resolved(frames, &target, new);
+            }
+        }
+        for (index, byte) in bytes.iter().enumerate() {
+            self.write_seq_at(
+                frames,
+                &target,
+                offset + index,
+                Value::Uint(u128::from(*byte)),
+            )?;
+        }
+        Ok(())
     }
 
     /// Append `bytes` to the `Vec<u8>` value a `&mut Vec<u8>`
@@ -565,11 +591,19 @@ impl<'a> Interpreter<'a> {
             "std::io::Read::read_buf" | "std::io::Read::read_buf_exact" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
-                // The cursor value is `BorrowedCursor { buf }`:
-                // a one-field struct holding the `&mut
-                // BorrowedBuf`; the buf value is `BorrowedBuf {
-                // buf, filled, init }` — the byte slice, the
-                // filled count and the initialised count.
+                // The cursor value is `BorrowedCursor { buf,
+                // borrowed_buf }`: the data pointer into the
+                // buffer's storage and the pointer to the
+                // `BorrowedBuf` the read advances. The buffer
+                // value is `BorrowedBuf { buf, filled, init }`
+                // -- the byte slice, the filled count and the
+                // initialised flag. (An earlier shape of this
+                // leaf took the cursor's first field for the
+                // buffer pointer; that field is the data
+                // pointer, and reading through it read the
+                // buffer's own first element -- uninitialised
+                // storage in a fresh reader's buffer -- where
+                // the buffer bookkeeping was expected.)
                 let cursor_fields =
                     aggregate_fields(&vals[1]).ok_or_else(|| {
                         InterpError::type_mismatch(
@@ -579,10 +613,10 @@ impl<'a> Interpreter<'a> {
                         )
                     })?;
                 let buf_ref = cursor_fields
-                    .first()
+                    .get(1)
                     .ok_or_else(|| {
                         unsupported(
-                            "Read::read_buf cursor has no buffer field"
+                            "Read::read_buf cursor has no borrowed-buffer field"
                                 .to_string(),
                         )
                     })?
@@ -605,7 +639,6 @@ impl<'a> Interpreter<'a> {
                 }
                 let slice = buf_fields[0].clone();
                 let filled = as_u128(&buf_fields[1], name)? as usize;
-                let init = as_u128(&buf_fields[2], name)? as usize;
                 let Value::FatRef {
                     len: capacity, ..
                 } = &slice
@@ -658,12 +691,14 @@ impl<'a> Interpreter<'a> {
                             filled,
                             &tmp[..got],
                         )?;
+                        // The read advances only the filled
+                        // count: the initialised flag keeps the
+                        // value the buffer's owner gave it (the
+                        // descriptor read this leaf serves writes
+                        // through the cursor's raw slice and
+                        // advances, exactly as here).
                         let mut new_fields = buf_fields.to_vec();
                         new_fields[1] = Value::Uint((filled + got) as u128);
-                        if filled + got > init {
-                            new_fields[2] =
-                                Value::Uint((filled + got) as u128);
-                        }
                         let new_buf = match &buf_value {
                             Value::Enum { variant, .. } => Value::Enum {
                                 variant: *variant,
