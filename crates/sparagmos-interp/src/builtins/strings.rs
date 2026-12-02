@@ -645,6 +645,26 @@ impl<'a> Interpreter<'a> {
                 if let Some(text) = self.string_from_element_form(other) {
                     return Ok(text);
                 }
+                // A string slice over storage whose elements
+                // are not byte values in their stored form --
+                // the escape-formatting machinery's `&str`
+                // over an enum array, cast from the enum slice
+                // -- still denotes its bytes: read the slice
+                // as the byte slice it is (each element
+                // contributing the byte it denotes) and decode.
+                // Only reached where every stored-form reading
+                // above declined, so no shape that resolves
+                // today changes its answer.
+                if let Value::FatRef { len, .. } = value {
+                    if let Ok(bytes) = self.slice_bytes(frames, value, "string argument") {
+                        let n = usize::try_from(*len).unwrap_or(usize::MAX);
+                        if bytes.len() == n {
+                            if let Ok(text) = String::from_utf8(bytes) {
+                                return Ok(text);
+                            }
+                        }
+                    }
+                }
                 Err(InterpError::type_mismatch(
                     "string argument",
                     "string data",
