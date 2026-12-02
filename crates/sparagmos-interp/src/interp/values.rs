@@ -1820,6 +1820,15 @@ impl<'a> Interpreter<'a> {
         match v {
             Value::FatRef { len, .. } => Ok(Value::Uint(*len)),
             Value::Str(s) => Ok(Value::Uint(s.len() as u128)),
+            // A bare byte value in pointer position is a byte
+            // slice's data itself (see `deref_value`: a
+            // byte-array reference local holds the byte data),
+            // so its metadata is its byte length, exactly as a
+            // string value's is. A byte-string constant that
+            // reaches an rvalue in this form (a `&[u8]` constant
+            // decoded as the block's bytes where the slice
+            // pointer was expected) otherwise stops here.
+            Value::Bytes(b) => Ok(Value::Uint(b.len() as u128)),
             Value::DynRef { .. } => Ok(v.clone()),
             Value::Ref(target) => {
                 // A byte-displaced thin pointer's metadata is the

@@ -3238,8 +3238,42 @@ impl<'a> Interpreter<'a> {
                     .unwrap_or_else(|| body.name.clone());
                 let mut projection = projection.clone();
                 projection.push(step);
+                // The collapse below replaces the (root,
+                // projection) pair by the projected value
+                // itself: the projected value is a
+                // materialised view of the root at the
+                // projection's position, and its origin is
+                // recorded (see `note_value_origin`) so a
+                // pointer formed over it prices as that
+                // position of the root -- as a pointer over
+                // a place, static or allocation root prices
+                // from its root and projection -- instead of
+                // interning the projected value as a fresh
+                // allocation. Only aggregate roots are
+                // recorded: a scalar root's steps are byte
+                // reads of its storage, whose positions the
+                // scalar storage arms already denominate.
+                let origin = match &base {
+                    Value::FatRef { .. }
+                    | Value::Tuple(_)
+                    | Value::Bytes(_)
+                    | Value::Str(_)
+                    | Value::SparseVec { .. }
+                    | Value::Repeated { .. }
+                    | Value::Enum { .. }
+                    | Value::ErasedBlock { .. }
+                    | Value::DynRef { .. }
+                        if Self::value_origin_weight(&base) <= 8192 =>
+                    {
+                        Some(base.clone())
+                    }
+                    _ => None,
+                };
                 let projected =
                     self.project_value_t(base, &projection, &func, &place.to_string(), None)?;
+                if let Some(origin) = origin {
+                    self.note_value_origin(&projected, &origin, &projection);
+                }
                 Ok(Resolved::Value(projected, Vec::new()))
             }
             Resolved::Static {
