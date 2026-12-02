@@ -1036,3 +1036,45 @@ median of 5), against the legacy-model driver
 Every kernel is within noise of the gw3b pass.
 vec_push_sum_s remains above the gate at 2.52x, the
 standing performance debt, unchanged in kind.
+
+## Update 2026-12-03 (gpu-3070): byte reads over a string in its aggregate form (phase 2, vec-bytes family)
+
+A `String` an executed body builds by wrapping its
+vector (`String { vec }` -- the converted body of
+`String::from_utf8_unchecked`) holds the string in its
+aggregate form. Its text resolved correctly (printing,
+`len`, `bytes`, `chars`), but the byte view
+`String::as_bytes` formed over it denoted the aggregate
+itself, so the view's elements were read as the
+aggregate's field list: element 0 came back as the
+vector value and every later index was out of range --
+iterating the view summed only the first byte's
+contribution, indexing stopped, and copies out of the
+view carried the same wrong elements, in both
+configurations. The view's base now denotes the vector
+field: at the view's formation, a receiver holding the
+aggregate form is projected into field 0, whose element
+sequence -- in either of the vector's own forms -- is
+the byte sequence. The added work on the `as_bytes`
+path is one stored-form judgement over the receiver's
+pointee, beside the text resolution the builtin already
+performs.
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5), against the legacy-model driver
+(ea7df229, pre-migration) and the enum-str pass:
+
+| kernel | legacy | enum-str pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.902 s | 12.221 s | 2.04x |
+| fib_rec | 9.758 s | 16.790 s | 16.736 s | 1.72x |
+| matmul_kernel | 5.350 s | 10.193 s | 10.127 s | 1.89x |
+| loop_sum_s | 0.189 s | 0.312 s | 0.317 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.425 s | 0.427 s | 1.57x |
+| matmul_kernel_s | 0.201 s | 0.320 s | 0.316 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.702 s | 0.699 s | 2.51x |
+| string_concat_s | 0.267 s | 0.292 s | 0.286 s | 1.07x |
+
+Every kernel is within noise of the enum-str pass.
+vec_push_sum_s remains above the gate at 2.51x, the
+standing performance debt, unchanged in kind.
