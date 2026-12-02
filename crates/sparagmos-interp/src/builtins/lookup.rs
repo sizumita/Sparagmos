@@ -869,12 +869,41 @@ pub(super) fn smallvec_heap_parts(data: &Value) -> Option<(Value, usize)> {
 /// `extern crate std as other`. The item is the same one the
 /// unprefixed spelling names, so when the full spelling matches
 /// nothing, retry with leading path segments removed, one at a
-/// time. Names that match as spelled are unaffected, and a
-/// collected body still wins over a builtin wherever the driver
-/// collects one. All builtin-name consumers go through this
-/// entry point; [`lookup`] is the exact-spelling registry
-/// behind it.
+/// time. A name that matches nothing that way is retried once
+/// more with an inherent impl segment removed (see
+/// [`inherent_method_flattened`]). Names that match as spelled
+/// are unaffected, and a collected body still wins over a
+/// builtin wherever the driver collects one. All builtin-name
+/// consumers go through this entry point; [`lookup`] is the
+/// exact-spelling registry behind it.
 pub fn lookup_qualified(canonical: &str) -> Option<Builtin> {
+    if let Some(kind) = lookup_stripped(canonical) {
+        return Some(kind);
+    }
+    // The inherent-method spelling of a library item whose
+    // module spelling the registry claims: a function defined
+    // both as a module item and as an inherent method of the
+    // primitive type the module is named for (`core::str`'s
+    // free `from_utf8` and `core::str::<impl str>::from_utf8`,
+    // the method delegating to the free function) is one item
+    // pair with one semantics, but the two spellings name two
+    // definitions, and only the module spelling was registered
+    // -- a caller inside the library that names the method
+    // (the buffered readers' shared `read_line` tail is the
+    // case that exposed it) found no claim and no collectable
+    // body. Retry with the impl segment removed, so a claim on
+    // either spelling serves both. Exact spellings (and the
+    // crate-qualified retries below) always win first, so a
+    // name registered under its own method spelling is
+    // unaffected.
+    let flattened = inherent_method_flattened(canonical)?;
+    lookup_stripped(&flattened)
+}
+
+/// [`lookup`] with the crate-qualified retries of
+/// [`lookup_qualified`]: the exact spelling first, then the
+/// spelling with leading path segments removed one at a time.
+fn lookup_stripped(canonical: &str) -> Option<Builtin> {
     if let Some(kind) = lookup(canonical) {
         return Some(kind);
     }
@@ -886,6 +915,42 @@ pub fn lookup_qualified(canonical: &str) -> Option<Builtin> {
         }
     }
     None
+}
+
+/// The module spelling of an inherent-method callee name:
+/// `core::str::<impl str>::from_utf8` with the `::<impl str>`
+/// segment removed. `None` when the name carries no inherent
+/// impl segment -- a trait implementation's segment names
+/// the trait (`<impl Trait for T>`), and its methods belong
+/// to the trait rather than to a module item, so those names
+/// never flatten.
+fn inherent_method_flattened(canonical: &str) -> Option<String> {
+    let start = canonical.find("::<impl ")?;
+    let open = start + "::".len();
+    let bytes = canonical.as_bytes();
+    let mut depth = 0usize;
+    let mut close = None;
+    for (i, byte) in bytes.iter().enumerate().skip(open) {
+        match byte {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    if canonical[open + 1..close].contains(" for ") {
+        return None;
+    }
+    let mut out = String::with_capacity(canonical.len());
+    out.push_str(&canonical[..start]);
+    out.push_str(&canonical[close + 1..]);
+    Some(out)
 }
 
 /// Whether the builtin claim on `canonical` belongs to one
@@ -905,7 +970,14 @@ pub fn lookup_qualified(canonical: &str) -> Option<Builtin> {
 ///   stream constructors and their locks, and the output
 ///   capture plumbing `print_to` consults. What those bodies
 ///   bottom out in — the libc read/write/exit layer — stays
-///   claimed at the shim boundary in every configuration.
+///   claimed at the shim boundary in every configuration;
+/// - the `str` UTF-8 conversion: `from_utf8` under both its
+///   spellings (the module item and the inherent method that
+///   delegates to it). The claim itself is what the buffered
+///   readers' `read_line` tail needs in every other
+///   configuration; under a MIR sysroot both spellings'
+///   bodies are std's own, collected and executed like any
+///   other definition's.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -916,7 +988,20 @@ pub fn lookup_qualified(canonical: &str) -> Option<Builtin> {
 /// [`Builtin`] kind, so a name enters or leaves the family
 /// only by changing which model claims it.
 pub fn mir_std_retires_claim(canonical: &str) -> bool {
-    matches!(lookup_qualified(canonical), Some(kind) if mir_std_fmt_kind(kind) || mir_std_io_kind(kind))
+    matches!(
+        lookup_qualified(canonical),
+        Some(kind) if mir_std_fmt_kind(kind)
+            || mir_std_io_kind(kind)
+            || mir_std_str_kind(kind)
+    )
+}
+
+/// The [`Builtin`] kinds of the `str` UTF-8 conversion
+/// family (see [`mir_std_retires_claim`]): the one model
+/// serving `str::from_utf8` under its module and
+/// inherent-method spellings alike.
+fn mir_std_str_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::StrFromUtf8)
 }
 
 /// The [`Builtin`] kinds of the io / process-lifecycle family

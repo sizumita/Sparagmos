@@ -478,4 +478,62 @@ mod tests {
         assert!(!UbCheckHelper::SelectUnpredictable.panics_are_nounwind());
     }
 
+    /// An item the library defines both as a module item
+    /// and as an inherent method of the primitive type the
+    /// module is named for is claimed under its module
+    /// spelling; a caller naming the method spelling (the
+    /// buffered readers' `read_line` tail names
+    /// `core::str::<impl str>::from_utf8`) reaches the same
+    /// model through the qualified lookup's inherent-method
+    /// retry, under a crate-qualified spelling alike.
+    #[test]
+    fn inherent_method_spelling_reaches_the_module_claim() {
+        assert_eq!(
+            lookup_qualified("core::str::from_utf8"),
+            Some(Builtin::StrFromUtf8)
+        );
+        assert_eq!(
+            lookup_qualified("core::str::<impl str>::from_utf8"),
+            Some(Builtin::StrFromUtf8)
+        );
+        assert_eq!(
+            lookup_qualified("krate::core::str::<impl str>::from_utf8"),
+            Some(Builtin::StrFromUtf8)
+        );
+        // A method registered under its own spelling is
+        // served by that registration, exactly as before.
+        assert_eq!(
+            lookup_qualified("core::str::<impl str>::len"),
+            Some(Builtin::StrLen)
+        );
+        // A trait implementation's method belongs to the
+        // trait, not to a module item: the impl segment
+        // naming a trait never flattens onto a module claim.
+        assert_eq!(
+            lookup_qualified(
+                "core::str::<impl core::borrow::Borrow<str> for str>::from_utf8"
+            ),
+            None
+        );
+        // An inherent method with no module claim of the
+        // same name stays unclaimed.
+        assert_eq!(
+            lookup_qualified("core::str::<impl str>::from_utf8_unchecked"),
+            None
+        );
+    }
+
+    /// The `str` UTF-8 conversion's claim retires under a
+    /// MIR sysroot under both spellings, so the conversion
+    /// the sysroot configuration executes is std's own body
+    /// for the method spelling (as it always was) and for
+    /// the module spelling alike; a neighbouring `str`
+    /// claim outside the family does not retire.
+    #[test]
+    fn mir_std_retires_from_utf8_under_both_spellings() {
+        assert!(mir_std_retires_claim("core::str::from_utf8"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::from_utf8"));
+        assert!(!mir_std_retires_claim("core::str::<impl str>::len"));
+    }
+
 }
