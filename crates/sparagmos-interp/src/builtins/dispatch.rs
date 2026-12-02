@@ -5942,10 +5942,20 @@ impl<'a> Interpreter<'a> {
                         Some(pointee) => pointee,
                         None => self.resolve_value(frames, &value)?,
                     };
+                    // The element sequence of the resolved
+                    // source, through the one extraction every
+                    // sequence consumer shares: an aggregate's
+                    // fields, a sparse vector's declared
+                    // elements, a byte value's bytes. A window
+                    // over a value-rooted sequence resolves to
+                    // the window's own sequence value (a byte
+                    // window over a byte array is a byte value),
+                    // so the byte form is an element sequence
+                    // here as everywhere else. A fat source
+                    // keeps its element tuple as its base: the
+                    // pointee lives in the allocation store in
+                    // that shape.
                     let elements = match resolved {
-                        Value::Enum { fields, .. } => fields,
-                        Value::Tuple(items) => items,
-                        v @ Value::SparseVec { .. } => value_elements(&v)?,
                         Value::FatRef { base, .. } => match *base {
                             Value::Tuple(items) => items,
                             other => {
@@ -5956,13 +5966,16 @@ impl<'a> Interpreter<'a> {
                                 ));
                             }
                         },
-                        ref other => {
-                            return Err(InterpError::type_mismatch(
-                                "From::from to a counted slice",
-                                "vector or slice value",
-                                other.kind_name(),
-                            ));
-                        }
+                        ref other => match value_elements(other) {
+                            Ok(elements) => elements,
+                            Err(_) => {
+                                return Err(InterpError::type_mismatch(
+                                    "From::from to a counted slice",
+                                    "vector or slice value",
+                                    other.kind_name(),
+                                ));
+                            }
+                        },
                     };
                     Ok(self.rc_new_handle(Value::Tuple(elements)))
                 } else if target == "std::net::Ipv4Addr"

@@ -1267,6 +1267,25 @@ impl<'a> Interpreter<'a> {
         receiver_len: usize,
         name: &str,
     ) -> InterpResult<Option<Value>> {
+        // A receiver that is the aggregate value itself,
+        // with no reference form around it (a byte-array
+        // constant materialises as its byte value, and the
+        // claim hands that value over directly): the window
+        // denotes a position in the value, rooted exactly
+        // as the fat-rooted case below roots its window --
+        // the value entered by the subslice step -- so the
+        // window prices as the value's own address plus the
+        // displacement, the same root the whole value's
+        // data pointer prices from. Returning no base here
+        // fell back to a snapshot of the window's elements,
+        // which priced the part and the whole as unrelated
+        // allocations.
+        if !matches!(receiver, Value::Ref(_) | Value::FatRef { .. })
+            && sequence_view_value(receiver)
+        {
+            let root = Value::Ref(RefTarget::value(receiver.clone()));
+            return Ok(Some(subslice_ref(&root, start, sub_len, name)?));
+        }
         let base = match receiver {
             Value::Ref(_) => receiver,
             Value::FatRef { base, .. } if matches!(&**base, Value::Ref(_)) => {
