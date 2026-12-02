@@ -677,6 +677,20 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<(SliceElems<'x>, u128)> {
         match value {
             Value::FatRef { base, len } => {
+                // A zero-length slice has no elements: nothing
+                // in its storage is read, not even the base
+                // position the probes below resolve to judge
+                // the elements' form. The base may denote
+                // storage that was never written -- the empty
+                // buffer a buffered reader hands back at
+                // end-of-file, whose bytes no read ever
+                // touched -- and a consumer asking for the
+                // elements of an empty slice (a `memchr` over
+                // the empty available window above all) must
+                // not be made to read them.
+                if *len == 0 {
+                    return Ok((SliceElems::Values(Cow::Owned(Vec::new())), 0));
+                }
                 // A base pointer denoting one element of a
                 // container (a raw-parts slice formed over an
                 // offset element pointer) denotes the elements
