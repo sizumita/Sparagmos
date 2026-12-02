@@ -50,9 +50,18 @@ impl<'a> Interpreter<'a> {
     ) -> Option<Vec<u8>> {
         let (elems, _) = self.slice_elements(frames, value).ok()?;
         let mut bytes = Vec::with_capacity(elems.len());
-        for e in &elems {
-            let Value::Uint(v) = e else { return None };
-            bytes.push(u8::try_from(*v).ok()?);
+        for (index, e) in elems.iter().enumerate() {
+            match e {
+                Value::Uint(v) => bytes.push(u8::try_from(*v).ok()?),
+                // A fieldless enum element (a byte slice cast
+                // from an enum array) contributes the byte its
+                // discriminant denotes at its storage
+                // position; any other element is not a byte
+                // this reading can take.
+                _ => bytes.push(
+                    self.enum_slice_element_byte(frames, value, index, e)?,
+                ),
+            }
         }
         Some(bytes)
     }

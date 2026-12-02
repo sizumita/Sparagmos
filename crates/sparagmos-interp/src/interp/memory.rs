@@ -4295,8 +4295,19 @@ impl<'a> Interpreter<'a> {
                 *discriminants.get(variant as usize)?
             }
             None => {
-                let storage_ty =
-                    step_ty_across(Some(self.program()), root_ty, projection)?;
+                // A trailing denomination step (see
+                // `RefProj::View`) names the reading of the
+                // position, not its storage -- the value
+                // projection's own reading of the step is that
+                // it does not move the position -- so the
+                // storage's declared type is the type the walk
+                // reaches before it.
+                let mut walked = projection;
+                while let Some((RefProj::View(_), head)) = walked.split_last()
+                {
+                    walked = head;
+                }
+                let storage_ty = self.storage_ty_across(root_ty, walked)?;
                 let Ty::Adt(name) = &storage_ty else {
                     return None;
                 };
@@ -4310,6 +4321,51 @@ impl<'a> Interpreter<'a> {
             Ty::Bool => Value::Bool(bits != 0),
             _ => return None,
         })
+    }
+
+    /// The declared type a projection denotes from a root
+    /// type, for the storage-evidence judgement in
+    /// [`Self::fieldless_enum_scalar`]: the shared type walk
+    /// (`step_ty_across`) declines at a sub-slice step, but a
+    /// windowed position's storage type is judged here, so
+    /// this walk crosses each sub-slice step itself -- the
+    /// type after a window step is the slice of the windowed
+    /// sequence's element type -- and delegates the segments
+    /// between window steps to the shared walk. (The shared
+    /// walk keeps its decline: its other consumers price
+    /// positions through it and rely on the answers they get
+    /// today.)
+    fn storage_ty_across(
+        &self,
+        root_ty: Option<Ty>,
+        projection: &[RefProj],
+    ) -> Option<Ty> {
+        let mut ty = root_ty;
+        let mut rest = projection;
+        loop {
+            match rest
+                .iter()
+                .position(|s| matches!(s, RefProj::Subslice { .. }))
+            {
+                None => {
+                    return step_ty_across(Some(self.program()), ty, rest)
+                }
+                Some(pos) => {
+                    ty = match step_ty_across(
+                        Some(self.program()),
+                        ty,
+                        &rest[..pos],
+                    ) {
+                        Some(Ty::Array(elem, _)) => {
+                            Some(Ty::Slice(elem))
+                        }
+                        Some(t @ Ty::Slice(_)) => Some(t),
+                        _ => return None,
+                    };
+                    rest = &rest[pos + 1..];
+                }
+            }
+        }
     }
 
     /// The byte a fieldless enum element of the sequence
@@ -4345,13 +4401,61 @@ impl<'a> Interpreter<'a> {
             _ => return None,
         };
         let target = self.deref_value(frames, base).ok()?;
+        self.resolved_enum_element_byte(frames, &target, index, variant)
+    }
+
+    /// The byte a fieldless enum element at position
+    /// `index` of the sequence `target` denotes (see
+    /// [`Self::fieldless_enum_scalar`]): the position-based
+    /// form of the judgement in
+    /// [`Self::slice_enum_element_byte`], for the funnels
+    /// that hold the sequence's resolved target rather than
+    /// its fat value (the byte-range and C-string scans).
+    /// `None` when the position's evidence does not cover
+    /// the element; the caller keeps its stored-form
+    /// reading.
+    pub(crate) fn resolved_enum_element_byte(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        index: usize,
+        variant: u32,
+    ) -> Option<u8> {
         let elem = Ty::Uint(crate::ir::UintTy::U8);
         let elem_target =
-            self.seq_element_target(frames, &target, index, Some(&elem)).ok()??;
+            self.seq_element_target(frames, target, index, Some(&elem)).ok()??;
         match self.fieldless_enum_scalar(frames, &elem_target, variant, &elem) {
             Some(Value::Uint(b)) => u8::try_from(b).ok(),
             _ => None,
         }
+    }
+
+    /// The byte a stored-form element of the sequence `fat`
+    /// contributes to a byte-denominated reading of the
+    /// sequence at position `index`, when the element is a
+    /// fieldless enum value: the byte its discriminant
+    /// denotes at that storage position (see
+    /// [`Self::slice_enum_element_byte`]). This is the one
+    /// judgement every byte-denominated funnel over a slice
+    /// applies to an element in its stored form -- a plain
+    /// byte element needs no evidence and is read by the
+    /// funnels themselves; only the enum form is answered
+    /// here. `None` when the element is not a fieldless enum
+    /// value, or the position's evidence does not cover it;
+    /// the caller keeps its stored-form reading then.
+    pub(crate) fn enum_slice_element_byte(
+        &self,
+        frames: &[Frame],
+        fat: &Value,
+        index: usize,
+        item: &Value,
+    ) -> Option<u8> {
+        if let Value::Enum { variant, fields } = item {
+            if fields.is_empty() {
+                return self.slice_enum_element_byte(frames, fat, index, *variant);
+            }
+        }
+        None
     }
 
     /// One step of a projection inside a union field's scalar

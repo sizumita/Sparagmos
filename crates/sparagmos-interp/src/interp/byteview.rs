@@ -4146,13 +4146,20 @@ impl<'a> Interpreter<'a> {
         // outer sequence entered through the wrapper, so the
         // sequence continues at the following elements entered
         // the same way, and the composed access advances the
-        // index step and keeps the entry steps). Any other
-        // trailing shape (a genuine field of the element, a byte
+        // index step and keeps the entry steps). A trailing
+        // denomination step (see `RefProj::View`) is an entry
+        // step of the same kind: it names the reading of the
+        // element position the steps before it denote, without
+        // moving it, so the composed access advances the index
+        // step ahead of it and keeps it. Any other trailing
+        // shape (a genuine field of the element, a byte
         // displacement) takes the plain indexed access.
         let mut at = projection.len();
         while at > 0 {
             match projection[at - 1] {
-                RefProj::Field(0) | RefProj::Downcast(_) => at -= 1,
+                RefProj::Field(0)
+                | RefProj::Downcast(_)
+                | RefProj::View(_) => at -= 1,
                 _ => break,
             }
         }
@@ -4168,6 +4175,118 @@ impl<'a> Interpreter<'a> {
             // unit-changing pointer cast chain). Compose the
             // element step here; any other bare shape takes
             // the plain access.
+            // A union field base: the projection's last
+            // position step enters a union field, so the target
+            // denotes the field's storage. When the field's
+            // recorded shape is an array, the field holds the
+            // sequence and the element step composes after the
+            // field step, ahead of the entry steps the peel
+            // above separated -- the projection algebra's own
+            // reading of the pair (a field step into an array,
+            // then the element's index in it). Any other field
+            // shape keeps the plain access: a scalar field's
+            // bytes are the byte view's to price, not an
+            // element position's.
+            if let Some((
+                RefProj::UnionField { table, idx, .. },
+                head,
+            )) = projection[..at].split_last()
+            {
+                let array_field = self
+                    .program()
+                    .union_tables
+                    .get(*table)
+                    .and_then(|shapes| shapes.get(*idx))
+                    .and_then(|shape| shape.as_ref())
+                    .is_some_and(|shape| {
+                        matches!(
+                            shape,
+                            crate::ir::ScalarShape::Array(..)
+                        )
+                    });
+                if array_field {
+                    let stride = self.seq_slot_stride(
+                        frames,
+                        target,
+                        &projection[..at],
+                        elem,
+                    );
+                    if stride == 0 {
+                        return Ok(None);
+                    }
+                    let mut composed = head.to_vec();
+                    composed.push(projection[at - 1].clone());
+                    composed.push(RefProj::Index(index * stride));
+                    composed.extend_from_slice(&projection[at..]);
+                    let projection = composed;
+                    return Ok(Some(match target {
+                        Resolved::Place {
+                            frame_pos, local, ..
+                        } => Resolved::Place {
+                            frame_pos: *frame_pos,
+                            local: *local,
+                            projection,
+                        },
+                        Resolved::Static { name, .. } => {
+                            Resolved::Static {
+                                name: name.clone(),
+                                projection,
+                            }
+                        }
+                        Resolved::Alloc { id, .. } => Resolved::Alloc {
+                            id: *id,
+                            projection,
+                        },
+                        Resolved::Value(base, _) => {
+                            Resolved::Value(base.clone(), projection)
+                        }
+                    }));
+                }
+            }
+            // A window base: the projection's last position
+            // step is a sub-slice step, so the target denotes
+            // the window itself and the element step composes
+            // after it, ahead of the entry steps the peel above
+            // separated -- the projection algebra's own reading
+            // of the pair (the index is window-relative; the
+            // window step composes its offset into the base).
+            // The stride judgement runs over the head, the
+            // sequence the window windows into, as for the
+            // trailing index composition below; a zero stride
+            // declines the same way.
+            if let Some((RefProj::Subslice { .. }, head)) =
+                projection[..at].split_last()
+            {
+                let stride =
+                    self.seq_slot_stride(frames, target, head, elem);
+                if stride == 0 {
+                    return Ok(None);
+                }
+                let mut composed = head.to_vec();
+                composed.push(RefProj::Index(index * stride));
+                composed.extend_from_slice(&projection[at..]);
+                let projection = composed;
+                return Ok(Some(match target {
+                    Resolved::Place {
+                        frame_pos, local, ..
+                    } => Resolved::Place {
+                        frame_pos: *frame_pos,
+                        local: *local,
+                        projection,
+                    },
+                    Resolved::Static { name, .. } => Resolved::Static {
+                        name: name.clone(),
+                        projection,
+                    },
+                    Resolved::Alloc { id, .. } => Resolved::Alloc {
+                        id: *id,
+                        projection,
+                    },
+                    Resolved::Value(base, _) => {
+                        Resolved::Value(base.clone(), projection)
+                    }
+                }));
+            }
             if at == projection.len() {
                 // A bare union base whose payload holds the
                 // sequence's raw storage (a `MaybeUninit`

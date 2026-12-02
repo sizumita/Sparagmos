@@ -7773,14 +7773,25 @@ impl<'a> Interpreter<'a> {
                 let (elems, _) = self.slice_elements(frames, &vals[1])?;
                 let bytes: Vec<u8> = elems
                     .iter()
-                    .map(|e| match e {
+                    .enumerate()
+                    .map(|(index, e)| match e {
                         Value::Uint(v) => Ok(*v as u8),
                         Value::Int(v) => Ok(*v as u8),
-                        other => Err(InterpError::type_mismatch(
-                            "memchr haystack",
-                            "byte elements",
-                            other.kind_name(),
-                        )),
+                        // A fieldless enum element (a byte slice
+                        // cast from an enum array) contributes
+                        // the byte its discriminant denotes at
+                        // its storage position; any other element
+                        // keeps the mismatch below.
+                        _ => match self.enum_slice_element_byte(
+                            frames, &vals[1], index, e,
+                        ) {
+                            Some(b) => Ok(b),
+                            None => Err(InterpError::type_mismatch(
+                                "memchr haystack",
+                                "byte elements",
+                                e.kind_name(),
+                            )),
+                        },
                     })
                     .collect::<InterpResult<Vec<u8>>>()?;
                 let found = if reverse {
@@ -8672,6 +8683,34 @@ impl<'a> Interpreter<'a> {
                 let target = self.deref_value(frames, &vals[0])?;
                 let (elems, _) = self.slice_elements(frames, &vals[1])?;
                 let elem_tag = generic_args.first().map(String::as_str).unwrap_or("");
+                // A byte-denominated copy out of a slice whose
+                // elements stand in a stored form (a byte
+                // slice cast from an enum array) moves the
+                // bytes the elements denote, not the stored
+                // values: the destination's elements are bytes,
+                // and past the copy the storage positions the
+                // evidence lives in are gone, so a later byte
+                // reading of the vector could not judge them.
+                // The conversion runs only under a byte element
+                // tag, the copy's own denomination; any other
+                // element type keeps the stored forms, as its
+                // readers expect them.
+                let elems = if matches!(elem_tag, "u8" | "i8") {
+                    elems
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            match self.enum_slice_element_byte(
+                                frames, &vals[1], index, &item,
+                            ) {
+                                Some(b) => Value::Uint(b as u128),
+                                None => item,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    elems
+                };
                 let uninit_elem = uninit_elem_value_for_tag(elem_tag);
                 let elem_size = self.layout_of(elem_tag).map_or(8, |(size, _)| size as usize);
                 self.vec_append_resolved(
@@ -9277,6 +9316,31 @@ impl<'a> Interpreter<'a> {
                 // the shape-only copy. The element tag is the
                 // call's first generic argument.
                 let elem_ty = generic_args.first().map(String::as_str);
+                // Under a byte element tag the clone is a
+                // byte-denominated copy, as in
+                // `Vec::extend_from_slice`: an element in a
+                // stored form (a byte slice cast from an enum
+                // array) contributes the byte its discriminant
+                // denotes at its storage position, judged
+                // before the copy leaves the positions behind.
+                // A byte's own clone is the byte itself, so the
+                // converted element clones as it stands.
+                let elems = if matches!(elem_ty, Some("u8") | Some("i8")) {
+                    elems
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, item)| {
+                            match self.enum_slice_element_byte(
+                                frames, &vals[0], index, &item,
+                            ) {
+                                Some(b) => Value::Uint(b as u128),
+                                None => item,
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                } else {
+                    elems
+                };
                 let elements =
                     self.clone_source_elements(frames, &vals[0], elems, len, elem_ty);
                 let fields = self.clone_boxed_slice_elements(

@@ -47,7 +47,19 @@ impl<'a> Interpreter<'a> {
     pub(super) fn arg_bytes(&self, frames: &[Frame], value: &Value) -> InterpResult<Vec<u8>> {
         let (items, _) = self.slice_elements(frames, value)?;
         let mut out = Vec::with_capacity(items.len());
-        for item in items {
+        for (index, item) in items.into_iter().enumerate() {
+            // A fieldless enum element in a byte slice (a
+            // slice cast from an enum array, the shape std's
+            // escape formatting produces) contributes the
+            // byte its discriminant denotes, judged from the
+            // element position's own storage evidence; any
+            // other element keeps the plain integer reading.
+            if let Some(byte) =
+                self.enum_slice_element_byte(frames, value, index, &item)
+            {
+                out.push(byte);
+                continue;
+            }
             match item {
                 Value::Uint(b) => out.push(b as u8),
                 other => {
