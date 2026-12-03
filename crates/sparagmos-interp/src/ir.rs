@@ -2104,6 +2104,25 @@ pub enum TerminatorKind {
         /// the consumed value's glue is trivial or cannot be
         /// accounted for (the value is then discarded as before).
         consumed_glue: Option<DropGlue>,
+        /// Drop glue of the callable argument when the callee
+        /// is a modelled consumer that takes its callable by
+        /// value (`Iterator::fold` / `for_each` / `try_fold`,
+        /// `String::retain`): the callee's real body owns the
+        /// callable and drops it when it is done with it — on
+        /// the normal exit and on unwinding alike — so
+        /// conversion builds the callable type's [`DropGlue`]
+        /// and the builtin runs it against the callable's
+        /// final state (read back from the argument operand,
+        /// whose place the calls have mutated in place) before
+        /// it returns. A callable whose captures carry a
+        /// destructor with an observable effect — the
+        /// `SetLenOnDrop` guard `Vec::extend_trusted` moves
+        /// into its `for_each` closure, whose drop commits the
+        /// vector's length — depends on this drop. `None` for
+        /// every other builtin, and when the callable's glue
+        /// is trivial or cannot be accounted for (the value is
+        /// then discarded as before).
+        callable_glue: Option<DropGlue>,
         /// Drop glue of the item type when the callee is
         /// `Iterator::nth`: the builtin's skip loop consumes
         /// each skipped item the way core's default body drops
