@@ -1133,3 +1133,76 @@ untouched and stays open.
 Every kernel is within noise of the vec-bytes pass.
 vec_push_sum_s remains above the gate at 2.54x, the
 standing performance debt, unchanged in kind.
+
+
+## 2026-12-03 — phase 2, pass 12 (string growth through as_mut_vec)
+
+The twelfth phase-2 pass closes the remainder the
+vec-bytes pass recorded: under the MIR sysroot,
+printing a string that had been grown — or merely
+viewed — through `String::as_mut_vec` stopped with
+`type mismatch in assignment: expected
+Adt("std::ptr::NonNull"), found unsigned integer`,
+exit 2. Every formation is affected (the unchecked
+wrap, the checked conversion and `String::from`
+alike): `as_mut_vec` rewrites the receiver storage
+into the byte vector's own element form and returns
+the receiver reference itself, so the storage holds
+the vector value bare, with no `String` aggregate
+around it. The growth itself completed — the vector
+operations resolve the bare form — and the stop came
+later, in the structural walk an executed
+`Display::fmt` body performs, `(*self).vec.buf.ptr`:
+its field-0 step judged the position by the
+aggregate reading, stepped into the bare vector
+element 0, and the byte there was assigned to the
+buffer pointer local, which the assignment rejected.
+Growth through `push_str` never leaves the bare form
+behind and was unaffected, as was the default
+configuration (the formatting bodies do not execute
+there).
+
+The fix is in the place walk: a field-0 step at a
+position whose declared type is a one-field wrapper
+over a `Vec`, where the storage holds a vector value
+that is not the wrapper aggregate (whose single
+field would itself be a vector value), denotes the
+stored vector itself — the step does not move, and
+the type tracking advances to the field type, so
+the following steps enter the vector buffer chain
+and length slot as they do for an aggregate-held
+vector. The judgement (a new
+`position_holds_vec_field_bare` predicate) rests on
+the declared shape, the field's declared type and
+the stored form, never on the value alone, so a bare
+element list under any other declared type keeps its
+ordinary reading. Proof:
+driver_vec_string_growth.rs, ten tests under the
+default configuration and under `--mir-sysroot` —
+growth by push at capacity, by reserve and within
+spare capacity, the view taken with no mutation,
+across the unchecked / checked / `String::from`
+formations, with the one-byte and empty shapes
+pinning the element forms the aggregate is told
+apart by; on pristine main nine of the ten fail with
+the recorded error (the `push_str` control passes),
+with the fix all ten match native. Suites:
+workspace 949 passed / 0 failed; driver 2,509
+passed / 0 failed (2,499 + 10 new), recounted from
+the raw `test result` lines.
+
+| kernel | legacy ea7df229 | boxed-enum-cast pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.449 s | 12.07 s | 2.02x |
+| fib_rec | 9.758 s | 16.961 s | 16.64 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.469 s | 10.13 s | 1.89x |
+| loop_sum_s | 0.189 s | 0.316 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.427 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.326 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.709 s | 0.70 s | 2.51x |
+| string_concat_s | 0.267 s | 0.290 s | 0.28 s | 1.05x |
+
+Every kernel is within noise of the boxed-enum-cast
+pass. vec_push_sum_s remains above the gate at
+2.51x, the standing performance debt, unchanged in
+kind.

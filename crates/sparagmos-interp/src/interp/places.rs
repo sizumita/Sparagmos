@@ -405,6 +405,32 @@ impl<'a> Interpreter<'a> {
                             _ => stepped,
                         }
                     } else if *idx == 0
+                        && self.position_holds_vec_field_bare(frames, &cur, &cur_ty)
+                    {
+                        // The position's declared type is a
+                        // one-field wrapper whose field is a
+                        // `Vec`, and the storage holds the
+                        // vector value bare rather than the
+                        // wrapper aggregate around it -- the
+                        // shape `String::as_mut_vec` leaves in
+                        // its receiver, the storage rewritten
+                        // into the byte vector's own element form
+                        // with the returned reference denoting
+                        // the storage itself. Field 0 of the
+                        // wrapper IS the stored vector, so the
+                        // step does not move; the type tracking
+                        // advances to the field type, and the
+                        // following steps judge the position as
+                        // the vector it holds (its buffer chain,
+                        // its length slot).
+                        buf_depth = 0;
+                        buf_base = None;
+                        cur_ty = match &cur_ty {
+                            Some(ty) => self.adt_field_ty(ty, cur_variant, 0),
+                            None => None,
+                        };
+                        cur
+                    } else if *idx == 0
                         && self.position_is_bare_wrapper_field(frames, &cur, &cur_ty)
                     {
                         // The position's declared type is a
@@ -1456,6 +1482,60 @@ impl<'a> Interpreter<'a> {
                 }
             }
             _ => false,
+        }
+    }
+
+    /// Whether the position a walk has reached is a one-field
+    /// wrapper whose single field is a `Vec`, with the field
+    /// value held bare in the wrapper storage: the shape
+    /// `String::as_mut_vec` leaves in its receiver (see
+    /// `Builtin::StringAsMutVec`) -- the storage rewritten into
+    /// the byte vector element form, the returned reference
+    /// denoting the storage itself, so the vector operations
+    /// resolve it with no projection. The wrapper aggregate is
+    /// told apart by its single field being itself a vector
+    /// value (the field element form, its real aggregate, or
+    /// its sparse form); a stored value of any other vector
+    /// shape -- the sparse form, or an element list whose
+    /// elements are no vectors -- is the field held bare.
+    /// Judged on the declared shape and the field declared
+    /// type, never on the value alone: a bare element list
+    /// under a position of any other declared type keeps its
+    /// ordinary reading.
+    fn position_holds_vec_field_bare(
+        &self,
+        frames: &[Frame],
+        pos: &Resolved,
+        cur_ty: &Option<Ty>,
+    ) -> bool {
+        let Some(Ty::Adt(name)) = cur_ty else {
+            return false;
+        };
+        let Some(shape) = self.debug_shape_for_def(name) else {
+            return false;
+        };
+        if shape.kind != sparagmos_mir::AdtShapeKind::Struct
+            || shape.variants.len() != 1
+            || shape.variants[0].fields.len() != 1
+        {
+            return false;
+        }
+        let Some(field_ty) = self.adt_field_ty(&Ty::Adt(name.clone()), 0, 0) else {
+            return false;
+        };
+        if !is_vec_adt_ty(&field_ty) {
+            return false;
+        }
+        match self.read_resolved_peek(frames, pos) {
+            Ok(value) => match &*value {
+                Value::SparseVec { .. } => true,
+                Value::Enum { fields, .. } => {
+                    !(fields.len() == 1
+                        && matches!(fields[0], Value::SparseVec { .. } | Value::Enum { .. }))
+                }
+                _ => false,
+            },
+            Err(_) => false,
         }
     }
 
