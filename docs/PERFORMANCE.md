@@ -1078,3 +1078,58 @@ median of 5), against the legacy-model driver
 Every kernel is within noise of the enum-str pass.
 vec_push_sum_s remains above the gate at 2.51x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-03 — phase 2, pass 11 (boxed enum cast)
+
+The eleventh phase-2 pass closes the conversion
+remainder the enum-str pass returned and the
+vec-bytes pass confirmed as a different mechanism:
+an enum-cast slice converted directly
+into an owned slice (`Box<[u8]>`, `Rc<[u8]>`,
+`Arc<[u8]>`, and the same shapes through
+`Cow::Borrowed`) stopped the run. The conversion
+itself completed — it snapshotted the source
+elements in their stored enum form — and the run
+stopped later, at the first byte-denominated typed
+read in the consumer (`type mismatch in assignment:
+expected Uint(U8), found ADT value`), because past
+the copy boundary the storage-position evidence the
+enum-str judgement reads is gone. The fix applies
+the enum-str discipline at the copy boundary: the
+`Box<[T]>` From arms and the shared Rc/Arc
+counted-slice arm map their snapshot through a new
+shared `byte_copy_elements` view helper, which
+converts each element with the shared
+`enum_slice_element_byte` judgement, gated on the
+copy's u8/i8 element tag — the same conversion the
+byte-denominated copies (`to_vec`,
+`extend_from_slice`) already performed. Vec- and
+Cow-owned sources are untouched (their elements
+already crossed a byte-denominated copy). Proof:
+driver_boxed_enum_cast.rs, eight tests over four
+guests (direct Box and its shapes, an i8-discriminant
+guest, owned-source controls) under the default
+configuration and under `--mir-sysroot` — direct and
+sub-slice boxing, Rc/Arc, union-held sources, Cow
+borrowed/owned, mutation and snapshot semantics,
+and negative discriminants all match native.
+Suites: workspace 949 passed / 0 failed; driver
+2,499 passed / 0 failed (2,491 + 8 new), recounted
+from the raw `test result` lines. The MIR-config
+`as_mut_vec` growth remainder from pass 10 is
+untouched and stays open.
+
+| kernel | legacy ea7df229 | vec-bytes pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.221 s | 12.449 s | 2.08x |
+| fib_rec | 9.758 s | 16.736 s | 16.961 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.127 s | 10.469 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.317 s | 0.316 s | 1.67x |
+| fib_rec_s | 0.272 s | 0.427 s | 0.427 s | 1.57x |
+| matmul_kernel_s | 0.201 s | 0.316 s | 0.326 s | 1.62x |
+| vec_push_sum_s | 0.279 s | 0.699 s | 0.709 s | 2.54x |
+| string_concat_s | 0.267 s | 0.286 s | 0.290 s | 1.09x |
+
+Every kernel is within noise of the vec-bytes pass.
+vec_push_sum_s remains above the gate at 2.54x, the
+standing performance debt, unchanged in kind.

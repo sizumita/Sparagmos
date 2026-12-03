@@ -5449,6 +5449,18 @@ impl<'a> Interpreter<'a> {
                         // writes or drops on either side would
                         // show through the other.
                         let (elements, len) = self.slice_elements(frames, &value)?;
+                        // A byte-denominated copy out of the
+                        // slice, as in `slice::to_vec`: an
+                        // element in a stored form contributes
+                        // the byte its discriminant denotes at
+                        // its storage position, judged before
+                        // the snapshot leaves the positions
+                        // behind (see `byte_copy_elements`).
+                        let elements = if matches!(elem_ty, Some("u8") | Some("i8")) {
+                            self.byte_copy_elements(frames, &value, elements)
+                        } else {
+                            elements
+                        };
                         let elements = self.clone_source_elements(
                             frames,
                             &value,
@@ -5492,6 +5504,19 @@ impl<'a> Interpreter<'a> {
                                     // it would show through the box.
                                     let (elements, len) =
                                         self.slice_elements(frames, &held)?;
+                                    // A byte-denominated copy out
+                                    // of the slice, as in the
+                                    // `&[T]` arm above: an element
+                                    // in a stored form contributes
+                                    // the byte its discriminant
+                                    // denotes at its storage
+                                    // position (see
+                                    // `byte_copy_elements`).
+                                    let elements = if matches!(elem_ty, Some("u8") | Some("i8")) {
+                                        self.byte_copy_elements(frames, &held, elements)
+                                    } else {
+                                        elements
+                                    };
                                     // The snapshot copies the
                                     // elements' `Value`
                                     // representations: an element
@@ -5976,6 +6001,27 @@ impl<'a> Interpreter<'a> {
                                 ));
                             }
                         },
+                    };
+                    // A byte-denominated copy out of a slice,
+                    // as in the `Box<[T]>` conversion above: an
+                    // element in a stored form contributes the
+                    // byte its discriminant denotes at its
+                    // storage position, judged before the
+                    // handle's element tuple leaves the
+                    // positions behind (see
+                    // `byte_copy_elements`). A source that is
+                    // not a fat reference over such storage (a
+                    // vector, a box) is judged element by
+                    // element and stands as it is.
+                    let counted_elem_ty = ["std::rc::Rc<", "std::sync::Arc<"]
+                        .iter()
+                        .find_map(|prefix| generic_first_arg(target, prefix))
+                        .and_then(|pt| pt.strip_prefix('['))
+                        .and_then(|pt| pt.strip_suffix(']'));
+                    let elements = if matches!(counted_elem_ty, Some("u8") | Some("i8")) {
+                        self.byte_copy_elements(frames, &value, elements)
+                    } else {
+                        elements
                     };
                     Ok(self.rc_new_handle(Value::Tuple(elements)))
                 } else if target == "std::net::Ipv4Addr"

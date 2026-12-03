@@ -66,6 +66,37 @@ impl<'a> Interpreter<'a> {
         Some(bytes)
     }
 
+    /// The elements a byte-denominated copy out of the
+    /// sequence `value` denotes carries away: an element
+    /// standing in a stored form (a byte slice cast from an
+    /// enum array) is replaced by the byte its discriminant
+    /// denotes at its storage position, judged while the
+    /// position is still at hand -- past the copy the
+    /// positions the evidence lives in are gone, so a later
+    /// byte reading of the copied sequence could not judge
+    /// them. Every other element stands as it is. The
+    /// callers gate on the copy's own byte element tag, the
+    /// denomination that makes this the reading (the
+    /// `slice::to_vec` and `Vec::extend_from_slice` copies
+    /// apply the same conversion inline).
+    pub(super) fn byte_copy_elements(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+        elems: Vec<Value>,
+    ) -> Vec<Value> {
+        elems
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| {
+                match self.enum_slice_element_byte(frames, value, index, &item) {
+                    Some(b) => Value::Uint(b as u128),
+                    None => item,
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn char_set_of_slice(&self, frames: &[Frame], value: &Value) -> Option<Vec<char>> {
         let (elems, _) = self.slice_elements(frames, value).ok()?;
         let mut set = Vec::with_capacity(elems.len());
