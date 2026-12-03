@@ -971,6 +971,10 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   capture plumbing `print_to` consults. What those bodies
 ///   bottom out in — the libc read/write/exit layer — stays
 ///   claimed at the shim boundary in every configuration;
+/// - the alloc container family: the `Vec` and `String`
+///   surfaces and the `Box` constructors, whose bodies
+///   build and grow the containers over the `RawVec`
+///   storage the allocator shim boundary serves;
 /// - the `str` UTF-8 conversion: `from_utf8` under both its
 ///   spellings (the module item and the inherent method that
 ///   delegates to it). The claim itself is what the buffered
@@ -993,6 +997,72 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
         Some(kind) if mir_std_fmt_kind(kind)
             || mir_std_io_kind(kind)
             || mir_std_str_kind(kind)
+            || mir_std_alloc_kind(kind)
+    )
+}
+
+/// The [`Builtin`] kinds of the alloc container family
+/// (see [`mir_std_retires_claim`]): the `Vec` and `String`
+/// surfaces and the `Box` constructors -- the operations
+/// that build, grow and convert the heap containers over
+/// their `RawVec` storage. The allocator entry points
+/// those bodies bottom out in (`__rust_alloc` and its
+/// siblings, the allocation-error path, the `Layout`
+/// constructor) are the shim boundary and stay claimed in
+/// every configuration, as do the iterator-specialization
+/// entries (`SpecExtend`, the nested/in-place collects)
+/// and the maps' iteration entries, whose models serve a
+/// different mechanism. `String::from_utf8_lossy` stays
+/// claimed for the same reason: its real body is a loop
+/// over the `Utf8Chunks` iterator, whose `next` is a
+/// runtime-support model outside this family.
+fn mir_std_alloc_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::VecNew
+            | Builtin::VecPush
+            | Builtin::VecExtendFromSlice
+            | Builtin::VecLen
+            | Builtin::VecIsEmpty
+            | Builtin::VecWithCapacity
+            | Builtin::VecFromElem
+            | Builtin::VecReserve
+            | Builtin::VecTryReserve
+            | Builtin::VecShrink
+            | Builtin::VecSetLen
+            | Builtin::VecAsPtr
+            | Builtin::VecExtendTrusted
+            | Builtin::VecCapacity
+            | Builtin::VecIntoBoxedSlice
+            | Builtin::SliceToVec
+            | Builtin::StringNew
+            | Builtin::StringWithCapacity
+            | Builtin::StringLen
+            | Builtin::StringIsEmpty
+            | Builtin::StringCapacity
+            | Builtin::StringAsStr
+            | Builtin::StringAsBytes
+            | Builtin::StringIntoBytes
+            | Builtin::StringAsMutVec
+            | Builtin::StringLeak
+            | Builtin::StringIntoBoxedStr
+            | Builtin::StringPushStr
+            | Builtin::StringPush
+            | Builtin::StringInsert
+            | Builtin::StringInsertStr
+            | Builtin::StringRemove
+            | Builtin::StringTruncate
+            | Builtin::StringPop
+            | Builtin::StringClear
+            | Builtin::StringRetain
+            | Builtin::StringReplaceRange
+            | Builtin::StringSplitOff
+            | Builtin::StringReserve
+            | Builtin::StringTryReserve
+            | Builtin::StringFromUtf8
+            | Builtin::BoxNew
+            | Builtin::BoxNewUninit
+            | Builtin::BoxAssumeInitIntoVec
     )
 }
 

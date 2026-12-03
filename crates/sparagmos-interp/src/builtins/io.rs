@@ -258,30 +258,25 @@ impl<'a> Interpreter<'a> {
         bytes: &[u8],
     ) -> InterpResult<()> {
         let target = self.deref_value(frames, arg)?;
-        let current = self.read_resolved(frames, &target)?;
-        let new = match current {
-            Value::Enum {
-                variant,
-                mut fields,
-            } => {
-                fields.extend(bytes.iter().map(|b| Value::Uint(*b as u128)));
-                Value::Enum { variant, fields }
-            }
-            Value::SparseVec { mut elems, len, cap } => {
-                elems.extend(bytes.iter().map(|b| Value::Uint(*b as u128)));
-                let len = len + bytes.len() as u128;
-                let cap = cap.max(len).max(elems.len() as u128);
-                Value::SparseVec { elems, len, cap }
-            }
-            other => {
-                return Err(InterpError::type_mismatch(
-                    "read_to_end destination",
-                    "a Vec<u8> value",
-                    other.kind_name(),
-                ))
-            }
-        };
-        self.write_resolved(frames, &target, new)
+        // The append goes through the shared vector append:
+        // it appends into the buffer of a vector in the real
+        // aggregate form and onto the element list of a
+        // modelled one. Extending the value's own fields
+        // here would hand a real aggregate's bookkeeping out
+        // as its first elements and strand the appended
+        // bytes behind them.
+        let items: Vec<Value> = bytes
+            .iter()
+            .map(|b| Value::Uint(*b as u128))
+            .collect();
+        self.vec_append_resolved(
+            frames,
+            &target,
+            &items,
+            "read_to_end destination",
+            &Value::Uint(0),
+            1,
+        )
     }
 
     /// Execute one file-I/O builtin node (see

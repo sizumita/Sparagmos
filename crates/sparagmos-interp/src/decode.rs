@@ -759,7 +759,12 @@ impl<'a> Interpreter<'a> {
                         local: idx,
                     });
                 }
-                let value = self.normalize_for_ty(value, body.local_ty(Local(idx)))?;
+                let value = match self.normalize_for_ty(value.clone(), body.local_ty(Local(idx))) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Err(e);
+                    }
+                };
                 let frame = &frames[pos];
                 self.store_local(frames, frame, idx, value)?;
                 Ok(())

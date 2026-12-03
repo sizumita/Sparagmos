@@ -42,10 +42,36 @@ impl<'a> Interpreter<'a> {
     /// (materialised up to the same limit `Vec::set_len` uses).
     pub(super) fn boxed_slice_value(
         &self,
+        frames: &[Frame],
         value: Value,
         pointee_ty: Option<Ty>,
         context: &'static str,
     ) -> InterpResult<Value> {
+        // A vector in its real aggregate form: the
+        // elements live behind the buffer pointer, and
+        // the aggregate's own fields are the bookkeeping
+        // (the `RawVec`, the length) -- boxing the fields
+        // as the element form's fields are boxed below
+        // would hand every slice consumer the bookkeeping
+        // as elements. Read the buffer's elements and box
+        // those.
+        if crate::builtins::vec_real_aggregate_parts(&value).is_some() {
+            let elems = self
+                .real_form_vec_elems(frames, &value)
+                .map(|elems| elems.into_vec())
+                .ok_or_else(|| {
+                    InterpError::type_mismatch(
+                        context,
+                        "vector value with a readable buffer",
+                        value.kind_name(),
+                    )
+                })?;
+            let boxed = self.new_box(Value::Tuple(elems));
+            if let Some(ty) = pointee_ty {
+                self.record_box_ty(&boxed, ty);
+            }
+            return Ok(boxed);
+        }
         let boxed = match value {
             Value::Enum { fields, .. } => self.new_box(Value::Tuple(fields)),
             Value::SparseVec { mut elems, len, .. } => {

@@ -816,6 +816,14 @@ impl<'a> Interpreter<'a> {
             // pointer read out of a string the model holds as
             // bare data names the string value itself.
             | (Some(Ty::Adt(_)), Value::Ref(_))
+            // The fat-pointer counterpart: a pointer-shaped
+            // ADT over an unsized pointee (`Unique<[T]>`,
+            // `NonNull<str>`) holds the fat pointer itself,
+            // as the thin arm above holds the thin pointer
+            // (a `Vec::into_boxed_slice` body moves the slice
+            // pointer it formed into the box's `Unique` field
+            // verbatim).
+            | (Some(Ty::Adt(_)), Value::FatRef { .. })
             | (Some(Ty::Adt(_)), Value::Str(_))
             // A smart-pointer ADT over a `dyn` pointee (`Box<dyn
             // Trait>`, `Rc<dyn Trait>`) holds the fat pointer.
@@ -1375,11 +1383,13 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(out)
             }
-            (_, other) => Err(InterpError::type_mismatch(
-                "transmute",
-                "a value of the source shape",
-                other.kind_name(),
-            )),
+            (_, other) => {
+                Err(InterpError::type_mismatch(
+                    "transmute",
+                    "a value of the source shape",
+                    other.kind_name(),
+                ))
+            }
         }
     }
 

@@ -130,6 +130,43 @@ pub(crate) fn raw_vec_value(ptr: Value, cap: usize) -> Value {
     }
 }
 
+/// The buffer pointer and length of a `Vec` value in its
+/// real aggregate form (see [`vec_real_aggregate_parts`]):
+/// the pointer the `RawVec`'s inner record holds in its
+/// `NonNull`, two wrapper levels below the vector's storage
+/// field.
+pub(crate) fn vec_real_aggregate_buffer(
+    value: &Value,
+) -> Option<(Value, usize)> {
+    let (_, len) = vec_real_aggregate_parts(value)?;
+    let Value::Enum { fields, .. } = value else {
+        return None;
+    };
+    let Value::Enum {
+        fields: buf_fields, ..
+    } = &fields[0]
+    else {
+        return None;
+    };
+    let Value::Enum {
+        fields: inner_fields,
+        ..
+    } = &buf_fields[0]
+    else {
+        return None;
+    };
+    let Value::Enum {
+        fields: ptr_fields, ..
+    } = &inner_fields[0]
+    else {
+        return None;
+    };
+    if ptr_fields.len() != 1 {
+        return None;
+    }
+    Some((ptr_fields[0].clone(), len))
+}
+
 /// A `VecDeque` value in its real aggregate form over buffer
 /// `buf` holding `len` elements from index zero: the wrapped
 /// head index, the length, and the buffer.

@@ -5576,6 +5576,14 @@ impl<'a> Interpreter<'a> {
                 }))
             }
         };
+        // The offset's own element size denominates the
+        // block's elements: an absorbed index is read and
+        // written in that denomination, so the block keeps
+        // it on record for the accesses that carry no type
+        // of their own (the recording discipline the shaped
+        // accesses already follow; a conflicting later
+        // denomination poisons the record, as there).
+        self.record_elem_block_width(id, size);
         Some(Ok(vec![RefProj::Index(idx)]))
     }
 

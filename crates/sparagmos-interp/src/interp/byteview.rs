@@ -4126,6 +4126,22 @@ impl<'a> Interpreter<'a> {
                                 projection: vec![RefProj::Index(a + b + index)],
                             }));
                         }
+                        // A live raw block with no whole
+                        // value at the first index (see the
+                        // trailing-index probe below): no
+                        // nested aggregate stands there, so
+                        // the flat continuation applies.
+                        Err(ref e)
+                            if is_missing_alloc_error(e)
+                                && self.alloc_entry(*id).is_some() =>
+                        {
+                            return Ok(Some(Resolved::Alloc {
+                                id: *id,
+                                projection: vec![
+                                    RefProj::Index(a + b + index),
+                                ],
+                            }));
+                        }
                         Err(e) => return Err(e),
                     }
                 }
@@ -4357,6 +4373,21 @@ impl<'a> Interpreter<'a> {
             // same panic and a write extends the aggregate, as
             // `navigate_mut`'s element arms provide.
             Err(ref e) if is_index_oob_error(e) => {}
+            // A live raw block with no whole value at the
+            // position (a partially written allocation
+            // buffer with no recorded type): the position
+            // holds no aggregate for the sequence to
+            // continue inside, so the flat composition
+            // below applies, exactly as for an
+            // uninitialised position. A freed block keeps
+            // the failure: the access names storage the
+            // model no longer holds.
+            Err(ref e)
+                if is_missing_alloc_error(e)
+                    && matches!(target, Resolved::Alloc { id, .. }
+                        if self.alloc_entry(*id).is_some()) =>
+            {
+            }
             Err(e) => return Err(e),
         }
         let mut projection = head.to_vec();
@@ -6709,6 +6740,30 @@ enum StorageByte {
 /// form the failure takes. The explicit projection error is the
 /// current form; the guest-panic form predates it, and the
 /// modelled index operations still raise that form directly.
+/// Whether an error is the missing-allocation failure
+/// `missing_alloc` reports (a dereference naming an
+/// allocation the store no longer holds). The same failure
+/// also fires for a *live* raw block that simply has no
+/// whole value at the read position (a partially written
+/// allocation buffer with no recorded type has no whole
+/// value to answer with); position-judging consumers
+/// discriminate on the block's liveness, which the error
+/// itself does not carry.
+pub(crate) fn is_missing_alloc_error(e: &InterpError) -> bool {
+    match e {
+        InterpError::TypeMismatch {
+            context,
+            expected,
+            found,
+        } => {
+            context == "dereference"
+                && expected == "reference into a live allocation"
+                && found.starts_with("reference into freed allocation #")
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn is_index_oob_error(e: &InterpError) -> bool {
     match e {
         InterpError::Panic { message, .. } => {

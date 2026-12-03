@@ -1135,7 +1135,40 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let addr = self.alloc_addrs.borrow().get(&id).copied()?;
-        let elem_ty = self.alloc_ty(id)?;
+        // The recorded type denominates the block's elements:
+        // a block whose creation point recorded the element
+        // type itself is denominated by it directly, and a
+        // block that recorded a sequence type (a boxed
+        // array's pointee, above all) is denominated by that
+        // sequence's element type -- the recorded sequence
+        // describes the block's whole contents, exactly as
+        // an index over the allocation names an element of
+        // that sequence (see `alloc_index_is_typed`). The
+        // sequence denomination applies only to a scalar
+        // element type: an aggregate element (a fieldless
+        // enum above all) has no codec load of its own --
+        // the load would fail and report every element
+        // uninitialised -- and its stored form is what the
+        // element consumers judge, so the block keeps the
+        // sequence denomination (one element, the whole
+        // stored sequence) it had before.
+        let recorded = self.alloc_ty(id)?;
+        let elem_ty = match &recorded {
+            Ty::Array(elem, _) | Ty::Slice(elem)
+                if matches!(
+                    &**elem,
+                    Ty::Bool
+                        | Ty::Int(_)
+                        | Ty::Uint(_)
+                        | Ty::Float(_)
+                        | Ty::FnPtr
+                        | Ty::Ref(_)
+                ) =>
+            {
+                (**elem).clone()
+            }
+            _ => recorded,
+        };
         let elem_size =
             usize::try_from(self.ty_size_full(&elem_ty)?).ok()?;
         if elem_size == 0 {
