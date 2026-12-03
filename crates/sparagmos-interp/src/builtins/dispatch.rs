@@ -13005,6 +13005,8 @@ impl<'a> Interpreter<'a> {
             || self_ty.starts_with("alloc::vec::IntoIter<")
             || self_ty.starts_with("std::vec::Drain<")
             || self_ty.starts_with("alloc::vec::Drain<")
+            || self_ty.starts_with("std::vec::Splice<")
+            || self_ty.starts_with("alloc::vec::Splice<")
             || self_ty.starts_with("std::collections::vec_deque::Drain<")
             || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
             || self_ty.starts_with("std::option::IntoIter<")
@@ -13262,6 +13264,16 @@ impl<'a> Interpreter<'a> {
             // vector value's fields are its elements; the
             // sparse form a growth or a shrink leaves
             // behind contributes its declared elements).
+            // A vector in its real aggregate form -- the
+            // shape the MIR configuration's own construction
+            // leaves -- has bookkeeping fields instead, and
+            // its elements are its buffer's (see
+            // `real_form_vec_elems` in the views builtins).
+            if let Some(elems) = self.real_form_vec_elems(frames, &value) {
+                let items: Vec<Value> =
+                    (0..elems.len()).map(|i| elems.at(i)).collect();
+                return Ok(owned_iter_state(items));
+            }
             match value {
                 Value::Enum { fields, .. } => Ok(owned_iter_state(fields)),
                 v @ Value::SparseVec { .. } => {
