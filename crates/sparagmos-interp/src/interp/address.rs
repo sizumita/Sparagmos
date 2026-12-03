@@ -4652,6 +4652,33 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The one recorded instance of the ADT `name` whose
+    /// layout spans exactly `size` bytes, when exactly one
+    /// does: the disambiguation an allocation's recorded
+    /// size offers for a bare ADT name that
+    /// [`Self::adt_instance_key`] leaves ambiguous (several
+    /// instances of the one ADT in the program). `None`
+    /// when no instance, or more than one, spans the size.
+    pub(crate) fn adt_instance_for_size(
+        &self,
+        name: &str,
+        size: u64,
+    ) -> Option<String> {
+        let program = self.program();
+        let mut found: Option<String> = None;
+        for (key, &(total, _)) in program.adt_layouts.iter() {
+            if key.split('<').next().unwrap_or(key.as_str()) != name || total != size {
+                continue;
+            }
+            match &found {
+                None => found = Some(key.clone()),
+                Some(prev) if *prev != *key => return None,
+                _ => {}
+            }
+        }
+        found
+    }
+
     /// A reference target with its element positions
     /// normalised: zero-sized element positions to the sequence
     /// base, and a denominated trailing element step to the
@@ -5403,6 +5430,146 @@ impl<'a> Interpreter<'a> {
         variant.fields.get(idx).map(|field| field.ty.clone())
     }
 
+    /// The byte position a projection denotes within an
+    /// allocation's storage, priced from the allocation's
+    /// root: the recorded type and the stored value walk in
+    /// parallel, as in
+    /// [`Self::hybrid_projection_offset`]. A raw block's
+    /// stored value is the block's slot form -- a one-element
+    /// tuple holding the value the recorded type names -- so
+    /// when the parallel walk cannot price the projection
+    /// from the root, the walk is retried from the value the
+    /// leading zero steps (an index or field step onto the
+    /// tuple's only element, each at offset zero) descend
+    /// to, under the same recorded type. `None` when neither
+    /// walk prices the projection.
+    fn alloc_position_of(
+        &self,
+        id: u64,
+        root_ty: Option<&Ty>,
+        root: &Value,
+        projection: &[RefProj],
+    ) -> Option<i128> {
+        // A recorded type is a bare ADT name (the IR types
+        // drop generic arguments), and a bare name the
+        // instance resolution cannot settle -- several
+        // instances of the one ADT in the program -- prices
+        // nothing. The allocation's own recorded size settles
+        // it: the instance whose layout spans exactly the
+        // allocation is the type the storage was created
+        // for, and the walk runs under its full instance
+        // name (an `ArcInner` beside an `ArcInner` of a
+        // larger pointee is the standing case).
+        let resolved;
+        let root_ty = match root_ty {
+            Some(Ty::Adt(name)) if self.adt_instance_key(name).is_none() => {
+                let size = self.alloc_entry(id)?.size;
+                resolved = Ty::Adt(self.adt_instance_for_size(name, size)?);
+                Some(&resolved)
+            }
+            other => other,
+        };
+        if let Some(off) =
+            self.hybrid_projection_offset(root_ty, Some(root), projection, None)
+        {
+            return Some(off);
+        }
+        let mut value = root;
+        let mut used = 0;
+        while used < projection.len() {
+            let Value::Tuple(items) = value else { break };
+            if items.len() != 1
+                || !matches!(projection[used], RefProj::Index(0) | RefProj::Field(0))
+            {
+                break;
+            }
+            value = &items[0];
+            used += 1;
+        }
+        if used == 0 {
+            return None;
+        }
+        self.hybrid_projection_offset(root_ty, Some(value), &projection[used..], None)
+    }
+
+    /// Rebase a negative pointer offset over an allocation
+    /// onto the structural position it lands on (see the
+    /// `Alloc` arm of [`Self::offset_target`]). A body that
+    /// reconstructs a handle from a pointer to a sub-value
+    /// -- `Rc::from_raw` stepping back over the counted
+    /// allocation's prefix is the shape that names this
+    /// family -- composes the sub-value's projection with a
+    /// negative byte displacement; carried as it stands, the
+    /// composition denotes a position no structural walk can
+    /// enter, because the walk meets the displacement only
+    /// after it has descended past the position the
+    /// composition denotes. When the composed position
+    /// prices from the allocation's root (see
+    /// [`Self::alloc_position_of`]) and lands inside the
+    /// allocation, the offset is rebased onto the longest
+    /// prefix of the projection denoting the same position
+    /// -- or, when no prefix sits exactly on it, onto the
+    /// longest prefix before it with the remaining distance
+    /// carried as a non-negative displacement, the form the
+    /// byte view prices. A position before the allocation,
+    /// or one no walk prices, answers `None` and the caller
+    /// carries the displacement as before. The rebase judges
+    /// only allocations whose stored root is an aggregate
+    /// (a tuple or an ADT value): a byte block's and an
+    /// element sequence's positions keep the denomination
+    /// their own disciplines record (see
+    /// [`Self::alloc_offset_absorb`]), never a folded index.
+    fn alloc_rebase_offset(
+        &self,
+        id: u64,
+        projection: &[RefProj],
+        disp: Option<i128>,
+    ) -> Option<Vec<RefProj>> {
+        let disp = disp?;
+        // A displacement already carried on the target
+        // accumulates into this one, as in
+        // `offset_projection`: the combination is what the
+        // rebase judges.
+        let (head, carried) = match projection.split_last() {
+            Some((RefProj::ByteOffset(d), head)) => (head, *d),
+            _ => (projection, 0),
+        };
+        let total = carried.checked_add(disp)?;
+        if total >= 0 {
+            return None;
+        }
+        let root_ty = self.alloc_ty(id);
+        let root = self.alloc_value(id)?;
+        if !matches!(root, Value::Tuple(_) | Value::Enum { .. }) {
+            return None;
+        }
+        let mut full = head.to_vec();
+        full.push(RefProj::ByteOffset(total));
+        let flat = self.alloc_position_of(id, root_ty.as_ref(), &root, &full)?;
+        if flat < 0 {
+            return None;
+        }
+        for k in (0..=head.len()).rev() {
+            let priced =
+                self.alloc_position_of(id, root_ty.as_ref(), &root, &head[..k]);
+            if priced == Some(flat) {
+                return Some(head[..k].to_vec());
+            }
+        }
+        for k in (0..=head.len()).rev() {
+            if let Some(off) =
+                self.alloc_position_of(id, root_ty.as_ref(), &root, &head[..k])
+            {
+                if off < flat {
+                    let mut out = head[..k].to_vec();
+                    out.push(RefProj::ByteOffset(flat - off));
+                    return Some(out);
+                }
+            }
+        }
+        None
+    }
+
     /// Absorb a pointer offset into an element index for an
     /// allocation whose declared type its creation point
     /// recorded in the allocation table: the recorded type
@@ -5802,6 +5969,11 @@ impl<'a> Interpreter<'a> {
                 }
                 if let Some(projection) =
                     self.alloc_typed_offset_absorb(id, &projection, disp)
+                {
+                    return Ok(RefTarget::Alloc { id, projection });
+                }
+                if let Some(projection) =
+                    self.alloc_rebase_offset(id, &projection, disp)
                 {
                     return Ok(RefTarget::Alloc { id, projection });
                 }

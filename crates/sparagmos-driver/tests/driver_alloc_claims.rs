@@ -48,15 +48,19 @@
 //!   before the retirement; the capacity guests are
 //!   therefore MIR-configuration only.)
 //!
-//! The reference-counted handles stay claimed in every
-//! configuration: their raw-pointer round trip rebuilds
-//! the handle from the data pointer by stepping back over
-//! the counted allocation's prefix, a reconstruction the
-//! address model does not support for the real bodies
-//! (and the rebuilt aggregate is not the handle form the
-//! claimed `Deref` serves). The `box_rc_arc` guest pins
-//! that the round trips work through the claimed models
-//! in both configurations.
+//! The reference-counted handles' constructors and
+//! raw-pointer conversions retire in the same family:
+//! their round trip rebuilds the handle from the data
+//! pointer by stepping back over the counted allocation's
+//! prefix, a reconstruction the address model's
+//! negative-offset rebase carries (the rebuilt aggregate
+//! is the handle form the claimed `Deref` serves). The
+//! `box_rc_arc` guest pins the round trips in both
+//! configurations -- through the claimed models by
+//! default, through the real bodies under the sysroot;
+//! `driver_rc_raw_roundtrip` pins the wider counted
+//! surface the retirement runs (downgrade / upgrade,
+//! clone, `get_mut`, the drop glue).
 //!
 //! The MIR sysroot is a host artifact, not a repo one:
 //! the tests locate it through `SPARAGMOS_MIR_SYSROOT`,
