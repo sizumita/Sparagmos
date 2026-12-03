@@ -1285,10 +1285,62 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
         let Operand::Constant(c) = op else { return };
         // As in `call_targets`: an unaskable constant type
         // names no extractable FnDef target.
-        if let Some(TyKind::RigidTy(RigidTy::FnDef(def, args))) =
-            guarded_ty_kind(&c.const_.ty())
-        {
-            out.push((def, args));
+        match guarded_ty_kind(&c.const_.ty()) {
+            Some(TyKind::RigidTy(RigidTy::FnDef(def, args))) => {
+                out.push((def, args));
+            }
+            // A closure constant materializes its captured
+            // environment with it: a function item captured by
+            // the closure (or by a closure it captures, as in
+            // the consumer closure chains a destructor body
+            // builds -- `for_each`'s call closure capturing
+            // `drop` through an adapter's wrapper closure) is
+            // demanded as a value exactly as a direct `FnDef`
+            // constant is, so the descent below reports it the
+            // same way; without it the item's body is never
+            // collected and the call through the innermost
+            // closure names a function the program does not
+            // hold.
+            Some(TyKind::RigidTy(RigidTy::Closure(_, args))) => {
+                visit_closure_captures(&args, 0, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// The `FnDef` targets named by a closure type's captured
+    /// environment (its last generic argument, the upvars
+    /// tuple), recursively: a capture whose type is itself a
+    /// closure type names its own captures the same way. The
+    /// recursion is depth-capped, as on the conversion side
+    /// (see `closure_capture_constant` in the interpreter's
+    /// constant conversion, the mirror of this descent).
+    fn visit_closure_captures(
+        args: &GenericArgs,
+        depth: u32,
+        out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>,
+    ) {
+        if depth > 1024 {
+            return;
+        }
+        let Some(GenericArgKind::Type(tuple)) = args.0.last() else {
+            return;
+        };
+        let Some(TyKind::RigidTy(RigidTy::Tuple(captures))) =
+            guarded_ty_kind(tuple)
+        else {
+            return;
+        };
+        for capture in captures {
+            match guarded_ty_kind(&capture) {
+                Some(TyKind::RigidTy(RigidTy::FnDef(def, fargs))) => {
+                    out.push((def, fargs));
+                }
+                Some(TyKind::RigidTy(RigidTy::Closure(_, cargs))) => {
+                    visit_closure_captures(&cargs, depth + 1, out);
+                }
+                _ => {}
+            }
         }
     }
     fn visit_rvalue(rv: &mir::Rvalue, out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>) {

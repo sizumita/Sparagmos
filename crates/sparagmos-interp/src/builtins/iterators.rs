@@ -1383,7 +1383,17 @@ impl<'a> Interpreter<'a> {
         if self_ty.starts_with("std::vec::Drain<")
             || self_ty.starts_with("alloc::vec::Drain<")
         {
-            return self.drain_next_state(frames, state, true);
+            return self.drain_next_state(
+                frames,
+                state,
+                true,
+                drain_elem_size(self, self_ty),
+            );
+        }
+        if self_ty.starts_with("std::vec::Splice<")
+            || self_ty.starts_with("alloc::vec::Splice<")
+        {
+            return self.splice_next_state(frames, self_ty, state, true);
         }
         if self_ty.starts_with("std::collections::vec_deque::Drain<")
             || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
@@ -2003,6 +2013,7 @@ impl<'a> Interpreter<'a> {
         frames: &mut Vec<Frame>,
         state: Value,
         from_back: bool,
+        elem_size: Option<u64>,
     ) -> InterpResult<(Value, Value)> {
         let Value::Enum {
             variant,
@@ -2041,39 +2052,110 @@ impl<'a> Interpreter<'a> {
             ));
         }
         let (ptr_field, end_field) = (iter[0].clone(), iter[1].clone());
-        let (Some(cur), Some(last)) =
-            (iter_ptr_index(&ptr_field, None), iter_ptr_index(&end_field, None))
-        else {
-            return Err(InterpError::type_mismatch(
-                "Drain state",
-                "element pointers into the source vector's storage",
-                format!(
-                    "{} / {}",
-                    ptr_field.kind_name(),
-                    end_field.kind_name()
-                ),
-            ));
-        };
-        if cur >= last {
-            return Ok((state, none_value()));
-        }
-        let (step_field, at) = if from_back {
-            (end_field.clone(), last - 1)
-        } else {
-            (ptr_field.clone(), cur)
-        };
-        let Some(ptr_value) = iter_ptr_value(&step_field) else {
-            return Err(InterpError::type_mismatch(
-                "Drain state",
-                "an element pointer in the stepped field",
-                step_field.kind_name(),
-            ));
+        // The step, in the form the iter pointers carry. The
+        // snapshot form (the pointers project into the source
+        // storage by element index) reads the positions from
+        // the projections' element steps, as it always has.
+        // The form a drain over a real allocation carries --
+        // the pointers are byte offsets into the allocation,
+        // the shape the MIR configuration's own `Vec::drain`
+        // body builds over a `String`'s buffer -- has no
+        // element step to read: exhaustion is pointer
+        // equality, the yielded element sits at the front
+        // pointer (front step) or one element behind the end
+        // pointer (back step), and the advance is the byte
+        // step at the element size.
+        let (stepped, ptr_value) = match (
+            iter_ptr_index(&ptr_field, None),
+            iter_ptr_index(&end_field, None),
+        ) {
+            (Some(cur), Some(last)) => {
+                if cur >= last {
+                    return Ok((state, none_value()));
+                }
+                let step_field = if from_back {
+                    end_field.clone()
+                } else {
+                    ptr_field.clone()
+                };
+                let Some(ptr_value) = iter_ptr_value(&step_field) else {
+                    return Err(InterpError::type_mismatch(
+                        "Drain state",
+                        "an element pointer in the stepped field",
+                        step_field.kind_name(),
+                    ));
+                };
+                let stepped = iter_ptr_with_index(
+                    &step_field,
+                    if from_back { last - 1 } else { cur + 1 },
+                )
+                .expect("index step checked");
+                (stepped, ptr_value)
+            }
+            _ => {
+                let (Some(cur_ptr), Some(end_ptr)) = (
+                    iter_ptr_value(&ptr_field),
+                    iter_ptr_value(&end_field),
+                ) else {
+                    return Err(InterpError::type_mismatch(
+                        "Drain state",
+                        "element pointers into the source vector's storage",
+                        format!(
+                            "{} / {}",
+                            ptr_field.kind_name(),
+                            end_field.kind_name()
+                        ),
+                    ));
+                };
+                if cur_ptr == end_ptr {
+                    return Ok((state, none_value()));
+                }
+                let Some(size) = elem_size.filter(|size| *size > 0) else {
+                    return Err(InterpError::type_mismatch(
+                        "Drain state",
+                        "element pointers into the source vector's storage",
+                        format!(
+                            "{} / {}",
+                            ptr_field.kind_name(),
+                            end_field.kind_name()
+                        ),
+                    ));
+                };
+                if from_back {
+                    let Some(stepped) =
+                        iter_ptr_byte_step(&end_field, size, true)
+                    else {
+                        return Err(InterpError::type_mismatch(
+                            "Drain state",
+                            "an element pointer in the stepped field",
+                            end_field.kind_name(),
+                        ));
+                    };
+                    let Some(ptr_value) = iter_ptr_value(&stepped) else {
+                        return Err(InterpError::type_mismatch(
+                            "Drain state",
+                            "an element pointer in the stepped field",
+                            stepped.kind_name(),
+                        ));
+                    };
+                    (stepped, ptr_value)
+                } else {
+                    let Some(stepped) =
+                        iter_ptr_byte_step(&ptr_field, size, false)
+                    else {
+                        return Err(InterpError::type_mismatch(
+                            "Drain state",
+                            "an element pointer in the stepped field",
+                            ptr_field.kind_name(),
+                        ));
+                    };
+                    (stepped, cur_ptr)
+                }
+            }
         };
         let target = self.deref_value(frames, &ptr_value)?;
         let item = self.read_resolved(frames, &target)?;
         self.write_resolved(frames, &target, Value::Uninit)?;
-        let stepped = iter_ptr_with_index(&step_field, if from_back { last - 1 } else { cur + 1 })
-            .expect("index step checked");
         let mut iter = iter.clone();
         if from_back {
             iter[1] = stepped;
@@ -2089,8 +2171,42 @@ impl<'a> Interpreter<'a> {
             variant: *variant,
             fields: drain,
         };
-        let _ = at;
         Ok((new_state, some_value(item)))
+    }
+
+    /// One step of a `vec::Splice`: the state is the real
+    /// two-field layout `[drain, replace_with]` the splice's
+    /// own body builds, and std's `Splice::next` /
+    /// `next_back` are exactly the drain's steps on the first
+    /// field, so the step delegates to the drain step on that
+    /// field and leaves the replacement iterator untouched.
+    /// The splice's destructor body consumes both fields when
+    /// the value drops -- the tail move and the replacement
+    /// fill -- exactly as the real body does.
+    fn splice_next_state(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        self_ty: &str,
+        state: Value,
+        from_back: bool,
+    ) -> InterpResult<(Value, Value)> {
+        let fields = iterator_fields(&state, self_ty)?;
+        if fields.len() != 2 {
+            return Err(InterpError::type_mismatch(
+                "Splice state",
+                "[drain, replace_with]",
+                format!("{} field(s)", fields.len()),
+            ));
+        }
+        let (new_drain, item) = self.drain_next_state(
+            frames,
+            fields[0].clone(),
+            from_back,
+            None,
+        )?;
+        let mut fields = fields;
+        fields[0] = new_drain;
+        Ok((rebuild_state(&state, fields), item))
     }
 
     /// One step of a `vec_deque::Drain`: the state is the
@@ -2707,7 +2823,17 @@ impl<'a> Interpreter<'a> {
         if self_ty.starts_with("std::vec::Drain<")
             || self_ty.starts_with("alloc::vec::Drain<")
         {
-            return self.drain_next_state(frames, state, false);
+            return self.drain_next_state(
+                frames,
+                state,
+                false,
+                drain_elem_size(self, self_ty),
+            );
+        }
+        if self_ty.starts_with("std::vec::Splice<")
+            || self_ty.starts_with("alloc::vec::Splice<")
+        {
+            return self.splice_next_state(frames, self_ty, state, false);
         }
         if self_ty.starts_with("std::collections::vec_deque::Drain<")
             || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
@@ -6168,6 +6294,22 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         let target = self.deref_value(frames, ref_arg)?;
         let state = self.read_resolved(frames, &target)?;
+        // The reference-receiver forwarding, as in the step
+        // machines: core's blanket `Iterator` impl for
+        // `&mut I` (and `&I`) forwards `size_hint` to the
+        // pointee. When the receiver place's own value is the
+        // reference -- a `by_ref` adapter's stored `&mut I`
+        // field is the shape that reaches here -- the read
+        // state is that reference, and the hint is the
+        // pointee's, read through it.
+        if let Some(inner_ty) = self_ty
+            .strip_prefix("&mut ")
+            .or_else(|| self_ty.strip_prefix('&'))
+        {
+            if matches!(state, Value::Ref(_)) {
+                return self.iterator_size_hint(frames, inner_ty, &state);
+            }
+        }
         fn hint(lower: u128, upper: Option<u128>) -> Value {
             Value::Tuple(vec![
                 Value::Uint(lower),
@@ -6764,6 +6906,18 @@ impl<'a> Interpreter<'a> {
             // the remaining count is the alive range's length.
             if let Some(parts) = array_iter_real_parts(&state) {
                 let n = (parts.end - parts.start) as u128;
+                return Ok(hint(n, Some(n)));
+            }
+        }
+        if self_ty.starts_with("std::vec::IntoIter<")
+            || self_ty.starts_with("alloc::vec::IntoIter<")
+        {
+            // The real layout (see `vec_into_iter_step_real`):
+            // the remaining count is the distance between the
+            // pointer pair the inlined construction stored, in
+            // element units -- the count the step machine reads
+            // from the same fields.
+            if let Some(n) = vec_into_iter_real_remaining(self, &state, self_ty) {
                 return Ok(hint(n, Some(n)));
             }
         }
@@ -7857,6 +8011,8 @@ fn into_iter_identity(ty: &str) -> bool {
         || ty.starts_with("alloc::vec::IntoIter<")
         || ty.starts_with("std::vec::Drain<")
         || ty.starts_with("alloc::vec::Drain<")
+        || ty.starts_with("std::vec::Splice<")
+        || ty.starts_with("alloc::vec::Splice<")
         || ty.starts_with("std::collections::vec_deque::Drain<")
         || ty.starts_with("alloc::collections::vec_deque::Drain<")
         || ty.starts_with("std::option::IntoIter<")
@@ -8783,6 +8939,37 @@ fn array_iter_real_step(
 /// readable pointer pair (an address-only buffer, a
 /// zero-sized element type), leaving the caller its shape
 /// error.
+/// The remaining count a real-layout `vec::IntoIter` state
+/// denotes: the distance between its pointer pair (fields 4
+/// and 5, the pair [`vec_into_iter_step_real`] steps), in
+/// element units. `None` when the state is not of that shape
+/// (the modelled [items, next index] state included), leaving
+/// the modelled reading and its shape error in place.
+fn vec_into_iter_real_remaining(
+    interp: &Interpreter,
+    state: &Value,
+    self_ty: &str,
+) -> Option<u128> {
+    let fields = iterator_fields(state, self_ty).ok()?;
+    if fields.len() != 6 {
+        return None;
+    }
+    let ptr_ref = iter_ptr_value(&fields[4])?;
+    let end_ref = iter_ptr_value(&fields[5])?;
+    if ptr_ref == end_ref {
+        return Some(0);
+    }
+    let elem_tag = first_generic_arg(self_ty)?;
+    let (size, _) = interp.layout_of(elem_tag)?;
+    let size = u64::try_from(size).ok()?;
+    if size == 0 {
+        return None;
+    }
+    let cur = iter_ptr_index(&ptr_ref, Some(size))?;
+    let last = iter_ptr_index(&end_ref, Some(size))?;
+    Some(u128::from(last.checked_sub(cur)? as u64))
+}
+
 fn vec_into_iter_step_real(
     interp: &Interpreter,
     frames: &mut Vec<Frame>,
@@ -9431,6 +9618,89 @@ pub(super) fn element_position_step(projection: &[RefProj]) -> Option<(usize, us
     }
     match projection.last() {
         Some(RefProj::Field(i)) => Some((projection.len() - 1, *i)),
+        _ => None,
+    }
+}
+
+/// The element size a `vec::Drain` tag names, for the
+/// byte-offset pointer form of its step (see
+/// `drain_next_state`): the layout of the tag's element type.
+fn drain_elem_size(interp: &Interpreter, self_ty: &str) -> Option<u64> {
+    let elem_tag = first_generic_arg(self_ty)?;
+    let (size, _) = interp.layout_of(elem_tag)?;
+    u64::try_from(size).ok()
+}
+
+/// The same element pointer one element further in the
+/// byte-offset form (backwards when `back`): the pointer's
+/// projection ends in a byte displacement into its storage
+/// (or is empty, the storage's start), and the step adjusts
+/// that displacement by the element size, keeping the form
+/// the state's own construction produced. `None` when the
+/// pointer is not of this form (an element-stepped pointer
+/// steps through [`iter_ptr_with_index`] instead), or the
+/// step would leave the storage.
+fn iter_ptr_byte_step(field: &Value, size: u64, back: bool) -> Option<Value> {
+    if let Value::Enum { variant, fields } = field {
+        if fields.len() == 1 {
+            let inner = iter_ptr_byte_step(&fields[0], size, back)?;
+            return Some(Value::Enum {
+                variant: *variant,
+                fields: vec![inner],
+            });
+        }
+    }
+    fn stepped(projection: &[RefProj], size: u64, back: bool) -> Option<Vec<RefProj>> {
+        let size = i128::from(size);
+        let mut projection = projection.to_vec();
+        match projection.last_mut() {
+            Some(RefProj::ByteOffset(n)) => {
+                let next = if back {
+                    n.checked_sub(size)?
+                } else {
+                    n.checked_add(size)?
+                };
+                if next < 0 {
+                    return None;
+                }
+                *projection.last_mut().expect("last step checked") =
+                    RefProj::ByteOffset(next);
+            }
+            None => {
+                if back {
+                    return None;
+                }
+                projection.push(RefProj::ByteOffset(size));
+            }
+            _ => return None,
+        }
+        Some(projection)
+    }
+    match field {
+        Value::Ref(RefTarget::Place {
+            frame,
+            local,
+            projection,
+        }) => Some(Value::Ref(RefTarget::place(
+            *frame,
+            *local,
+            stepped(projection, size, back)?,
+        ))),
+        Value::Ref(RefTarget::Static { name, projection }) => {
+            Some(Value::Ref(RefTarget::Static {
+                name: name.clone(),
+                projection: stepped(projection, size, back)?,
+            }))
+        }
+        Value::Ref(RefTarget::Alloc { id, projection }) => {
+            Some(Value::Ref(RefTarget::Alloc {
+                id: *id,
+                projection: stepped(projection, size, back)?,
+            }))
+        }
+        Value::Ref(RefTarget::Value(v, projection)) => Some(Value::Ref(
+            RefTarget::Value(v.clone(), stepped(projection, size, back)?),
+        )),
         _ => None,
     }
 }

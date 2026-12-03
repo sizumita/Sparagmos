@@ -48,8 +48,11 @@ impl<'a> Converter<'a> {
             // coerces, or a stored closure value). A type constant
             // carries no stored bytes, so the value is materialised
             // from the type alone: the captured environment is
-            // materialised exactly when every captured value is
-            // the unique value of its type (a non-capturing closure
+            // materialised exactly when every capture's constant
+            // is determined by its type -- the unique value of the
+            // type, a function item (the callable constant a
+            // standalone `FnDef` constant denotes), or a nested
+            // closure of the same kind (a non-capturing closure
             // trivially qualifies). A capture whose type has
             // several values cannot be materialised here and stays
             // an explicit unsupported naming the closure.
@@ -64,10 +67,7 @@ impl<'a> Converter<'a> {
                 let env = match args.last() {
                     Some(mir::Ty::Tuple(ts)) => ts
                         .iter()
-                        .map(|t| {
-                            self.zst_value(t, 0)
-                                .and_then(|v| self.value_to_constant(&v))
-                        })
+                        .map(|t| self.closure_capture_constant(t, 0))
                         .collect::<Option<Vec<_>>>(),
                     _ => None,
                 };
@@ -90,6 +90,49 @@ impl<'a> Converter<'a> {
             mir::ConstKind::Unevaluated { def, .. } => Err(ConvertError::UnsupportedConstant {
                 kind: format!("unevaluated constant {def}"),
             }),
+        }
+    }
+
+    /// The constant a closure capture of type `ty` denotes,
+    /// when the type alone determines it. A function item
+    /// denotes the callable constant a standalone `FnDef`
+    /// constant of the same type denotes: its code address is
+    /// assigned on demand when the constant is evaluated, so
+    /// the item needs no converted body in the program -- a
+    /// generic item captured through an iterator adapter's
+    /// closure chain (the `for_each` consumer inside a
+    /// destructor body, say) is named by its definition and
+    /// served by the same models that serve its direct uses.
+    /// A nested closure type denotes the closure constant of
+    /// its own captures, recursively. Any other capture must
+    /// be the unique value of its type, as for the closure
+    /// constant itself. `None` when the type determines no
+    /// constant.
+    fn closure_capture_constant(
+        &self,
+        ty: &mir::Ty,
+        depth: u32,
+    ) -> Option<ir::Constant> {
+        if depth > MAX_ZST_VALUE_DEPTH {
+            return None;
+        }
+        match ty {
+            mir::Ty::FnDef(def, args) => Some(ir::Constant::FnDef(
+                self.fn_def_value_key(def, args),
+            )),
+            mir::Ty::Closure(def, args) => match args.last() {
+                Some(mir::Ty::Tuple(ts)) => {
+                    let env = ts
+                        .iter()
+                        .map(|t| self.closure_capture_constant(t, depth + 1))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some(ir::Constant::Closure(self.body_key(def), env))
+                }
+                _ => None,
+            },
+            _ => self
+                .zst_value(ty, depth)
+                .and_then(|v| self.value_to_constant(&v)),
         }
     }
 

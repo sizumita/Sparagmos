@@ -1312,3 +1312,112 @@ Every kernel is within noise of the as_mut_vec
 pass. vec_push_sum_s remains above the gate at
 2.33x, the standing performance debt, unchanged in
 kind.
+
+## 2026-12-03 — phase 2, pass 14 (drain/splice family)
+
+The fourteenth phase-2 pass closes the drain/splice
+family the claim-retirement pass left open. A
+`Splice`'s destructor is std's own body — it drains
+the remainder through `by_ref().for_each(drop)`, then
+moves the tail back over the hole, filling from the
+replacement iterator — and four mechanisms kept that
+body from running:
+
+- The body's closure constants did not convert: the
+  `for_each` combinator's constant nests a closure
+  whose capture is a second closure whose capture is
+  the `FnDef` for `std::mem::drop`, and a capture
+  built only through the zero-sized-value path has no
+  constant for a function definition. Closure captures
+  that are function definitions or closures now
+  convert to the same constants their standalone
+  forms get.
+- The reach walk did not demand that `FnDef`'s body:
+  it recognised only direct `FnDef` operands, so a
+  definition nested in closure captures was invisible
+  and the glue plan's destructor lookup failed with
+  an unknown function, in both configurations. The
+  walk descends into closure capture tuples.
+- A `Splice` had no step: `into_iter` on it was
+  unsupported and the claimed `next` had no arm for
+  its two-field `[drain, replace_with]` state. The
+  conversion is the identity (as for `Drain`), and
+  the step delegates to the drain step on the first
+  field, front and back.
+- The drain a `String::replace_range` builds carries
+  byte-offset pointers into the string's buffer
+  allocation, with no element step to read an index
+  from. The drain step now reads that form directly:
+  exhaustion is pointer equality and the advance is
+  the byte step at the element size the drain's tag
+  names. The `size_hint` the destructor's extend path
+  asks for forwards through a `&mut` receiver whose
+  stored value is the reference itself, as the step
+  machines already forwarded, and answers for a
+  real-layout `vec::IntoIter` from its pointer pair.
+
+The same pass repairs the `vec::IntoIter` snapshot
+the `into_iter` conversion builds over a vector in
+its real aggregate form: the form's fields are its
+bookkeeping, so the snapshot reads the elements from
+the buffer the form's pointer denotes (through the
+shared real-form element reading), and that reading
+retries at the base position when the buffer pointer
+spells the base as its first element — the trailing
+index-0 step a grown vector's pointer carries. Over
+the modelled form every guest `Vec` in the MIR
+configuration produced a two-entry snapshot of its
+own bookkeeping fields; `next`, `len` and `size_hint`
+now read the elements in both configurations.
+
+Two remainders are recorded. A `replace_range` that
+consumes the whole tail fills through the vector's
+extend path, whose size-hint-driven bulk loop
+appends nothing under the MIR configuration — the
+per-item paths (a `Filter` source, `extend_from_slice`,
+an explicit push loop) all append, and the default
+configuration appends throughout — so the
+full-tail `replace_range` guest pins the default
+configuration until the extend specialisation family
+is taken up. And the value-demanded generic bodies
+the reach walk collects are keyed by plain definition
+name: the first converted instance owns the plain
+name, and a `FnDef` constant names no other key, so
+two demanded instances of one generic definition in
+a single program can resolve a constant to the first
+instance's body. The guests here collect both
+instances with the matching one first; the keying
+itself is a separate family.
+
+Proof: driver_drain_splice.rs, nine tests under the
+default configuration and under `--mir-sysroot` —
+splice collect, splice `into_iter`, the drop-only
+splice, front/back steps on splice and drain, the
+empty-vector replacement fill, the `by_ref().for_each`
+drain, the fill-path `replace_range` guests, the
+full-tail `replace_range` (default configuration),
+and `vec::IntoIter` over pushed, converted and
+collected vectors. Suites: workspace 949 passed /
+0 failed; driver 2,525 passed / 0 failed
+(2,516 + 9 new), recounted from the raw
+`test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | claim-retirement pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.20 s | 12.43 s | 2.08x |
+| fib_rec | 9.758 s | 16.08 s | 16.38 s | 1.68x |
+| matmul_kernel | 5.350 s | 10.19 s | 10.03 s | 1.87x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.39 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.56x |
+| vec_push_sum_s | 0.279 s | 0.65 s | 0.66 s | 2.38x |
+| string_concat_s | 0.267 s | 0.27 s | 0.31 s | 1.18x |
+
+Every kernel is within noise of the
+claim-retirement pass. vec_push_sum_s remains above
+the gate at 2.38x, the standing performance debt,
+unchanged in kind.

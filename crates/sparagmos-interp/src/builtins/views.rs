@@ -722,11 +722,23 @@ impl<'a> Interpreter<'a> {
     ) -> Option<SliceElems<'static>> {
         let (_, len) = crate::builtins::vec_real_aggregate_parts(value)?;
         let ptr = Self::real_vec_buffer_ptr(value)?;
-        let target = self.deref_value(frames, &ptr).ok()?;
-        let buffer = self.read_resolved(frames, &target).ok()?;
-        elements_of(Cow::Owned(buffer))
-            .ok()
-            .map(|elems| elems.truncated(len))
+        let read = |ptr: &Value| -> Option<SliceElems<'static>> {
+            let target = self.deref_value(frames, ptr).ok()?;
+            let buffer = self.read_resolved(frames, &target).ok()?;
+            elements_of(Cow::Owned(buffer)).ok()
+        };
+        // The buffer pointer denotes the storage's base. A
+        // construction that spelled the base as the first
+        // element -- a trailing index-0 step, the form a
+        // grown vector's buffer pointer takes -- reads the
+        // first element where the storage was meant, and
+        // the element reading fails there; retry at the
+        // base position the step denotes.
+        let elems = match read(&ptr) {
+            Some(elems) => Some(elems),
+            None => read(&ptr_base_position(&ptr)?),
+        };
+        elems.map(|elems| elems.truncated(len))
     }
 
     pub(super) fn slice_elements_ref<'x>(
@@ -2204,6 +2216,49 @@ fn entered_byte_elements(
 /// lend their storage, while byte/string elements are the bytes
 /// themselves (each byte is one element, exactly what
 /// [`value_elements`] materialises as an integer).
+/// The base position of a pointer whose projection ends
+/// in an index-0 step: the same reference with that step
+/// removed (the step denotes the storage's first element,
+/// which is the base itself). `None` when the pointer
+/// carries no such step.
+fn ptr_base_position(ptr: &Value) -> Option<Value> {
+    fn base(projection: &[RefProj]) -> Option<Vec<RefProj>> {
+        match projection.last() {
+            Some(RefProj::Index(0)) => {
+                Some(projection[..projection.len() - 1].to_vec())
+            }
+            _ => None,
+        }
+    }
+    match ptr {
+        Value::Ref(RefTarget::Place {
+            frame,
+            local,
+            projection,
+        }) => Some(Value::Ref(RefTarget::place(
+            *frame,
+            *local,
+            base(projection)?,
+        ))),
+        Value::Ref(RefTarget::Static { name, projection }) => {
+            Some(Value::Ref(RefTarget::Static {
+                name: name.clone(),
+                projection: base(projection)?,
+            }))
+        }
+        Value::Ref(RefTarget::Alloc { id, projection }) => {
+            Some(Value::Ref(RefTarget::Alloc {
+                id: *id,
+                projection: base(projection)?,
+            }))
+        }
+        Value::Ref(RefTarget::Value(v, projection)) => Some(Value::Ref(
+            RefTarget::Value(v.clone(), base(projection)?),
+        )),
+        _ => None,
+    }
+}
+
 pub(crate) enum SliceElems<'a> {
     Values(Cow<'a, [Value]>),
     Bytes(Cow<'a, [u8]>),
