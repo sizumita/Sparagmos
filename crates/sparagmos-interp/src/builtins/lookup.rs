@@ -1003,9 +1003,17 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 
 /// The [`Builtin`] kinds of the alloc container family
 /// (see [`mir_std_retires_claim`]): the `Vec` and `String`
-/// surfaces and the `Box` constructors -- the operations
+/// surfaces, the `Box` constructors and the
+/// reference-counted handles' constructors and
+/// raw-pointer conversions (`Rc` / `Arc` `new` and the
+/// `from_raw` of `Rc`, `Arc` and `Weak`) -- the operations
 /// that build, grow and convert the heap containers over
-/// their `RawVec` storage. The allocator entry points
+/// their `RawVec` storage, and the counted allocations
+/// whose `from_raw` bodies rebuild the handle by stepping
+/// back over the allocation's counter prefix (the address
+/// model's negative-offset rebase carries that
+/// reconstruction; the rebuilt handle is the form the
+/// claimed `Deref` serves). The allocator entry points
 /// those bodies bottom out in (`__rust_alloc` and its
 /// siblings, the allocation-error path, the `Layout`
 /// constructor) are the shim boundary and stay claimed in
@@ -1063,6 +1071,11 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
             | Builtin::BoxNew
             | Builtin::BoxNewUninit
             | Builtin::BoxAssumeInitIntoVec
+            | Builtin::RcNew
+            | Builtin::ArcNew
+            | Builtin::RcFromRaw
+            | Builtin::ArcFromRaw
+            | Builtin::WeakFromRaw
     )
 }
 

@@ -1421,3 +1421,109 @@ Every kernel is within noise of the
 claim-retirement pass. vec_push_sum_s remains above
 the gate at 2.38x, the standing performance debt,
 unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 15 (rc/arc raw-pointer round trip)
+
+The fifteenth phase-2 pass retires the
+reference-counted handles' constructors and
+raw-pointer conversions — the five kinds the
+claim-retirement pass judged NO (Stage B) — so the
+real `Rc` / `Arc` / `Weak` bodies run under the MIR
+configuration. The round trip those bodies perform
+rebuilds the handle from the data pointer by stepping
+back over the counted allocation's prefix, and three
+mechanisms kept that reconstruction from running:
+
+- The pointer the `from_raw` bodies form carries the
+  data field's projection with a negative byte
+  displacement; carried as it stands, the composition
+  denotes a position no structural walk can enter,
+  because the walk meets the displacement only after
+  it has descended past the position the composition
+  denotes. A negative pointer offset over an
+  allocation is now rebased onto the structural
+  position it lands on: when the composed position
+  prices from the allocation's root and lands inside
+  the allocation, the composition folds onto the
+  longest projection prefix denoting the same position
+  (or the longest prefix before it, with the remaining
+  distance carried as a non-negative displacement, the
+  form the byte view prices). A position before the
+  allocation, or one no walk prices, keeps the
+  displacement as before. The rebase judges only
+  allocations whose stored root is an aggregate: a
+  byte block's and an element sequence's positions
+  keep the denomination their own disciplines record,
+  never a folded index.
+- Pricing a projection from an allocation's root
+  walks the recorded type and the stored value in
+  parallel, and now retries from the value the leading
+  zero steps descend to when the stored form is the
+  raw block's one-element slot tuple (the recorded
+  type names the value the slot holds, so the two
+  cursors start one layer apart). A recorded type is
+  a bare ADT name, and a name the instance resolution
+  leaves ambiguous — several instances of the one ADT
+  in the program, an `ArcInner` of `i32` beside an
+  `ArcInner` of a mutex-wrapped vector — is settled
+  by the allocation's own recorded size: the instance
+  whose layout spans exactly the allocation is the
+  type the storage was created for.
+- The counted constructors store their inner
+  aggregate through the allocation's slot step alone,
+  so the first-typed-write record of an allocation's
+  root type never fired for them (an `ArcInner` block
+  carried no recorded type at all; its `RcInner`
+  sibling is stored again at the root later, an
+  `ArcInner` never is). A typed write through the slot
+  step alone now records the root type when the
+  aggregate it carries spans the whole allocation,
+  judged by its type's layout against the allocation's
+  recorded size.
+
+Through the rebased handle the rest of the counted
+surface runs as the bodies write it: the claimed
+`Deref` accepts the rebuilt handle, the counters the
+real bodies maintain agree with the counts the claims
+read, `clone` / `get_mut` / `make_mut` judge
+uniqueness from the real counter fields, `upgrade`
+succeeds while the strong count lives and fails after
+it reaches zero, and the drop glue releases the
+pointee exactly once. No remainder is left in this
+family: the five Stage B kinds retire outright.
+
+Proof: driver_rc_raw_roundtrip.rs, ten tests under
+the default configuration and under `--mir-sysroot` —
+the `Rc` and `Arc` raw round trips, downgrade /
+upgrade across a raw round trip of the strong handle,
+the `Weak` raw round trip and its upgrade lifecycle,
+a string pointee, and `clone` / `get_mut` / `make_mut`
+and the drop glue over `from_raw` products. The
+existing sysroot proofs stay green (fmt 9, io 6,
+readline 7, uninit-read 5, str-claims 7, const-views
+10, enum-str 11, vec-string-bytes 9, boxed-enum-cast
+8, vec-string-growth 10, alloc-claims 7,
+drain-splice 9). Suites: workspace 949 passed /
+0 failed; driver 2,535 passed / 0 failed
+(2,525 + 10 new), recounted from the raw
+`test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | drain/splice pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.43 s | 11.69 s | 1.95x |
+| fib_rec | 9.758 s | 16.38 s | 15.72 s | 1.61x |
+| matmul_kernel | 5.350 s | 10.03 s | 9.76 s | 1.82x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.49x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.30 s | 1.50x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.67 s | 2.39x |
+| string_concat_s | 0.267 s | 0.31 s | 0.26 s | 0.98x |
+
+Every kernel is within noise of the drain/splice
+pass. vec_push_sum_s remains above the gate at
+2.39x, the standing performance debt, unchanged in
+kind.

@@ -6813,13 +6813,46 @@ impl<'a> Interpreter<'a> {
         // knows only the allocation's size and alignment).
         // First writer wins: an allocation's storage type is
         // fixed by what first fills it, and later root writes
-        // are views of the same storage.
+        // are views of the same storage. A write through the
+        // block's slot step alone -- a single index or field
+        // step onto the one-element tuple a raw block stores
+        // its value in -- is a root write in the same sense
+        // when the value it carries is an aggregate spanning
+        // the whole allocation: the counted allocations'
+        // constructors store their inner aggregate exactly
+        // so, and no plainer root write need ever reach the
+        // block (an `ArcInner` store is the standing case --
+        // its `RcInner` sibling happens to be stored again
+        // at the root later, an `ArcInner` never is).
         if let Resolved::Alloc {
             id,
             projection,
         } = target
         {
-            if projection.is_empty()
+            // The aggregate must span the whole allocation,
+            // judged by its type's layout: the size the
+            // layout tables record for the type (resolving a
+            // bare ADT name the instance resolution leaves
+            // ambiguous by the allocation's own size, as the
+            // address walks resolve it) is the allocation's
+            // recorded size.
+            let slot_step = projection.len() == 1
+                && matches!(
+                    projection[0],
+                    RefProj::Index(0) | RefProj::Field(0)
+                )
+                && matches!(value, Value::Tuple(_) | Value::Enum { .. })
+                && root_ty.is_some_and(|ty| {
+                    let size = self.alloc_entry(*id).map(|info| info.size);
+                    self.ty_size_full(ty).is_some_and(|total| Some(total) == size)
+                        || match ty {
+                            Ty::Adt(name) => size.is_some_and(|size| {
+                                self.adt_instance_for_size(name, size).is_some()
+                            }),
+                            _ => false,
+                        }
+                });
+            if (projection.is_empty() || slot_step)
                 && self.alloc_ty(*id).is_none()
             {
                 if let Some(ty) = root_ty {
