@@ -1527,3 +1527,103 @@ Every kernel is within noise of the drain/splice
 pass. vec_push_sum_s remains above the gate at
 2.39x, the standing performance debt, unchanged in
 kind.
+
+## 2026-12-04 — phase 2, pass 16 (extend / consumed-callable drop)
+
+The sixteenth phase-2 pass closes the `Vec::extend`
+bulk path under the MIR configuration — the fill a
+whole-tail `String::replace_range` rides on — by
+accounting for the drop of a callable a modelled
+consumer takes by value.
+
+`extend` over a trusted-length source runs
+`extend_trusted`: it reserves, writes the items
+through raw pointers inside a `for_each` closure, and
+commits the vector's new length only through the
+`Drop` of the `SetLenOnDrop` guard the closure
+captures. Two mechanisms kept that drop from running:
+
+- The modelled consumers (`fold`, `for_each`,
+  `try_fold`, `String::retain`) consumed the callable
+  without dropping it. Conversion now attaches the
+  callable type's drop glue to the consumer call, and
+  the consumer drops the callable's final state —
+  read back from its argument place, where the calls'
+  mutations of the captures live — when it is done
+  with it, on the normal path, on an early exit, and
+  on unwinding alike. A destructor that panics while
+  the consumer is already unwinding is reported as an
+  abort, the guest's own double-panic rule.
+- No collected body drops such a closure (it is moved
+  into the consumer), so the destructor bodies its
+  capture tree needs were never demanded — the glue
+  builder refused the foreign `SetLenOnDrop`, whose
+  impl is recorded but whose body no scan collected.
+  The driver's drop scan now treats a modelled
+  consumer's by-value callable argument as a drop
+  candidate, the same root the consumed iterator
+  already had, and the no-impl certification pass
+  mirrors the root.
+
+With the guard's drop running, the bulk path appends
+under the MIR configuration exactly as natively:
+array, range, byte, copied / cloned and map sources,
+and the whole-tail `replace_range` fill with them.
+The per-item paths (a `Filter` source,
+`extend_from_slice`, a push loop) already appended.
+
+Two claims of this family stay, measured for
+retirement in this pass:
+
+- `VecSpecExtend`: the one instance the builtin
+  serves is the `vec::IntoIter` source. With the
+  claim retired experimentally, the real `SpecExtend`
+  body stops at a read of an uninitialised field of
+  the iterator: the body projects the iterator's real
+  buffer fields, which the modelled `IntoIter` state
+  form does not carry. Retirement waits on the
+  `IntoIter` value form, a different family.
+- `VecFromIterNested`: its drain steps over the
+  outer iterator's elements, and an aggregate element
+  of a real-form vector (a `Vec`, a `String`) comes
+  back from the modelled step in a degraded,
+  scalar-led form — the nested-element remainder
+  recorded on the issue. The claim path itself is
+  stopped by that form under the MIR configuration,
+  so the nested collect waits on the same family.
+
+Proof: driver_extend_bulk.rs, five tests under the
+default configuration and under `--mir-sysroot` —
+extend from every source shape, the guard-commit
+shape in miniature, the guard drop at each consumer
+(completion and early exit), the guard drop on
+unwinding, and the `retain` predicate's drop in the
+default configuration. The full-tail `replace_range`
+guest in driver_drain_splice.rs now runs in both
+configurations. The existing sysroot proofs stay
+green (fmt 9, io 6, readline 7, uninit-read 5,
+str-claims 7, const-views 10, enum-str 11,
+vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10). Suites: workspace 949 passed / 0 failed;
+driver 2,540 passed / 0 failed (2,535 + 5 new),
+recounted from the raw `test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | rc/raw pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.69 s | 11.49 s | 1.92x |
+| fib_rec | 9.758 s | 15.72 s | 16.33 s | 1.67x |
+| matmul_kernel | 5.350 s | 9.76 s | 9.81 s | 1.83x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.29 s | 1.55x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.40 s | 1.48x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.30 s | 1.47x |
+| vec_push_sum_s | 0.279 s | 0.67 s | 0.65 s | 2.31x |
+| string_concat_s | 0.267 s | 0.26 s | 0.27 s | 1.00x |
+
+Every kernel is within noise of the rc/raw pass.
+vec_push_sum_s remains above the gate at 2.31x, the
+standing performance debt, unchanged in kind.

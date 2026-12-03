@@ -777,6 +777,42 @@ fn consumer_iterator_ty(
     }
 }
 
+/// The callable type a call to a modelled consumer hands over
+/// by value, or `None` when the callee is not such a consumer.
+/// The consumer drops the callable when it finishes with it,
+/// inside the interpreter's modelled machine, where no `Drop`
+/// terminator for it exists in any collected body; the
+/// interpreter accounts for that glue when it converts the
+/// call, which needs the same destructor bodies a terminator
+/// would demand. The standing shape is a closure capturing a
+/// guard whose `Drop` commits the operation the closure was
+/// built for: `Vec::extend`'s trusted path moves a
+/// `SetLenOnDrop` guard into the `for_each` closure, and the
+/// vector's new length exists only if that guard's destructor
+/// runs. The type is the callee generic argument the
+/// interpreter's conversion reads as the callable type: the
+/// third for `fold` / `try_fold` (after the self type and the
+/// accumulator), the second for `for_each`.
+fn consumer_callable_ty(
+    def: &rustc_public::ty::FnDef,
+    args: &rustc_public::ty::GenericArgs,
+) -> Option<Ty> {
+    let nth = match def.name().as_str() {
+        "std::iter::Iterator::fold" | "std::iter::Iterator::try_fold" => 2,
+        "std::iter::Iterator::for_each" => 1,
+        _ => return None,
+    };
+    let types: Vec<&Ty> = args
+        .0
+        .iter()
+        .filter_map(|a| match a {
+            GenericArgKind::Type(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    types.get(nth).map(|t| **t)
+}
+
 /// Whether a `RangeFrom` over a primitive integer or
 /// float occurs anywhere in the type's generic arguments
 /// (the machine's state form for such a range is the bare
@@ -1032,6 +1068,18 @@ fn drop_scan_body(
     // destructor bodies a terminator would demand.
     for (def, args) in sparagmos_driver::reach::call_targets(body) {
         if let Some(ty) = consumer_iterator_ty(&def, &args) {
+            drop_candidates(&ty, candidates, seen);
+        }
+    }
+    // A call to a modelled consumer of an owned callable
+    // (`fold`, `try_fold`, `for_each`) drops the callable
+    // inside the interpreter's modelled machine, where no
+    // `Drop` terminator for it exists in any collected
+    // body either; the interpreter accounts for that glue
+    // when it converts the call, which needs the same
+    // destructor bodies a terminator would demand.
+    for (def, args) in sparagmos_driver::reach::call_targets(body) {
+        if let Some(ty) = consumer_callable_ty(&def, &args) {
             drop_candidates(&ty, candidates, seen);
         }
     }
@@ -2535,6 +2583,16 @@ pub(crate) fn certify_drop_no_impl(
         // place's would be.
         for (def, args) in sparagmos_driver::reach::call_targets(body) {
             if let Some(ty) = consumer_iterator_ty(&def, &args) {
+                drop_candidates(&ty, &mut candidates, &mut seen);
+            }
+        }
+        // The modelled owned-callable consumers, with the same
+        // candidate source as the demand pass: the consumed
+        // callable's glue is built at conversion, and its
+        // capture tree is certified (or not) exactly as a
+        // dropped place's would be.
+        for (def, args) in sparagmos_driver::reach::call_targets(body) {
+            if let Some(ty) = consumer_callable_ty(&def, &args) {
                 drop_candidates(&ty, &mut candidates, &mut seen);
             }
         }

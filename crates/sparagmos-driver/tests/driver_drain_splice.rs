@@ -50,15 +50,15 @@
 //! (a trailing index-0 step) and whose element reading
 //! retries at the base position.
 //!
-//! One shape stays outside this file: a `replace_range`
-//! that consumes the whole tail (`tail_len == 0`) fills
-//! through the vector's extend path, whose
-//! size-hint-driven bulk loop appends nothing under the
-//! MIR configuration (the per-item paths -- a `Filter`
-//! source, `extend_from_slice`, an explicit push loop --
-//! all append). The full-range guest below therefore
-//! runs in the default configuration only; the fill-path
-//! guests pin the destructor in both configurations.
+//! A `replace_range` that consumes the whole tail
+//! (`tail_len == 0`) fills through the vector's extend
+//! path: that path's bulk loop once appended nothing
+//! under the MIR configuration, because the length its
+//! writes produce is committed only by a guard's drop
+//! inside the consumer's closure. The consumed-callable
+//! drop is now accounted (see `driver_extend_bulk`), so
+//! the full-range guest below pins both configurations,
+//! as the fill-path guests pin the destructor.
 //!
 //! The MIR sysroot is a host artifact, not a repo one:
 //! the tests locate it through `SPARAGMOS_MIR_SYSROOT`,
@@ -304,8 +304,7 @@ const REPLACE_RANGE_FILL_STDOUT: &str = "hello XYZrld\nabXYZef\n";
 
 /// `String::replace_range` consuming the whole tail:
 /// the fill goes through the vector extend path (see
-/// the module comment), so this guest pins the default
-/// configuration only.
+/// the module comment).
 const REPLACE_RANGE_FULL_GUEST: &str = r#"fn main() {
     let mut u = String::from("hello world");
     u.replace_range(6..11, "there");
@@ -464,8 +463,15 @@ fn replace_range_fill_in_both_configurations() {
 }
 
 #[test]
-fn replace_range_full_tail_in_default_configuration() {
+fn replace_range_full_tail_in_both_configurations() {
     assert_default_run(
+        "replace-range-full",
+        REPLACE_RANGE_FULL_GUEST,
+        0,
+        REPLACE_RANGE_FULL_STDOUT,
+        "",
+    );
+    assert_mir_run(
         "replace-range-full",
         REPLACE_RANGE_FULL_GUEST,
         0,

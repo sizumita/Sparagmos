@@ -117,6 +117,83 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
+    /// Drop the callable a modelled consumer took by value
+    /// (`Iterator::fold` / `for_each` / `try_fold`,
+    /// `String::retain`): the consumer's real body owns the
+    /// callable and drops it when it is done with it, so the
+    /// modelled consumer owes the same drop before it
+    /// returns — on the normal path and on unwinding alike.
+    /// The callable's final state is read back from its
+    /// argument operand: the calls went through the operand's
+    /// place, so the captures' mutations are the place's
+    /// current value. `glue` is the callable type's glue
+    /// conversion attached to the call (see `callable_glue`
+    /// in `ir`); without one there is nothing to run. A final
+    /// state that cannot be read back (the place was consumed
+    /// by an environment-by-value call) leaves nothing
+    /// accountable to drop. `unwinding` says the consumer is
+    /// already failing: a destructor that panics then is a
+    /// double panic in the guest, which natively aborts the
+    /// run, so it is reported as an abort rather than
+    /// replacing the failure already propagating.
+    pub(super) fn drop_consumed_callable(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        body: &Body,
+        operand: &Operand,
+        glue: Option<&crate::ir::DropGlue>,
+        name: &str,
+        unwinding: bool,
+    ) -> InterpResult<()> {
+        let Some(glue) = glue else {
+            return Ok(());
+        };
+        let Ok(value) = self.eval_operand(frames, body, operand) else {
+            return Ok(());
+        };
+        match self.drop_value_sync(frames, value, glue) {
+            Ok(()) => Ok(()),
+            Err(InterpError::Panic { message, .. }) if unwinding => {
+                Err(InterpError::Abort {
+                    message: format!(
+                        "panic `{message}` raised while dropping \
+                         a callable consumed by `{name}` as the call \
+                         unwound: panicking while unwinding aborts \
+                         the run"
+                    ),
+                })
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// The tail of a modelled consumer that took its
+    /// callable by value: drop the callable (see
+    /// [`Self::drop_consumed_callable`]) and fold the drop's
+    /// outcome into the consumer's own. A drop failure on the
+    /// normal path replaces the result — the consumer's frame
+    /// unwinds out of its own drop, and the consumed
+    /// iterator's final state was already handed back, so the
+    /// caller's unwinding drops it in turn. A drop failure
+    /// while the consumer is already failing replaces it the
+    /// same way, with a panicking destructor already folded
+    /// to an abort by `drop_consumed_callable`.
+    pub(super) fn finish_consumed_callable(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        body: &Body,
+        operand: &Operand,
+        glue: Option<&crate::ir::DropGlue>,
+        name: &str,
+        outcome: InterpResult<Value>,
+    ) -> InterpResult<Value> {
+        let unwinding = outcome.is_err();
+        match self.drop_consumed_callable(frames, body, operand, glue, name, unwinding) {
+            Ok(()) => outcome,
+            Err(e) => Err(e),
+        }
+    }
+
     /// `Iterator::next`: mutate the iterator in place through the
     /// `&mut` argument and return the `Option` value.
     pub(super) fn iterator_next(
@@ -7243,8 +7320,34 @@ impl<'a> Interpreter<'a> {
     /// closure is invoked through its operand (not a
     /// pre-evaluated value) so its environment aliases its
     /// place, as through the real `FnMut` shim, and mutations
-    /// of its captures persist from one item to the next.
+    /// of its captures persist from one item to the next. The
+    /// consumer took the closure by value, so it drops it when
+    /// it is done with it (see `finish_consumed_callable`).
     pub(super) fn exec_iterator_fold_like(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        body: &Body,
+        kind: Builtin,
+        generic_args: &[String],
+        args: &[Operand],
+        callable_glue: Option<&crate::ir::DropGlue>,
+    ) -> InterpResult<Value> {
+        let (f, name) = match kind {
+            Builtin::IteratorFold => (args.get(2), "Iterator::fold"),
+            Builtin::IteratorForEach => (args.get(1), "Iterator::for_each"),
+            _ => (None, ""),
+        };
+        let outcome =
+            self.exec_iterator_fold_like_drive(frames, body, kind, generic_args, args);
+        let Some(f) = f else {
+            return outcome;
+        };
+        self.finish_consumed_callable(frames, body, f, callable_glue, name, outcome)
+    }
+
+    /// The drive behind [`Self::exec_iterator_fold_like`],
+    /// without the consumed callable's drop.
+    fn exec_iterator_fold_like_drive(
         &mut self,
         frames: &mut Vec<Frame>,
         body: &Body,
@@ -7320,8 +7423,36 @@ impl<'a> Interpreter<'a> {
     /// breaks). When the iterator runs out, the result is the
     /// `Try` type's output form of the final accumulator
     /// (`Continue` / `Ok` / `Some` / the wrapper itself). The
-    /// result type is the call's fourth generic argument.
+    /// result type is the call's fourth generic argument. The
+    /// consumer took the callable by value, so it drops it
+    /// when it is done with it (see
+    /// `finish_consumed_callable`).
     pub(super) fn exec_iterator_try_fold(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        body: &Body,
+        generic_args: &[String],
+        args: &[Operand],
+        callable_glue: Option<&crate::ir::DropGlue>,
+    ) -> InterpResult<Value> {
+        let outcome =
+            self.exec_iterator_try_fold_drive(frames, body, generic_args, args);
+        let Some(f) = args.get(2) else {
+            return outcome;
+        };
+        self.finish_consumed_callable(
+            frames,
+            body,
+            f,
+            callable_glue,
+            "Iterator::try_fold",
+            outcome,
+        )
+    }
+
+    /// The drive behind [`Self::exec_iterator_try_fold`],
+    /// without the consumed callable's drop.
+    fn exec_iterator_try_fold_drive(
         &mut self,
         frames: &mut Vec<Frame>,
         body: &Body,

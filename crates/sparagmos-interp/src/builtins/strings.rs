@@ -555,6 +555,7 @@ impl<'a> Interpreter<'a> {
         frames: &mut Vec<Frame>,
         body: &Body,
         args: &[Operand],
+        callable_glue: Option<&crate::ir::DropGlue>,
     ) -> InterpResult<Value> {
         if args.len() != 2 {
             return Err(InterpError::type_mismatch(
@@ -592,18 +593,29 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        match failure {
-            None => {
-                self.write_resolved(frames, &target, Value::Str(kept))?;
-                Ok(Value::Unit)
-            }
+        let outcome = match failure {
+            None => match self.write_resolved(frames, &target, Value::Str(kept)) {
+                Ok(()) => Ok(Value::Unit),
+                Err(e) => Err(e),
+            },
             Some(e) => {
                 if rejected {
                     let _ = self.write_resolved(frames, &target, Value::Str(kept));
                 }
                 Err(e)
             }
-        }
+        };
+        // `retain` took the predicate by value: its real body
+        // drops it when it is done with it (see
+        // `finish_consumed_callable`).
+        self.finish_consumed_callable(
+            frames,
+            body,
+            &args[1],
+            callable_glue,
+            "String::retain",
+            outcome,
+        )
     }
 
     /// The effect of dropping a `std::string::Drain` value

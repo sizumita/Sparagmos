@@ -84,7 +84,10 @@ impl<'a> Interpreter<'a> {
     /// `receiver_glue` the conversion-baked glue of the
     /// receiver of a `Clone::clone` call the modelled clone
     /// builds part by part (see
-    /// `TerminatorKind::CallBuiltin::receiver_glue`).
+    /// `TerminatorKind::CallBuiltin::receiver_glue`), and
+    /// `callable_glue` the conversion-baked glue of the
+    /// callable argument of a consumer that takes it by
+    /// value (see `TerminatorKind::CallBuiltin::callable_glue`).
     pub(crate) fn exec_builtin(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -98,6 +101,7 @@ impl<'a> Interpreter<'a> {
         skipped_glue: Option<&crate::ir::DropGlue>,
         elem_glue: Option<&crate::ir::DropGlue>,
         receiver_glue: Option<&crate::ir::DropGlue>,
+        callable_glue: Option<&crate::ir::DropGlue>,
         zeroed_value: Option<&Value>,
         validity_panic: Option<&str>,
     ) -> InterpResult<Value> {
@@ -233,15 +237,22 @@ impl<'a> Interpreter<'a> {
         // reference the calls must alias for `FnMut` semantics
         // (see `call_callable_operand_to_completion`).
         if matches!(kind, Builtin::IteratorFold | Builtin::IteratorForEach) {
-            return self.exec_iterator_fold_like(frames, body, kind, generic_args, args);
+            return self.exec_iterator_fold_like(
+                frames,
+                body,
+                kind,
+                generic_args,
+                args,
+                callable_glue,
+            );
         }
         if matches!(kind, Builtin::IteratorTryFold) {
-            return self.exec_iterator_try_fold(frames, body, generic_args, args);
+            return self.exec_iterator_try_fold(frames, body, generic_args, args, callable_glue);
         }
         // `String::retain` likewise evaluates its predicate
         // operand itself (see `exec_string_retain`).
         if matches!(kind, Builtin::StringRetain) {
-            return self.exec_string_retain(frames, body, args);
+            return self.exec_string_retain(frames, body, args, callable_glue);
         }
         let mut vals = Vec::with_capacity(args.len());
         for arg in args {
@@ -280,7 +291,7 @@ impl<'a> Interpreter<'a> {
             let stamp = vals.pop().expect("five arguments");
             self.note_forwarded_panic_stamp(frames, stamp);
         }
-        self.exec_builtin_values(frames, body, args, kind, name, generic_args, generic_type_ids, vals, cmp_discriminants, unique_elem, skipped_glue, elem_glue, receiver_glue, zeroed_value, validity_panic)
+        self.exec_builtin_values(frames, body, args, kind, name, generic_args, generic_type_ids, vals, cmp_discriminants, unique_elem, skipped_glue, elem_glue, receiver_glue, callable_glue, zeroed_value, validity_panic)
     }
 
     /// Execute a builtin whose arguments are already evaluated
@@ -302,6 +313,7 @@ impl<'a> Interpreter<'a> {
         skipped_glue: Option<&crate::ir::DropGlue>,
         elem_glue: Option<&crate::ir::DropGlue>,
         receiver_glue: Option<&crate::ir::DropGlue>,
+        _callable_glue: Option<&crate::ir::DropGlue>,
         zeroed_value: Option<&Value>,
         validity_panic: Option<&str>,
     ) -> InterpResult<Value> {

@@ -1918,6 +1918,7 @@ impl<'a> Interpreter<'a> {
                     target,
                     drop_glue,
                     consumed_glue,
+                    callable_glue,
                     skipped_glue,
                     elem_glue,
                     receiver_glue,
@@ -2050,6 +2051,7 @@ impl<'a> Interpreter<'a> {
                             skipped_glue.as_ref(),
                             elem_glue.as_ref(),
                             receiver_glue.as_ref(),
+                            callable_glue.as_ref(),
                             zeroed_value.as_ref(),
                             validity_panic.as_deref(),
                         );

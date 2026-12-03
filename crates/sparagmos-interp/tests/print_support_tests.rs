@@ -632,6 +632,7 @@ fn run_steps(local_tys: Vec<Ty>, steps: Vec<Step>) -> String {
                         target: Some(target),
                         drop_glue: None,
                         consumed_glue: None,
+                        callable_glue: None,
                         skipped_glue: None,
                         elem_glue: None,
                         receiver_glue: None,

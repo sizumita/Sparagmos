@@ -1484,6 +1484,7 @@ impl<'a> Converter<'a> {
             target: target.map(|b| ir::BasicBlock(b.index())),
             drop_glue: None,
             consumed_glue: None,
+            callable_glue: None,
             skipped_glue: None,
             elem_glue: None,
             receiver_glue: None,
@@ -1547,6 +1548,7 @@ impl<'a> Converter<'a> {
             target: target.map(|b| ir::BasicBlock(b.index())),
             drop_glue: None,
             consumed_glue: None,
+            callable_glue: None,
             skipped_glue: None,
             elem_glue: None,
             receiver_glue: None,
@@ -1608,6 +1610,7 @@ impl<'a> Converter<'a> {
             target: target.map(|b| ir::BasicBlock(b.index())),
             drop_glue: None,
             consumed_glue: None,
+            callable_glue: None,
             skipped_glue: None,
             elem_glue: None,
             receiver_glue: None,
@@ -1656,6 +1659,7 @@ impl<'a> Converter<'a> {
             target: target.map(|b| ir::BasicBlock(b.index())),
             drop_glue: None,
             consumed_glue: None,
+            callable_glue: None,
             skipped_glue: None,
             elem_glue: None,
             receiver_glue: None,
@@ -1708,6 +1712,7 @@ impl<'a> Converter<'a> {
             target: target.map(|b| ir::BasicBlock(b.index())),
             drop_glue: None,
             consumed_glue: None,
+            callable_glue: None,
             skipped_glue: None,
             elem_glue: None,
             receiver_glue: None,
@@ -1853,6 +1858,7 @@ impl<'a> Converter<'a> {
             target: target.map(|b| ir::BasicBlock(b.index())),
             drop_glue: None,
             consumed_glue: None,
+            callable_glue: None,
             skipped_glue: None,
             elem_glue: None,
             receiver_glue: None,
@@ -3266,6 +3272,62 @@ impl<'a> Converter<'a> {
                                 None
                             }
                         });
+                        // A modelled consumer that takes its
+                        // callable by value drops the callable
+                        // when its real body is done with it:
+                        // build the callable argument type's
+                        // glue now (see `callable_glue` in
+                        // `ir`), so the builtin can run it
+                        // against the callable's final state.
+                        // The callable is the call's last
+                        // argument for each of these consumers.
+                        // Its type is the argument operand's own
+                        // type; a constant operand does not
+                        // preserve one, so the callee's generic
+                        // arguments name the callable type then
+                        // (the fallback `mem_drop_glue` uses for
+                        // the dropped type): the last generic
+                        // argument for `for_each`, the third for
+                        // `fold` / `try_fold` (the result type
+                        // follows it), and the first for the
+                        // inherent `String::retain`. A borrowed
+                        // callable's reference type has trivial
+                        // glue and stays unadorned, as does a
+                        // function item. A trivial glue has
+                        // nothing to run; a glue that cannot be
+                        // accounted for keeps the plain call.
+                        let callable_glue = match kind {
+                            crate::builtins::Builtin::IteratorFold
+                            | crate::builtins::Builtin::IteratorForEach
+                            | crate::builtins::Builtin::IteratorTryFold
+                            | crate::builtins::Builtin::StringRetain => {
+                                let arg = match kind {
+                                    crate::builtins::Builtin::IteratorForEach
+                                    | crate::builtins::Builtin::StringRetain => {
+                                        args.get(1)
+                                    }
+                                    _ => args.get(2),
+                                };
+                                let generic_ty = match kind {
+                                    crate::builtins::Builtin::IteratorForEach => {
+                                        raw_generic_args.get(1)
+                                    }
+                                    crate::builtins::Builtin::StringRetain => {
+                                        raw_generic_args.first()
+                                    }
+                                    _ => raw_generic_args.get(2),
+                                };
+                                arg.and_then(|arg| {
+                                    self.operand_place_ty(body, arg)
+                                        .or_else(|| generic_ty.cloned())
+                                })
+                                .and_then(|ty| self.drop_glue(&ty))
+                                .filter(|glue| {
+                                    glue.root != ir::DropPlan::Trivial
+                                })
+                            }
+                            _ => None,
+                        };
                         // An `Iterator::nth` call consumes the
                         // items its skip loop passes over: build
                         // the item type's glue now (see
@@ -3540,6 +3602,7 @@ impl<'a> Converter<'a> {
                                 target: target.map(|b| ir::BasicBlock(b.index())),
                                 drop_glue,
                                 consumed_glue,
+                                callable_glue,
                                 skipped_glue,
                                 elem_glue,
                                 receiver_glue,
