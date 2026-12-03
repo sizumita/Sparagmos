@@ -715,7 +715,7 @@ impl<'a> Interpreter<'a> {
     /// `None` when the value is not such a vector or its
     /// buffer does not resolve to a readable value; the
     /// caller keeps its ordinary element reading.
-    fn real_form_vec_elems(
+    pub(super) fn real_form_vec_elems(
         &self,
         frames: &[Frame],
         value: &Value,

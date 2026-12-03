@@ -328,6 +328,24 @@ impl<'a> Interpreter<'a> {
                 // pointer extracted from it later would name this
                 // place rather than the allocation).
                 if matches!(pointee, Value::Ref(RefTarget::Alloc { .. })) {
+                    // With the source array's length recorded
+                    // at conversion, the box's pointer is a
+                    // fat pointer: a pointee held in the
+                    // allocation store as an element sequence
+                    // carries no aggregate value for a
+                    // consumer to derive the length from, so
+                    // the length travels with the pointer,
+                    // exactly as the plain-reference arm above
+                    // forms it.
+                    if let Some(n) = array_len {
+                        return Ok(Value::Enum {
+                            variant,
+                            fields: vec![Value::FatRef {
+                                base: Box::new(pointee),
+                                len: n as u128,
+                            }],
+                        });
+                    }
                     return Ok(Value::Enum {
                         variant,
                         fields: vec![pointee],

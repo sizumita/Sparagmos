@@ -5475,6 +5475,7 @@ impl<'a> Interpreter<'a> {
                             elem_glue,
                         )?;
                         self.boxed_slice_value(
+                            frames,
                             Value::Tuple(elements),
                             pointee_ty,
                             "From::from to Box<[T]>",
@@ -5545,6 +5546,7 @@ impl<'a> Interpreter<'a> {
                                         elem_glue,
                                     )?;
                                     self.boxed_slice_value(
+                                        frames,
                                         Value::Tuple(elements),
                                         pointee_ty,
                                         "From::from to Box<[T]>",
@@ -5553,6 +5555,7 @@ impl<'a> Interpreter<'a> {
                                     // Owned: the held value is
                                     // the vector.
                                     self.boxed_slice_value(
+                                        frames,
                                         held,
                                         pointee_ty,
                                         "From::from to Box<[T]>",
@@ -5566,7 +5569,7 @@ impl<'a> Interpreter<'a> {
                             )),
                         }
                     } else {
-                        self.boxed_slice_value(value, pointee_ty, "From::from to Box<[T]>")
+                        self.boxed_slice_value(frames, value, pointee_ty, "From::from to Box<[T]>")
                     }
                 } else if target == "std::ffi::CString"
                     && (generic_first_arg(source, "std::boxed::Box<")
@@ -6497,6 +6500,22 @@ impl<'a> Interpreter<'a> {
                     || self_ty.starts_with("alloc::vec::Vec<")
                 {
                     let pointee = self.resolve_value(frames, &vals[0])?;
+                    // A vector whose storage is a string value
+                    // itself -- the shape `String::into_bytes`'
+                    // real body leaves, moving the string's own
+                    // storage into the vector -- derefs to the
+                    // string's bytes: the reference denotes the
+                    // storage, and the byte readers read a
+                    // string root as its bytes.
+                    if let Value::Str(text) = &pointee {
+                        let len = text.len() as u128;
+                        return Ok(Value::FatRef {
+                            base: Box::new(
+                                vals.into_iter().next().expect("arity checked"),
+                            ),
+                            len,
+                        });
+                    }
                     // The length of the value in either vector
                     // form: the element list counts its fields,
                     // the real aggregate form holds the count
@@ -6510,8 +6529,40 @@ impl<'a> Interpreter<'a> {
                             pointee.kind_name(),
                         )
                     })?;
+                    // The slice a deref hands out is the
+                    // buffer's, in either form: for the
+                    // modelled forms the element readers see
+                    // through the reference to the vector
+                    // value itself, but the real aggregate's
+                    // storage reads as the vector's own
+                    // bookkeeping, so the aggregate form's
+                    // slice is based at the buffer pointer
+                    // its `RawVec` holds.
+                    let arg = vals.into_iter().next().expect("arity checked");
+                    let base = match (
+                        crate::builtins::vec_real_aggregate_buffer(&pointee),
+                        &arg,
+                    ) {
+                        // The aggregate's storage is an
+                        // allocation (the vector value was
+                        // materialised into one): the element
+                        // readers over the allocation read its
+                        // stored value -- the aggregate itself --
+                        // as the sequence, so the slice is based
+                        // at the buffer the aggregate denotes.
+                        (
+                            Some((buffer, _)),
+                            Value::Ref(RefTarget::Alloc { .. }),
+                        ) => buffer,
+                        // A place-held aggregate keeps the
+                        // reference as its base: the place
+                        // readers extract the buffer from the
+                        // aggregate they resolve, at no extra
+                        // cost per element.
+                        _ => arg,
+                    };
                     Ok(Value::FatRef {
-                        base: Box::new(vals.into_iter().next().expect("arity checked")),
+                        base: Box::new(base),
                         len,
                     })
                 } else if smallvec_array_arg(self_ty).is_some() {
@@ -7236,7 +7287,7 @@ impl<'a> Interpreter<'a> {
                     .and_then(|tag| ty_from_tag(tag))
                     .map(|elem| Ty::Slice(Box::new(elem)));
                 let value = vals.into_iter().next().expect("arity checked");
-                self.boxed_slice_value(value, pointee_ty, "Vec::into_boxed_slice")
+                self.boxed_slice_value(frames, value, pointee_ty, "Vec::into_boxed_slice")
             }
             Builtin::StringPushStr => {
                 arity(2)?;

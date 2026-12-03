@@ -426,6 +426,48 @@ impl<'a> Interpreter<'a> {
             .and_then(|layout| self.local_slot_decl(layout, frame, local));
         let slot4: Option<(u64, &Ty, u64, bool)> =
             slot.map(|(addr, decl, shared)| (addr, &decl.ty, decl.size, shared));
+        // Under the MIR-std configuration a stored vector
+        // value takes the real aggregate form: the std
+        // bodies that execute read a `Vec` local's fields
+        // structurally (the buffer pointer in the `RawVec`,
+        // the length beside it), and a modelled form's
+        // fields are its elements, which a structural walk
+        // mistakes for the bookkeeping fields. The builtin
+        // consumers of the default configuration read every
+        // form, so the conversion is gated on the
+        // configuration that runs the real bodies.
+        let value = if self.program.mir_std {
+            // The declared type: the slot layout's when the
+            // local has a slot, else the body declaration's
+            // (a slotless local's declaration is underivable
+            // for the layout, but the converted body still
+            // names every local's type).
+            let decl_ty = slot4.map(|(_, ty, _, _)| ty).or_else(|| {
+                self.program()
+                    .get(&frame.func)
+                    .and_then(|body| {
+                        body.local_ty(crate::ir::Local(local))
+                    })
+            });
+            match decl_ty {
+                Some(Ty::Adt(name))
+                    if matches!(
+                        name.as_str(),
+                        "std::vec::Vec" | "alloc::vec::Vec"
+                    ) =>
+                {
+                    match self.vec_modelled_to_real_form(&value) {
+                        Some(converted) => {
+                            converted
+                        }
+                        None => value,
+                    }
+                }
+                _ => value,
+            }
+        } else {
+            value
+        };
         if matches!(value, Value::Uninit) {
             self.local_handles.borrow_mut().remove(&key);
             if let Some((addr, _, size, shared)) = slot4 {

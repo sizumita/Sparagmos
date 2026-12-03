@@ -7013,6 +7013,7 @@ impl<'a> Interpreter<'a> {
                 // items in a fresh boxed slice, built by the
                 // shared boxed-slice construction.
                 return self.boxed_slice_value(
+                    frames,
                     Value::Tuple(items),
                     ty_from_tag(first),
                     "collect into Box<[T]>",

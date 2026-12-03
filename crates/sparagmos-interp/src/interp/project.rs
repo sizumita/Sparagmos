@@ -1028,7 +1028,10 @@ impl<'a> Interpreter<'a> {
                     .iter()
                     .any(|s| matches!(s, RefProj::ByteOffset(_)))
             {
-                self.record_elem_block_width(*id, u64::from(shape.bits() / 8));
+                self.record_elem_block_width(
+                    *id,
+                    u64::from(Self::shape_lanes(shape).0.bits() / 8),
+                );
             }
         }
         let elem_block = matches!(target, Resolved::Alloc { id, .. } if self.is_elem_block(*id));
@@ -1133,16 +1136,23 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<()> {
         // An undisplaced shaped access over a raw element
         // block denominates the block's elements in the
-        // shape's width: record it, so a later byte-displaced
-        // access over the block can price the elements it
-        // lands between (see `elem_block_byte_view_ty`).
+        // shape's LANE width: the access composes the block's
+        // consecutive elements lane by lane, so the lane --
+        // not the whole shape, whose total spans every lane
+        // the access touches -- is the element denomination.
+        // Record it, so a later byte-displaced access over
+        // the block can price the elements it lands between
+        // (see `elem_block_byte_view_ty`).
         if let Resolved::Alloc { id, projection } = target {
             if self.is_elem_block(*id)
                 && !projection
                     .iter()
                     .any(|s| matches!(s, RefProj::ByteOffset(_)))
             {
-                self.record_elem_block_width(*id, u64::from(shape.bits() / 8));
+                self.record_elem_block_width(
+                    *id,
+                    u64::from(Self::shape_lanes(shape).0.bits() / 8),
+                );
             }
         }
         // A byte-displaced element-block target (Issue #501):
@@ -1176,6 +1186,17 @@ impl<'a> Interpreter<'a> {
                 let (lane, count) = Self::shape_lanes(shape);
                 let lane_bits = lane.bits();
                 let mask = bit_mask(lane_bits);
+                // The lane's own type denominates the
+                // block's elements for the writes below (see
+                // `write_seq_at_with_elem`): a lane write
+                // that carries no type leaves the block's
+                // denomination to whatever access priced it
+                // before -- a whole-aggregate access over
+                // the same block (a box's array read back
+                // whole) denominates in the aggregate, and
+                // the lane positions then misprice as bytes
+                // of it.
+                let lane_ty = scalar_shape_to_ty(&lane);
                 for i in 0..count {
                     let lane_value = self.construct_scalar(
                         (bits >> ((i as u32) * lane_bits)) & mask,
@@ -1185,7 +1206,13 @@ impl<'a> Interpreter<'a> {
                         Ok(current) => crate::builtins::rewrap_like(&current, lane_value),
                         Err(_) => lane_value,
                     };
-                    self.write_seq_at(frames, target, i as usize, stored)?;
+                    self.write_seq_at_with_elem(
+                        frames,
+                        target,
+                        i as usize,
+                        stored,
+                        lane_ty.as_ref(),
+                    )?;
                 }
                 return Ok(());
             }
@@ -3382,6 +3409,54 @@ pub(crate) fn grow_tuples_along(
             }
         }
         (value, RefProj::Downcast(_)) => grow_tuples_along(value, rest, program, ty),
+        (value, RefProj::Subslice { offset, len }) => {
+            // A window over a sequence that has not
+            // materialised (the uninitialised marker a raw
+            // block's projected write seeds from, or a
+            // fiction shorter than the window): the window's
+            // elements -- and the prefix its offset skips --
+            // are uninitialised slots, exactly as an index
+            // step into the marker grows them above. The
+            // same materialisation bound applies: a window
+            // at or past it is the navigation's error to
+            // produce, not storage to allocate.
+            let end = offset.saturating_add(*len);
+            if end >= crate::builtins::MAX_VEC_SET_LEN_ELEMENTS {
+                return;
+            }
+            let items = match value {
+                Value::Uninit => {
+                    *value = Value::Tuple(vec![Value::Uninit; end]);
+                    match value {
+                        Value::Tuple(items) => items,
+                        _ => unreachable!(),
+                    }
+                }
+                Value::Tuple(items) => {
+                    if items.len() < end {
+                        items.resize(end, Value::Uninit);
+                    }
+                    items
+                }
+                _ => return,
+            };
+            // The steps after the window address inside
+            // it: an index step names the window element
+            // it enters, whose own growth the recursion
+            // continues.
+            if let Some((RefProj::Index(j), rest)) = rest.split_first() {
+                let target = offset + j;
+                if target < items.len() {
+                    let elem_ty = stepped_index_ty(ty.as_ref());
+                    grow_tuples_along(
+                        &mut items[target],
+                        rest,
+                        program,
+                        elem_ty,
+                    );
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -3940,7 +4015,12 @@ pub(crate) fn assign_projected(
             return Ok(());
         }
     }
-    let target = navigate_mut_grow(slot, projection, func, place, grow, program, ty)?;
+    let target = match navigate_mut_grow(slot, projection, func, place, grow, program, ty) {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(e);
+        }
+    };
     *target = value;
     Ok(())
 }

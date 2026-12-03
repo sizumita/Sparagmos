@@ -1206,3 +1206,109 @@ Every kernel is within noise of the boxed-enum-cast
 pass. vec_push_sum_s remains above the gate at
 2.51x, the standing performance debt, unchanged in
 kind.
+
+## 2026-12-03 — phase 2, pass 13 (alloc/collections claim retirement)
+
+The thirteenth phase-2 pass retires the alloc
+container family's claims under the MIR sysroot:
+forty-four `Builtin` kinds — the `Vec` surface
+(new, push, extend-from-slice, length and capacity
+readings, reserve and shrink, `into_boxed_slice`,
+slice-to-vec), the `String` surface (construction,
+the byte views, growth and editing, reserve,
+`from_utf8`) and the `Box` constructors — stop being
+served by their models when the sysroot is
+configured, and std's own bodies execute over the
+real aggregate form instead. The allocator entry
+points those bodies bottom out in stay claimed (the
+shim boundary), as do the iterator specialisations
+and `String::from_utf8_lossy`, whose real body rides
+the `Utf8Chunks` iterator machinery outside this
+family. A census of the registry stands behind the
+scope: 494 `Builtin` variants, of which the
+container operations above are the family's share;
+the maps hold no container-operation claims (the
+hashbrown bodies already execute).
+
+Retiring the claims exposed the places where a
+modelled value form still reached a structural
+reader, and the pass fixes each at its own boundary:
+a modelled vector stored into a vector-typed local
+now takes the real aggregate form there (the
+conversion preserves a sparse form's capacity, and
+refuses the aggregate-prefixed forms the builtin
+writers maintain); the io builtin's byte append
+routes through the shared vector append, which
+appends into a real aggregate's buffer instead of
+extending its field list; a `Deref` for `Vec` over
+allocation-held storage is based at the buffer the
+aggregate denotes, and a string-form vector (the
+shape `String::into_bytes` leaves) derefs to the
+string's bytes; the string materialisation the
+growth bodies need runs only under the MIR sysroot,
+so the default configuration's string models keep
+the abstract form they serve; a boxed array's
+element denomination applies only to scalar element
+types (an aggregate element keeps its stored form);
+a shaped access records the lane width of its shape,
+not the shape's total width; a subslice-then-index
+read over an allocation folds to the flat index; a
+`Vec::into_boxed_slice` snapshot of a real-form
+vector boxes the buffer's elements, not the
+bookkeeping fields; and the one-field enum unsize
+coercion carries the recorded array length into the
+fat pointer it forms.
+
+The `Rc`/`Arc` constructor and raw-pointer kinds
+were tried for retirement in the same pass and are
+**not** retired: through the real bodies, counts and
+downgrade/upgrade work, but `Rc::from_raw` stops
+(the body steps back over the `RcBox` prefix, a
+reconstruction the address model does not support)
+and the rebuilt aggregate is not the handle form the
+claimed `Deref` serves. They stay claimed, recorded
+as the raw-pointer round-trip remainder. The
+drain/splice family likewise stays open (the
+`Splice` iterator is unsupported, and
+`String::replace_range` stops in the splice drop
+glue's name resolution); one of its recorded
+defects, the drain value-form read, no longer
+reproduces — both configurations match native on
+its probe.
+
+Proof: driver_alloc_claims.rs, seven tests under
+the default configuration and under `--mir-sysroot`
+— vector operations end to end, a pushed vector
+boxed and box-converted, boxed arrays and slice
+coercions, the `Rc`/`Arc` surface over the claimed
+handles, a `fs::read` vector grown by push, reserve
+and extend, and the string capacity readings the
+retirement repairs in the MIR configuration (the
+default configuration's abstract string model does
+not track capacity, a pre-existing defect outside
+this pass). Suites: workspace 949 passed / 0 failed;
+driver 2,516 passed / 0 failed (2,509 + 7 new),
+recounted from the raw `test result` lines; the
+collected-output test is slow on this host (377 s
+standalone) and was verified on its own after the
+full run.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | as_mut_vec pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.07 s | 12.20 s | 2.04x |
+| fib_rec | 9.758 s | 16.64 s | 16.08 s | 1.65x |
+| matmul_kernel | 5.350 s | 10.13 s | 10.19 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.39 s | 1.44x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.52x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.65 s | 2.33x |
+| string_concat_s | 0.267 s | 0.28 s | 0.27 s | 1.00x |
+
+Every kernel is within noise of the as_mut_vec
+pass. vec_push_sum_s remains above the gate at
+2.33x, the standing performance debt, unchanged in
+kind.

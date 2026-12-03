@@ -2212,7 +2212,12 @@ impl<'a> Interpreter<'a> {
                 local,
                 projection,
             }) => Ok(Resolved::Place {
-                frame_pos: self.frame_pos(frames, *frame)?,
+                frame_pos: match self.frame_pos(frames, *frame) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Err(e);
+                    }
+                },
                 local: *local,
                 projection: projection.clone(),
             }),
@@ -2740,6 +2745,138 @@ impl<'a> Interpreter<'a> {
     /// at the walk's own entry binds the data pointer to
     /// the place; a slot holding any other form is left
     /// exactly as it stands.
+    /// Materialise the root of a projected write that
+    /// addresses the interior of a `String` (or of the
+    /// vector a string place denotes) while the root still
+    /// holds the abstract string form: a field-chain write
+    /// out of a collected body -- the growth body's pointer
+    /// and capacity stores above all -- navigates the
+    /// aggregate's fields, and the abstract form has no
+    /// fields to navigate (the wrapper steps that serve
+    /// its reads stand still, so the stores would land on
+    /// the string value itself). Rewriting the root first
+    /// (see `materialise_string_slot`) gives the chain the
+    /// aggregate it addresses; a root of any other form, or
+    /// a whole-root write, stands exactly as it is.
+    pub(crate) fn materialise_projected_string_root(
+        &self,
+        slot: &mut Value,
+        root_ty: Option<&Ty>,
+        projection: &[RefProj],
+    ) {
+        if !self.program.mir_std {
+            return;
+        }
+        if projection.is_empty()
+            || !matches!(projection.first(), Some(RefProj::Field(_)))
+        {
+            return;
+        }
+        if !matches!(slot, Value::Str(_)) {
+            return;
+        }
+        let Some(Ty::Adt(name)) = root_ty else {
+            return;
+        };
+        self.materialise_str_slot_for_ty(slot, name);
+    }
+
+    /// Rewrite a slot holding the abstract string form as
+    /// the real aggregate the named container type denotes:
+    /// the string wrapper for a `String` position, the
+    /// vector aggregate alone for a `Vec` position (the
+    /// place denotes the string's own vector -- the wrapper
+    /// chain makes the two the same storage). Any other
+    /// type name leaves the slot as it stands.
+    pub(crate) fn materialise_str_slot_for_ty(&self, slot: &mut Value, name: &str) {
+        if !self.program.mir_std {
+            return;
+        }
+        match name {
+            "std::string::String" | "alloc::string::String" => {
+                self.materialise_string_slot(slot);
+            }
+            "std::vec::Vec" | "alloc::vec::Vec" => {
+                self.materialise_string_slot(slot);
+                if let Value::Enum { fields, .. } = slot {
+                    if fields.len() == 1 {
+                        *slot = fields.pop().expect("len checked");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Prepare the root of a resolved read whose projection
+    /// enters a container's buffer interior -- the
+    /// `String`/`Vec` field chain through the vector's
+    /// buffer field into the `RawVec` fields -- while the
+    /// root local still holds the abstract string form: the
+    /// structural read of such a chain stands still on the
+    /// abstract form (its wrapper steps return the string
+    /// itself), so a collected body reading its buffer
+    /// pointer out of the chain would take the string value
+    /// for the pointer, and the capacity for the length.
+    /// Materialising the root first (see
+    /// `materialise_string_slot`) gives the chain the
+    /// aggregate it addresses. The model's own synthesised
+    /// positions over the abstract form -- the whole value,
+    /// its first field, its length slot -- are not buffer
+    /// interior and keep their answers, as does any root of
+    /// another form or type.
+    pub(crate) fn materialise_string_root_for_chain(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) {
+        if !self.program.mir_std {
+            return;
+        }
+        let Resolved::Place {
+            frame_pos,
+            local,
+            projection,
+        } = target
+        else {
+            return;
+        };
+        if projection.len() < 2
+            || projection[0] != RefProj::Field(0)
+            || projection[1] != RefProj::Field(0)
+        {
+            return;
+        }
+        let Some(frame) = frames.get(*frame_pos) else {
+            return;
+        };
+        let root_ty = self
+            .program()
+            .get(&frame.func)
+            .and_then(|body| body.local_ty(Local(*local)));
+        let Some(Ty::Adt(name)) = root_ty else {
+            return;
+        };
+        if !matches!(
+            name.as_str(),
+            "std::string::String"
+                | "alloc::string::String"
+                | "std::vec::Vec"
+                | "alloc::vec::Vec"
+        ) {
+            return;
+        }
+        let Ok(mut value) = self.load_local(frame, *local) else {
+            return;
+        };
+        if !matches!(value, Value::Str(_)) {
+            return;
+        }
+        let name = name.clone();
+        self.materialise_str_slot_for_ty(&mut value, &name);
+        let _ = self.store_local(frames, frame, *local, value);
+    }
+
     pub(crate) fn materialise_string_slot(&self, slot: &mut Value) {
         if let Value::Str(text) = slot {
             let bytes: Vec<Value> = text
@@ -3982,6 +4119,36 @@ impl<'a> Interpreter<'a> {
                 })
             }
             Some(RefProj::Subslice { offset, len }) => {
+                // A window followed by an index step names
+                // one of the window's elements: the pair is
+                // the flat index `offset + j` over the block,
+                // with the steps after the index walking into
+                // that element, and the index arm's
+                // denominations (the caller's leaf type above
+                // all) judge the read -- the window arm's own
+                // denominations cannot: they need a slice
+                // type or an element record, and a read
+                // through a dereferenced array (a boxed array
+                // indexed through its slice view) carries
+                // neither, only the element type it reads.
+                if let Some(RefProj::Index(j)) = projection.get(1) {
+                    if let Some(head) = offset.checked_add(*j) {
+                        let mut flat = vec![RefProj::Index(head)];
+                        flat.extend_from_slice(&projection[2..]);
+                        let flat_target = Resolved::Alloc {
+                            id,
+                            projection: flat.clone(),
+                        };
+                        return self.alloc_memory_read(
+                            frames,
+                            &flat_target,
+                            &flat,
+                            ty,
+                            func,
+                            place_desc,
+                        );
+                    }
+                }
                 // The window's element denomination: the
                 // slice type the caller names, or -- when it
                 // names none -- the block's own element
@@ -4197,6 +4364,7 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         ty: Option<&Ty>,
     ) -> InterpResult<Value> {
+        self.materialise_string_root_for_chain(frames, target);
         let r = self.read_resolved_typed_impl(frames, target, ty);
         // A scalar-typed read over storage holding a fieldless
         // enum value: the storage's bytes ARE the discriminant
@@ -5673,6 +5841,124 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// A vector in its modelled form (its elements as the
+    /// aggregate's fields, or the sparse form) rebuilt as
+    /// the real aggregate (a buffer pointer and capacity in
+    /// the `RawVec`, the length beside it) over a fresh
+    /// element block holding the elements -- the
+    /// construction the collection conversions use when they
+    /// materialise a modelled vector (see
+    /// `vec_deque_from_value`). `None` when the value
+    /// already stands in the real aggregate form, and for a
+    /// sparse form whose declared length outruns its stored
+    /// elements: that form's tail is unmaterialised by
+    /// design, and no real aggregate can denote it.
+    pub(crate) fn vec_modelled_to_real_form(&self, value: &Value) -> Option<Value> {
+        if crate::builtins::vec_real_aggregate_parts(value).is_some() {
+            return None;
+        }
+        // The modelled form's element list: the
+        // element-fields aggregate's fields, or the sparse
+        // form's stored elements up to its declared length
+        // (the same extraction `value_elements` performs
+        // for these forms in the builtins).
+        let elements = match value {
+            Value::Enum { fields, .. } => {
+                // An aggregate-prefixed form is not the
+                // element list: a value whose first fields
+                // are the vector's own bookkeeping (the
+                // `RawVec` record, then the length) with the
+                // elements trailing behind them is a form
+                // the builtin writers maintain and read
+                // themselves, and flattening its fields into
+                // a fresh buffer would hand the bookkeeping
+                // out as elements. The aggregate shape is the
+                // one `vec_real_aggregate_parts` walks: the
+                // storage field is a two-field record whose
+                // first field is a three-field record.
+                let aggregate_prefixed = fields.len() >= 2
+                    && matches!(&fields[1], Value::Uint(_))
+                    && matches!(
+                        &fields[0],
+                        Value::Enum {
+                            fields: buf_fields,
+                            ..
+                        } if buf_fields.len() == 2
+                            && matches!(
+                                &buf_fields[0],
+                                Value::Enum {
+                                    fields: inner_fields,
+                                    ..
+                                } if inner_fields.len() == 3
+                            )
+                    );
+                if aggregate_prefixed {
+                    return None;
+                }
+                let n = fields.len();
+                Some((fields.clone(), n))
+            }
+            Value::Tuple(items) => {
+                let n = items.len();
+                Some((items.clone(), n))
+            }
+            // A string value in a vector place is the
+            // byte vector `String::into_bytes`' real body
+            // leaves: it moves the string's own storage into
+            // the vector without rebuilding it, so the
+            // storage arrives in the abstract string form.
+            // Its elements are its bytes.
+            Value::Str(text) => {
+                let items: Vec<Value> = text
+                    .bytes()
+                    .map(|b| Value::Uint(b as u128))
+                    .collect();
+                let n = items.len();
+                Some((items, n))
+            }
+            Value::SparseVec { elems, len, cap } => {
+                let len = usize::try_from(*len).unwrap_or(usize::MAX);
+                if len <= elems.len() {
+                    Some((elems[..len].to_vec(), (*cap) as usize))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }?;
+        let (elements, cap) = elements;
+        let len = elements.len();
+        // The fabricated buffer carries the modelled
+        // capacity, not just the live elements: a body that
+        // grows the converted vector writes into the spare
+        // capacity before it reallocates, and a buffer sized
+        // to the length alone refuses those writes as
+        // outside its storage.
+        let mut slots = elements;
+        slots.resize(cap.max(len), Value::Uninit);
+        let id = self.alloc_insert(Value::Tuple(slots));
+        self.mark_elem_block(id);
+        let buf = crate::builtins::raw_vec_value(
+            Value::Ref(RefTarget::Alloc {
+                id,
+                projection: Vec::new(),
+            }),
+            cap.max(len),
+        );
+        // The aggregate keeps its allocation spelling: the
+        // consumers that take the value from a handle (a
+        // local store, the return crossing) navigate by
+        // allocation, and the allocator boundary recognises
+        // a block base only in that spelling. The byte
+        // stores that need the address spelling apply it
+        // themselves (see the `fat_shaped_value` arm that
+        // wraps this construction).
+        Some(Value::Enum {
+            variant: 0,
+            fields: vec![buf, Value::Uint(len as u128)],
+        })
+    }
+
     fn fat_shaped_value(
         &self,
         frames: &[Frame],
@@ -5777,54 +6063,10 @@ impl<'a> Interpreter<'a> {
                 if matches!(
                     name.as_str(),
                     "std::vec::Vec" | "alloc::vec::Vec"
-                )
-                    && crate::builtins::vec_real_aggregate_parts(value)
-                        .is_none() =>
+                ) =>
             {
-                // The modelled form's element list: the
-                // element-fields aggregate's fields, or
-                // the sparse form's stored elements up to
-                // its declared length (the same extraction
-                // `value_elements` performs for these
-                // forms in the builtins).
-                let elements = match value {
-                    Value::Enum { fields, .. } => {
-                        Some(fields.clone())
-                    }
-                    Value::Tuple(items) => Some(items.clone()),
-                    Value::SparseVec { elems, len, .. } => {
-                        let len =
-                            usize::try_from(*len).unwrap_or(usize::MAX);
-                        if len <= elems.len() {
-                            Some(elems[..len].to_vec())
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                match elements {
-                    Some(elements) => {
-                        let len = elements.len();
-                        let id =
-                            self.alloc_insert(Value::Tuple(elements));
-                        self.mark_elem_block(id);
-                        let buf = crate::builtins::raw_vec_value(
-                            Value::Ref(RefTarget::Alloc {
-                                id,
-                                projection: Vec::new(),
-                            }),
-                            len,
-                        );
-                        let value = Value::Enum {
-                            variant: 0,
-                            fields: vec![
-                                buf,
-                                Value::Uint(len as u128),
-                            ],
-                        };
-                        self.address_spelled_alloc_refs(&value)
-                    }
+                match self.vec_modelled_to_real_form(value) {
+                    Some(real) => self.address_spelled_alloc_refs(&real),
                     None => value.clone(),
                 }
             }
@@ -6691,6 +6933,11 @@ impl<'a> Interpreter<'a> {
                     }
                     let place_desc = format!("static {name}");
                     let root_ty = self.program().static_tys.get(name).cloned();
+                    self.materialise_projected_string_root(
+                        slot,
+                        root_ty.as_ref(),
+                        projection,
+                    );
                     return assign_projected(
                         slot,
                         projection,
@@ -6709,6 +6956,11 @@ impl<'a> Interpreter<'a> {
                 let mut root = self.static_value(name)?;
                 let place_desc = format!("static {name}");
                 let root_ty = self.program().static_tys.get(name).cloned();
+                self.materialise_projected_string_root(
+                    &mut root,
+                    root_ty.as_ref(),
+                    projection,
+                );
                 assign_projected(
                     &mut root,
                     projection,
@@ -6955,17 +7207,70 @@ impl<'a> Interpreter<'a> {
                                     .or_else(|| self.ty_size(&t))
                             })
                             .or_else(|| self.elem_block_width(*id));
+                        // The element width the handle fiction
+                        // itself denominates, when it is an
+                        // element sequence covering the block's
+                        // extent in wider-than-byte elements
+                        // (an array a projected write seeded
+                        // the fiction from): its in-fiction
+                        // indices are element positions, not
+                        // byte positions, whatever the value
+                        // being written happens to fit in --
+                        // a wide element holding a small
+                        // number is an element write. (A raw
+                        // table's fiction denominates its
+                        // buckets the same way; its control
+                        // region indices run past the fiction
+                        // and stay byte positions.)
+                        let fiction_elem: Option<(u64, u64)> = {
+                            let extent = self
+                                .alloc_entry(*id)
+                                .map(|info| info.size)
+                                .unwrap_or(0);
+                            let store = self.alloc_handles.borrow();
+                            match store.get(id) {
+                                Some(Value::Tuple(items))
+                                    if !items.is_empty()
+                                        && extent > 0
+                                        && extent
+                                            % items.len() as u64
+                                            == 0 =>
+                                {
+                                    let width =
+                                        extent / items.len() as u64;
+                                    if width > 1 {
+                                        Some((items.len() as u64, width))
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            }
+                        };
                         let extent0 = self
                             .alloc_entry(*id)
                             .map(|info| info.size)
                             .unwrap_or(0);
                         let pos: Option<u64> = match raw_projection.as_slice() {
-                            [] if demoted => Some(0),
+                            [] if demoted => match fiction_elem {
+                                // The root position is the
+                                // fiction's first element,
+                                // denominated in its width.
+                                Some(_) => None,
+                                None => Some(0),
+                            },
                             [RefProj::ByteOffset(d)] if *d >= 0 => {
                                 Some(*d as u64)
                             }
                             [RefProj::Index(k)] if demoted => {
-                                Some(*k as u64)
+                                match fiction_elem {
+                                    Some((len, _))
+                                        if (*k as u64) < len =>
+                                    {
+                                        None
+                                    }
+                                    _ => Some(*k as u64),
+                                }
                             }
                             [RefProj::Index(k)] => match elem_width {
                                 Some(w)
@@ -7189,6 +7494,11 @@ impl<'a> Interpreter<'a> {
                 let place_desc = describe_resolved(*local, projection);
                 let frame = &frames[*frame_pos];
                 self.modify_local(frames, frame, *local, |slot| {
+                    self.materialise_projected_string_root(
+                        slot,
+                        root_ty.as_ref(),
+                        projection,
+                    );
                     assign_projected(
                         slot,
                         projection,
@@ -8101,6 +8411,32 @@ fn truncate_to_declared_array(
                 .any(|step| matches!(step, ProjectionElem::Deref))
         {
             return Ok(());
+        }
+        // An element-position write over a raw element
+        // block denominates the block's elements in the
+        // written place's declared type, as a shaped
+        // access's shape does (see `shaped_store`): the
+        // accesses that later reach the position carrying
+        // no type of their own (a raw-pointer element
+        // write's own successors included) price it by
+        // that denomination. Only an element position
+        // denominates: a field inside the element is the
+        // field's width, not the element's.
+        if let (Resolved::Alloc { id, projection }, Some(ty)) =
+            (&target, &place_ty)
+        {
+            if self.is_elem_block(*id)
+                && matches!(
+                    projection.as_slice(),
+                    [RefProj::Index(_)]
+                )
+            {
+                if let Some(size) = self.ty_size_full(ty) {
+                    if size > 0 {
+                        self.record_elem_block_width(*id, size);
+                    }
+                }
+            }
         }
         let root_ty = self.resolved_root_ty(body, place);
         self.write_resolved_typed(frames, &target, value, root_ty.as_ref())
