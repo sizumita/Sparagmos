@@ -3900,11 +3900,28 @@ impl<'a> Interpreter<'a> {
                             place_desc,
                         )
                     {
-                        let absorbs = match &head_value {
-                            Value::Tuple(items) => j < items.len(),
-                            Value::Bytes(bytes) => j < bytes.len(),
-                            _ => false,
+                        // The shape judgement alone cannot
+                        // tell a nested sequence from a
+                        // composite element: a tuple element
+                        // has enough items to absorb the
+                        // second index into its own fields.
+                        // The block's recorded denomination
+                        // judges: an element type that is not
+                        // a sequence names elements the
+                        // second index does not range over,
+                        // and the pair flattens as for any
+                        // other head value.
+                        let type_absorbs = match self.alloc_ty(id) {
+                            Some(Ty::Array(..) | Ty::Slice(..)) => true,
+                            Some(_) => false,
+                            None => true,
                         };
+                        let absorbs = type_absorbs
+                            && match &head_value {
+                                Value::Tuple(items) => j < items.len(),
+                                Value::Bytes(bytes) => j < bytes.len(),
+                                _ => false,
+                            };
                         if !absorbs {
                             let mut flat =
                                 vec![RefProj::Index(i + j)];
@@ -4104,19 +4121,38 @@ impl<'a> Interpreter<'a> {
                 // type on record denominating the aggregate
                 // the remaining steps walk into. The steps
                 // must enter a field past the first -- a
-                // one-field step is a wrapper's, which the
-                // byte denomination below serves -- and the
-                // offset must be a whole number of elements
-                // landing inside the extent.
+                // one-field step over a byte-sized record is
+                // a wrapper's, which the byte denomination
+                // below serves -- and the offset must be a
+                // whole number of elements landing inside
+                // the extent. A field-0 step takes this
+                // pricing as well when the position was
+                // denominated by a displaced pointer (the
+                // target carries a byte-offset step): the
+                // step then enters the element's own wrapper
+                // chain (a string field's pointer leaf is
+                // the canonical shape), which the byte
+                // denomination cannot serve -- it would hand
+                // back the element's first byte as the
+                // field's value. A plain index walk carries
+                // no such denomination: its positions are
+                // byte composition (the hash tables' control
+                // bytes are the canonical shape), and the
+                // byte denomination below serves them.
                 if found.is_none() && projection.len() > 1 {
                     if let Some(RefProj::Field(k)) = projection.get(1) {
-                        if *k >= 1 {
-                            if let Some(t) = self.alloc_ty(id) {
-                                if let Some(size) = self.ty_size_full(&t) {
-                                    if size > 0
-                                        && (i as u64) % size == 0
-                                        && (i as u64) + size <= extent
-                                    {
+                        if let Some(t) = self.alloc_ty(id) {
+                            if let Some(size) = self.ty_size_full(&t) {
+                                if (*k >= 1
+                                    || (size > 1
+                                        && original.iter().any(|step| matches!(
+                                            step,
+                                            RefProj::ByteOffset(_)
+                                        ))))
+                                    && size > 0
+                                    && (i as u64) % size == 0
+                                    && (i as u64) + size <= extent
+                                {
                                         let at = addr + i as u64;
                                         if let Ok(element) = codec.load(
                                             &self.memory.borrow(),
@@ -4145,7 +4181,6 @@ impl<'a> Interpreter<'a> {
                                                     }
                                                 }));
                                         }
-                                    }
                                 }
                             }
                         }
@@ -5503,10 +5538,24 @@ impl<'a> Interpreter<'a> {
             // element: writing a non-tuple value through it
             // writes element 0, not the block as a whole. A
             // tuple value is the block's own array value and
-            // replaces it.
+            // replaces it -- unless the write's own type
+            // evidence denominates one element: a caller's
+            // pointee that is not a sequence type and matches
+            // the block's recorded denomination names the
+            // element the base pointer denotes, and a tuple
+            // value under it is that element (a composite
+            // element's own value is a tuple), not the block's
+            // array value.
+            let tuple_is_element = match root_ty {
+                Some(t) => {
+                    !matches!(t, Ty::Array(..) | Ty::Slice(..))
+                        && self.alloc_ty(id).map_or(true, |record| record == *t)
+                }
+                None => false,
+            };
             if self.is_elem_block(id)
                 && matches!(&*slot, Value::Tuple(_))
-                && !matches!(value, Value::Tuple(_))
+                && (!matches!(value, Value::Tuple(_)) || tuple_is_element)
             {
                 let place_desc = format!("allocation #{id}");
                 if let Value::Tuple(items) = &mut *slot {
@@ -7466,10 +7515,24 @@ impl<'a> Interpreter<'a> {
                 // element: a whole-root write of a non-tuple
                 // value writes element 0, not the block as a
                 // whole (the element write below applies it).
+                // The same denomination judgement as the
+                // handle-held path (see `alloc_projected_write`)
+                // applies to a tuple value: type evidence
+                // naming one element makes the tuple that
+                // element, not the block's array value.
+                let tuple_is_element = match root_ty {
+                    Some(t) => {
+                        !matches!(t, Ty::Array(..) | Ty::Slice(..))
+                            && self
+                                .alloc_ty(*id)
+                                .map_or(true, |record| record == *t)
+                    }
+                    None => false,
+                };
                 let zero;
                 let projection: &[RefProj] = if projection.is_empty()
                     && self.is_elem_block(*id)
-                    && !matches!(value, Value::Tuple(_))
+                    && (!matches!(value, Value::Tuple(_)) || tuple_is_element)
                 {
                     zero = [RefProj::Index(0)];
                     &zero
