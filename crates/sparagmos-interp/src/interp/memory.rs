@@ -5768,6 +5768,33 @@ impl<'a> Interpreter<'a> {
             ScalarShape::AdtField { inner, .. } => {
                 Self::ty_of_scalar_shape(inner)
             }
+            // An aggregate shape denominates as the tuple of
+            // its fields' denominations, the same conversion
+            // the projection machinery applies to the shape
+            // (`scalar_shape_to_ty` in `project.rs`): a boxed
+            // array of tuples recorded nothing before, so its
+            // buffer's reads fell back to the byte
+            // denomination and handed out the elements' first
+            // bytes as elements. A field whose shape does not
+            // denominate (a pointer leaf above all) declines
+            // the whole conversion, as before.
+            ScalarShape::Fields { fields, .. } => {
+                let mut tys = Vec::with_capacity(fields.len());
+                for (_, field) in fields {
+                    tys.push(Self::ty_of_scalar_shape(field)?);
+                }
+                Some(Ty::Tuple(tys))
+            }
+            ScalarShape::AdtFields {
+                count, fields, ..
+            } => {
+                let mut tys = vec![Ty::Unit; *count];
+                for (index, _, field) in fields {
+                    let ty = Self::ty_of_scalar_shape(field)?;
+                    *tys.get_mut(*index as usize)? = ty;
+                }
+                Some(Ty::Tuple(tys))
+            }
             _ => None,
         }
     }

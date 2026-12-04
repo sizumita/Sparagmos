@@ -2407,3 +2407,126 @@ median of 5):
 Every kernel is within noise of pass 20.
 vec_push_sum_s remains above the gate at 2.35x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 22 (vec! literal union-storage denomination)
+
+The twenty-second phase-2 pass closes the remainder
+pass 21 cut out: a `vec![...]` literal read back
+directly in the MIR configuration. The macro stores
+the whole array value into the boxed array's
+`MaybeUninit` union storage, and the vector the real
+`box_assume_init_into_vec_unsafe` body returns is
+translated to the modelled form at the return
+crossing by reading the buffer's elements. Three
+denomination gaps in that read-back shared the
+family; the default configuration was unaffected:
+
+- The union-field write that fills the box recorded
+  the block's type only when the field's shape
+  converted through the scalar shapes alone: an array
+  of tuples recorded nothing, so the buffer's reads
+  fell back to the byte denomination and the
+  translation handed out the elements' first bytes as
+  elements (`vec![(11, 22), (33, 44)]` came back as
+  the vector `[11, 0]`, and field reads over it
+  stopped). Aggregate shapes now denominate as the
+  tuple of their fields' denominations in
+  `ty_of_scalar_shape`, the conversion the projection
+  machinery already applied to the same shapes, so
+  the write records the array type; a field whose
+  shape does not denominate (a pointer leaf above
+  all) still declines the whole conversion.
+- A block that recorded a sequence type was
+  denominated by the sequence's element type only
+  for scalar elements; an aggregate element kept the
+  whole-sequence denomination (one element, the
+  whole stored array), so a by-value read of an
+  array element and its Debug formatting stopped on
+  the whole array where one element belonged. An
+  element type the codec loads whole — a scalar
+  leaf, a tuple of such leaves, an array of such an
+  element type — now denominates the block's
+  elements (`sequence_elem_denomination`); any other
+  aggregate (a bare ADT name above all) keeps the
+  stored-form denomination its consumers judge, as
+  before.
+- The buffer pointer the vector's real form carries
+  is spelled through the storage's wrapper layers
+  (the box's slot step, the union's field, the
+  wrapper's field, then the element step). The value
+  at that position is element 0, an aggregate whose
+  field count can agree with the fat length by
+  coincidence, and the direct reading in
+  `fat_base_is_the_sequence` took the element for
+  the sequence itself, handing out its fields as the
+  vector's elements (a `(String, i32)` element read
+  back as the string and its capacity; a struct
+  element's second field likewise). An aggregate
+  value at an element position entered through
+  wrapper steps after an earlier element step,
+  whose container's span covers the fat length, is
+  now judged an element of that container and the
+  sibling reading prices the elements; a value that
+  merely sits at a field of an element (the
+  array-field reading the direct judgement exists
+  for) keeps the direct reading.
+
+No claim judgement changes: the retired
+`box_assume_init_into_vec_unsafe` body already ran;
+its result was misread at the translation crossing.
+
+Named remainder: `slice::first` (and the
+`Option<&T>` it returns) stops in the MIR
+configuration for every vector shape measured —
+literal-built, push-built and collect-built alike,
+identically on the pre-pass main — with an
+assignment type mismatch (`expected Int(I32), found
+ADT value`) for scalar elements and a downstream
+borrow panic for aggregate ones. That is the slice
+pattern formation's own denomination, not the
+literal storage's, and it is recorded on the
+phase-2 issue as its own family. The proof
+battery's capacity-distinguishing guest is
+MIR-only because the default configuration's
+abstract string model does not track
+`String::capacity` (the pre-existing defect
+recorded by pass 14).
+
+Proof: driver_vec_literal.rs, twenty-three tests
+under the default configuration and under
+`--mir-sysroot` (one MIR-only, above) — scalar,
+string, pair, reversed-pair, struct, tuple (three
+width combinations), triple and array elements;
+indexing, field reads, iteration, Debug, `as_slice`,
+by-value element copies; the repeated-element
+forms, nested literals, and the empty literal. The
+existing sysroot proofs stay green (fmt 9, io 6,
+readline 7, uninit-read 5, str-claims 7,
+const-views 10, enum-str 11, vec-string-bytes 9,
+boxed-enum-cast 8, vec-string-growth 10,
+alloc-claims 7, drain-splice 9, rc-raw 10,
+extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9). Suites:
+workspace 949 passed / 0 failed; driver 2,608
+passed / 0 failed (2,585 + 23 new), recounted from
+the raw `test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 21 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.31 s | 12.06 s | 2.02x |
+| fib_rec | 9.758 s | 16.72 s | 16.42 s | 1.68x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.41 s | 1.49x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.68 s | 2.43x |
+| string_concat_s | 0.267 s | 0.26 s | 0.28 s | 1.05x |
+
+Every kernel is within noise of pass 21.
+vec_push_sum_s remains above the gate at 2.43x, the
+standing performance debt, unchanged in kind.

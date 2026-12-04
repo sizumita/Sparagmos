@@ -741,6 +741,34 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+                // An aggregate value at an element position
+                // entered through wrapper steps after an
+                // earlier element step -- the spelling a
+                // buffer pointer computed through the
+                // storage's wrapper layers carries (a boxed
+                // array's `MaybeUninit` payload, reached
+                // through the box's slot and the union's
+                // field, above all) -- is an element of the
+                // container the steps before the entry
+                // denote, not the sequence the fat pointer
+                // describes: the element's own field count
+                // agreeing with the fat length is the same
+                // coincidence as the byte sequence's above.
+                // The container's span from the entry index
+                // must cover the fat length (the sibling
+                // reading's own evidence), so a value that
+                // merely sits at a field of an element -- the
+                // array-field reading the direct judgement
+                // exists for -- keeps the direct reading.
+                if matches!(value, Value::Tuple(_) | Value::Enum { .. }) {
+                    if let Resolved::Alloc { projection, .. } = target {
+                        if element_entered_through_wrappers(projection)
+                            && self.sibling_span_fits(frames, target, len)
+                        {
+                            return false;
+                        }
+                    }
+                }
                 matches!(
                     value,
                     Value::Tuple(_)
@@ -2514,3 +2542,33 @@ impl<'a> SliceElems<'a> {
 // the guest's own converted `Error::kind` / `raw_os_error`
 // bodies read, so every producer - the fs layer here and the
 // process model alike - goes through those constructors.
+
+/// Whether a projection enters the element it denotes
+/// through wrapper steps after an earlier element step: an
+/// element step, then field-shaped steps (a union's field, a
+/// transparent wrapper's field, a downcast), then the
+/// trailing element step. That is the spelling of a pointer
+/// computed through a storage's wrapper layers to the first
+/// element behind them (a boxed array's payload pointer
+/// above all); a projection whose only element step is the
+/// trailing one, or whose field steps precede any element
+/// step, does not have the shape.
+fn element_entered_through_wrappers(projection: &[RefProj]) -> bool {
+    let Some((&RefProj::Index(_), head)) = projection.split_last() else {
+        return false;
+    };
+    let mut seen_index = false;
+    let mut entered = false;
+    for step in head {
+        match step {
+            RefProj::Index(_) => seen_index = true,
+            RefProj::Field(_)
+            | RefProj::UnionField { .. }
+            | RefProj::Downcast(_) => {
+                entered = entered || seen_index;
+            }
+            _ => {}
+        }
+    }
+    entered
+}

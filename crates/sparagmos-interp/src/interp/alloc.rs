@@ -1144,26 +1144,19 @@ impl<'a> Interpreter<'a> {
         // describes the block's whole contents, exactly as
         // an index over the allocation names an element of
         // that sequence (see `alloc_index_is_typed`). The
-        // sequence denomination applies only to a scalar
-        // element type: an aggregate element (a fieldless
-        // enum above all) has no codec load of its own --
-        // the load would fail and report every element
-        // uninitialised -- and its stored form is what the
-        // element consumers judge, so the block keeps the
-        // sequence denomination (one element, the whole
-        // stored sequence) it had before.
+        // sequence denomination applies only to an element
+        // type the codec loads whole (see
+        // `sequence_elem_denomination`): an aggregate element
+        // outside that judgement (a fieldless enum above all)
+        // has no codec load of its own -- the load would fail
+        // and report every element uninitialised -- and its
+        // stored form is what the element consumers judge,
+        // so the block keeps the sequence denomination (one
+        // element, the whole stored sequence) it had before.
         let recorded = self.alloc_ty(id)?;
         let elem_ty = match &recorded {
             Ty::Array(elem, _) | Ty::Slice(elem)
-                if matches!(
-                    &**elem,
-                    Ty::Bool
-                        | Ty::Int(_)
-                        | Ty::Uint(_)
-                        | Ty::Float(_)
-                        | Ty::FnPtr
-                        | Ty::Ref(_)
-                ) =>
+                if sequence_elem_denomination(elem) =>
             {
                 (**elem).clone()
             }
@@ -1479,5 +1472,29 @@ impl<'a> Interpreter<'a> {
     pub(crate) fn alloc_ptr_is_base(&self, id: u64, projection: &[RefProj]) -> bool {
         projection_is_base(projection)
             && (projection.is_empty() || self.is_elem_block(id))
+    }
+}
+
+/// Whether a recorded sequence's element type denominates
+/// its elements directly in
+/// [`Interpreter::elem_block_elements`]: a scalar leaf loads
+/// as itself, and a tuple of such leaves loads fieldwise --
+/// the composite the codec builds from the block's bytes (a
+/// boxed array of tuples is the standing case); an array of
+/// such an element type loads elementwise the same way. Any
+/// other aggregate (a bare ADT name above all) has no codec
+/// load of its own, so the sequence denomination does not
+/// apply to it.
+fn sequence_elem_denomination(elem: &Ty) -> bool {
+    match elem {
+        Ty::Bool
+        | Ty::Int(_)
+        | Ty::Uint(_)
+        | Ty::Float(_)
+        | Ty::FnPtr
+        | Ty::Ref(_) => true,
+        Ty::Tuple(fields) => fields.iter().all(sequence_elem_denomination),
+        Ty::Array(elem, _) => sequence_elem_denomination(elem),
+        _ => false,
     }
 }
