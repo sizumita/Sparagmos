@@ -2003,3 +2003,295 @@ median of 5):
 Every kernel is within noise of the demote-seed pass.
 vec_push_sum_s remains above the gate at 2.35x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 20 (B-tree borrowed iteration retirement)
+
+The twentieth phase-2 pass retires the three claims
+the alloc census left for borrowed B-tree iteration:
+`BTreeIter` (`BTreeMap::iter` / `BTreeSet::iter`),
+`BTreeKeys` and `BTreeValues`. Under the MIR
+configuration the constructors run std's real bodies
+and the iterator state is the real layout -- a node
+range (front and back traversal handles plus the
+remaining length) for the map and set iterators, the
+wrapped range for `Keys` / `Values`. Map and set
+construction was never claimed, so the node storage
+the real navigation walks was already in the real
+layout; the hash collections' iteration has always
+run this way (their entries were never claimed).
+
+No interpreter mechanism change was needed for the
+steps themselves. What the retirement needed was the
+claim, demand and preference plumbing saying the
+family's instances are body-served in this
+configuration, so neither conversion nor demand
+substitutes the modelled constructor, step or consumer
+for them:
+
+- The three kinds join the alloc family in
+  `mir_std_alloc_kind`.
+- The driver's demand walk gains the family's type
+  predicates (the borrowed-iterator types themselves,
+  adapters recursively containing one, and the
+  reference-to-collection `IntoIterator` self type),
+  and the step / back-step / `size_hint` / exact-length
+  / consumer instances over them are demanded like the
+  body-served iterators'. The nested-collect and
+  trusted-extend demand judgements accept the family
+  as a body-served source as well.
+- Conversion gains the matching tag predicates: the
+  step, back-step, `size_hint` and consumer entries
+  prefer the collected bodies for the family (again
+  recursively for adapters), the `IntoIterator` entry
+  for `&` / `&mut` map and set references prefers the
+  body, and the consumer pre-emption stands down for
+  the family's tags, so `collect` / `fold` / `count` /
+  `for_each` / `nth` / `last` run their real bodies
+  over the real state.
+
+Retirement judgement:
+
+- `BTreeIter`, `BTreeKeys`, `BTreeValues` —
+  **retired** under the MIR configuration. The
+  measured battery (native-identical in both
+  configurations unless noted): iteration of small,
+  40-entry multi-level and 500-entry trees, forward
+  and reverse drains, front/back steps meeting in the
+  middle, `size_hint` / exact length at every point,
+  string keys, zero-sized keys and values, empty and
+  single-element trees; the consumers `sum`, `count`,
+  `fold`, `for_each`, `nth`, `last`; the adapters
+  `map`, `enumerate`, `filter`, `skip`, `take`, `rev`,
+  `step_by`, `chain`, `copied`, `cloned`, `zip`;
+  collects (pairs through the nested entry, scalar
+  collects, a `zip` collect, a round trip back into a
+  map and a set); `extend` from borrowed sources. One
+  battery case is a measured gain over the base: a
+  short `extend` from `keys().take(3)` panicked with a
+  capacity overflow under the base's modelled source
+  (its `size_hint` left the trusted-extend body
+  without an upper bound); the real bodies answer
+  exactly. A partially consumed iterator drops
+  mid-iteration, and elements removed from the map
+  drop exactly once each.
+
+Named remainders:
+
+- A `TrustedLen` collect (or any
+  `with_capacity`-seeded fill) whose element is a
+  composite value can mis-store element 0 of the
+  destination buffer in this configuration: the pair
+  `(String, i32)` pushed into a `Vec::with_capacity`
+  reads its second field back as the string's
+  capacity, and a pair of references can read a null
+  second field. The defect is the destination
+  buffer's first denomination of a composite element;
+  it needs no B-tree involvement, reproduces
+  identically on the base this pass branched from
+  (where it has stood since the alloc pass retired
+  `Vec::with_capacity` / `Vec::push`), and pair items
+  produced by these iterators reach it through
+  `take(n).collect()`. It is a separate family (Vec
+  buffer element denomination), recorded here rather
+  than chased in this pass.
+- `BTreeMap::range` / `BTreeSet::range` return a
+  different iterator type whose step no configuration
+  serves; it carries no claim and is outside this
+  family.
+- Dropping a `BTreeMap` whose value type carries a
+  hand-written `Drop` impl stops on an unsupported
+  `Drop` terminator in both configurations, empty or
+  not: the map type's own drop glue is not served for
+  such elements. The drop-glue family, not this one;
+  the iterator's drop and the removed elements' drops
+  both run.
+- In the default configuration the modelled
+  `Keys` / `Values` state defeats the modelled `nth`
+  step (`nth` / `last` on `keys()` stop there); the
+  MIR configuration serves both. A defect of the
+  model this retirement replaces, recorded for the
+  default configuration's remaining lifetime.
+
+Proof: driver_btree_iter_real.rs, thirteen tests
+under the default configuration and under
+`--mir-sysroot` (the `Keys` / `Values` `nth` guest is
+MIR-only, per the remainder above) -- pair and scalar
+iteration, both-end steps and hints, the set
+iterator, a multi-level tree, string keys, the
+consumers, the adapters, the collect shapes, the
+extend battery, drop accounting, empty and
+single-element trees, zero-sized forms. The existing
+sysroot proofs stay green (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12). Suites:
+workspace 949 passed / 0 failed; driver 2,576 passed
+/ 0 failed (2,563 + 13 new), recounted from the raw
+`test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 19 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.69 s | 11.88 s | 1.99x |
+| fib_rec | 9.758 s | 15.95 s | 15.85 s | 1.62x |
+| matmul_kernel | 5.350 s | 9.91 s | 9.94 s | 1.86x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.29 s | 1.53x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.39 s | 1.43x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.29 s | 1.44x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.65 s | 2.33x |
+| string_concat_s | 0.267 s | 0.27 s | 0.27 s | 1.01x |
+
+Every kernel is within noise of pass 19.
+vec_push_sum_s remains above the gate at 2.33x, the
+standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 20 (B-tree borrowed iteration retirement)
+
+The twentieth phase-2 pass retires the three claims
+the alloc census left for borrowed B-tree iteration:
+`BTreeIter` (`BTreeMap::iter` / `BTreeSet::iter`),
+`BTreeKeys` and `BTreeValues`. Under the MIR
+configuration the constructors run std's real bodies
+and the iterator state is the real layout -- a node
+range (front and back traversal handles plus the
+remaining length) for the map and set iterators, the
+wrapped range for `Keys` / `Values`. Map and set
+construction was never claimed, so the node storage
+the real navigation walks was already in the real
+layout; the hash collections' iteration has always
+run this way (their entries were never claimed).
+
+No interpreter mechanism change was needed for the
+steps themselves. What the retirement needed was the
+claim, demand and preference plumbing saying the
+family's instances are body-served in this
+configuration, so neither conversion nor demand
+substitutes the modelled constructor, step or consumer
+for them:
+
+- The three kinds join the alloc family in
+  `mir_std_alloc_kind`.
+- The driver's demand walk gains the family's type
+  predicates (the borrowed-iterator types themselves,
+  adapters recursively containing one, and the
+  reference-to-collection `IntoIterator` self type),
+  and the step / back-step / `size_hint` / exact-length
+  / consumer instances over them are demanded like the
+  body-served iterators'. The nested-collect and
+  trusted-extend demand judgements accept the family
+  as a body-served source as well.
+- Conversion gains the matching tag predicates: the
+  step, back-step, `size_hint` and consumer entries
+  prefer the collected bodies for the family (again
+  recursively for adapters), the `IntoIterator` entry
+  for `&` / `&mut` map and set references prefers the
+  body, and the consumer pre-emption stands down for
+  the family's tags, so `collect` / `fold` / `count` /
+  `for_each` / `nth` / `last` run their real bodies
+  over the real state.
+
+Retirement judgement:
+
+- `BTreeIter`, `BTreeKeys`, `BTreeValues` —
+  **retired** under the MIR configuration. The
+  measured battery (native-identical in both
+  configurations unless noted): iteration of small,
+  40-entry multi-level and 500-entry trees, forward
+  and reverse drains, front/back steps meeting in the
+  middle, `size_hint` / exact length at every point,
+  string keys, zero-sized keys and values, empty and
+  single-element trees; the consumers `sum`, `count`,
+  `fold`, `for_each`, `nth`, `last`; the adapters
+  `map`, `enumerate`, `filter`, `skip`, `take`, `rev`,
+  `step_by`, `chain`, `copied`, `cloned`, `zip`;
+  collects (pairs through the nested entry, scalar
+  collects, a `zip` collect, a round trip back into a
+  map and a set); `extend` from borrowed sources. One
+  battery case is a measured gain over the base: a
+  short `extend` from `keys().take(3)` panicked with a
+  capacity overflow under the base's modelled source
+  (its `size_hint` left the trusted-extend body
+  without an upper bound); the real bodies answer
+  exactly. A partially consumed iterator drops
+  mid-iteration, and elements removed from the map
+  drop exactly once each.
+
+Named remainders:
+
+- A `TrustedLen` collect (or any
+  `with_capacity`-seeded fill) whose element is a
+  composite value can mis-store element 0 of the
+  destination buffer in this configuration: the pair
+  `(String, i32)` pushed into a `Vec::with_capacity`
+  reads its second field back as the string's
+  capacity, and a pair of references can read a null
+  second field. The defect is the destination
+  buffer's first denomination of a composite element;
+  it needs no B-tree involvement, reproduces
+  identically on the base this pass branched from
+  (where it has stood since the alloc pass retired
+  `Vec::with_capacity` / `Vec::push`), and pair items
+  produced by these iterators reach it through
+  `take(n).collect()`. It is a separate family (Vec
+  buffer element denomination), recorded here rather
+  than chased in this pass.
+- `BTreeMap::range` / `BTreeSet::range` return a
+  different iterator type whose step no configuration
+  serves; it carries no claim and is outside this
+  family.
+- Dropping a `BTreeMap` whose value type carries a
+  hand-written `Drop` impl stops on an unsupported
+  `Drop` terminator in both configurations, empty or
+  not: the map type's own drop glue is not served for
+  such elements. The drop-glue family, not this one;
+  the iterator's drop and the removed elements' drops
+  both run.
+- In the default configuration the modelled
+  `Keys` / `Values` state defeats the modelled `nth`
+  step (`nth` / `last` on `keys()` stop there); the
+  MIR configuration serves both. A defect of the
+  model this retirement replaces, recorded for the
+  default configuration's remaining lifetime.
+
+Proof: driver_btree_iter_real.rs, thirteen tests
+under the default configuration and under
+`--mir-sysroot` (the `Keys` / `Values` `nth` guest is
+MIR-only, per the remainder above) -- pair and scalar
+iteration, both-end steps and hints, the set
+iterator, a multi-level tree, string keys, the
+consumers, the adapters, the collect shapes, the
+extend battery, drop accounting, empty and
+single-element trees, zero-sized forms. The existing
+sysroot proofs stay green (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12). Suites:
+workspace 949 passed / 0 failed; driver 2,576 passed
+/ 0 failed (2,563 + 13 new), recounted from the raw
+`test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 19 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.69 s | 11.88 s | 1.99x |
+| fib_rec | 9.758 s | 15.95 s | 15.85 s | 1.62x |
+| matmul_kernel | 5.350 s | 9.91 s | 9.94 s | 1.86x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.29 s | 1.53x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.39 s | 1.43x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.29 s | 1.44x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.65 s | 2.33x |
+| string_concat_s | 0.267 s | 0.27 s | 0.27 s | 1.01x |
+
+Every kernel is within noise of pass 19.
+vec_push_sum_s remains above the gate at 2.33x, the
+standing performance debt, unchanged in kind.

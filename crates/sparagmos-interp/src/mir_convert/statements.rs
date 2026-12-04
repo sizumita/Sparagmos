@@ -446,6 +446,8 @@ impl<'a> Converter<'a> {
         raw_generic_args.iter().any(|ty| {
             let tag = crate::builtins::ty_tag(ty, self.names);
             crate::builtins::body_served_iterator_tag(&tag)
+                || (self.mir_std
+                    && crate::builtins::btree_body_served_iterator_tag(&tag))
         })
     }
 
@@ -782,6 +784,17 @@ impl<'a> Converter<'a> {
             }
         }
         let tag = crate::builtins::ty_tag(iter_ty, self.names);
+        // Under a MIR sysroot the borrowed B-tree iterators
+        // are not pre-empted either: the builtin's drain
+        // drives the modelled `next` state machine, which
+        // does not read the real node-range state the
+        // retired constructors build, while the consumers'
+        // own bodies step the source through its collected
+        // step bodies -- the arrangement the body-served
+        // iterators use (see `consumer_prefers_body`).
+        if self.mir_std && crate::builtins::btree_borrowed_iterator_tag(&tag) {
+            return false;
+        }
         match kind {
             crate::builtins::Builtin::IteratorLen => crate::builtins::iterator_len_modelled(&tag),
             _ => crate::builtins::iterator_consumer_modelled(&tag),
@@ -916,7 +929,9 @@ impl<'a> Converter<'a> {
         match kind {
             crate::builtins::Builtin::IteratorNext => {
                 return (crate::builtins::body_served_iterator_tag(&tag)
-                    || crate::builtins::btree_iterator_tag(&tag))
+                    || crate::builtins::btree_iterator_tag(&tag)
+                    || (self.mir_std
+                        && crate::builtins::btree_body_served_iterator_tag(&tag)))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::IntoIter => {
@@ -924,7 +939,15 @@ impl<'a> Converter<'a> {
                     || crate::builtins::collection_container_tag(&tag))
                     || (self.mir_std
                         && (tag.starts_with("std::vec::Vec<")
-                            || tag.starts_with("alloc::vec::Vec<"))))
+                            || tag.starts_with("alloc::vec::Vec<")
+                            || tag.starts_with("&std::collections::BTreeMap<")
+                            || tag.starts_with("&std::collections::BTreeSet<")
+                            || tag.starts_with("&alloc::collections::BTreeMap<")
+                            || tag.starts_with("&alloc::collections::BTreeSet<")
+                            || tag.starts_with("&mut std::collections::BTreeMap<")
+                            || tag.starts_with("&mut std::collections::BTreeSet<")
+                            || tag.starts_with("&mut alloc::collections::BTreeMap<")
+                            || tag.starts_with("&mut alloc::collections::BTreeSet<"))))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::VecSpecExtend => {
@@ -959,7 +982,9 @@ impl<'a> Converter<'a> {
                 // and writes through the modelled buffer
                 // pointers, so it wins for those sources
                 // whenever the program has a clean one.
-                return crate::builtins::body_served_iterator_tag(&tag)
+                return (crate::builtins::body_served_iterator_tag(&tag)
+                    || (self.mir_std
+                        && crate::builtins::btree_body_served_iterator_tag(&tag)))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::IteratorSizeHint => {
@@ -974,7 +999,9 @@ impl<'a> Converter<'a> {
                 // panics on. The instance body is the type's
                 // own override and wins whenever the program
                 // has a clean one, exactly as for `next`.
-                return crate::builtins::body_served_iterator_tag(&tag)
+                return (crate::builtins::body_served_iterator_tag(&tag)
+                    || (self.mir_std
+                        && crate::builtins::btree_body_served_iterator_tag(&tag)))
                     && self.resolve_body_callee(func).is_some();
             }
             _ => {}
@@ -1010,6 +1037,17 @@ impl<'a> Converter<'a> {
                     return self.resolve_body_callee(func).is_some();
                 }
             }
+        }
+        // Under a MIR sysroot the borrowed B-tree iterators
+        // are body-served for every consumer-side entry the
+        // tail judges (the back step, the consumers, the
+        // exact length): their states are the real node-range
+        // layout the retired constructors build, which none
+        // of the modelled judgements below read. The
+        // collected bodies are the faithful execution, as
+        // for the body-served iterators above.
+        if self.mir_std && crate::builtins::btree_borrowed_iterator_tag(&tag) {
+            return self.resolve_body_callee(func).is_some();
         }
         let modelled = match kind {
             crate::builtins::Builtin::IteratorNextBack => {
