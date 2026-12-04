@@ -2640,3 +2640,104 @@ median of 5):
 Every kernel is within noise of pass 22.
 vec_push_sum_s remains above the gate at 2.39x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 24 (panic-report family retirement)
+
+The twenty-fourth phase-2 pass retires the
+panic-report family's claims under the MIR sysroot:
+`core::panicking::assert_failed` and its non-generic
+leaf `assert_failed_inner` (one claimed kind serving
+both spellings), and the `assert_failed` helpers
+nested in `Vec::remove` and `Vec::insert_mut`. Their
+real bodies are ordinary guest code — they format the
+report through the real `fmt` machinery (the operands
+through `Debug`, the custom message through the
+captured `fmt::Arguments`) and bottom out in the
+panic entry points. Those entry points (`panic_fmt`,
+`panic_nounwind_fmt`) are the runtime boundary the
+shim keeps and stay claimed in every configuration;
+the family's reports now come from std's own MIR.
+
+Two mechanism defects stood between the retirement
+and native-identical reports:
+
+- A `fmt::Arguments` value the real bodies build
+  reaches the display and debug formatters as an
+  enum-shaped aggregate rather than the interpreter's
+  captured form, and neither formatter would take it:
+  an assertion carrying a custom message stopped the
+  run with a hard error (`Display formatting for an
+  ADT value`) where native prints the formatted
+  report. Both formatters now coerce the aggregate
+  shape through the same argument coercion the panic
+  entry points apply (`coerce_arguments`), gated on
+  the type tag naming `fmt::Arguments`; core's
+  `Debug` for `Arguments` is its `Display`, so the
+  one coercion serves both.
+- The driver withheld the caller-location stamp from
+  a call whose callee a non-consuming builtin claimed,
+  on the ground that a builtin-served callee has no
+  body to bind the stamp to. A retired claim is the
+  exception the trait-method case already kept: the
+  interpreter runs the callee's own body, which binds
+  the stamp like any direct callee. Without it the
+  `Vec` helpers' frames carried only their definition
+  stamp, and the report named the `panic!` site
+  inside `alloc` instead of the caller's line —
+  through guest `#[track_caller]` wrappers as well.
+  The driver's stamp gate now consults the same
+  retirement predicate the conversion does.
+
+One adjacent observation, outside the family: in the
+default configuration `Vec::with_capacity(usize::MAX)`
+silently succeeds where native panics with
+`capacity overflow`; under the MIR sysroot the same
+guest is native-identical, message and location
+included. The divergence belongs to the default
+configuration's vector growth model, not to this
+family, and is recorded here as a remainder.
+
+Proof: driver_panic_claims.rs, twenty tests under
+the default configuration and under `--mir-sysroot`
+— plain and messaged `assert!`, `assert_eq!` /
+`assert_ne!` with and without messages over scalar,
+string, vector and pair operands, `assert_matches!`,
+the `Vec` remove/insert bound failures and an index
+failure, `catch_unwind` payload visibility for an
+assertion and for a removal, `#[track_caller]`
+forwarding over one and two guest levels and through
+a wrapper into `Vec::remove`, and a passing control;
+every expectation is the native compiler's own exit
+code, stdout and stderr, file/line/column included.
+The existing sysroot proofs stay green (fmt 9, io 6,
+readline 7, uninit-read 5, str-claims 7, const-views
+10, enum-str 11, vec-string-bytes 9, boxed-enum-cast
+8, vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21). Suites, recounted from the raw
+`test result` lines: driver 2,649 passed / 0 failed
+(2,629 + 20 new); workspace 950 passed / 0 failed
+(949 + the one new retirement-predicate unit test;
+the four environment-sensitive failures recorded at
+pass 23 did not reproduce on this run).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 23 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.98 s | 12.03 s | 2.01x |
+| fib_rec | 9.758 s | 16.31 s | 16.20 s | 1.66x |
+| matmul_kernel | 5.350 s | 10.27 s | 10.18 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.60x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.31 s | 1.53x |
+| vec_push_sum_s | 0.279 s | 0.67 s | 0.68 s | 2.43x |
+| string_concat_s | 0.267 s | 0.28 s | 0.27 s | 1.00x |
+
+Every kernel is within noise of pass 23.
+vec_push_sum_s remains above the gate at 2.43x, the
+standing performance debt, unchanged in kind.

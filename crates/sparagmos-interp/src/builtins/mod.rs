@@ -536,4 +536,27 @@ mod tests {
         assert!(!mir_std_retires_claim("core::str::<impl str>::len"));
     }
 
+    /// The panic-report family's claims retire under a MIR
+    /// sysroot: the comparison-failure entry under both of
+    /// its names and the two `Vec` bound-failure entries
+    /// under theirs. The panic entry points themselves --
+    /// the runtime boundary the shim keeps -- do not retire.
+    #[test]
+    fn mir_std_retires_panic_family_but_not_the_panic_entry() {
+        assert!(mir_std_retires_claim("core::panicking::assert_failed"));
+        assert!(mir_std_retires_claim(
+            "core::panicking::assert_failed_inner"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::vec::Vec<T>::remove::assert_failed"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::vec::Vec<T>::insert_mut::assert_failed"
+        ));
+        assert!(!mir_std_retires_claim("core::panicking::panic_fmt"));
+        assert!(!mir_std_retires_claim(
+            "core::panicking::panic_nounwind_fmt"
+        ));
+    }
+
 }

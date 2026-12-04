@@ -983,7 +983,16 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   readers' `read_line` tail needs in every other
 ///   configuration; under a MIR sysroot both spellings'
 ///   bodies are std's own, collected and executed like any
-///   other definition's.
+///   other definition's;
+/// - the panic-report family: `core::panicking`'s
+///   `assert_failed` and its non-generic leaf
+///   `assert_failed_inner`, and the `assert_failed` helpers
+///   nested in `Vec::remove` and `Vec::insert_mut`. Their
+///   bodies are ordinary guest code -- they format the
+///   report (the operands through the real `fmt` machinery)
+///   and bottom out in the panic entry points
+///   (`panic_fmt` / `panic_nounwind_fmt`), which are the
+///   shim boundary and stay claimed in every configuration.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1000,6 +1009,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_io_kind(kind)
             || mir_std_str_kind(kind)
             || mir_std_alloc_kind(kind)
+            || mir_std_panic_kind(kind)
     )
 }
 
@@ -1115,6 +1125,24 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
 /// inherent-method spellings alike.
 fn mir_std_str_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::StrFromUtf8)
+}
+
+/// The [`Builtin`] kinds of the panic-report family
+/// (see [`mir_std_retires_claim`]): the comparison-failure
+/// entry points whose real bodies format the report and
+/// call the (still claimed) panic entry. `assert_failed`
+/// and `assert_failed_inner` share one kind, so both
+/// spellings retire together; the `Vec` helpers are the
+/// nested functions inside `Vec::remove` / `insert_mut`,
+/// whose bodies are a single formatted `panic!` over their
+/// two scalar arguments.
+fn mir_std_panic_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::AssertFailed
+            | Builtin::VecRemoveAssertFailed
+            | Builtin::VecInsertAssertFailed
+    )
 }
 
 /// The [`Builtin`] kinds of the io / process-lifecycle family

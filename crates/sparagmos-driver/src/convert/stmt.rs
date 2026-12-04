@@ -140,10 +140,18 @@ impl Converter {
             // interpreter runs the resolved impl's body when one
             // was collected (registered under the trait name),
             // and that body binds the stamp like any direct
-            // callee.
+            // callee. A claim the MIR sysroot retires is the
+            // other exception: the interpreter then runs the
+            // callee's own body, which binds the stamp like any
+            // direct callee, so withholding it would leave the
+            // body with only its definition stamp to report.
             if let Some(kind) = builtin {
                 if !sparagmos_interp::builtins::consumes_caller_location(kind)
                     && inst.def.def_id() == def.def_id()
+                    && !(self.mir_std
+                        && sparagmos_interp::builtins::mir_std_retires_claim(
+                            &canonical,
+                        ))
                 {
                     return None;
                 }

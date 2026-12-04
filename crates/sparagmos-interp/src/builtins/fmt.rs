@@ -3789,6 +3789,21 @@ impl<'a> Interpreter<'a> {
         if let Some(text) = self.format_panic_display(frames, value, ty)? {
             return Ok(pad_str(&text, options));
         }
+        // A `fmt::Arguments` in its raw aggregate form (the
+        // struct a body builds itself, where no modelled
+        // constructor packed it into `Value::FmtArguments`):
+        // its `Display` is the formatting of the arguments it
+        // denotes, through the same coercion the panic entry
+        // points apply to their argument. This is the shape
+        // the real `assert_failed_inner` body's `panic!`
+        // hands the engine for its `{args}` capture.
+        if let Value::Enum { fields, .. } = value {
+            if fields.len() == 2 && fmt_arguments_tag(ty) {
+                let args = self.coerce_arguments(frames, value, "fmt::Arguments")?;
+                let text = self.format_arguments(frames, &args, 0)?;
+                return Ok(pad_width(&text, options));
+            }
+        }
         match value {
             Value::Int(v) => Ok(format_int_radix(*v, None, 10, "", options)),
             Value::Uint(v) => {
@@ -3925,6 +3940,14 @@ impl<'a> Interpreter<'a> {
             }
             Value::FmtArguments(inner) => {
                 let text = self.format_arguments(frames, inner, indent)?;
+                Ok(pad_width(&text, options))
+            }
+            // A `fmt::Arguments` in its raw aggregate form
+            // (see `format_display`): core's `Debug` for
+            // `Arguments` is its `Display`.
+            Value::Enum { fields, .. } if fields.len() == 2 && fmt_arguments_tag(ty) => {
+                let args = self.coerce_arguments(frames, value, "fmt::Arguments")?;
+                let text = self.format_arguments(frames, &args, indent)?;
                 Ok(pad_width(&text, options))
             }
             Value::SparseVec { elems, len, .. } => {
@@ -6246,6 +6269,22 @@ fn box_fat_pointer(value: &Value) -> Option<Value> {
             _ => return None,
         }
     }
+}
+
+/// Whether a type tag names `fmt::Arguments` (either the
+/// `core` or the `std` spelling of the defining crate),
+/// behind any references the argument was built through and
+/// with or without its generic argument list.
+pub(super) fn fmt_arguments_tag(ty: &str) -> bool {
+    let plain = pointee_tag(ty);
+    ["core::fmt::Arguments", "std::fmt::Arguments"]
+        .iter()
+        .any(|head| {
+            plain == *head
+                || plain
+                    .strip_prefix(head)
+                    .is_some_and(|rest| rest.starts_with('<'))
+        })
 }
 
 pub(super) fn pointee_tag(ty: &str) -> &str {
