@@ -447,7 +447,10 @@ impl<'a> Converter<'a> {
             let tag = crate::builtins::ty_tag(ty, self.names);
             crate::builtins::body_served_iterator_tag(&tag)
                 || (self.mir_std
-                    && crate::builtins::btree_body_served_iterator_tag(&tag))
+                    && (crate::builtins::btree_body_served_iterator_tag(&tag)
+                        || crate::builtins::str_lossy_body_served_iterator_tag(
+                            &tag,
+                        )))
         })
     }
 
@@ -931,7 +934,10 @@ impl<'a> Converter<'a> {
                 return (crate::builtins::body_served_iterator_tag(&tag)
                     || crate::builtins::btree_iterator_tag(&tag)
                     || (self.mir_std
-                        && crate::builtins::btree_body_served_iterator_tag(&tag)))
+                        && (crate::builtins::btree_body_served_iterator_tag(&tag)
+                            || crate::builtins::str_lossy_body_served_iterator_tag(
+                                &tag,
+                            ))))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::IntoIter => {
@@ -947,7 +953,8 @@ impl<'a> Converter<'a> {
                             || tag.starts_with("&mut std::collections::BTreeMap<")
                             || tag.starts_with("&mut std::collections::BTreeSet<")
                             || tag.starts_with("&mut alloc::collections::BTreeMap<")
-                            || tag.starts_with("&mut alloc::collections::BTreeSet<"))))
+                            || tag.starts_with("&mut alloc::collections::BTreeSet<")
+                            || crate::builtins::str_lossy_iterator_tag(&tag))))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::VecSpecExtend => {
