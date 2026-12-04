@@ -985,6 +985,62 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
+                    P::VecIntoIter { elem } => {
+                        // Judge the state's own shape (see
+                        // `DropPlan::VecIntoIter`): the
+                        // modelled owned state holds its
+                        // elements in the tuple at field 0, its
+                        // yielded slots holding `Uninit`, which
+                        // the element plan skips; the real
+                        // layout holds them in the buffer
+                        // between the current and end pointers,
+                        // read out at this point and dropped in
+                        // a nested session over the read
+                        // elements, as the real-form `Vec` arm
+                        // above runs its plan over a translation.
+                        let Some(value) =
+                            self.read_at(frames, &active.root, &path)?
+                        else {
+                            continue;
+                        };
+                        if let Value::Enum { fields, .. } = &value {
+                            if fields.len() == 2 {
+                                if let Value::Tuple(items) = &fields[0] {
+                                    for i in (0..items.len()).rev() {
+                                        let mut sub = path.clone();
+                                        sub.push(RefProj::Field(0));
+                                        sub.push(RefProj::Index(i));
+                                        active.work.push((sub, (*elem).clone()));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some(elems) =
+                            crate::builtins::vec_into_iter_remaining_elems(
+                                self, frames, &value,
+                            )
+                        else {
+                            return Err(InterpError::type_mismatch(
+                                "drop glue",
+                                "a vec IntoIter state",
+                                value.kind_name(),
+                            ));
+                        };
+                        let nested = GlueSession {
+                            owns_root_alloc: false,
+                            root: RefTarget::value(Value::Tuple(elems)),
+                            work: vec![(
+                                Vec::new(),
+                                P::Each { elem: elem.clone() },
+                            )],
+                            adts: active.adts.clone(),
+                            completion: GlueCompletion::Resume,
+                        };
+                        suspended
+                            .push(std::mem::replace(&mut active, nested));
+                        continue 'sessions;
+                    }
                     P::Elided { value, plan } => {
                         match self.read_at(frames, &active.root, &path)? {
                             Some(_) => {

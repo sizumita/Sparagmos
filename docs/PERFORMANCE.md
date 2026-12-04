@@ -1860,3 +1860,146 @@ median of 5):
 Every kernel is within noise of the aggregate-element
 pass. vec_push_sum_s remains above the gate at 2.38x,
 the standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 19 (IntoIter value form / SpecExtend retirement)
+
+The nineteenth phase-2 pass retires the two claims the
+last three passes named as one family's blocker: the
+by-value `IntoIterator` construction for `Vec` and the
+`SpecExtend` specialization. With the construction
+retired under the MIR configuration (the driver's reach
+demands the real `<Vec<T, A> as IntoIterator>::into_iter`
+body there, and conversion prefers it), the iterator
+state is the real field layout -- buffer pointer,
+phantom marker, capacity, allocator, current pointer,
+end pointer -- and the `spec_extend` body, also retired
+(the conversion pre-emption for it stands down in the
+same configuration), projects exactly those fields:
+`append_elements(iterator.as_slice())` plus the
+forget-and-dealloc of the drained source.
+
+Four mechanism fixes carry the retirement:
+
+- The modelled machine's front step declined the real
+  layout at its first position: a real construction
+  leaves the current pointer as the bare buffer base
+  (an empty projection), and the pointer-position
+  judgement returned no index for it, so the step fell
+  through to the modelled arm and stopped on the
+  layout's shape. A projection with no steps and no
+  byte offset is element position zero, and the step's
+  item is read at the pointer re-spelled with the
+  current index -- a read at the unstepped base
+  resolves to the whole buffer value, not its first
+  element. The back step gained the mirror arm on the
+  end pointer, which the generic fallback could not
+  serve for the same reason.
+- The bulk copy inside the real `append_elements`
+  denominates its destination block by the block's
+  recorded type; a just-grown buffer has none, and the
+  copy's aggregate elements declined every denomination
+  the block did carry (a width record prices scalar
+  values only), falling to per-position demote stores
+  the block's other readers cannot see -- only the
+  first element landed. A copy that knows its element
+  type into an element block with no type on record
+  now supplies that denomination, as the copy's byte
+  path already did for its destinations. The recording
+  is gated to aggregate element types and never names
+  a union: scalar elements are priced by the width
+  record, byte elements by the byte path, and a union
+  element's readers price by storage, not by a recorded
+  type (a `MaybeUninit` byte copy into a reader's
+  buffer is the measured counterexample).
+- The state's drop glue is dispatched on the state's
+  own shape at run time (`DropPlan::VecIntoIter`, the
+  `OptionIntoIter` pattern): the modelled state's
+  unyielded elements are its snapshot tuple's, the real
+  layout's are the buffer elements between the current
+  and end pointers, read out when the glue runs. The
+  owned-state plan alone ran the element glue against
+  the real layout's buffer pointer field: a partially
+  consumed iterator dropped its first, already-yielded
+  element a second time and none of the elements it
+  still held.
+
+Retirement judgement:
+
+- `VecSpecExtend` — **retired** under the MIR
+  configuration. The kind joins the alloc family in
+  `mir_std_alloc_kind`; the measured battery (extend
+  from fresh, partially consumed, empty, push-grown and
+  collect-built sources; scalar, string, nested and
+  drop-bearing aggregate elements; the adapters `rev`,
+  `take`, `skip`, `zip`, `chain`; `next` / `next_back`
+  / `nth` / `last` / `fold` / `max` / `count` /
+  `size_hint` / `len`; `as_slice` / `as_mut_slice`;
+  drop accounting from both ends) runs
+  native-identically in both configurations.
+- The `Vec` by-value `IntoIterator` construction —
+  **retired** under the MIR configuration by the same
+  judgement: the claim registry keeps the name (it
+  serves every type), and the retirement is by demand
+  and conversion preference for the `Vec` instance in
+  that configuration only.
+- `VecFromIterNested` / in-place collect /
+  `String::retain` — unchanged: the in-place entry
+  still keeps the model through the function-pointer
+  pre-emption route, and `retain`'s real body still
+  stops on its own assignment-side mechanism; both
+  remain their own remainders.
+- Named remainders measured in this pass: a
+  zero-sized element's `Vec` stops in its construction
+  under the MIR sysroot (`unsupported rvalue: Cast
+  Transmute` in the box-to-vector chain), on pristine
+  main and in the default configuration's favour --
+  the failure predates this retirement and sits
+  outside the state form. The `as_slice` view in the
+  default configuration likewise still stops over the
+  modelled state (`_1.4` uninitialised), unchanged
+  from pristine; the MIR configuration's view now
+  runs. A range-indexed read of an aggregate-element
+  slice (`&v[..]` then an element read) panics in the
+  MIR configuration on pristine-shaped code with no
+  iterator involved -- recorded here as an observation
+  for the slice family, not chased in this pass.
+
+Proof: driver_into_iter_real.rs, twelve tests under
+the default configuration and under `--mir-sysroot`
+-- the extend battery (scalar, string and drop-bearing
+aggregate elements, partially consumed and empty
+sources), front/back steps and hints, the loop forms,
+collect and consumers, exact iterator drop accounting,
+the standard adapters, nested vectors, and the
+`as_slice` view (MIR configuration only, per the
+remainder above). The existing sysroot proofs stay
+green (fmt 9, io 6, readline 7, uninit-read 5,
+str-claims 7, const-views 10, enum-str 11,
+vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7). Suites: workspace 949 passed /
+0 failed; driver 2,563 passed / 0 failed
+(2,551 + 12 new), recounted from the raw
+`test result` lines. (The guestmem resident-pages
+test flaked twice under parallel load during the
+recount and passed on every quiet rerun, as before.)
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | demote-seed pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.84 s | 11.69 s | 1.95x |
+| fib_rec | 9.758 s | 16.65 s | 15.95 s | 1.63x |
+| matmul_kernel | 5.350 s | 9.77 s | 9.91 s | 1.85x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.50x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.52x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.66 s | 2.35x |
+| string_concat_s | 0.267 s | 0.26 s | 0.27 s | 1.03x |
+
+Every kernel is within noise of the demote-seed pass.
+vec_push_sum_s remains above the gate at 2.35x, the
+standing performance debt, unchanged in kind.

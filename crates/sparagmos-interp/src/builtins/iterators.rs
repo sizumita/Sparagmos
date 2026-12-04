@@ -1936,6 +1936,25 @@ impl<'a> Interpreter<'a> {
                 result,
             ));
         }
+        // A `vec::IntoIter` in its real field layout (see
+        // `vec_into_iter_step_real`): the back step moves the
+        // end pointer, the mirror of the front step
+        // `next_on_state` performs on the same layout. The
+        // value-level state machine below steps only the
+        // modelled [items, next index] state.
+        if self_ty.starts_with("std::vec::IntoIter<")
+            || self_ty.starts_with("alloc::vec::IntoIter<")
+        {
+            let fields = iterator_fields(&state, self_ty)?;
+            if fields.len() == 6 {
+                if let Some(step) =
+                    vec_into_iter_step_real_back(self, frames, self_ty, &fields)
+                {
+                    let (new_fields, item) = step?;
+                    return Ok((iterator_state_like(&state, new_fields), item));
+                }
+            }
+        }
         let (new_state, item) = match iterator_next_back_state(&state, self_ty) {
             Ok(step) => step,
             Err(e) => {
@@ -9101,6 +9120,39 @@ fn vec_into_iter_real_remaining(
     Some(u128::from(last.checked_sub(cur)? as u64))
 }
 
+/// The elements a real-layout `vec::IntoIter` state still
+/// holds: the buffer elements between its current pointer
+/// (field 4) and its end pointer (field 5), in order. The
+/// state's drop glue drops exactly these (see
+/// `DropPlan::VecIntoIter`). The pointers are judged exactly
+/// as the step judges them; a state whose pointers carry no
+/// element index (a zero-sized element's byte-denominated
+/// end pointer) declines, as the step's own judgement does.
+pub(crate) fn vec_into_iter_remaining_elems(
+    interp: &Interpreter<'_>,
+    frames: &[Frame],
+    state: &Value,
+) -> Option<Vec<Value>> {
+    let Value::Enum { fields, .. } = state else {
+        return None;
+    };
+    if fields.len() != 6 {
+        return None;
+    }
+    let ptr_ref = iter_ptr_value(&fields[4])?;
+    let end_ref = iter_ptr_value(&fields[5])?;
+    let cur = iter_ptr_index(&ptr_ref, None)?;
+    let last = iter_ptr_index(&end_ref, None)?;
+    let mut elems = Vec::new();
+    for i in cur..last {
+        let at = iter_ptr_with_index(&fields[4], i)?;
+        let at_ref = iter_ptr_value(&at)?;
+        let target = interp.deref_value(frames, &at_ref).ok()?;
+        elems.push(interp.read_resolved(frames, &target).ok()?);
+    }
+    Some(elems)
+}
+
 fn vec_into_iter_step_real(
     interp: &Interpreter,
     frames: &mut Vec<Frame>,
@@ -9127,11 +9179,61 @@ fn vec_into_iter_step_real(
     if cur >= last {
         return Some(Ok((fields.to_vec(), none_value())));
     }
-    let target = interp.deref_value(frames, &ptr_ref).ok()?;
+    // The item is read at the pointer's own position: the
+    // current pointer re-spelled with the current index.
+    // The re-spelling matters at the bare base (the form a
+    // real construction leaves the pointer in), where a
+    // read at the unstepped pointer resolves to the whole
+    // buffer value rather than its first element.
+    let at = iter_ptr_with_index(ptr_field, cur)?;
+    let at_ref = iter_ptr_value(&at)?;
+    let target = interp.deref_value(frames, &at_ref).ok()?;
     let item = interp.read_resolved(frames, &target).ok()?;
     let advanced = iter_ptr_with_index(ptr_field, cur + 1)?;
     let mut new_fields = fields.to_vec();
     new_fields[4] = advanced;
+    Some(Ok((new_fields, some_value(item))))
+}
+
+/// One back step of a `vec::IntoIter` in its real field
+/// layout (see [`vec_into_iter_step_real`]): the item is
+/// the element one behind the end pointer, and the end
+/// pointer retreats over it; the exhausted pair answers
+/// `None` with the state unchanged. `None` when the fields
+/// are not the real layout's readable pointer pair, on the
+/// same terms as the front step.
+fn vec_into_iter_step_real_back(
+    interp: &Interpreter,
+    frames: &mut Vec<Frame>,
+    self_ty: &str,
+    fields: &[Value],
+) -> Option<InterpResult<(Vec<Value>, Value)>> {
+    if fields.len() != 6 {
+        return None;
+    }
+    let ptr_ref = iter_ptr_value(&fields[4])?;
+    let end_field = &fields[5];
+    let end_ref = iter_ptr_value(end_field)?;
+    if ptr_ref == end_ref {
+        return Some(Ok((fields.to_vec(), none_value())));
+    }
+    let elem_tag = first_generic_arg(self_ty)?;
+    let (size, _) = interp.layout_of(elem_tag)?;
+    if size == 0 {
+        return None;
+    }
+    let size = u64::try_from(size).ok()?;
+    let cur = iter_ptr_index(&ptr_ref, Some(size))?;
+    let last = iter_ptr_index(&end_ref, Some(size))?;
+    if cur >= last {
+        return Some(Ok((fields.to_vec(), none_value())));
+    }
+    let new_end = iter_ptr_with_index(end_field, last - 1)?;
+    let new_end_ref = iter_ptr_value(&new_end)?;
+    let target = interp.deref_value(frames, &new_end_ref).ok()?;
+    let item = interp.read_resolved(frames, &target).ok()?;
+    let mut new_fields = fields.to_vec();
+    new_fields[5] = new_end;
     Some(Ok((new_fields, some_value(item))))
 }
 
@@ -9713,6 +9815,19 @@ fn iter_ptr_index(value: &Value, elem_size: Option<u64>) -> Option<usize> {
         }
         _ => (projection.as_slice(), 0),
     };
+    if steps.is_empty() && bytes == 0 {
+        // A pointer carrying no projection steps denotes the
+        // base of its target -- element position zero of the
+        // sequence the target holds. This is the form a real
+        // construction leaves the buffer pointer in (the
+        // allocation root itself, where the model's own
+        // constructions append an explicit `Index(0)` step
+        // instead): the pointer-offset machinery already
+        // reads the bare base this way when it appends the
+        // `Index` step an offset produces, so the position
+        // reading agrees with it.
+        return Some(0);
+    }
     let base = match steps.get(elem_step_pos(steps)?) {
         Some(RefProj::Index(i)) => *i,
         Some(RefProj::Field(f)) => *f,
@@ -9855,6 +9970,15 @@ fn iter_ptr_with_index(value: &Value, idx: usize) -> Option<Value> {
         let mut projection = projection.to_vec();
         if matches!(projection.last(), Some(RefProj::ByteOffset(_))) {
             projection.pop();
+        }
+        if projection.is_empty() {
+            // The bare base pointer (see `iter_ptr_index`):
+            // the position it denotes is element zero, and
+            // the advanced pointer is the base with the
+            // index step appended -- the spelling the
+            // pointer-offset machinery gives the same
+            // position.
+            return Some(vec![RefProj::Index(idx)]);
         }
         let pos = elem_step_pos(&projection)?;
         match &mut projection[pos] {

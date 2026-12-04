@@ -368,7 +368,12 @@ impl<'a> Converter<'a> {
         // observable semantics (drain the remaining items into
         // the target) directly on the state. Other instances
         // keep their bodies (see `consumer_prefers_body`).
-        if self.spec_extend_builtin_preempts(func) {
+        // Under the MIR-std configuration the pre-emption
+        // stands down together with the claim (see
+        // `mir_std_alloc_kind`): the construction is retired
+        // there too, so the state the body projects is the
+        // real layout it expects.
+        if !self.mir_std && self.spec_extend_builtin_preempts(func) {
             return None;
         }
         // An `Iterator::next` / `DoubleEndedIterator::
@@ -915,8 +920,11 @@ impl<'a> Converter<'a> {
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::IntoIter => {
-                return (crate::builtins::hash_collection_tag(&tag)
+                return ((crate::builtins::hash_collection_tag(&tag)
                     || crate::builtins::collection_container_tag(&tag))
+                    || (self.mir_std
+                        && (tag.starts_with("std::vec::Vec<")
+                            || tag.starts_with("alloc::vec::Vec<"))))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::VecSpecExtend => {

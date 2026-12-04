@@ -1714,6 +1714,49 @@ impl<'a> Interpreter<'a> {
                         n == 1 && !dst_aggregate
                     }
                 };
+                // The element writes below denominate by the
+                // destination block's recorded type (see
+                // `alloc_element_write`): a copy that knows
+                // its element type into an element block with
+                // no type on record supplies that denomination,
+                // as the byte path above records a type onto an
+                // unrecorded destination. Without it an
+                // aggregate element's write declines every
+                // denomination the block carries (a width
+                // record prices scalar values only) and falls
+                // to the demote, whose stores the block's other
+                // readers cannot see: the bulk copy inside
+                // `Vec::append_elements` into a just-grown
+                // buffer lost every element past the first
+                // that way.
+                if let (Resolved::Alloc { id, .. }, Some(ty)) =
+                    (&dst_target, elem)
+                {
+                    // Only an aggregate element type is
+                    // recorded: scalar elements are priced by
+                    // the block's width record, and byte
+                    // elements by the byte path above, while a
+                    // denomination recorded for either would
+                    // override denominations their own readers
+                    // judge by. A union element type is not a
+                    // denomination either: a union's elements
+                    // are priced by their storage, and
+                    // recording the union as the block's type
+                    // makes its readers take the type for the
+                    // storage's authority (a `MaybeUninit`
+                    // byte copy into a reader's buffer).
+                    if self.is_elem_block(*id)
+                        && !self.alloc_was_demoted(*id)
+                        && self.alloc_ty(*id).is_none()
+                        && matches!(
+                            ty,
+                            Ty::Adt(..) | Ty::Tuple(_) | Ty::Array(..)
+                        )
+                        && !is_maybe_uninit_ty(ty)
+                    {
+                        self.record_alloc_ty(*id, ty.clone());
+                    }
+                }
                 if dst_single {
                     // The destination place's declared type, when
                     // the target is a whole local of some frame: a

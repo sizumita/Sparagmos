@@ -687,7 +687,7 @@ pub fn collect_reachable(
             if sparagmos_interp::builtins::lookup_qualified(&canonical).is_some()
                 && !(conv.mir_std
                     && sparagmos_interp::builtins::mir_std_retires_claim(&canonical))
-                && !consumer_instance_needs_body(&def, &canonical, &args)
+                && !consumer_instance_needs_body(&def, &canonical, &args, conv.mir_std)
                 && !partial_eq_ref_instance_needs_body(&canonical, &args)
                 && !partial_eq_adt_instance_needs_body(&canonical, &args)
                 && !value_demand_needs_body(&canonical, &args, demand)
@@ -1701,6 +1701,7 @@ fn consumer_instance_needs_body(
     def: &rustc_public::ty::FnDef,
     canonical: &str,
     args: &GenericArgs,
+    mir_std: bool,
 ) -> bool {
     // `Index` / `IndexMut`: the builtins read the receiver as a
     // sequence (slices, arrays, `Vec`, `String`), which is the
@@ -1819,6 +1820,7 @@ fn consumer_instance_needs_body(
                 || drain_ty(ty)
                 || str_iter_ty(ty)
                 || foreign_adt_ty(ty)
+                || (mir_std && vec_container_ty(ty))
         };
     }
     // The nested / in-place collect entries for `Vec`: the
@@ -2573,6 +2575,16 @@ fn peekable_ty(ty: &Ty) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Whether `ty` is a `Vec` (references not peeled): the
+/// by-value `IntoIterator` instance whose real body builds
+/// the iterator's real field layout.
+fn vec_container_ty(ty: &Ty) -> bool {
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    matches!(def.name().as_str(), "std::vec::Vec" | "alloc::vec::Vec")
 }
 
 fn foreign_adt_ty(ty: &Ty) -> bool {

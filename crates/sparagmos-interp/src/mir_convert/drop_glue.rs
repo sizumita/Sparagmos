@@ -35,6 +35,20 @@ fn owned_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
 /// converted core body builds hold the element in different
 /// places, and only the value shows which one a given state
 /// takes.
+/// The drop plan of a `vec::IntoIter` state: the element
+/// glue, dispatched on the state's shape at run time (see
+/// [`ir::DropPlan::VecIntoIter`]) -- the modelled owned
+/// state the builtin builds and the real layout a converted
+/// body builds hold the unyielded elements in different
+/// places, and only the value shows which one a given state
+/// takes.
+fn vec_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
+    match elem {
+        ir::DropPlan::Trivial => ir::DropPlan::Trivial,
+        e => ir::DropPlan::VecIntoIter { elem: Box::new(e) },
+    }
+}
+
 fn option_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
     match elem {
         ir::DropPlan::Trivial => ir::DropPlan::Trivial,
@@ -922,7 +936,7 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
             }
             "std::vec::IntoIter" | "alloc::vec::IntoIter" => {
                 let elem = self.plan(args.first()?)?;
-                return Some(owned_iter_plan(elem));
+                return Some(vec_into_iter_plan(elem));
             }
             "std::option::IntoIter" | "core::option::IntoIter" => {
                 let elem = self.plan(args.first()?)?;
