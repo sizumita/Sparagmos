@@ -2295,3 +2295,115 @@ median of 5):
 Every kernel is within noise of pass 19.
 vec_push_sum_s remains above the gate at 2.33x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 21 (Vec buffer composite element-0 denomination)
+
+The twenty-first phase-2 pass closes the defect
+family lane 21 cut out of the B-tree iteration
+battery: a `Vec` buffer whose elements are composite
+(a `(String, i32)` pair is the canonical shape) lost
+element 0's denomination in the MIR configuration.
+`Vec::with_capacity` plus pushes read element 0's
+second field back as the first field's capacity
+(`[("one", 3), ("two", 2)]` for two pushed pairs),
+a grown `Vec::new` buffer stopped on the same
+fields, and the retired iterators' pair elements
+reached the same positions through
+`take(n).collect()`. The default configuration was
+unaffected. Three denomination judgements in the
+interpreter's memory paths shared the family:
+
+- A whole-root write of a tuple value into an
+  element block replaced the block's element
+  sequence: the write judged every tuple as the
+  block's own array value. The write's own type
+  evidence now judges — a pointee that is not a
+  sequence type and matches the block's recorded
+  denomination names one element, and a tuple value
+  under it is that element. Both whole-root write
+  paths (the handle-held projected write and the
+  resolved typed write's index-0 rewrite) take the
+  judgement.
+- A two-index read over the block absorbed the
+  second index into element 0 whenever the head
+  value's shape had room, so a pair element's own
+  fields took the step. The block's recorded
+  denomination now judges: only a sequence element
+  type absorbs the pair; anything else flattens it
+  into the single element index it names (nested
+  arrays keep absorbing, as before).
+- A byte-offset position whose remaining steps
+  entered a composite element's field-0 wrapper
+  chain was served by the byte denomination, which
+  handed back the element's first byte as the
+  field's value (a string field's pointer leaf read
+  as an integer). When the position was denominated
+  by the displaced pointer (the read's target
+  carries a byte-offset step), the record is a
+  wider aggregate, and the offset is a whole number
+  of elements, the recorded element's pricing now
+  takes the position, as it already did for field
+  steps past the first. Plain index walks keep the
+  byte denomination — their positions are byte
+  composition (the hash tables' control bytes are
+  the canonical shape), and an earlier form of this
+  judgement that priced them as elements broke the
+  hash collections' group reads; the displaced-
+  pointer denomination is the line between the two.
+
+No claim judgement changes: the family was a
+denomination defect in positions the retired
+`Vec::with_capacity` / `Vec::push` bodies already
+reached, not an unretired claim.
+
+Named remainder: a `vec![...]` literal read back
+directly still stops in the MIR configuration. The
+macro stores the whole array value into the boxed
+array's `MaybeUninit` union storage through a
+union-field step, and the handle fiction keeps the
+array under two extra wrapper levels (the union and
+its initialized variant) while buffer reads
+denominate the fiction's root as the flat element
+sequence, so every buffer projection misaligns by
+the wrapper depth. The introducing mechanism is
+the union-storage denomination, a different family
+from this pass's three judgements; collecting the
+same literal's elements into a fresh buffer is
+served (it is in the proof battery).
+
+Proof: driver_elem0_denom.rs, nine tests under the
+default configuration and under `--mir-sysroot` —
+`with_capacity` and grown pair buffers read field by
+field and whole, three-pair buffers, pair collects
+through the trusted-length and array sources,
+struct elements, nested-array elements, string-pair
+elements, a reversed-field pair. The existing
+sysroot proofs stay green (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13). Suites: workspace 949 passed /
+0 failed; driver 2,585 passed / 0 failed
+(2,576 + 9 new), recounted from the raw
+`test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 20 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.88 s | 12.31 s | 2.06x |
+| fib_rec | 9.758 s | 15.85 s | 16.72 s | 1.71x |
+| matmul_kernel | 5.350 s | 9.94 s | 10.62 s | 1.98x |
+| loop_sum_s | 0.189 s | 0.29 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.39 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.29 s | 0.31 s | 1.53x |
+| vec_push_sum_s | 0.279 s | 0.65 s | 0.66 s | 2.35x |
+| string_concat_s | 0.267 s | 0.27 s | 0.26 s | 0.99x |
+
+Every kernel is within noise of pass 20.
+vec_push_sum_s remains above the gate at 2.35x, the
+standing performance debt, unchanged in kind.
