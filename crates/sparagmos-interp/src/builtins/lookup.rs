@@ -1017,9 +1017,15 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// those bodies bottom out in (`__rust_alloc` and its
 /// siblings, the allocation-error path, the `Layout`
 /// constructor) are the shim boundary and stay claimed in
-/// every configuration, as do the `SpecExtend`
-/// specialization entry and the maps' iteration entries,
-/// whose models serve a different mechanism. The nested
+/// every configuration, as do the maps' iteration entries,
+/// whose models serve a different mechanism. The
+/// `SpecExtend` specialization entry is retired here: with
+/// the `Vec` by-value `IntoIterator` construction also
+/// retired (its body is demanded under this configuration,
+/// see the driver's reach rules), the iterator state the
+/// entry's body projects is the real field layout, and the
+/// body runs its `as_slice` + `append_elements` chain from
+/// std's own MIR. The nested
 /// collect entry (`SpecFromIterNested::from_iter`, in both
 /// its default and `TrustedLen` impls) is retired here:
 /// its bodies run the real `with_capacity` + first-element
@@ -1053,6 +1059,7 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
             | Builtin::VecCapacity
             | Builtin::VecIntoBoxedSlice
             | Builtin::VecFromIterNested
+            | Builtin::VecSpecExtend
             | Builtin::SliceToVec
             | Builtin::StringNew
             | Builtin::StringWithCapacity
