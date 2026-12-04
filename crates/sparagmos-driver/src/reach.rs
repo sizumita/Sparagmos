@@ -1794,6 +1794,7 @@ fn consumer_instance_needs_body(
         return if canonical.ends_with("next") {
             body_served_iterator_ty(ty)
                 || btree_iterator_ty(ty)
+                || (mir_std && btree_body_served_iter_ty(ty))
                 || (str_iter_ty(ty) && !str_split_char_ty(ty))
                 || foreign_adt_ty(ty)
                 || peekable_ty(ty)
@@ -1821,6 +1822,7 @@ fn consumer_instance_needs_body(
                 || str_iter_ty(ty)
                 || foreign_adt_ty(ty)
                 || (mir_std && vec_container_ty(ty))
+                || (mir_std && btree_ref_container_ty(ty))
         };
     }
     // The nested / in-place collect entries for `Vec`: the
@@ -1860,7 +1862,8 @@ fn consumer_instance_needs_body(
         });
         return args.0.iter().any(|arg| {
             matches!(arg, GenericArgKind::Type(ty)
-                if body_served_iterator_ty(ty))
+                if body_served_iterator_ty(ty)
+                    || (mir_std && btree_body_served_iter_ty(ty)))
         }) || last_ty.is_some_and(|ty| guest_stepped_iterator_ty(ty));
     }
     // `Vec::extend_trusted`: the builtin drains the iterator
@@ -1890,7 +1893,8 @@ fn consumer_instance_needs_body(
         });
         return args.0.iter().any(|arg| {
             matches!(arg, GenericArgKind::Type(ty)
-                if body_served_iterator_ty(ty))
+                if body_served_iterator_ty(ty)
+                    || (mir_std && btree_body_served_iter_ty(ty)))
         }) || last_ty.is_some_and(|ty| guest_stepped_iterator_ty(ty));
     }
     // `SpecExtend::spec_extend`: the builtin serves only the
@@ -1954,7 +1958,8 @@ fn consumer_instance_needs_body(
             let Some(GenericArgKind::Type(ty)) = args.0.first() else {
                 return false;
             };
-            return !iterator_back_modelled(ty);
+            return (mir_std && btree_body_served_iter_ty(ty))
+                || !iterator_back_modelled(ty);
         }
         "std::iter::Iterator::size_hint" => {
             // `size_hint` likewise: the builtin serves the
@@ -1976,7 +1981,8 @@ fn consumer_instance_needs_body(
             let Some(GenericArgKind::Type(ty)) = args.0.first() else {
                 return false;
             };
-            return body_served_iterator_ty(ty);
+            return body_served_iterator_ty(ty)
+                || (mir_std && btree_body_served_iter_ty(ty));
         }
         "std::iter::ExactSizeIterator::len" => {
             // `len` likewise: the builtin serves the call
@@ -1990,7 +1996,8 @@ fn consumer_instance_needs_body(
             let Some(GenericArgKind::Type(ty)) = args.0.first() else {
                 return false;
             };
-            return !slice_iter_len_modelled(ty);
+            return !slice_iter_len_modelled(ty)
+                || (mir_std && btree_body_served_iter_ty(ty));
         }
         _ => return false,
     };
@@ -2027,7 +2034,7 @@ fn consumer_instance_needs_body(
             }
         }
     }
-    if iterator_self_modelled(ty) {
+    if iterator_self_modelled(ty) && !(mir_std && btree_borrowed_iter_ty(ty)) {
         return false;
     }
     // A `fold` / `try_fold` instance whose body drives the
@@ -2444,6 +2451,85 @@ fn btree_collection_ty(ty: &Ty) -> bool {
 /// as in `hash_iterator_ty`. A reference is peeled before
 /// judging (the `&mut I` blanket `Iterator` impl names the
 /// reference as its `Self` type).
+/// Whether this type is a borrowed B-tree iterator (the
+/// `Iter` of `BTreeMap` / `BTreeSet` and the map's `Keys` /
+/// `Values` projections), judged by the ADT definition
+/// name, as in `btree_iterator_ty`. The `&mut I` / `&I`
+/// blanket impls name the reference as their `Self` type,
+/// so a reference is peeled before judging. Under a MIR
+/// sysroot the family's claims are retired (see
+/// `mir_std_retires_claim` in sparagmos-interp), so the
+/// step and consumer instances are demanded like the
+/// body-served iterators'; in every other configuration
+/// the modelled state machine serves them and this
+/// predicate is not consulted.
+fn btree_borrowed_iter_ty(ty: &Ty) -> bool {
+    if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
+        return btree_borrowed_iter_ty(&inner);
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    matches!(
+        def.name().as_str(),
+        "std::collections::btree_set::Iter"
+            | "alloc::collections::btree_set::Iter"
+            | "std::collections::btree_map::Iter"
+            | "alloc::collections::btree_map::Iter"
+            | "std::collections::btree_map::Keys"
+            | "alloc::collections::btree_map::Keys"
+            | "std::collections::btree_map::Values"
+            | "alloc::collections::btree_map::Values"
+    )
+}
+
+/// Whether this type's step bottoms out in a borrowed
+/// B-tree iterator: the iterator itself, or an adapter
+/// whose generic arguments recursively contain one,
+/// judged exactly as `body_served_iterator_ty` judges the
+/// hash and concrete-collection iterators. Under a MIR
+/// sysroot such an adapter's own step instance is
+/// demanded alongside the B-tree iterator's (see
+/// `btree_borrowed_iter_ty`): the modelled state machine
+/// composes an adapter's step out of the inner steps it
+/// models, and the retired B-tree state is not one of
+/// them.
+fn btree_body_served_iter_ty(ty: &Ty) -> bool {
+    if btree_borrowed_iter_ty(ty) {
+        return true;
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(_, args))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    args.0.iter().any(|arg| {
+        matches!(arg, GenericArgKind::Type(inner)
+            if btree_body_served_iter_ty(inner))
+    })
+}
+
+/// Whether this `IntoIterator` `Self` type is a reference
+/// to a B-tree collection: the borrowed iteration entry
+/// the retired constructors serve (see
+/// `btree_borrowed_iter_ty`). An owned collection is a
+/// different entry -- its by-value iterator state is the
+/// modelled one in every configuration -- so only the
+/// reference form is judged here.
+fn btree_ref_container_ty(ty: &Ty) -> bool {
+    let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(&inner) else {
+        return false;
+    };
+    matches!(
+        def.name().as_str(),
+        "std::collections::BTreeMap"
+            | "alloc::collections::BTreeMap"
+            | "std::collections::BTreeSet"
+            | "alloc::collections::BTreeSet"
+    )
+}
+
 fn btree_iterator_ty(ty: &Ty) -> bool {
     if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
         return btree_iterator_ty(&inner);

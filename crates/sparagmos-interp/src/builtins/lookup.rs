@@ -972,9 +972,11 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   bottom out in — the libc read/write/exit layer — stays
 ///   claimed at the shim boundary in every configuration;
 /// - the alloc container family: the `Vec` and `String`
-///   surfaces and the `Box` constructors, whose bodies
-///   build and grow the containers over the `RawVec`
-///   storage the allocator shim boundary serves;
+///   surfaces, the `Box` constructors and the borrowed
+///   B-tree iteration entries, whose bodies build and
+///   grow the containers over the `RawVec` storage the
+///   allocator shim boundary serves and navigate the
+///   tree's node storage;
 /// - the `str` UTF-8 conversion: `from_utf8` under both its
 ///   spellings (the module item and the inherent method that
 ///   delegates to it). The claim itself is what the buffered
@@ -1017,8 +1019,15 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// those bodies bottom out in (`__rust_alloc` and its
 /// siblings, the allocation-error path, the `Layout`
 /// constructor) are the shim boundary and stay claimed in
-/// every configuration, as do the maps' iteration entries,
-/// whose models serve a different mechanism. The
+/// every configuration. The borrowed B-tree iteration
+/// entries (`BTreeMap::iter` / `keys` / `values` and
+/// `BTreeSet::iter`) are retired here: their real bodies
+/// build the node-range state over the tree's node storage
+/// -- storage the map's own (unclaimed) bodies already
+/// build in the real layout -- and the collected step
+/// bodies navigate it, the arrangement the hash
+/// collections' iteration has always used (the hash
+/// entries were never claimed). The
 /// `SpecExtend` specialization entry is retired here: with
 /// the `Vec` by-value `IntoIterator` construction also
 /// retired (its body is demanded under this configuration,
@@ -1089,6 +1098,9 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
             | Builtin::BoxNew
             | Builtin::BoxNewUninit
             | Builtin::BoxAssumeInitIntoVec
+            | Builtin::BTreeIter
+            | Builtin::BTreeKeys
+            | Builtin::BTreeValues
             | Builtin::RcNew
             | Builtin::ArcNew
             | Builtin::RcFromRaw
