@@ -671,6 +671,13 @@ impl<'a> Interpreter<'a> {
                     cur_variant = 0;
                     fat_skip = 0;
                     fat_anchor = None;
+                    // Whether the walk reached this step through
+                    // a fat dereference, captured before the
+                    // state below clears it: the real-form
+                    // vector judgement after the index is
+                    // computed judges by it, as the `Index`
+                    // arm's judgement does by `fat_cap` itself.
+                    let through_fat = fat_cap.is_some();
                     // The length the index is bounded by: the fat
                     // length when the place was reached through a
                     // fat pointer (the value resolved at an
@@ -746,6 +753,41 @@ impl<'a> Interpreter<'a> {
                             },
                         }
                     })?;
+                    // A constant index step through a fat
+                    // dereference onto a vector in its real
+                    // aggregate form denotes the buffer element,
+                    // exactly as a variable index step does (see
+                    // the `Index` arm): the position holds the
+                    // vector aggregate, whose fields are its
+                    // bookkeeping, not its elements -- the
+                    // elements live behind the buffer pointer.
+                    // Slice patterns are this step's shape in
+                    // the standard library's own bodies
+                    // (`[first, ..]` in `slice::first` and its
+                    // siblings), so the judgement the variable
+                    // step has is the pattern step's as well.
+                    if through_fat {
+                        if let Ok(held) = self.read_resolved_peek(frames, &cur) {
+                            if crate::builtins::vec_real_aggregate_parts(&held)
+                                .is_some()
+                            {
+                                if let Some(Value::Ref(RefTarget::Alloc {
+                                    id,
+                                    projection,
+                                })) = Self::real_vec_buffer_ptr(&held)
+                                {
+                                    let mut projection = projection;
+                                    projection.push(RefProj::Index(idx));
+                                    cur = Resolved::Alloc {
+                                        id,
+                                        projection,
+                                    };
+                                    cur_ty = None;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     match via_fat.then(|| compose_fat_index(&cur, idx)).flatten() {
                         Some(composed) => composed,
                         None => {
@@ -878,6 +920,12 @@ impl<'a> Interpreter<'a> {
                             Err(e) => return Err(e),
                         },
                     };
+                    // Whether the walk reached this step through
+                    // a fat dereference, captured before the
+                    // state clears it below: the real-form
+                    // vector judgement at the step judges by it,
+                    // as the `Index` arm's does.
+                    let through_fat = fat_cap.is_some();
                     fat_cap = None;
                     fat_elem_string = None;
                     fat_elem_ty = None;
@@ -903,9 +951,43 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => None,
                     };
+                    // A subslice step through a fat dereference
+                    // onto a vector in its real aggregate form
+                    // denotes the buffer's sub-sequence, as an
+                    // index step denotes the buffer element (see
+                    // the `Index` arm): the position holds the
+                    // vector aggregate, whose fields are its
+                    // bookkeeping, and the elements live behind
+                    // the buffer pointer, so the step applies to
+                    // the buffer block the pointer denotes.
+                    // Slice patterns are this step's shape in
+                    // the standard library's own bodies
+                    // (`[first, rest @ ..]` in `slice::split_first`
+                    // and its siblings).
+                    let base = if through_fat {
+                        match self.read_resolved_peek(frames, &cur) {
+                            Ok(held)
+                                if crate::builtins::vec_real_aggregate_parts(
+                                    &held,
+                                )
+                                .is_some() =>
+                            {
+                                match Self::real_vec_buffer_ptr(&held) {
+                                    Some(Value::Ref(RefTarget::Alloc {
+                                        id,
+                                        projection,
+                                    })) => Resolved::Alloc { id, projection },
+                                    _ => cur,
+                                }
+                            }
+                            _ => cur,
+                        }
+                    } else {
+                        cur
+                    };
                     self.project_step(
                         frames,
-                        cur,
+                        base,
                         RefProj::Subslice {
                             offset,
                             len: sub_len,
