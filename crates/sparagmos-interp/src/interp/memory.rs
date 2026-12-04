@@ -3570,6 +3570,59 @@ impl<'a> Interpreter<'a> {
                 _ => false,
             };
         let root_ty = self.alloc_ty(id);
+        // An element block's held value can be the flat
+        // element tuple: the block's elements are the
+        // tuple's fields. A projection formed in the block's
+        // byte denomination carries the slot step in front
+        // of the element step (a buffer pointer is the
+        // block's slot, an element position appends its
+        // index), and over the flat tuple the pair
+        // double-descends -- the slot step takes element 0
+        // and the element step then walks into that element.
+        // The pair collapses to the element step alone: a
+        // descent into an element's own sequence always
+        // carries a further step behind the element step,
+        // never this two-step shape.
+        //
+        // The collapse is judged, not assumed: it applies
+        // when the block's denomination names the flat
+        // element sequence. A type on record for an element
+        // block denominates one element (see the demote in
+        // `write_resolved`), so a non-sequence record is
+        // that judgement; a sequence record denominates the
+        // block as one nested value, whose steps the walk
+        // below prices through the record. With no record,
+        // the held value's own shape judges: a tuple of
+        // tuples is a nested array's value (its fields are
+        // the outer array's rows, and two index steps walk
+        // two genuine levels), while a flat tuple of
+        // non-tuples over an element block is an element
+        // sequence.
+        let flat_element_tuple = match &root_ty {
+            Some(t) => {
+                !matches!(t, Ty::Array(..) | Ty::Slice(..))
+            }
+            None => !matches!(
+                base,
+                Value::Tuple(items) if items
+                    .iter()
+                    .all(|item| matches!(item, Value::Tuple(_)))
+            ),
+        };
+        let collapsed;
+        let projection = if self.is_elem_block(id)
+            && matches!(base, Value::Tuple(_))
+            && flat_element_tuple
+            && matches!(
+                projection,
+                [RefProj::Index(0), RefProj::Index(_), ..]
+            )
+        {
+            collapsed = projection[1..].to_vec();
+            &collapsed
+        } else {
+            projection
+        };
         let value = match self.project_value_ref_t(
             base,
             projection,

@@ -681,6 +681,19 @@ impl<'a> Interpreter<'a> {
     /// readings collide exactly when the lengths agree; as in
     /// `entry_suffix_denotes_elements`, the direct reading wins
     /// that collision.
+    ///
+    /// A vector in its real aggregate form is never the
+    /// sequence itself: its fields are its bookkeeping (the
+    /// buffer record and the length slot), so the field count
+    /// the value reports as its length is not an element
+    /// count, and a fat length that happens to agree with it
+    /// (the form always has two fields) must not claim the
+    /// direct reading. The base of such a fat pointer denotes
+    /// the position the pointer was formed at -- an element
+    /// of an outer container, whose siblings the sibling walk
+    /// reads -- or, where the walk declines, the value the
+    /// fallback below resolves, whose elements are its
+    /// buffer's (see `real_form_vec_elems`).
     fn fat_base_is_the_sequence(
         &self,
         frames: &[Frame],
@@ -689,6 +702,45 @@ impl<'a> Interpreter<'a> {
     ) -> bool {
         match self.read_resolved(frames, target) {
             Ok(value) => {
+                if crate::builtins::vec_real_aggregate_parts(&value).is_some() {
+                    return false;
+                }
+                // A byte sequence (a string's abstract form, a
+                // byte vector's element form) sitting at an
+                // entered element position of a live allocation
+                // -- a projection that steps into the element
+                // through wrapper fields after selecting it --
+                // is an element of the allocation's container,
+                // not the sequence the fat pointer describes:
+                // the pointer was formed over the container's
+                // buffer (a vector of strings' raw-parts
+                // pointer is the standing case), and the
+                // element's byte length agreeing with the fat
+                // length is the same coincidence as the
+                // real-form field count above. A byte sequence
+                // at the position a deref formation itself
+                // denotes (a place, a root, a plain element
+                // entry) keeps the direct reading.
+                if matches!(value, Value::Bytes(_) | Value::Str(_)) {
+                    if let Resolved::Alloc { projection, .. } = target {
+                        let mut seen_index = false;
+                        let mut entered = false;
+                        for step in projection {
+                            match step {
+                                RefProj::Index(_) => seen_index = true,
+                                RefProj::Field(_)
+                                | RefProj::UnionField { .. }
+                                | RefProj::Downcast(_) => {
+                                    entered = entered || seen_index;
+                                }
+                                _ => {}
+                            }
+                        }
+                        if entered {
+                            return false;
+                        }
+                    }
+                }
                 matches!(
                     value,
                     Value::Tuple(_)
@@ -722,6 +774,31 @@ impl<'a> Interpreter<'a> {
     ) -> Option<SliceElems<'static>> {
         let (_, len) = crate::builtins::vec_real_aggregate_parts(value)?;
         let ptr = Self::real_vec_buffer_ptr(value)?;
+        // A raw element block whose buffer pointer is spelled
+        // at its first element (the grown vector's buffer
+        // pointer: the block's slot step, then the element
+        // step): the value at that position is the first
+        // element itself, and the whole-value reading below
+        // hands out that element's fields as the vector's
+        // elements whenever the element is an aggregate --
+        // the read does not fail there, so the base-position
+        // retry below never judges it. The block's elements
+        // are its element sequence from that position, read
+        // through the sequence accessor like a fat pointer's
+        // sibling walk.
+        if let Ok(target) = self.deref_value(frames, &ptr) {
+            if let Resolved::Alloc { id, .. } = &target {
+                if self.is_elem_block(*id)
+                    && target_ends_at_element(&target)
+                {
+                    let mut elems = Vec::new();
+                    for i in 0..len as usize {
+                        elems.push(self.read_seq_at(frames, &target, i).ok()?);
+                    }
+                    return Some(SliceElems::Values(Cow::Owned(elems)));
+                }
+            }
+        }
         let read = |ptr: &Value| -> Option<SliceElems<'static>> {
             let target = self.deref_value(frames, ptr).ok()?;
             let buffer = self.read_resolved(frames, &target).ok()?;

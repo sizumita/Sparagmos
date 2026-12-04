@@ -1627,3 +1627,127 @@ median of 5):
 Every kernel is within noise of the rc/raw pass.
 vec_push_sum_s remains above the gate at 2.31x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 17 (aggregate-element form)
+
+The seventeenth phase-2 pass closes the
+aggregate-element remainder the extend pass recorded:
+elements of a real-form vector whose element type is
+an aggregate with a pointer-carrying first component
+(a `Vec`, a `String`) came back from element reads —
+`IntoIter::next`, indexing, iteration — in a degraded
+scalar-led form under the MIR configuration, while
+scalar elements and the drain path were unaffected.
+Three position-form collisions accounted for it, all
+in how a position's denomination is judged when two
+readings of it agree in shape:
+
+- A fat pointer formed over a container's buffer
+  (the buffer pointer `box_assume_init_into_vec_unsafe`
+  returns walks the wrapper entries into element 0)
+  denotes the container's elements from that position.
+  The value at the position is element 0 itself: a
+  real-form vector there reports its field count
+  (always two) as its length, and a string there
+  reports its byte length, and either can coincide
+  with the fat length — the direct reading then handed
+  out the element's own contents as the container's
+  elements, and the stored vector was rebuilt over the
+  wrong elements at the return crossing. The direct
+  reading now declines for a real-form vector outright
+  (its fields are bookkeeping, never elements) and for
+  a byte sequence at an entered element position of a
+  live allocation (a projection that steps into the
+  element through wrapper fields after selecting it);
+  the sibling walk reads the container's elements.
+- An element block demoted into the handle table
+  holds its elements as a flat tuple. A projection
+  formed in the block's byte denomination carries the
+  slot step in front of the element step; over the
+  flat tuple the pair double-descends (the slot step
+  takes element 0, the element step walks into it).
+  The projected read over such a block collapses the
+  pair to the element step alone, judged by the
+  block's denomination: a non-sequence type on record
+  (which for an element block denominates one element)
+  or, with no record, a held value that is not a tuple
+  of tuples (a nested array's value, whose two index
+  steps walk two genuine levels, keeps its reading).
+- A grown vector's buffer pointer is spelled at its
+  first element (slot step, then element step). The
+  whole-value element extraction for a real-form
+  vector read the value at that position — the first
+  element — and handed out its fields as the elements
+  whenever the element was an aggregate; the
+  base-position retry never judged it because the
+  read did not fail. For a raw element block the
+  extraction now reads the block's element sequence
+  through the sequence accessor instead.
+
+The `String::retain` real body's stop under the MIR
+configuration (`expected mutable place, found constant
+aggregate`, reproduced on pristine main) is not this
+family: it is an assignment-side place judgement, and
+stays as its own remainder.
+
+The two claims the extend pass left were re-measured
+for retirement against this fix:
+
+- `VecFromIterNested`: the degradation that stopped
+  its claim path is closed — with the claim retired
+  experimentally (the registry entry plus the
+  conversion pre-emptions gated off under the MIR
+  configuration), the real nested-collect bodies run
+  the direct entries (`vec::IntoIter` and range
+  sources) to native-identical results. The retirement
+  does not stand as a whole: a collect over a `Map`
+  source still binds a modelled entry in its chain,
+  and the real body in that chain stops at a string
+  element read (`length of _1.*.0.1` over a demoted
+  buffer whose held fiction is the first element's
+  byte content) — a demote-seed defect in the
+  collect-built vector, a different mechanism from
+  this pass. The claim stays; the remainder narrows
+  to that chain.
+- `VecSpecExtend`: unchanged. With the claim retired
+  experimentally the real body still stops at the
+  uninitialised field read of the iterator
+  (`_2.4`): the modelled `IntoIter` state form does
+  not carry the iterator's real buffer fields.
+  Retirement waits on the `IntoIter` value form.
+
+Proof: driver_aggregate_elements.rs, four tests under
+the default configuration and under `--mir-sysroot` —
+vec-of-vec consuming iteration, indexing and shared
+iteration; vec-of-string iteration and indexing;
+push-built aggregate elements (consuming iteration
+and a string length read over the demoted buffer);
+a nested collect round-trip and nested consuming
+loops. The existing sysroot proofs stay green
+(fmt 9, io 6, readline 7, uninit-read 5, str-claims 7,
+const-views 10, enum-str 11, vec-string-bytes 9,
+boxed-enum-cast 8, vec-string-growth 10,
+alloc-claims 7, drain-splice 9, rc-raw 10,
+extend-bulk 5). Suites: workspace 949 passed /
+0 failed; driver 2,544 passed / 0 failed
+(2,540 + 4 new), recounted from the raw
+`test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | extend pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.49 s | 12.07 s | 2.02x |
+| fib_rec | 9.758 s | 16.33 s | 16.39 s | 1.68x |
+| matmul_kernel | 5.350 s | 9.81 s | 10.16 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.29 s | 0.29 s | 1.56x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.40 s | 1.48x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.30 s | 1.49x |
+| vec_push_sum_s | 0.279 s | 0.65 s | 0.65 s | 2.34x |
+| string_concat_s | 0.267 s | 0.27 s | 0.27 s | 0.99x |
+
+Every kernel is within noise of the extend pass.
+vec_push_sum_s remains above the gate at 2.34x, the
+standing performance debt, unchanged in kind.
