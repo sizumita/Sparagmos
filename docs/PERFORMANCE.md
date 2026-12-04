@@ -2530,3 +2530,113 @@ median of 5):
 Every kernel is within noise of pass 21.
 vec_push_sum_s remains above the gate at 2.43x, the
 standing performance debt, unchanged in kind.
+## 2026-12-04 — phase 2, pass 23 (slice-pattern formation denomination)
+
+The twenty-third phase-2 pass closes the remainder
+pass 22 cut out: `slice::first` and its family
+(`last`, `split_first`, `split_last`, the `mut`
+siblings) stopped in the MIR configuration for every
+vector shape — literal-built, push-built and
+collect-built alike — because the slice patterns in
+the standard library's own bodies form their bindings
+through steps the variable-index path did not share.
+The default configuration was unaffected. The family
+shared one formation, in three layers:
+
+- A constant-index or sub-slice step through the fat
+  dereference onto a vector in its real aggregate
+  form was applied to the aggregate itself, whose
+  fields are the vector's bookkeeping, not its
+  elements, where a variable index step already
+  redirected to the buffer block the vector's pointer
+  denotes. `first` read the aggregate as an element
+  (an assignment type mismatch), `last` indexed past
+  the two-field aggregate, and `first_mut` wrote
+  into it, silently corrupting the vector. Both
+  pattern steps now take the variable step's
+  redirection in `resolve_place_mode`, judged by the
+  held value's real aggregate form.
+- A position the buffer pointer spells inside the
+  block (a grown vector's buffer pointer is spelled
+  at element 0) followed by a step that continues in
+  the block's flat sequence — a second index, a
+  window, a nested window, or a byte displacement
+  priced by pointer arithmetic — was descended into
+  the element stored at the first position instead:
+  a scalar element reported length 1 and a window
+  past it panicked as out of range, an iterator
+  advancing from a window's base landed inside an
+  element, a window load dropped the steps after a
+  nested window, and a write through a split's
+  remainder judged the window against the element's
+  own shape. The block's readers (`alloc_memory_read`,
+  `alloc_projected_read`) and writers
+  (`alloc_element_write`, `alloc_projected_write`)
+  now compose such pairs against the flat sequence,
+  under the judgement the two-index case already
+  kept: the pair flattens unless the element stored
+  at the position is itself a sequence the second
+  step ranges over, judged by the block's recorded
+  denomination and the stored value's shape; a byte
+  displacement composes only when the recorded
+  element denomination prices it as a whole number
+  of elements.
+- A window step at the head of an element write
+  declined to the handle fiction, whose
+  uninitialised seed shadowed a memory-resident
+  block behind holes its later writes mispriced (a
+  byte-sized element write to the demoted block then
+  landed as a single byte inside element 0). The
+  element write now composes a leading window with
+  the step that follows it and stays in the block's
+  memory.
+
+No claim judgement changes: the modelled bodies
+already ran; their pattern bindings were read off
+the wrong storage.
+
+Proof: driver_slice_first.rs, twenty-one tests under
+the default configuration and under `--mir-sysroot`
+— first/last/split_first/split_last and the `mut`
+siblings over push-built, literal-built and
+collect-built vectors; scalar, string and pair
+elements; the empty and single-element vectors;
+array slices and sub-slices; a slice of a split's
+remainder; hand-written slice patterns; iteration
+and Debug over a remainder; the split-mut write
+sequence over a push-built vector. The existing
+sysroot proofs stay green (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23).
+Suites, recounted from the raw `test result` lines:
+driver 2,629 passed / 0 failed (2,608 + 21 new);
+workspace 949 in total, 945 passed — the four
+failures reproduce identically on the unmodified
+main in this environment (the three `sparagmos-jit`
+float tests `jit_f32_arithmetic_and_rem`,
+`jit_f64_arithmetic`, `jit_f64_rem`) or are
+load-sensitive (the guestmem resident-pages test,
+which passes standalone on a quiet host).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 22 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.06 s | 11.98 s | 2.00x |
+| fib_rec | 9.758 s | 16.42 s | 16.31 s | 1.67x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.27 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.30 s | 1.49x |
+| vec_push_sum_s | 0.279 s | 0.68 s | 0.67 s | 2.39x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.03x |
+
+Every kernel is within noise of pass 22.
+vec_push_sum_s remains above the gate at 2.39x, the
+standing performance debt, unchanged in kind.

@@ -3625,7 +3625,13 @@ impl<'a> Interpreter<'a> {
         // The pair collapses to the element step alone: a
         // descent into an element's own sequence always
         // carries a further step behind the element step,
-        // never this two-step shape.
+        // never this two-step shape. A sub-slice step after
+        // the slot step is the same pair in its window form
+        // (a slice pattern's `rest @ ..` over a grown
+        // vector's buffer, whose pointer is spelled at
+        // element 0): the window ranges over the block's
+        // elements, not over element 0, so it collapses the
+        // same way, judged by the same denomination.
         //
         // The collapse is judged, not assumed: it applies
         // when the block's denomination names the flat
@@ -3658,7 +3664,7 @@ impl<'a> Interpreter<'a> {
             && flat_element_tuple
             && matches!(
                 projection,
-                [RefProj::Index(0), RefProj::Index(_), ..]
+                [RefProj::Index(0), RefProj::Index(_) | RefProj::Subslice { .. }, ..]
             )
         {
             collapsed = projection[1..].to_vec();
@@ -3938,6 +3944,134 @@ impl<'a> Interpreter<'a> {
                                 func,
                                 place_desc,
                             );
+                        }
+                    }
+                }
+                // An index step followed by a window step:
+                // the index names a position in the block's
+                // flat sequence (a slice base formed at one
+                // of the block's elements -- a grown vector's
+                // buffer pointer is spelled at element 0) and
+                // the window ranges from that position, unless
+                // the value stored at the position is itself
+                // a sequence the window ranges over (a nested
+                // array value in the block) -- the reading the
+                // two-index case above gives sequence targets,
+                // mirrored for windows. Without it the pair
+                // resolves through the element at the
+                // position, and the window is checked against
+                // that element's own length (a scalar element
+                // reports length 1, and the window past it is
+                // a spurious out-of-range panic).
+                if let Some(RefProj::Subslice { offset, len }) =
+                    projection.get(1)
+                {
+                    let (offset, len) = (*offset, *len);
+                    let head_target = Resolved::Alloc {
+                        id,
+                        projection: vec![RefProj::Index(i)],
+                    };
+                    if let Some(Ok(head_value)) = self.alloc_memory_read(
+                        frames,
+                        &head_target,
+                        &[RefProj::Index(i)],
+                        None,
+                        func,
+                        place_desc,
+                    ) {
+                        let type_absorbs = match self.alloc_ty(id) {
+                            Some(Ty::Array(..) | Ty::Slice(..)) => true,
+                            Some(_) => false,
+                            None => true,
+                        };
+                        let absorbs = type_absorbs
+                            && match &head_value {
+                                Value::Tuple(items) => {
+                                    offset + len <= items.len()
+                                }
+                                Value::Bytes(bytes) => {
+                                    offset + len <= bytes.len()
+                                }
+                                _ => false,
+                            };
+                        if !absorbs {
+                            if let Some(head) = i.checked_add(offset) {
+                                let mut flat = vec![RefProj::Subslice {
+                                    offset: head,
+                                    len,
+                                }];
+                                flat.extend_from_slice(&projection[2..]);
+                                let flat_target = Resolved::Alloc {
+                                    id,
+                                    projection: flat.clone(),
+                                };
+                                return self.alloc_memory_read(
+                                    frames,
+                                    &flat_target,
+                                    &flat,
+                                    ty,
+                                    func,
+                                    place_desc,
+                                );
+                            }
+                        }
+                    }
+                }
+                // An index step followed by a byte
+                // displacement: pointer arithmetic on an
+                // element position appends its displacement
+                // in bytes at the projection's tail (an
+                // iterator advancing from a slice base formed
+                // inside the block is the canonical case).
+                // When the block's recorded element
+                // denomination prices the displacement as a
+                // whole number of elements, the pair names
+                // the element that far along the block's flat
+                // sequence, and the read continues there;
+                // any other displacement is a position
+                // inside the element itself and falls to the
+                // element-value projection below.
+                if let Some(RefProj::ByteOffset(d)) = projection.get(1) {
+                    let d = *d;
+                    if d >= 0 {
+                        let mut elem_size: Option<u64> = None;
+                        if let Some(t) = self.alloc_ty(id) {
+                            elem_size = match &t {
+                                Ty::Array(elem, _)
+                                | Ty::Slice(elem) => {
+                                    self.ty_size_full(elem)
+                                }
+                                _ => self.ty_size_full(&t),
+                            };
+                        }
+                        if elem_size.is_none() {
+                            elem_size = self.elem_block_width(id);
+                        }
+                        if let Some(size) = elem_size {
+                            if size > 0 && (d as u64) % size == 0 {
+                                if let Some(flat_i) =
+                                    i.checked_add((d as u64 / size) as usize)
+                                {
+                                    let mut flat =
+                                        vec![RefProj::Index(flat_i)];
+                                    flat.extend_from_slice(
+                                        &projection[2..],
+                                    );
+                                    let flat_target =
+                                        Resolved::Alloc {
+                                            id,
+                                            projection: flat.clone(),
+                                        };
+                                    return self.alloc_memory_read(
+                                        frames,
+                                        &flat_target,
+                                        &flat,
+                                        ty,
+                                        func,
+                                        place_desc,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -4278,6 +4412,45 @@ impl<'a> Interpreter<'a> {
                             func,
                             place_desc,
                         );
+                    }
+                }
+                // A window followed by a window step: the
+                // pair is the inner window ranged from the
+                // outer window's start (a slice of a slice --
+                // a split's remainder indexed again is the
+                // canonical case), composed here like the
+                // index pair above; without it the arm below
+                // would load the outer window and drop the
+                // remaining steps on the floor.
+                if let Some(RefProj::Subslice {
+                    offset: inner_offset,
+                    len: inner_len,
+                }) = projection.get(1)
+                {
+                    let (inner_offset, inner_len) =
+                        (*inner_offset, *inner_len);
+                    if inner_offset + inner_len <= *len {
+                        if let Some(head) =
+                            offset.checked_add(inner_offset)
+                        {
+                            let mut flat = vec![RefProj::Subslice {
+                                offset: head,
+                                len: inner_len,
+                            }];
+                            flat.extend_from_slice(&projection[2..]);
+                            let flat_target = Resolved::Alloc {
+                                id,
+                                projection: flat.clone(),
+                            };
+                            return self.alloc_memory_read(
+                                frames,
+                                &flat_target,
+                                &flat,
+                                ty,
+                                func,
+                                place_desc,
+                            );
+                        }
                     }
                 }
                 // The window's element denomination: the
@@ -5575,6 +5748,138 @@ impl<'a> Interpreter<'a> {
             *slot = value;
             return Ok(());
         }
+        // A leading index step followed by a step that
+        // continues from that position in the block's flat
+        // sequence -- a second index, a window, or a byte
+        // displacement priced by pointer arithmetic: the
+        // pair names a position in the sequence, not a
+        // position inside the element stored at the first
+        // index, unless that element is itself a sequence
+        // the second step ranges over (a nested array value
+        // in the block). The reading `alloc_memory_read`
+        // gives the same pairs, mirrored for writes:
+        // compose the pair against the block's flat
+        // sequence first, then let the navigation below
+        // walk the composed projection.
+        if self.is_elem_block(id) {
+            if let Some(RefProj::Index(i)) = projection.first() {
+                let i = *i;
+                let head: Option<Value> = match &*slot {
+                    Value::Tuple(items) => items.get(i).cloned(),
+                    Value::SparseVec { elems, .. } => {
+                        elems.get(i).cloned()
+                    }
+                    _ => None,
+                };
+                let type_absorbs = match self.alloc_ty(id) {
+                    Some(Ty::Array(..) | Ty::Slice(..)) => true,
+                    Some(_) => false,
+                    None => true,
+                };
+                let composed: Option<Vec<RefProj>> =
+                    match projection.get(1) {
+                        Some(RefProj::Index(j)) => {
+                            let j = *j;
+                            let absorbs = type_absorbs
+                                && match &head {
+                                    Some(Value::Tuple(items)) => {
+                                        j < items.len()
+                                    }
+                                    Some(Value::Bytes(bytes)) => {
+                                        j < bytes.len()
+                                    }
+                                    _ => false,
+                                };
+                            if absorbs {
+                                None
+                            } else {
+                                i.checked_add(j).map(|flat_i| {
+                                    let mut flat =
+                                        vec![RefProj::Index(flat_i)];
+                                    flat.extend_from_slice(
+                                        &projection[2..],
+                                    );
+                                    flat
+                                })
+                            }
+                        }
+                        Some(RefProj::Subslice { offset, len }) => {
+                            let (offset, len) = (*offset, *len);
+                            let absorbs = type_absorbs
+                                && match &head {
+                                    Some(Value::Tuple(items)) => {
+                                        offset + len <= items.len()
+                                    }
+                                    Some(Value::Bytes(bytes)) => {
+                                        offset + len <= bytes.len()
+                                    }
+                                    _ => false,
+                                };
+                            if absorbs {
+                                None
+                            } else {
+                                i.checked_add(offset).map(|head| {
+                                    let mut flat =
+                                        vec![RefProj::Subslice {
+                                            offset: head,
+                                            len,
+                                        }];
+                                    flat.extend_from_slice(
+                                        &projection[2..],
+                                    );
+                                    flat
+                                })
+                            }
+                        }
+                        Some(RefProj::ByteOffset(d)) => {
+                            let d = *d;
+                            let mut elem_size: Option<u64> = None;
+                            if d >= 0 {
+                                if let Some(t) = self.alloc_ty(id) {
+                                    elem_size = match &t {
+                                        Ty::Array(elem, _)
+                                        | Ty::Slice(elem) => {
+                                            self.ty_size_full(elem)
+                                        }
+                                        _ => self.ty_size_full(&t),
+                                    };
+                                }
+                                if elem_size.is_none() {
+                                    elem_size =
+                                        self.elem_block_width(id);
+                                }
+                            }
+                            match elem_size {
+                                Some(size)
+                                    if size > 0
+                                        && d >= 0
+                                        && (d as u64) % size == 0 =>
+                                {
+                                    i.checked_add(
+                                        (d as u64 / size) as usize,
+                                    )
+                                    .map(|flat_i| {
+                                        let mut flat = vec![
+                                            RefProj::Index(flat_i),
+                                        ];
+                                        flat.extend_from_slice(
+                                            &projection[2..],
+                                        );
+                                        flat
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                if let Some(flat) = composed {
+                    return self.alloc_projected_write(
+                        slot, id, &flat, value, root_ty,
+                    );
+                }
+            }
+        }
         // A raw block's element tuple grows to the written
         // index: the allocation's byte size is not a
         // value-level element count, so unwritten elements
@@ -6402,6 +6707,108 @@ impl<'a> Interpreter<'a> {
             let stored = codec.store(&mut mem, at, &t, &denominated);
             return Some(stored);
         }
+        // A window step at the head: the steps after it
+        // address the window's elements from the block's
+        // flat sequence (a slice formed inside the block --
+        // a split's remainder written back through is the
+        // canonical case), so compose the window with the
+        // step that follows it and let the element paths
+        // below judge the composed position. Without it
+        // the write declines to the handle fiction, whose
+        // uninitialised seed then shadows a memory-resident
+        // block behind holes its later writes misprice.
+        if let Some(RefProj::Subslice { offset, len }) =
+            projection.first()
+        {
+            let (offset, len) = (*offset, *len);
+            let composed: Option<Vec<RefProj>> =
+                match projection.get(1) {
+                    Some(RefProj::Index(j)) => {
+                        let j = *j;
+                        if j < len {
+                            offset.checked_add(j).map(|flat_i| {
+                                let mut flat =
+                                    vec![RefProj::Index(flat_i)];
+                                flat.extend_from_slice(&projection[2..]);
+                                flat
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    Some(RefProj::Subslice {
+                        offset: inner_offset,
+                        len: inner_len,
+                    }) => {
+                        let (inner_offset, inner_len) =
+                            (*inner_offset, *inner_len);
+                        if inner_offset + inner_len <= len {
+                            offset.checked_add(inner_offset).map(
+                                |head| {
+                                    let mut flat =
+                                        vec![RefProj::Subslice {
+                                            offset: head,
+                                            len: inner_len,
+                                        }];
+                                    flat.extend_from_slice(
+                                        &projection[2..],
+                                    );
+                                    flat
+                                },
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    Some(RefProj::ByteOffset(d)) => {
+                        let d = *d;
+                        let mut elem_size: Option<u64> = None;
+                        if d >= 0 {
+                            if let Some(t) = self.alloc_ty(id) {
+                                elem_size = match &t {
+                                    Ty::Array(elem, _)
+                                    | Ty::Slice(elem) => {
+                                        self.ty_size_full(elem)
+                                    }
+                                    _ => self.ty_size_full(&t),
+                                };
+                            }
+                            if elem_size.is_none() {
+                                elem_size = self.elem_block_width(id);
+                            }
+                        }
+                        match elem_size {
+                            Some(size)
+                                if size > 0
+                                    && d >= 0
+                                    && (d as u64) % size == 0 =>
+                            {
+                                offset
+                                    .checked_add(
+                                        (d as u64 / size) as usize,
+                                    )
+                                    .map(|flat_i| {
+                                        let mut flat = vec![
+                                            RefProj::Index(flat_i),
+                                        ];
+                                        flat.extend_from_slice(
+                                            &projection[2..],
+                                        );
+                                        flat
+                                    })
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+            if let Some(flat) = composed {
+                return self.alloc_element_write(
+                    frames, id, original, &flat, value, root_ty,
+                );
+            }
+            return None;
+        }
         let Some(RefProj::Index(i)) = projection.first() else {
             return None;
         };
@@ -6414,6 +6821,142 @@ impl<'a> Interpreter<'a> {
             return self.alloc_union_field_write(
                 id, addr, i, *idx, *table, &projection[2..], &value,
             );
+        }
+        // A step continuing from the element position in
+        // the block's flat sequence -- a second index, a
+        // window, or a byte displacement priced by pointer
+        // arithmetic -- rather than a position inside the
+        // element stored there: compose the pair against
+        // the sequence first (the reading `alloc_memory_read`
+        // gives the same pairs, mirrored for writes), unless
+        // the element is itself a sequence the step ranges
+        // over (a nested array value in the block). Without
+        // it the write descends into the element and the
+        // window or index is judged against the element's
+        // own shape (a scalar element rejects a window over
+        // it outright).
+        {
+            let head_target = Resolved::Alloc {
+                id,
+                projection: vec![RefProj::Index(i)],
+            };
+            let head = self.alloc_memory_read(
+                frames,
+                &head_target,
+                &[RefProj::Index(i)],
+                None,
+                "<allocation>",
+                "allocation",
+            );
+            if let Some(Ok(head_value)) = head {
+                let type_absorbs = match self.alloc_ty(id) {
+                    Some(Ty::Array(..) | Ty::Slice(..)) => true,
+                    Some(_) => false,
+                    None => true,
+                };
+                let composed: Option<Vec<RefProj>> =
+                    match projection.get(1) {
+                        Some(RefProj::Index(j)) => {
+                            let j = *j;
+                            let absorbs = type_absorbs
+                                && match &head_value {
+                                    Value::Tuple(items) => {
+                                        j < items.len()
+                                    }
+                                    Value::Bytes(bytes) => {
+                                        j < bytes.len()
+                                    }
+                                    _ => false,
+                                };
+                            if absorbs {
+                                None
+                            } else {
+                                i.checked_add(j).map(|flat_i| {
+                                    let mut flat =
+                                        vec![RefProj::Index(flat_i)];
+                                    flat.extend_from_slice(
+                                        &projection[2..],
+                                    );
+                                    flat
+                                })
+                            }
+                        }
+                        Some(RefProj::Subslice { offset, len }) => {
+                            let (offset, len) = (*offset, *len);
+                            let absorbs = type_absorbs
+                                && match &head_value {
+                                    Value::Tuple(items) => {
+                                        offset + len <= items.len()
+                                    }
+                                    Value::Bytes(bytes) => {
+                                        offset + len <= bytes.len()
+                                    }
+                                    _ => false,
+                                };
+                            if absorbs {
+                                None
+                            } else {
+                                i.checked_add(offset).map(|head| {
+                                    let mut flat =
+                                        vec![RefProj::Subslice {
+                                            offset: head,
+                                            len,
+                                        }];
+                                    flat.extend_from_slice(
+                                        &projection[2..],
+                                    );
+                                    flat
+                                })
+                            }
+                        }
+                        Some(RefProj::ByteOffset(d)) => {
+                            let d = *d;
+                            let mut elem_size: Option<u64> = None;
+                            if d >= 0 {
+                                if let Some(t) = self.alloc_ty(id) {
+                                    elem_size = match &t {
+                                        Ty::Array(elem, _)
+                                        | Ty::Slice(elem) => {
+                                            self.ty_size_full(elem)
+                                        }
+                                        _ => self.ty_size_full(&t),
+                                    };
+                                }
+                                if elem_size.is_none() {
+                                    elem_size =
+                                        self.elem_block_width(id);
+                                }
+                            }
+                            match elem_size {
+                                Some(size)
+                                    if size > 0
+                                        && d >= 0
+                                        && (d as u64) % size == 0 =>
+                                {
+                                    i.checked_add(
+                                        (d as u64 / size) as usize,
+                                    )
+                                    .map(|flat_i| {
+                                        let mut flat = vec![
+                                            RefProj::Index(flat_i),
+                                        ];
+                                        flat.extend_from_slice(
+                                            &projection[2..],
+                                        );
+                                        flat
+                                    })
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                if let Some(flat) = composed {
+                    return self.alloc_element_write(
+                        frames, id, original, &flat, value, root_ty,
+                    );
+                }
+            }
         }
         let (elem_ty, elem_size) = match root_ty {
             Some(t)
