@@ -6560,9 +6560,26 @@ impl<'a> Interpreter<'a> {
                 None => Self::scalar_ty_for_width(&value, elem_size)?,
             };
             let denominated = self.denominate_value(frames, &value, None)?;
-            if !codec.encodable(&t, &denominated) {
-                return None;
-            }
+            // Shaping (see the byte-offset arm) rescues a
+            // value in a modelled form the codec cannot
+            // encode -- a string in its abstract form under
+            // a `String` element, the shape a collect's
+            // first-element write carries when the element
+            // came from a modelled producer. Without the
+            // rescue the write falls to the demote below,
+            // whose fiction then holds the element in its
+            // modelled form, a form the block's element
+            // readers do not serve.
+            let denominated = if codec.encodable(&t, &denominated) {
+                denominated
+            } else {
+                let shaped = self.fat_shaped_value(frames, &t, &denominated);
+                if codec.encodable(&t, &shaped) {
+                    shaped
+                } else {
+                    return None;
+                }
+            };
             let mut mem = self.memory.borrow_mut();
             return Some(codec.store(&mut mem, at, &t, &denominated));
         }

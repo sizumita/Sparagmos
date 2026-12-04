@@ -1751,3 +1751,112 @@ median of 5):
 Every kernel is within noise of the extend pass.
 vec_push_sum_s remains above the gate at 2.34x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-04 — phase 2, pass 18 (collect demote-seed / nested-collect retirement)
+
+The eighteenth phase-2 pass closes the demote-seed
+remainder the aggregate-element pass recorded, and
+retires the nested collect claim with it.
+
+With the `VecFromIterNested` claim retired
+experimentally, a collect over a `Map` source ran the
+real nested-collect body — `Vec::with_capacity`, the
+unrolled first-element write through the raw buffer
+pointer, `set_len`, then the `spec_extend` chain — and
+stopped later at a string element read
+(`length of _1.*.0.1: expected vector value, found
+value without a length`). The defect is in how the
+first-element write lands. That write is denominated
+as an element position (an index step under the
+element type), and the element it carries can arrive
+in a modelled form — a string in its abstract form,
+when the producer is a modelled entry such as
+`ToString::to_string`. The element write's index arm
+declined such a value (the codec cannot encode the
+abstract form) and the write fell to the demote,
+whose seed — no whole value loads from the fresh
+buffer, and the element type alone does not
+denominate the block — was the uninitialised hole
+patched with the single written element: the block's
+held fiction became a one-element tuple holding the
+first element in its modelled form, a form the
+block's element readers do not serve. The
+byte-offset arm of the same write already rescues
+exactly this case by shaping the value into the
+element type's aggregate form before the codec store
+(it is the arm a `push` write takes, which is why
+push-built vectors never showed the defect); the
+index arm now applies the same shaping rescue, so
+the element is stored in guest memory in its
+aggregate form and the buffer never demotes.
+
+Retirement judgement:
+
+- `VecFromIterNested` — **retired** under the MIR
+  configuration. The kind joins the alloc family in
+  `mir_std_alloc_kind`: the nested entry's bodies
+  (the default and `TrustedLen` impls of
+  `SpecFromIterNested::from_iter`) are collected and
+  executed from std's own MIR, and every collect
+  chain measured — `Map` over `Chars`, `Map` over a
+  range, `Map` over a `Filter`, the direct
+  `vec::IntoIter` and range entries, nested collects
+  — runs native-identically in both configurations.
+  The in-place collect entry shares the kind's model
+  but is not retired with it: it is reached only
+  through the conversion pre-emption for
+  function-pointer calls, and its own body chain
+  (the `SourceIter` / `in_place_collect` machinery —
+  `SourceIter::as_inner`, `AsVecIntoIter::as_into_iter`,
+  `SpecInPlaceCollect::collect_in_place`) is not
+  resolved by demand, so with the pre-emption gated
+  off experimentally an in-place collect stops at
+  conversion (`Call to std::iter::SourceIter::as_inner
+  (no converted body)`). That entry keeps the model
+  in every configuration through the pre-emption
+  route; retiring it waits on demand resolving that
+  chain, a different mechanism from this pass.
+- `VecSpecExtend` — unchanged, still claimed: the
+  modelled `IntoIter` state form is its blocker, a
+  different family, not touched here.
+- `String::retain` — unchanged, a different
+  mechanism (assignment-side place judgement), left
+  as its own remainder.
+
+Proof: driver_collect_nested.rs, seven tests under
+the default configuration and under `--mir-sysroot` —
+a one-element `Map`-source string collect (the
+demote-seed repro), `Map`-source string element reads
+(iteration, `join`, `Debug`), the `TrustedLen` nested
+impl over a range, the default nested impl over a
+`Filter` source, the direct collect entries, the
+in-place entry's route, and reads of a collect-built
+vector through further real bodies (a second collect
+reading string lengths; a nested collect). The
+existing sysroot proofs stay green (fmt 9, io 6,
+readline 7, uninit-read 5, str-claims 7, const-views
+10, enum-str 11, vec-string-bytes 9, boxed-enum-cast
+8, vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4).
+Suites: workspace 949 passed / 0 failed; driver
+2,551 passed / 0 failed (2,544 + 7 new), recounted
+from the raw `test result` lines.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | aggregate-element pass | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.07 s | 11.84 s | 1.98x |
+| fib_rec | 9.758 s | 16.39 s | 16.65 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.16 s | 9.77 s | 1.83x |
+| loop_sum_s | 0.189 s | 0.29 s | 0.30 s | 1.58x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.41 s | 1.50x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.31 s | 1.52x |
+| vec_push_sum_s | 0.279 s | 0.65 s | 0.66 s | 2.38x |
+| string_concat_s | 0.267 s | 0.27 s | 0.26 s | 0.97x |
+
+Every kernel is within noise of the aggregate-element
+pass. vec_push_sum_s remains above the gate at 2.38x,
+the standing performance debt, unchanged in kind.

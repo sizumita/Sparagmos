@@ -1017,10 +1017,20 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// those bodies bottom out in (`__rust_alloc` and its
 /// siblings, the allocation-error path, the `Layout`
 /// constructor) are the shim boundary and stay claimed in
-/// every configuration, as do the iterator-specialization
-/// entries (`SpecExtend`, the nested/in-place collects)
-/// and the maps' iteration entries, whose models serve a
-/// different mechanism. `String::from_utf8_lossy` stays
+/// every configuration, as do the `SpecExtend`
+/// specialization entry and the maps' iteration entries,
+/// whose models serve a different mechanism. The nested
+/// collect entry (`SpecFromIterNested::from_iter`, in both
+/// its default and `TrustedLen` impls) is retired here:
+/// its bodies run the real `with_capacity` + first-element
+/// write + `spec_extend` chain from std's own MIR. The
+/// in-place collect entry shares this kind's model, but
+/// it is reached only through the conversion pre-emption
+/// for function-pointer calls, and its own body chain
+/// (the `SourceIter` / `in_place_collect` machinery) is
+/// not resolved by demand, so that entry keeps the model
+/// in every configuration through that route.
+/// `String::from_utf8_lossy` stays
 /// claimed for the same reason: its real body is a loop
 /// over the `Utf8Chunks` iterator, whose `next` is a
 /// runtime-support model outside this family.
@@ -1042,6 +1052,7 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
             | Builtin::VecExtendTrusted
             | Builtin::VecCapacity
             | Builtin::VecIntoBoxedSlice
+            | Builtin::VecFromIterNested
             | Builtin::SliceToVec
             | Builtin::StringNew
             | Builtin::StringWithCapacity
