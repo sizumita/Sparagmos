@@ -1795,6 +1795,7 @@ fn consumer_instance_needs_body(
             body_served_iterator_ty(ty)
                 || btree_iterator_ty(ty)
                 || (mir_std && btree_body_served_iter_ty(ty))
+                || (mir_std && str_lossy_body_served_iter_ty(ty))
                 || (str_iter_ty(ty) && !str_split_char_ty(ty))
                 || foreign_adt_ty(ty)
                 || peekable_ty(ty)
@@ -1823,6 +1824,7 @@ fn consumer_instance_needs_body(
                 || foreign_adt_ty(ty)
                 || (mir_std && vec_container_ty(ty))
                 || (mir_std && btree_ref_container_ty(ty))
+                || (mir_std && str_lossy_iter_ty(ty))
         };
     }
     // The nested / in-place collect entries for `Vec`: the
@@ -1863,7 +1865,8 @@ fn consumer_instance_needs_body(
         return args.0.iter().any(|arg| {
             matches!(arg, GenericArgKind::Type(ty)
                 if body_served_iterator_ty(ty)
-                    || (mir_std && btree_body_served_iter_ty(ty)))
+                    || (mir_std && btree_body_served_iter_ty(ty))
+                    || (mir_std && str_lossy_body_served_iter_ty(ty)))
         }) || last_ty.is_some_and(|ty| guest_stepped_iterator_ty(ty));
     }
     // `Vec::extend_trusted`: the builtin drains the iterator
@@ -1894,7 +1897,8 @@ fn consumer_instance_needs_body(
         return args.0.iter().any(|arg| {
             matches!(arg, GenericArgKind::Type(ty)
                 if body_served_iterator_ty(ty)
-                    || (mir_std && btree_body_served_iter_ty(ty)))
+                    || (mir_std && btree_body_served_iter_ty(ty))
+                    || (mir_std && str_lossy_body_served_iter_ty(ty)))
         }) || last_ty.is_some_and(|ty| guest_stepped_iterator_ty(ty));
     }
     // `SpecExtend::spec_extend`: the builtin serves only the
@@ -2504,6 +2508,54 @@ fn btree_body_served_iter_ty(ty: &Ty) -> bool {
     args.0.iter().any(|arg| {
         matches!(arg, GenericArgKind::Type(inner)
             if btree_body_served_iter_ty(inner))
+    })
+}
+
+/// Whether this type is the lossy UTF-8 chunk iterator
+/// (`Utf8Chunks`), judged by the ADT definition name, as
+/// in `btree_borrowed_iter_ty`. A reference is peeled
+/// before judging (the `&mut I` / `&I` blanket impls name
+/// the reference as their `Self` type). Under a MIR
+/// sysroot the `String::from_utf8_lossy` claim is retired
+/// (see `mir_std_retires_claim` in sparagmos-interp), so
+/// the step and entry instances are demanded like the
+/// body-served iterators'; in every other configuration
+/// the claim serves the conversion and this predicate is
+/// not consulted.
+fn str_lossy_iter_ty(ty: &Ty) -> bool {
+    if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
+        return str_lossy_iter_ty(&inner);
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    matches!(
+        def.name().as_str(),
+        "core::str::Utf8Chunks" | "std::str::Utf8Chunks"
+    )
+}
+
+/// Whether this type's step bottoms out in the lossy
+/// UTF-8 chunk iterator: the iterator itself, or an
+/// adapter whose generic arguments recursively contain
+/// one, judged exactly as `btree_body_served_iter_ty`
+/// judges the borrowed B-tree iterators. Under a MIR
+/// sysroot such an adapter's own step instance is
+/// demanded alongside the chunk iterator's (see
+/// `str_lossy_iter_ty`): the modelled state machine
+/// composes an adapter's step out of the inner steps it
+/// models, and the retired chunk state is not one of
+/// them.
+fn str_lossy_body_served_iter_ty(ty: &Ty) -> bool {
+    if str_lossy_iter_ty(ty) {
+        return true;
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(_, args))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    args.0.iter().any(|arg| {
+        matches!(arg, GenericArgKind::Type(inner)
+            if str_lossy_body_served_iter_ty(inner))
     })
 }
 

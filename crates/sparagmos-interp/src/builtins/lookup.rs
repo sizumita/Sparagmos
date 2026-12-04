@@ -1055,10 +1055,12 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// (the `SourceIter` / `in_place_collect` machinery) is
 /// not resolved by demand, so that entry keeps the model
 /// in every configuration through that route.
-/// `String::from_utf8_lossy` stays
-/// claimed for the same reason: its real body is a loop
-/// over the `Utf8Chunks` iterator, whose `next` is a
-/// runtime-support model outside this family.
+/// `String::from_utf8_lossy` is not
+/// part of this family either: it retires with the `str`
+/// UTF-8 conversion family (see `mir_std_str_kind`), its
+/// real body looping over the `Utf8Chunks` iterator whose
+/// step the conversion serves from its collected body
+/// under this configuration.
 fn mir_std_alloc_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1122,9 +1124,17 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
 /// The [`Builtin`] kinds of the `str` UTF-8 conversion
 /// family (see [`mir_std_retires_claim`]): the one model
 /// serving `str::from_utf8` under its module and
-/// inherent-method spellings alike.
+/// inherent-method spellings alike, and the lossy
+/// conversion entry. The lossy entry's real body is a
+/// loop over the `Utf8Chunks` iterator; that iterator's
+/// step is not one of the modelled state machine's, so
+/// the conversion prefers its collected body under this
+/// configuration (see `str_lossy_iterator_tag`), which
+/// is what lets the entry retire here rather than stay
+/// claimed the way it did while the step was
+/// model-served.
 fn mir_std_str_kind(kind: Builtin) -> bool {
-    matches!(kind, Builtin::StrFromUtf8)
+    matches!(kind, Builtin::StrFromUtf8 | Builtin::StringFromUtf8Lossy)
 }
 
 /// The [`Builtin`] kinds of the panic-report family

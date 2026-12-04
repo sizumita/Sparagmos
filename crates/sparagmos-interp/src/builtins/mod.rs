@@ -536,6 +536,25 @@ mod tests {
         assert!(!mir_std_retires_claim("core::str::<impl str>::len"));
     }
 
+    /// The lossy UTF-8 conversion's claim retires under a
+    /// MIR sysroot with the `str` conversion family: its
+    /// real body loops over the `Utf8Chunks` iterator,
+    /// whose step the conversion serves from its collected
+    /// body in that configuration. The neighbouring
+    /// byte-source lossy conversions (the `OsStr` / `Path`
+    /// `to_string_lossy` model, which reads its bytes out
+    /// of the path value rather than a byte slice) are a
+    /// different claim and do not retire.
+    #[test]
+    fn mir_std_retires_from_utf8_lossy_with_the_str_family() {
+        assert!(mir_std_retires_claim(
+            "std::string::String::from_utf8_lossy"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsStr::to_string_lossy"
+        ));
+    }
+
     /// The panic-report family's claims retire under a MIR
     /// sysroot: the comparison-failure entry under both of
     /// its names and the two `Vec` bound-failure entries

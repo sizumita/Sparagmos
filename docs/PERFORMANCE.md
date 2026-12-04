@@ -2741,3 +2741,137 @@ median of 5):
 Every kernel is within noise of pass 23.
 vec_push_sum_s remains above the gate at 2.43x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 25 (lossy UTF-8 conversion retirement)
+
+The twenty-fifth phase-2 pass retires the
+`String::from_utf8_lossy` claim under the MIR
+sysroot. The census for the family: one `Builtin`
+kind (`StringFromUtf8Lossy`) and one shared stepping
+mechanism. The exclusion recorded when the `str`
+family retired (pass 14) was measured, not
+structural: the lossy body is a loop over
+`core::str::Utf8Chunks`, and that iterator's `next`
+was a runtime-support model that rejected the type
+("Iterator::next for std::str::Utf8Chunks is not
+runtime-supported"), so the real body had nothing to
+step on. There is no `Builtin` kind for the chunk
+iterator itself; the step was served by the generic
+`IteratorNext` model. The neighbouring byte-source
+lossy conversions (`OsStr` / `Path` / `CStr`
+`to_string_lossy`, one `ToStringLossy` kind reading
+its bytes out of the path value) are a different
+claim and stay claimed in every configuration,
+pinned by unit test.
+
+The retirement follows the arrangement the borrowed
+BTree iterators established (pass 21): a tag
+predicate names the chunk iterator
+(`str_lossy_iterator_tag`, reference-stripped,
+accepting the `core::str` and `std::str` spellings),
+a recursive predicate names any adapter whose step
+bottoms out in it (`str_lossy_body_served_iterator_tag`),
+the conversion prefers the collected body for both
+the step and the `into_iter` entry under this
+configuration, and the reach side carries the same
+judgement on types (`str_lossy_iter_ty` /
+`str_lossy_body_served_iter_ty`) at the step, entry,
+`from_iter` and `extend_trusted` judgements. With
+the step body-served, `mir_std_str_kind` admits
+`StringFromUtf8Lossy` beside `StrFromUtf8`, and the
+lossy body's own internal chunk adapter (the `Map`
+its owned path collects through) plus guest adapter
+chains over the chunks (`map`, `enumerate`,
+`collect`, `for_each`, `nth`, `last`, `count`)
+execute as real bodies end to end. The unconfigured
+behaviour is bit-identical: every new judgement is
+gated on the MIR-sysroot configuration.
+
+Three adjacent observations, outside the family,
+recorded as remainders:
+
+- `Utf8Error`'s `Display` is unserved in both
+  configurations, identically on the base commit:
+  the default configuration's structural formatter
+  refuses ADT values ("its impl lives in unconverted
+  code"), and the MIR configuration stops inside the
+  collected `Display` body's `write!` with a hard
+  projection error (`index 16 past the end of the
+  stored value (length 16)`), which through
+  `println!` surfaces as the exit-cleanup
+  already-borrowed panic. A guest-defined `Display`
+  of the identical shape and body text formats
+  correctly in both configurations, so the defect
+  sits in the collected-core-body formatting path,
+  not in the error value or this family. The error's
+  `Debug` and accessors are native-identical in both
+  configurations and are pinned here.
+- The `Utf8Chunks` iterator's own `Debug`: the
+  default configuration renders its `source` field
+  as a byte list instead of the lossy string form
+  (pre-existing), and the MIR configuration now
+  stops one step deeper than the base commit did --
+  the stepping this pass unblocks carries the
+  rendering into core's lossy `Debug` string form,
+  which stops on a displaced-pointer read. The
+  chunk values' own `Debug` and equality are
+  native-identical under the sysroot.
+- Pointer identity of a borrowed slice across a std
+  conversion is not preserved in either
+  configuration: `from_utf8_lossy`'s borrowed `Cow`
+  and `str::from_utf8`'s `Ok` slice alike point at
+  re-materialised storage, while a guest-local
+  function's slice return keeps identity. The
+  battery therefore pins the `Cow` variant and
+  contents, which are native-identical.
+
+Proof: driver_str_lossy.rs, eleven tests -- the
+borrow/own outcomes, a sixteen-shape invalid-input
+battery (invalid runs at the start, middle and end,
+truncated two/three/four-byte sequences, a bad
+continuation, overlong forms, the surrogate range,
+out-of-range four-byte leads, lone continuations),
+the `Cow` consumers (`into_owned`, `to_string`,
+deref methods, `clone`, equality, `Debug`), the
+conversion inside `format!` / `write!` with padding,
+downstream `String` building, and the checked
+conversions with the `Utf8Error` accessors and
+`Debug` in both configurations; direct `utf8_chunks`
+iteration, the adapter family, the chunk `Debug` and
+equality, and `FromUtf8Error`'s `Debug`, accessors
+and `into_bytes` round trip under the sysroot (the
+default configuration stops direct chunk stepping
+at the modelled `next`, and records no
+derived-`Debug` shape for `FromUtf8Error`; both
+pre-existing). The existing sysroot proofs stay
+green (fmt 9, io 6, readline 7, uninit-read 5,
+str-claims 7, const-views 10, enum-str 11,
+vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20). Suites, recounted
+from the raw `test result` lines: driver 2,660
+passed / 0 failed (2,649 + 11 new); workspace 951
+passed / 0 failed (950 + the one new
+retirement-predicate unit test).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 24 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.03 s | 12.32 s | 2.06x |
+| fib_rec | 9.758 s | 16.20 s | 16.68 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.18 s | 10.39 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.41 s | 1.50x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.68 s | 0.66 s | 2.38x |
+| string_concat_s | 0.267 s | 0.27 s | 0.27 s | 1.01x |
+
+Every kernel is within noise of pass 24.
+vec_push_sum_s remains above the gate at 2.38x, the
+standing performance debt, unchanged in kind.
