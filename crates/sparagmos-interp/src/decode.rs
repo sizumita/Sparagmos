@@ -203,6 +203,7 @@ pub(crate) enum DRvalue {
     PtrToInt(DSrc),
     IntToPtr(DSrc),
     EnumToInt(DSrc, Rc<[i128]>, Ty),
+    EnumToPtr(DSrc, Rc<[i128]>),
     IntToEnum(DSrc, Rc<[i128]>),
     IntToEnumWrapped(DSrc, Rc<[i128]>, u32, usize, Rc<[(u32, Constant)]>),
     Orig(Box<Rvalue>),
@@ -460,6 +461,10 @@ impl<'a> Interpreter<'a> {
                 self.decode_src(operand),
                 Rc::from(discriminants.as_slice()),
                 ty.clone(),
+            ),
+            Rvalue::EnumToPtr(operand, discriminants) => DRvalue::EnumToPtr(
+                self.decode_src(operand),
+                Rc::from(discriminants.as_slice()),
             ),
             Rvalue::IntToEnum(operand, discriminants) => DRvalue::IntToEnum(
                 self.decode_src(operand),
@@ -1062,6 +1067,30 @@ impl<'a> Interpreter<'a> {
                     }
                     other => Err(InterpError::type_mismatch(
                         "enum-to-integer transmute",
+                        "an enum value",
+                        other.kind_name(),
+                    )),
+                }
+            }
+            DRvalue::EnumToPtr(src, discriminants) => {
+                let value = self.eval_src(frames, body, src)?;
+                match value {
+                    Value::Enum { variant, .. } => {
+                        let discr = if discriminants.is_empty() {
+                            variant as i128
+                        } else {
+                            *discriminants.get(variant as usize).ok_or_else(|| {
+                                InterpError::type_mismatch(
+                                    "enum-to-pointer transmute",
+                                    "variant covered by the discriminant table",
+                                    format!("variant {variant}"),
+                                )
+                            })?
+                        };
+                        Ok(self.ptr_from_address(frames, discr as u64))
+                    }
+                    other => Err(InterpError::type_mismatch(
+                        "enum-to-pointer transmute",
                         "an enum value",
                         other.kind_name(),
                     )),

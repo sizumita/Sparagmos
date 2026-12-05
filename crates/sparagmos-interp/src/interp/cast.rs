@@ -351,7 +351,18 @@ impl<'a> Interpreter<'a> {
                         fields: vec![pointee],
                     });
                 }
-                let fat = self.unsize_to_slice(frames, pointee, None)?;
+                // The recorded length describes the array at
+                // the bottom of this transparent chain (the
+                // wrapper layers denote the same array), so it
+                // travels with the recursion: dropping it forced
+                // the pointer arm below to re-derive the length
+                // by dereferencing the pointee, which fails for
+                // a pointer that denotes no storage -- the
+                // dangling pointer of a zero-sized array, whose
+                // elements no read may touch -- and is needless
+                // work everywhere else, the recorded length
+                // being the source array's own.
+                let fat = self.unsize_to_slice(frames, pointee, array_len)?;
                 Ok(Value::Enum {
                     variant,
                     fields: vec![fat],

@@ -1594,6 +1594,7 @@ fn body_stack_charge(body: &Body, size_of: &mut dyn FnMut(usize, &Ty) -> u64) ->
                             | Rvalue::IntToPtr(op)
                             | Rvalue::Materialize(op, _)
                             | Rvalue::EnumToInt(op, ..)
+                            | Rvalue::EnumToPtr(op, ..)
                             | Rvalue::IntToEnum(op, ..)
                             | Rvalue::Reinterpret(op, ..) => {
                                 changed |= note_pointer_operand(

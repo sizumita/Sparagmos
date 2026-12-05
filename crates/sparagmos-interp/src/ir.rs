@@ -1213,6 +1213,22 @@ pub enum Rvalue {
     /// the values are the variant indices), converted to the
     /// target scalar type with the usual wrapping cast semantics.
     EnumToInt(Operand, Vec<i128>, Ty),
+    /// A `Transmute` cast from a fieldless enum value (or a
+    /// transparent one-field wrapper around one, such as
+    /// `mem::Alignment`) to a bare thin pointer: the variant's
+    /// discriminant is the pointer's address -- the composition
+    /// of [`Rvalue::EnumToInt`] with [`Rvalue::IntToPtr`] that
+    /// MIR inlining presents as a single cast in the
+    /// allocator's zero-size path, where `Layout::dangling_ptr`
+    /// folds the alignment's transmute to `NonZero<usize>` and
+    /// `without_provenance` into one cast from the alignment
+    /// value to the dangling pointer. The operand is the enum
+    /// value itself (conversion extracts the field for the
+    /// wrapped form); `discriminants` follows the
+    /// [`Rvalue::EnumToInt`] table convention. The result is
+    /// the address-only reference of [`Rvalue::IntToPtr`]: the
+    /// canonical dangling pointer for a zero-sized buffer.
+    EnumToPtr(Operand, Vec<i128>),
     /// A `Transmute` cast from an integer to a fieldless enum
     /// value: yields the variant whose discriminant value equals
     /// the operand's bit pattern, from the table baked in at

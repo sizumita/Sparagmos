@@ -3602,6 +3602,30 @@ impl<'a> Interpreter<'a> {
                     )),
                 }
             }
+            Rvalue::EnumToPtr(operand, discriminants) => {
+                let value = self.eval_operand(frames, body, operand)?;
+                match value {
+                    Value::Enum { variant, .. } => {
+                        let discr = if discriminants.is_empty() {
+                            variant as i128
+                        } else {
+                            *discriminants.get(variant as usize).ok_or_else(|| {
+                                InterpError::type_mismatch(
+                                    "enum-to-pointer transmute",
+                                    "variant covered by the discriminant table",
+                                    format!("variant {variant}"),
+                                )
+                            })?
+                        };
+                        Ok(self.ptr_from_address(frames, discr as u64))
+                    }
+                    other => Err(InterpError::type_mismatch(
+                        "enum-to-pointer transmute",
+                        "an enum value",
+                        other.kind_name(),
+                    )),
+                }
+            }
             Rvalue::IntToEnum(operand, discriminants) => {
                 let value = self.eval_operand(frames, body, operand)?;
                 let bits = match value {

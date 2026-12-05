@@ -1465,6 +1465,7 @@ impl<'a> Interpreter<'a> {
                 state,
                 true,
                 drain_elem_size(self, self_ty),
+                first_generic_arg(self_ty),
             );
         }
         if self_ty.starts_with("std::vec::Splice<")
@@ -2110,6 +2111,7 @@ impl<'a> Interpreter<'a> {
         state: Value,
         from_back: bool,
         elem_size: Option<u64>,
+        elem_tag: Option<&str>,
     ) -> InterpResult<(Value, Value)> {
         let Value::Enum {
             variant,
@@ -2148,6 +2150,76 @@ impl<'a> Interpreter<'a> {
             ));
         }
         let (ptr_field, end_field) = (iter[0].clone(), iter[1].clone());
+        // The zero-sized form: the iter's end field carries
+        // the terminal element index as a provenance-free
+        // address and the front pointer never moves (see
+        // `iter_zst_bounds`), so neither step form below can
+        // judge it -- the snapshot form reads element steps
+        // these pointers do not carry, and the byte form
+        // cannot step a zero-sized element. Front and back
+        // steps both shrink the stored terminal index (the
+        // slice iterators' own zero-sized convention); the
+        // yielded element is read at the front pointer (front
+        // step) or at the last live index (back step), and
+        // its slot is marked moved out, exactly as the sized
+        // step marks it.
+        if elem_size == Some(0) {
+            if let Some((cur, last)) =
+                iter_zst_bounds(&[ptr_field.clone(), end_field.clone()])
+            {
+                if cur >= last {
+                    return Ok((state, none_value()));
+                }
+                let at_field = if from_back {
+                    iter_ptr_with_index(&ptr_field, (last - 1) as usize)
+                        .unwrap_or_else(|| ptr_field.clone())
+                } else {
+                    ptr_field.clone()
+                };
+                let Some(at_value) = iter_ptr_value(&at_field) else {
+                    return Err(InterpError::type_mismatch(
+                        "Drain state",
+                        "an element pointer in the stepped field",
+                        at_field.kind_name(),
+                    ));
+                };
+                let target = self.deref_value(frames, &at_value)?;
+                let item = match elem_tag {
+                    Some(tag) => vec_into_iter_zst_item(
+                        self,
+                        frames,
+                        &at_value,
+                        if from_back {
+                            (last - 1) as usize
+                        } else {
+                            cur as usize
+                        },
+                        tag,
+                    )
+                    .ok_or_else(|| {
+                        InterpError::type_mismatch(
+                            "Drain state",
+                            "a readable zero-sized element at the stepped pointer",
+                            at_value.kind_name(),
+                        )
+                    })?,
+                    None => self.read_resolved(frames, &target)?,
+                };
+                self.write_resolved(frames, &target, Value::Uninit)?;
+                let mut iter = iter.clone();
+                iter[1] = Value::Ref(RefTarget::Address(last - 1));
+                let mut drain = drain.clone();
+                drain[2] = Value::Enum {
+                    variant: *iter_variant,
+                    fields: iter,
+                };
+                let new_state = Value::Enum {
+                    variant: *variant,
+                    fields: drain,
+                };
+                return Ok((new_state, some_value(item)));
+            }
+        }
         // The step, in the form the iter pointers carry. The
         // snapshot form (the pointers project into the source
         // storage by element index) reads the positions from
@@ -2298,6 +2370,7 @@ impl<'a> Interpreter<'a> {
             frames,
             fields[0].clone(),
             from_back,
+            None,
             None,
         )?;
         let mut fields = fields;
@@ -2924,6 +2997,7 @@ impl<'a> Interpreter<'a> {
                 state,
                 false,
                 drain_elem_size(self, self_ty),
+                first_generic_arg(self_ty),
             );
         }
         if self_ty.starts_with("std::vec::Splice<")
@@ -9182,9 +9256,11 @@ fn array_iter_real_step(
 /// remaining steps, its drop glue, `as_slice`) reads the
 /// `ptr..end` range, never behind the current pointer.
 /// `None` when the fields are not the real layout's
-/// readable pointer pair (an address-only buffer, a
-/// zero-sized element type), leaving the caller its shape
-/// error.
+/// readable pointer pair (an address-only buffer whose
+/// positions no index spelling denotes), leaving the
+/// caller its shape error. A zero-sized element type's
+/// byte-denominated pair reads on the same terms (see
+/// `vec_into_iter_step_real`).
 /// The remaining count a real-layout `vec::IntoIter` state
 /// denotes: the distance between its pointer pair (fields 4
 /// and 5, the pair [`vec_into_iter_step_real`] steps), in
@@ -9208,9 +9284,10 @@ fn vec_into_iter_real_remaining(
     let elem_tag = first_generic_arg(self_ty)?;
     let (size, _) = interp.layout_of(elem_tag)?;
     let size = u64::try_from(size).ok()?;
-    if size == 0 {
-        return None;
-    }
+    // A zero-sized element's pair is byte-denominated (see
+    // `vec_into_iter_step_real`): `iter_ptr_index` with a zero
+    // element size reads a byte offset as one element, which
+    // is exactly the count std's encoding denotes.
     let cur = iter_ptr_index(&ptr_ref, Some(size))?;
     let last = iter_ptr_index(&end_ref, Some(size))?;
     Some(u128::from(last.checked_sub(cur)? as u64))
@@ -9249,6 +9326,45 @@ pub(crate) fn vec_into_iter_remaining_elems(
     Some(elems)
 }
 
+/// The element a zero-sized `vec::IntoIter` step yields at
+/// position `idx`, through the pointer the step is taken at.
+/// The readings, in the order they are tried: the projection
+/// read the sized step performs (a storage-backed buffer's
+/// element, an allocation block's alike); the fat pointer's
+/// element sequence, when the pointer projects into a fat
+/// pointer's own value -- the element snapshot a
+/// storage-less buffer's construction leaves the iterator's
+/// pointers denoting, whose projection read resolves through
+/// a base that denotes no storage; and the element type's
+/// single value, which a zero-sized element denotes wherever
+/// its store was elided -- the value the slice machinery's
+/// elided-store rescue (`slice_elements`) supplies for the
+/// same element. A zero-sized type has exactly one value, so
+/// the readings agree wherever more than one of them speaks.
+fn vec_into_iter_zst_item(
+    interp: &Interpreter,
+    frames: &[Frame],
+    at_ref: &Value,
+    idx: usize,
+    elem_tag: &str,
+) -> Option<Value> {
+    if let Ok(target) = interp.deref_value(frames, at_ref) {
+        if let Ok(item) = interp.read_resolved(frames, &target) {
+            return Some(item);
+        }
+    }
+    if let Value::Ref(RefTarget::Value(v, _)) = at_ref {
+        if matches!(&**v, Value::FatRef { .. }) {
+            if let Ok((elems, _)) = interp.slice_elements(frames, v) {
+                if let Some(item) = elems.get(idx).cloned() {
+                    return Some(item);
+                }
+            }
+        }
+    }
+    interp.zst_single_value(&ty_from_tag(elem_tag)?)
+}
+
 fn vec_into_iter_step_real(
     interp: &Interpreter,
     frames: &mut Vec<Frame>,
@@ -9267,7 +9383,32 @@ fn vec_into_iter_step_real(
     let elem_tag = first_generic_arg(self_ty)?;
     let (size, _) = interp.layout_of(elem_tag)?;
     if size == 0 {
-        return None;
+        // A zero-sized element type: std's own encoding keeps
+        // the current pointer at the buffer base and walks the
+        // end pointer down one byte per element, so the pair
+        // is byte-denominated and its positions read with a
+        // zero element size (a byte offset counts as one
+        // element -- see `iter_ptr_index`). The step advances
+        // the current pointer over the element instead, the
+        // spelling every other consumer of the pair (the back
+        // step, the remaining count, the remaining-elements
+        // walk the drop glue performs) already reads: the two
+        // spellings denote the same remaining range, and a
+        // zero-sized element's value is its type's single
+        // value, so the element read at the current pointer is
+        // the element whichever end the count is taken from.
+        let cur = iter_ptr_index(&ptr_ref, Some(0))?;
+        let last = iter_ptr_index(&end_ref, Some(0))?;
+        if cur >= last {
+            return Some(Ok((fields.to_vec(), none_value())));
+        }
+        let at = iter_ptr_with_index(ptr_field, cur)?;
+        let at_ref = iter_ptr_value(&at)?;
+        let item = vec_into_iter_zst_item(interp, frames, &at_ref, cur, elem_tag)?;
+        let advanced = iter_ptr_with_index(ptr_field, cur + 1)?;
+        let mut new_fields = fields.to_vec();
+        new_fields[4] = advanced;
+        return Some(Ok((new_fields, some_value(item))));
     }
     let size = u64::try_from(size).ok()?;
     let cur = iter_ptr_index(&ptr_ref, Some(size))?;
@@ -9316,7 +9457,21 @@ fn vec_into_iter_step_real_back(
     let elem_tag = first_generic_arg(self_ty)?;
     let (size, _) = interp.layout_of(elem_tag)?;
     if size == 0 {
-        return None;
+        // The zero-sized pair, on the front step's terms: the
+        // item is the element one behind the end pointer and
+        // the end pointer retreats over it.
+        let cur = iter_ptr_index(&ptr_ref, Some(0))?;
+        let last = iter_ptr_index(&end_ref, Some(0))?;
+        if cur >= last {
+            return Some(Ok((fields.to_vec(), none_value())));
+        }
+        let new_end = iter_ptr_with_index(end_field, last - 1)?;
+        let new_end_ref = iter_ptr_value(&new_end)?;
+        let item =
+            vec_into_iter_zst_item(interp, frames, &new_end_ref, last - 1, elem_tag)?;
+        let mut new_fields = fields.to_vec();
+        new_fields[5] = new_end;
+        return Some(Ok((new_fields, some_value(item))));
     }
     let size = u64::try_from(size).ok()?;
     let cur = iter_ptr_index(&ptr_ref, Some(size))?;
@@ -9924,9 +10079,27 @@ fn iter_ptr_index(value: &Value, elem_size: Option<u64>) -> Option<usize> {
         // reading agrees with it.
         return Some(0);
     }
-    let base = match steps.get(elem_step_pos(steps)?) {
+    let step = if steps.is_empty() {
+        None
+    } else {
+        steps.get(elem_step_pos(steps)?)
+    };
+    let base = match step {
         Some(RefProj::Index(i)) => *i,
         Some(RefProj::Field(f)) => *f,
+        // A byte displacement with no element step at all
+        // denotes a position from the target's base -- the
+        // same judgement the step-less case above makes (a
+        // pointer carrying no projection steps denotes the
+        // base). Read for a zero-sized element only: its
+        // displacement IS the index, the encoding a
+        // storage-backed zero-sized buffer's pointer pair
+        // carries (its end pointer is the base displaced by
+        // the element count in bytes; see
+        // `vec_into_iter_step_real`). A sized element's bare
+        // displacement keeps declining here -- the byte-form
+        // steps own that reading.
+        None if steps.is_empty() && elem_size == Some(0) => 0,
         _ => return None,
     };
     if bytes == 0 {
