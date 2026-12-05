@@ -3600,3 +3600,119 @@ no kernel's code path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 32 (snapshot consumers read the current length)
+
+The thirty-second phase-2 pass closes the value-tree
+snapshot family the zero-sized vector pass recorded:
+the consumers of a storage-less vector buffer's
+construction snapshot read the snapshot's stored
+count where the vector's current length belongs. A
+macro-built `Vec` of zero-sized elements holds its
+buffer as a fat pointer *value* -- the snapshot of the
+boxed array the unsize coercion formed, its base the
+dangling address the layout denotes, its carried
+length the construction count -- while the vector
+aggregate records the live length that a real-body
+`pop`, `truncate` or `set_len` then moves. No
+`Builtin` kind retires in this pass; the fix is in the
+readings of that state, and each consumer now resolves
+the elements through the snapshot's own element
+reading under the aggregate's recorded length:
+
+- The slice readings (`slice_elements_ref`) consult a
+  snapshot-buffer reading after the plain real-form
+  reading declines: the elements are the snapshot's,
+  truncated to the recorded length, never the
+  aggregate's two bookkeeping fields (which the
+  fallback used to hand out as elements, reporting
+  length 2 for any length above 2).
+- A fat pointer whose base denotes no storage at all
+  reads as one uninitialised slot per element -- the
+  elided-store reading -- so typed and place-rooted
+  consumers supply the element type's single value
+  through the existing rescue, and the drop glue's
+  elided plans apply.
+- The drop glue translates a snapshot-buffer vector
+  through a glue-only translation (the live length's
+  worth of elided slots) instead of enumerating the
+  aggregate's fields; values a caller goes on using
+  keep the plain translation. The glue's raw read
+  likewise judges a session rooted at the snapshot
+  itself (a boxed slice over such a buffer) instead of
+  projecting through its storage-less base.
+- The modelled `Clone` of a real-form vector reads
+  its elements through the receiver-rooted slice
+  reading and clones those, never the fields.
+- The sub-slice projection a slice pattern performs
+  (the shape `slice::split_first` and its siblings
+  take) rebases onto the snapshot's materialised
+  elements when the buffer pointer denotes the
+  snapshot, not only when it denotes an allocation.
+- The by-value iterator's zero-sized item reading
+  treats an uninitialised slot from the snapshot as
+  the elided store it is and falls through to the
+  element type's single value.
+
+The pinned battery (`driver_snapshot_len`, 12 tests,
+both configurations): slice lengths and iteration
+counts for macro-built lengths 0 through 6, the
+repeat and list macro forms and `Vec::from(array)`,
+range/`get`/`first`/`last`/`split_first`/
+`split_last`/`chunks`/`windows` views, slices passed
+through function arguments, drop counts after `pop`,
+after `truncate(2)` and `truncate(0)`, slices and
+drop counts after pop/push churn, clones of popped
+and unpopped macro vectors (lengths and drop counts),
+`into_iter` length and drops under partial
+consumption, a boxed slice over a macro vector, a
+sized-element macro vector through pop/truncate/drop,
+and the split views after a pop.
+
+One adjacent observation, outside the family,
+pre-existing and verified identical on the base
+commit in both message and behaviour: truncating a
+*push-built* zero-sized vector under the MIR sysroot
+stops on a projection past the end of the buffer's
+stored value (that buffer is a real allocation built
+by element stores, not a snapshot; the
+stored-value accounting is a different mechanism).
+The default configuration serves it.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18). Suites, recounted from the raw
+`test result` lines: driver 2,733 passed / 0 failed
+(2,721 + the 12 new); workspace 952 passed /
+0 failed (unchanged). The tostring growth test alone
+takes ~9 minutes of CPU in this environment (the
+same on sibling trees without this change); it
+passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through part of the measurement window; no kernel's
+code path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 28 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.30 s | 12.42 s | 2.08x |
+| fib_rec | 9.758 s | 16.94 s | 16.78 s | 1.72x |
+| matmul_kernel | 5.350 s | 12.72 s | 10.62 s | 1.98x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.63x |
+| fib_rec_s | 0.272 s | 0.45 s | 0.42 s | 1.53x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.69 s | 2.47x |
+| string_concat_s | 0.267 s | 0.31 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

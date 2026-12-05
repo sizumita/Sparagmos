@@ -296,6 +296,39 @@ impl<'a> Interpreter<'a> {
             // there is no drop glue to read through it.
             RefTarget::Address(_) => return Ok(None),
         };
+        // A value root holding a fat pointer entered at an
+        // element position, where the fat pointer's own base
+        // denotes no storage (the buffer snapshot a
+        // storage-less construction leaves -- the pointee a
+        // `Box<[T]>` over such a buffer carries): the position
+        // denotes the fat pointer's element sequence from the
+        // entered element on. The projection walk below would
+        // project through the fat pointer's base, which has no
+        // storage to project into; the sequence is the
+        // snapshot's elements as the element reading gives
+        // them (the elided slots of a storage-less buffer,
+        // whose single values the glue's own plans supply).
+        let mut prefix = prefix;
+        let mut base = base;
+        if let Value::FatRef { base: fat_base, .. } = &base {
+            if self.deref_value(frames, fat_base).is_err() {
+                let entry = match prefix {
+                    [] => Some(0usize),
+                    [RefProj::Index(i)] => Some(*i),
+                    _ => None,
+                };
+                if let Some(entry) = entry {
+                    if let Ok((elems, _)) =
+                        self.slice_elements(frames, &base.clone())
+                    {
+                        let window: Vec<Value> =
+                            elems.into_iter().skip(entry).collect();
+                        base = Value::Tuple(window);
+                        prefix = &[];
+                    }
+                }
+            }
+        }
         let mut value = base;
         let mut cur_ty = root_ty;
         let steps: Vec<RefProj> = prefix.iter().chain(path.iter()).cloned().collect();
@@ -872,7 +905,7 @@ impl<'a> Interpreter<'a> {
                         // declines the translation and keeps the
                         // enumeration below.
                         if let Some(translated) =
-                            self.vec_from_real_form(frames, &value)
+                            self.vec_drop_translation(frames, &value)
                         {
                             let nested = GlueSession {
                                 owns_root_alloc: false,

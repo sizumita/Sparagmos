@@ -977,6 +977,59 @@ impl<'a> Interpreter<'a> {
                                         id,
                                         projection,
                                     })) => Resolved::Alloc { id, projection },
+                                    Some(ptr) => {
+                                        // A buffer held as a fat
+                                        // pointer value (the
+                                        // storage-less snapshot a
+                                        // zero-sized buffer's
+                                        // construction leaves in
+                                        // the pointer slot): the
+                                        // step applies to the
+                                        // snapshot's element
+                                        // sequence, materialised
+                                        // as a value -- the
+                                        // snapshot has no storage
+                                        // for a lazy target to
+                                        // denote, and the
+                                        // aggregate's own fields
+                                        // are its bookkeeping,
+                                        // not its elements.
+                                        let snapshot = match &ptr {
+                                            Value::FatRef { .. } => {
+                                                Some(ptr.clone())
+                                            }
+                                            Value::Ref(_) => match self
+                                                .deref_value(frames, &ptr)
+                                            {
+                                                Ok(Resolved::Value(
+                                                    root,
+                                                    _,
+                                                )) if matches!(
+                                                    root,
+                                                    Value::FatRef { .. }
+                                                ) =>
+                                                {
+                                                    Some(root)
+                                                }
+                                                _ => None,
+                                            },
+                                            _ => None,
+                                        };
+                                        match snapshot {
+                                            Some(fat) => match self
+                                                .slice_elements(frames, &fat)
+                                            {
+                                                Ok((elems, _)) => {
+                                                    Resolved::Value(
+                                                        Value::Tuple(elems),
+                                                        Vec::new(),
+                                                    )
+                                                }
+                                                Err(_) => cur,
+                                            },
+                                            None => cur,
+                                        }
+                                    }
                                     _ => cur,
                                 }
                             }

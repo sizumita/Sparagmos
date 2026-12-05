@@ -250,25 +250,80 @@ impl<'a> Interpreter<'a> {
                     let elem_ty = generic_first_arg(self_ty, "std::vec::Vec<")
                         .or_else(|| generic_first_arg(self_ty, "alloc::vec::Vec<"));
                     let elem_glue = receiver_glue.and_then(|g| g.elem_plan());
+                    // Whether the value is a vector in its
+                    // real aggregate form (its buffer
+                    // translation declined above): such a
+                    // value's fields are its bookkeeping, not
+                    // its elements (see the `Enum` arm below).
+                    let value_is_real_form =
+                        crate::builtins::vec_real_aggregate_parts(&value)
+                            .is_some();
                     match value {
                         Value::Enum { variant, fields } => {
-                            let len = fields.len() as u128;
-                            let elements = self.clone_source_elements(
-                                frames.as_slice(),
-                                arg,
-                                fields,
-                                len,
-                                elem_ty,
-                            );
-                            let cloned = self.clone_boxed_slice_elements(
-                                frames,
-                                &elements,
-                                elem_ty,
-                                elem_glue.as_ref(),
-                            )?;
-                            Value::Enum {
-                                variant,
-                                fields: cloned,
+                            if value_is_real_form {
+                                // The elements are the
+                                // buffer's, read through the
+                                // receiver as the slice
+                                // readings read them, and
+                                // cloned with the same element
+                                // discipline; a source whose
+                                // elements no reading reaches
+                                // keeps the plain copy, as an
+                                // untranslatable value does
+                                // above.
+                                match self.slice_elements(
+                                    frames.as_slice(),
+                                    arg,
+                                ) {
+                                    Ok((elems, _)) => {
+                                        let len =
+                                            elems.len() as u128;
+                                        let elements = self
+                                            .clone_source_elements(
+                                                frames.as_slice(),
+                                                arg,
+                                                elems,
+                                                len,
+                                                elem_ty,
+                                            );
+                                        let cloned = self
+                                            .clone_boxed_slice_elements(
+                                                frames,
+                                                &elements,
+                                                elem_ty,
+                                                elem_glue.as_ref(),
+                                            )?;
+                                        Value::Enum {
+                                            variant,
+                                            fields: cloned,
+                                        }
+                                    }
+                                    Err(_) => Value::Enum {
+                                        variant,
+                                        fields,
+                                    },
+                                }
+                            } else {
+                                let len = fields.len() as u128;
+                                let elements = self
+                                    .clone_source_elements(
+                                        frames.as_slice(),
+                                        arg,
+                                        fields,
+                                        len,
+                                        elem_ty,
+                                    );
+                                let cloned = self
+                                    .clone_boxed_slice_elements(
+                                        frames,
+                                        &elements,
+                                        elem_ty,
+                                        elem_glue.as_ref(),
+                                    )?;
+                                Value::Enum {
+                                    variant,
+                                    fields: cloned,
+                                }
                             }
                         }
                         // A sparse vector's stored

@@ -49,23 +49,21 @@
 //!   drain step reads the same encoding for a zero-sized
 //!   source in the default configuration.
 //!
-//! Two neighbouring behaviours stay open and are not
-//! pinned here: under the MIR sysroot a drained zero-sized
-//! vector's destructor writes the source vector back
-//! through a constant aggregate and stops (the assignment
-//! mechanism another family owns; the drain step itself
-//! and the whole default-configuration drain are pinned
-//! below); a slice formed over a storage-less zero-sized
-//! buffer through the index/deref path reports a shortened
-//! length in the MIR configuration, and the drop glue of a
-//! macro-built zero-sized vector walks the construction
-//! snapshot's elements where a real-body `pop` shortened
-//! the vector after construction -- both are the value-tree
-//! snapshot formation of the buffer, whose consumers read
-//! the snapshot's stored count where the current length
-//! belongs (slices over storage-backed zero-sized vectors
-//! iterate in full, and push-built drop counts are exact,
-//! as pinned below).
+//! One neighbouring behaviour stays open and is not
+//! pinned here: under the MIR sysroot a drained
+//! zero-sized vector's destructor writes the source
+//! vector back through a constant aggregate and stops
+//! (the assignment mechanism another family owns; the
+//! drain step itself and the whole default-configuration
+//! drain are pinned below). The consumers of the buffer's
+//! value-tree snapshot -- the slice readings, the drop
+//! glue, the modelled clone and the sub-slice projection
+//! of a slice pattern -- read the vector's current length
+//! rather than the snapshot's stored count, and are
+//! pinned in `driver_snapshot_len.rs` (slices over
+//! storage-backed zero-sized vectors iterate in full,
+//! and push-built drop counts are exact, as pinned
+//! below).
 //!
 //! The MIR sysroot is a host artifact, not a repo one:
 //! the tests locate it through `SPARAGMOS_MIR_SYSROOT`,
