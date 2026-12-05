@@ -463,6 +463,7 @@ impl<'a> Interpreter<'a> {
                         as_i128(off, "simd lane")?,
                         elem_size,
                         true,
+                        None,
                     )?);
                 }
                 simd_wrap(&vals[0], out)

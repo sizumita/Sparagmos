@@ -1127,12 +1127,87 @@ impl<'a> Interpreter<'a> {
         &self,
         id: u64,
     ) -> Option<Vec<Value>> {
-        if self.alloc_is_handle_held(id) {
-            return None;
-        }
         let info = self.alloc_entry(id)?;
         if !info.elem_block {
             return None;
+        }
+        if self.alloc_is_handle_held(id) {
+            // A handle-held block's elements are its held
+            // value's items: the demote fiction is the
+            // block's element sequence, patched at element
+            // positions by the projected writes, exactly as
+            // the memory-resident reading below assembles
+            // the sequence from the block's bytes. The
+            // judgement is the extent arithmetic the byte
+            // reading performs -- the held tuple counts as
+            // the sequence only when its length is the
+            // block's extent denominated in the element
+            // size the record (or the width record) names:
+            // a held value of any other length is a
+            // different fiction (one element held whole, a
+            // partial seed), whose items are not the
+            // block's elements, and the block keeps the
+            // refusal it had.
+            let held = {
+                let store = self.alloc_handles.borrow();
+                match store.get(&id) {
+                    Some(Value::Tuple(items)) => items.clone(),
+                    _ => return None,
+                }
+            };
+            let (elem_ty, elem_size) = match self.alloc_ty(id) {
+                Some(recorded) => {
+                    let elem_ty = match &recorded {
+                        Ty::Array(elem, _) | Ty::Slice(elem)
+                            if sequence_elem_denomination(elem) =>
+                        {
+                            (**elem).clone()
+                        }
+                        _ => recorded,
+                    };
+                    let size =
+                        usize::try_from(self.ty_size_full(&elem_ty)?)
+                            .ok()?;
+                    (Some(elem_ty), size)
+                }
+                None => (
+                    None,
+                    usize::try_from(self.elem_block_width(id)?).ok()?,
+                ),
+            };
+            if elem_size == 0 || info.size as usize % elem_size != 0 {
+                return None;
+            }
+            let count = info.size as usize / elem_size;
+            // The fiction holds the elements that were
+            // written; the block's remaining positions are
+            // its unwritten tail (a vector buffer's spare
+            // capacity above all), which the memory reading
+            // reports as uninitialised elements, so the
+            // held items pad to the block's count with the
+            // uninitialised value. A held tuple longer
+            // than the count is not the sequence (one
+            // element held whole spills its fields into a
+            // tuple of the field count, which a small block
+            // cannot house as elements), and a held item
+            // that is not a value of the element type is
+            // not an element either: both keep the refusal.
+            if held.len() > count {
+                return None;
+            }
+            if let Some(elem_ty) = &elem_ty {
+                if held.iter().any(|item| {
+                    *item != Value::Uninit
+                        && !crate::interp::values::value_fits_ty(
+                            item, elem_ty,
+                        )
+                }) {
+                    return None;
+                }
+            }
+            let mut elems = held;
+            elems.resize(count, Value::Uninit);
+            return Some(elems);
         }
         let addr = self.alloc_addrs.borrow().get(&id).copied()?;
         // The recorded type denominates the block's elements:

@@ -11032,6 +11032,7 @@ impl<'a> Interpreter<'a> {
                     -back,
                     Some(size),
                     false,
+                    None,
                 )?;
                 let base = self.deref_value(frames, &base_val)?;
                 // Snapshot the whole range before writing: the
@@ -11571,6 +11572,7 @@ impl<'a> Interpreter<'a> {
                         i as i128,
                         Some(size as u64),
                         true,
+                        None,
                     )?;
                     let target = self.deref_value(frames, &p)?;
                     self.write_resolved(frames, &target, vals[1].clone())?;
@@ -11856,7 +11858,7 @@ impl<'a> Interpreter<'a> {
                         ))
                     }
                 };
-                self.ptr_offset_value(frames, vals[0].clone(), count, Some(size as u64), wrapping)
+                self.ptr_offset_value(frames, vals[0].clone(), count, Some(size as u64), wrapping, None)
             }
             Builtin::AtomicLoad => {
                 arity(1)?;

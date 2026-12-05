@@ -440,7 +440,7 @@ impl<'a> Interpreter<'a> {
             _ => (-1, Some(8)),
         };
         let header_target =
-            self.offset_target(data_target.clone(), frames, count, elem_size, Some(-8), false)?;
+            self.offset_target(data_target.clone(), frames, count, elem_size, Some(-8), false, None)?;
         let header = self.resolve_value(frames, &Value::Ref(header_target))?;
         if pointee_tag.starts_with("dyn ") {
             let dynref = self

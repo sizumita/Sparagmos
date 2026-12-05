@@ -1181,7 +1181,46 @@ impl<'a> Interpreter<'a> {
                         | RefProj::Downcast(_)
                         | RefProj::UnionField { .. }
                 )));
-        if elem_block {
+        // A positioned target over an element block whose
+        // shape is exactly one of the block's elements: the
+        // statement's own declared type sizes the value at
+        // the block's element size (on record, or the only
+        // denomination the access carries), and the shape's
+        // lanes are units INSIDE that element -- an array
+        // element of a vector buffer, stored by a shaped
+        // store whose lanes are the array's rows. Composing
+        // the lanes over the block's flat sequence would
+        // splice the element's rows into the sequence as
+        // elements in their own right, so the lane path
+        // stands aside and the ordinary typed write below
+        // stores the value whole at its position. A block
+        // whose record denominates its elements at the lane
+        // size keeps the lane path: there the lanes ARE the
+        // block's elements (a vector of scalars stored from
+        // an array value), as before.
+        let one_element_store = match target {
+            Resolved::Alloc { id, projection }
+                if self.is_elem_block(*id) && !projection.is_empty() =>
+            {
+                let (lane, count) = Self::shape_lanes(shape);
+                let lane_bytes = u64::from(lane.bits() / 8);
+                let total_bytes = lane_bytes.saturating_mul(count);
+                let root_sizes_total = match root_ty {
+                    Some(t) => self.ty_size_full(t) == Some(total_bytes),
+                    None => false,
+                };
+                let record_is_lane = match self.alloc_ty(*id) {
+                    Some(t) => self.ty_size_full(&t) == Some(lane_bytes),
+                    None => false,
+                };
+                root_sizes_total
+                    && total_bytes > lane_bytes
+                    && lane_bytes > 0
+                    && !record_is_lane
+            }
+            _ => false,
+        };
+        if elem_block && !one_element_store {
             if let Ok(bits) = self.flatten_scalar(&value, shape) {
                 let (lane, count) = Self::shape_lanes(shape);
                 let lane_bits = lane.bits();

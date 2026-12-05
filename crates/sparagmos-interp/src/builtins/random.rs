@@ -144,7 +144,7 @@ impl<'a> Interpreter<'a> {
             let ptr = if offset == 0 {
                 (**base).clone()
             } else {
-                self.ptr_offset_value(frames, (**base).clone(), offset as i128, Some(1), true)?
+                self.ptr_offset_value(frames, (**base).clone(), offset as i128, Some(1), true, None)?
             };
             let result = self.call_to_completion(
                 frames,

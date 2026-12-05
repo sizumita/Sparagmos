@@ -2682,7 +2682,7 @@ impl<'a> Interpreter<'a> {
                 Err(e) => return Some(Err(e)),
             };
             bytes.push(byte);
-            cur = match self.ptr_offset_value(frames, cur, 1, Some(1), false) {
+            cur = match self.ptr_offset_value(frames, cur, 1, Some(1), false, None) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -9766,7 +9766,7 @@ fn slice_iter_step_real(
     }
     let size = u64::try_from(size).ok()?;
     if back {
-        let new_end = match interp.ptr_offset_value(frames, end_ref, -1, Some(size), false) {
+        let new_end = match interp.ptr_offset_value(frames, end_ref, -1, Some(size), false, None) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
@@ -9780,7 +9780,7 @@ fn slice_iter_step_real(
             some_value(item),
         )))
     } else {
-        let advanced = match interp.ptr_offset_value(frames, ptr_ref.clone(), 1, Some(size), false) {
+        let advanced = match interp.ptr_offset_value(frames, ptr_ref.clone(), 1, Some(size), false, None) {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
