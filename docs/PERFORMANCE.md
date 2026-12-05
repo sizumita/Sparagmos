@@ -3335,3 +3335,139 @@ carried the sibling lanes' suite runs during this
 pass; the fib_rec figure carries that contention).
 vec_push_sum_s remains above the gate at 2.47x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 28 (zero-sized element vectors)
+
+The twenty-eighth phase-2 pass makes zero-sized
+element vectors execute end to end under the MIR
+sysroot. No `Builtin` kind retires in this pass: the
+family was never claimed -- construction itself
+stopped in the allocator's zero-size path, where
+`Layout::dangling_ptr` produces the buffer pointer by
+transmuting `core::mem::Alignment` (a transparent
+wrapper over a fieldless enum whose discriminants are
+the powers of two) straight to a bare thin pointer,
+the composition of the enum-to-int and int-to-pointer
+casts folded into one by MIR inlining. Conversion now
+carries that composition as its own rvalue
+(`EnumToPtr`: a fieldless enum, or a one-field wrapper
+over one, to a thin pointer, yielding the address-only
+reference an integer cast yields), with the matching
+evaluation in both execution paths, so the dangling
+pointer idiom converts and executes wherever it
+appears.
+
+Three further mechanism gaps fell out of the same
+battery. The unsize cast into a boxed slice dropped
+the conversion-recorded array length when it recursed
+through a one-field enum wrapper, and the pointer arm
+re-derived the length by dereferencing the pointee --
+a read a dangling pointer cannot serve; the recorded
+length now travels with the recursion. A zero-sized
+store is elided by conversion, so the slot an element
+sequence or an allocation holds for a zero-sized
+element stays the uninitialised marker; the typed
+read that finds only the marker now reads it as the
+declared type's single value when the type is a
+provably single-valued zero-sized type -- the
+judgement the return-place read already made for an
+unwritten zero-sized `_0` -- which is what
+`Vec::pop`'s element read through the buffer pointer
+needed. And the real-layout `vec::IntoIter` step
+declined a zero-sized element outright: std's
+encoding keeps the current pointer at the buffer base
+and walks the end pointer one byte per element, so
+the pair is byte-denominated and the position reader
+now reads it with a zero element size (a step-less
+byte displacement from a target's base denotes that
+many elements), while the step yields the element
+through the readings every consumer of such a buffer
+performs (the projection read, the fat pointer's
+element sequence, the element type's single value).
+The drain step reads the same encoding for a
+zero-sized source, which also closes the
+default-configuration drain of a zero-sized vector.
+
+The pinned battery (`driver_zst_vec`, 18 tests, both
+configurations unless noted): unit and fieldless
+struct vectors through push/pop/len/capacity
+(capacity `usize::MAX`), a zero-sized enum and a
+nested zero-sized struct, zero-sized array elements,
+`vec![(); n]`, `IntoIter` front/back/count/collect,
+slice `first`/`last`, boxed slices and `Box::new` of
+a zero-sized value, `NonNull::dangling` round trips
+(the address is the alignment, 1 and 8), `RawVec`
+capacity signals, clone/extend, push-built drop
+counts, push-built slice iteration, and the
+default-configuration drain.
+
+Four adjacent observations, outside the family, all
+pre-existing and verified against the base commit
+where noted. Under the MIR sysroot a drained
+zero-sized vector's destructor writes the source
+vector back through a constant aggregate and stops
+("expected mutable place, found constant aggregate"
+-- the assignment mechanism the `String::retain`
+family also meets); the drain step itself serves
+both configurations. A slice formed over a
+storage-less zero-sized buffer through the
+index/deref path reports a shortened length in the
+MIR configuration (2 where 3, 4 or 5 belong; exact at
+lengths 1 and 2, and for push-built vectors, explicit
+`from_raw_parts` lengths and array slices), and the
+drop glue of a macro-built zero-sized vector walks
+the construction snapshot's elements where a
+real-body `pop` shortened the vector after
+construction (one extra drop; sized elements and
+push-built vectors are exact) -- the value-tree
+snapshot formation of the buffer, whose consumers
+read the snapshot's stored count where the current
+length belongs. A boxed slice's iteration and
+`as_slice().iter()` over the same storage-less buffer
+stop at an index projection over a constant aggregate
+holding a reference, the same formation family. And a
+macro-built vector of a multi-variant fieldless enum
+(the elements are one byte, not zero-sized) reads
+every element as element 0 in the MIR configuration
+-- verified identical on the base commit; its
+`IntoIter` step over the box-built buffer's
+byte-offset pointer pair stays unjudged for sized
+elements by the same token.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11).
+Suites, recounted from the raw `test result` lines:
+driver 2,678 passed / 0 failed (2,660 + the 18 new);
+workspace 951 passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host was under parallel-lane load
+throughout this pass's measurement window; the
+figures below are the lightest-load run taken, and
+`matmul_kernel` -- the most bandwidth-sensitive
+kernel -- reads high against pass 25 under that
+contention (re-runs under heavier load read 19.9-22.7
+s, and `loop_sum` swung 12.30-19.83 s the same way),
+where no kernel's code path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 25 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 12.30 s | 2.06x |
+| fib_rec | 9.758 s | 16.68 s | 16.94 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.39 s | 12.72 s | 2.38x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.45 s | 1.65x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.70 s | 2.51x |
+| string_concat_s | 0.267 s | 0.27 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

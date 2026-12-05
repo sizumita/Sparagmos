@@ -3418,9 +3418,18 @@ impl<'a> Interpreter<'a> {
     /// the payload being uninitialized being that type's
     /// ordinary content (a read of the payload itself still
     /// raises at its own point of use, exactly as the payload
-    /// of a written `MaybeUninit::uninit()` value does). At
-    /// any other place the read stays the
-    /// `UninitializedRead` the untyped layer reports.
+    /// of a written `MaybeUninit::uninit()` value does). At a
+    /// place whose declared type is a provably single-valued
+    /// zero-sized type the marker likewise IS the value:
+    /// conversion elides a zero-sized store (the value has no
+    /// bytes to write), so the slot an element sequence or an
+    /// allocation holds for such an element stays the marker,
+    /// and the element denotes the type's one value -- the
+    /// judgement the return-place read makes for an unwritten
+    /// zero-sized `_0` and the slice machinery's elided-store
+    /// rescue makes for a slice element. At any other place
+    /// the read stays the `UninitializedRead` the untyped
+    /// layer reports.
     fn uninit_read_value(
         &self,
         ty: Option<&Ty>,
@@ -3429,9 +3438,11 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         match ty {
             Some(t) if is_maybe_uninit_ty(t) => Ok(maybe_uninit_form(Value::Uninit)),
-            _ => {
-                Err(InterpError::UninitializedRead { func, place })
-            }
+            Some(t) => match self.zst_single_value(t) {
+                Some(value) => Ok(value),
+                None => Err(InterpError::UninitializedRead { func, place }),
+            },
+            None => Err(InterpError::UninitializedRead { func, place }),
         }
     }
 

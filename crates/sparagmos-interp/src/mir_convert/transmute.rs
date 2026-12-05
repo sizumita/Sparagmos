@@ -1127,6 +1127,69 @@ let inner = match (&src, target) {
                     None => ir::Rvalue::Use(op),
                 }
             }
+            // Fieldless enum -> thin pointer: the discriminant
+            // value as an address-only pointer. One-field
+            // wrapper over a fieldless enum -> thin pointer:
+            // the field's discriminant, the same reading
+            // through the wrapper the integer arm below makes
+            // (the `mem::Alignment` shape). One-field wrapper
+            // over an integer -> thin pointer: the field as the
+            // address. These are the compositions of the
+            // ADT -> integer arm below with the integer -> thin
+            // pointer arm above, which MIR inlining presents as
+            // single casts: the allocator's zero-size path
+            // reaches `NonNull::without_provenance` with the
+            // layout's alignment, and the folded body holds one
+            // cast from the `Alignment` value straight to the
+            // dangling `*mut u8` / `*mut T`. The result is the
+            // address-only reference the integer arm produces:
+            // it denotes no place, which is exactly what a
+            // zero-sized buffer's pointer must do -- every
+            // element access against it is a zero-width access
+            // the memory model serves from the value alone.
+            (Some(mir::Ty::Adt(def, args)), t) if is_thin_ptr_ty(t) => {
+                if let Some(table) = self.fieldless_enum_discriminants(def) {
+                    ir::Rvalue::EnumToPtr(v.clone(), table)
+                } else if let Some(field_ty) =
+                    self.single_field_ty(def, args)
+                {
+                    if let mir::Ty::Adt(fdef, _) = &field_ty {
+                        match self.fieldless_enum_discriminants(fdef) {
+                            Some(table) => match self.field_operand(
+                                body,
+                                operand,
+                                v,
+                                0,
+                                &field_ty,
+                            ) {
+                                Some(op) => {
+                                    ir::Rvalue::EnumToPtr(op, table)
+                                }
+                                None => unsupported(),
+                            },
+                            None => unsupported(),
+                        }
+                    } else if matches!(
+                        field_ty,
+                        mir::Ty::Int(_) | mir::Ty::Uint(_)
+                    ) {
+                        match self.field_operand(
+                            body,
+                            operand,
+                            v,
+                            0,
+                            &field_ty,
+                        ) {
+                            Some(op) => ir::Rvalue::IntToPtr(op),
+                            None => unsupported(),
+                        }
+                    } else {
+                        unsupported()
+                    }
+                } else {
+                    unsupported()
+                }
+            }
             // Fieldless enum -> integer: the discriminant value.
             // Single-field struct -> integer of exactly the
             // field's type: the field itself (the struct is a
