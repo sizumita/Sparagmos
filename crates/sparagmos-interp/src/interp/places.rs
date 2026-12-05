@@ -2567,11 +2567,18 @@ impl<'a> Interpreter<'a> {
         // appended to the base -- and take the buffer
         // pointer of the aggregate it leaves, exactly as
         // for a vector born in the real form.
-        if let Resolved::Place { .. } = base {
+        if matches!(
+            base,
+            Resolved::Place { .. } | Resolved::Alloc { .. }
+        ) {
             let mut chain = base.clone();
-            if let Resolved::Place { projection, .. } = &mut chain {
-                projection.push(RefProj::Field(0));
-                projection.push(RefProj::Field(0));
+            match &mut chain {
+                Resolved::Place { projection, .. }
+                | Resolved::Alloc { projection, .. } => {
+                    projection.push(RefProj::Field(0));
+                    projection.push(RefProj::Field(0));
+                }
+                _ => unreachable!("checked above"),
             }
             self.materialise_string_root_for_chain(frames, &chain);
             if let Ok(held) = self.read_resolved_peek(frames, base) {
