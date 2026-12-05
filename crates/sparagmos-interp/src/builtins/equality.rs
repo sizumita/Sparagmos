@@ -1998,13 +1998,26 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
         // A `String` in its real aggregate form denotes the
         // string its buffer holds (see
         // `string_from_real_aggregate`): against a string side
-        // it orders as that string.
+        // it orders as that string. The partner may denote
+        // its string in the same aggregate form -- the shape a
+        // string loaded out of stored storage takes, a
+        // B-tree node's key above all -- or in the element
+        // form: the pair then orders as the two texts, as
+        // `values_equal` already judges the same pair for
+        // equality. (Without the aggregate partner arm the
+        // pair fell to the structural comparison below, which
+        // orders the aggregates by their bookkeeping fields
+        // and resolves the buffer pointer to the single
+        // element at its recorded projection, so two stored
+        // strings sharing a first byte, a capacity and a
+        // length ordered Equal however their remaining bytes
+        // differed.) A partner that yields no string
+        // denotation decides nothing here, and the pair keeps
+        // the structural comparison below.
         for (side, other, flip) in [(&*a, &*b, false), (&*b, &*a, true)] {
             // The element form of the same value (the shape
             // the return-boundary translation produces) reads
-            // the same way, but only against a string side:
-            // the shortcut never decides a comparison between
-            // two aggregate-shaped values.
+            // the same way.
             let text = match self.string_from_real_aggregate(frames, side)? {
                 Some(text) => Some(text),
                 // The element form, under the one-field
@@ -2017,6 +2030,18 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
                 let ord = match other {
                     Value::Str(y) => text.as_bytes().cmp(y.as_bytes()),
                     Value::Bytes(y) => text.as_bytes().cmp(y.as_slice()),
+                    Value::Enum { .. } => {
+                        match self
+                            .string_from_real_aggregate(frames, other)?
+                            .or_else(|| {
+                                self.string_from_element_form(other)
+                            }) {
+                            Some(other_text) => text
+                                .as_bytes()
+                                .cmp(other_text.as_bytes()),
+                            None => continue,
+                        }
+                    }
                     _ => continue,
                 };
                 return Ok(Some(if flip { ord.reverse() } else { ord }));
