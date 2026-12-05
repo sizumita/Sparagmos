@@ -3921,3 +3921,101 @@ this pass; every figure is within noise of pass 25.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 34 (storage-less slice reading requires the canonical dangling address)
+
+The thirty-fourth phase-2 pass is a fix-forward for
+the one regression the snapshot pass's landing
+introduced (official measurement run 47507903062,
+head 95c1ead: gain 0 / loss 1,
+`tests/ui/intrinsics/panic-uninitialized-zeroed.rs`
+pass to fail in the default revision). The
+storage-less arm the snapshot pass added to
+`slice_elements_ref` took any fat pointer whose base
+is a bare address with no storage behind it as a
+construction snapshot and materialised one
+uninitialised slot per element for the length word.
+For an invalid fat reference -- a `&[u8]` or `&str`
+value `mem::uninitialized` leaves behind, returned
+through a generic wrapper and dropped unread at the
+end of the call statement, the shape the lost record
+exercises without strict initialisation checks --
+both words are the uninitialised fill
+(0x0101010101010101), so the reading tried to
+materialise that many slots and the host process
+aborted on the allocation (memory allocation of
+4629771061636907072 bytes failed).
+
+The reading now requires the base to be the
+canonical dangling address -- the element alignment
+itself, a power of two, the address this memory
+model serves every zero-sized allocation (see
+`GuestAllocator::zst_dangling`). The genuine
+snapshot population measures exactly that shape
+(base the alignment, lengths the construction
+counts 1 through 6 across the snapshot battery).
+A bare address of any other shape denoting no
+storage is not a construction snapshot: the fat
+pointer was decoded from bytes no construction
+wrote, its length word is the same unvalidated data
+as its base, and the reading declines to the
+resolution error it reported before the snapshot
+pass, so the drop glue finds nothing to enumerate
+and the guest survives. No other reading changes;
+the sibling snapshot consumers (the glue's
+snapshot translation, the subslice re-base, the
+snapshot-buffer reading) all reach the elements
+through this one arm or through lengths the vector
+aggregate itself records.
+
+The pinned battery (`driver_uninit_fatref`, 4 tests,
+both configurations): an uninitialised `&[u8]` and
+an uninitialised `&str` returned through a generic
+wrapper and dropped unread, both in sequence (the
+lost record's in-process shape), and a genuine
+storage-less buffer (macro-built zero-sized vectors
+and a boxed slice over one) still reading through
+the narrowed arm. `driver_snapshot_len` stays at
+12 passed / 0 failed. Each invalid shape is verified
+to abort the unfixed driver with the record's own
+allocation failure and to survive on the base
+commit's driver (3a88f7c1) and on this one.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, btree-range 16, snapshot-len 12,
+collect-in-place 9, fix1210-nested-collect 2).
+Suites, recounted from the raw `test result` lines:
+driver 2,753 passed / 0 failed (2,749 + the 4 new);
+workspace 952 passed / 0 failed (unchanged). One
+guestmem resident-pages test flaked under parallel
+load in a first workspace run (an RSS accounting
+panic); it passes in isolation and in the full
+recount.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass.
+
+| kernel | legacy ea7df229 | pass 28 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.30 s | 13.74 s | 2.30x |
+| fib_rec | 9.758 s | 16.94 s | 18.76 s | 1.92x |
+| matmul_kernel | 5.350 s | 12.72 s | 11.58 s | 2.16x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.34 s | 1.80x |
+| fib_rec_s | 0.272 s | 0.45 s | 0.45 s | 1.65x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.70 s | 2.51x |
+| string_concat_s | 0.267 s | 0.31 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

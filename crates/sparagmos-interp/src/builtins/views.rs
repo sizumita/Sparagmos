@@ -1056,14 +1056,32 @@ impl<'a> Interpreter<'a> {
                 // elided plans) supplies the type's single
                 // value from the slot, exactly as for an elided
                 // store into materialised storage.
-                if matches!(&**base, Value::Ref(RefTarget::Address(_)))
-                    && self.deref_value(frames, base).is_err()
-                {
-                    let elems = vec![Value::Uninit; *len as usize];
-                    return Ok((
-                        SliceElems::Values(Cow::Owned(elems)),
-                        *len,
-                    ));
+                // The base must be the canonical dangling
+                // address -- the element alignment itself, the
+                // address this memory model serves every
+                // zero-sized allocation (see
+                // `GuestAllocator::zst_dangling`) -- for the
+                // reading above to take the length word as a
+                // count of stored-nowhere elements. A bare
+                // address of any other shape denoting no
+                // storage is not a construction snapshot: the
+                // fat pointer was decoded from bytes no
+                // construction wrote (an invalid value
+                // `mem::uninitialized` leaves behind, above
+                // all), its length word is the same unvalidated
+                // data as its base, and the reading declines to
+                // the resolution below, which reports it as the
+                // error it is.
+                if let Value::Ref(RefTarget::Address(addr)) = &**base {
+                    if addr.is_power_of_two()
+                        && self.deref_value(frames, base).is_err()
+                    {
+                        let elems = vec![Value::Uninit; *len as usize];
+                        return Ok((
+                            SliceElems::Values(Cow::Owned(elems)),
+                            *len,
+                        ));
+                    }
                 }
                 let base = self.resolve_ref(frames, base)?;
                 // A fat pointer of length 1 over a scalar
