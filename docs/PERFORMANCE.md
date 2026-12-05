@@ -4019,3 +4019,111 @@ this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 36 (B-tree owned `String` keys)
+
+The thirty-sixth phase-2 pass closes the owned-`String`-
+key family the B-tree range pass recorded: inserting six
+distinct `String` keys left a length-1 map whose `get`
+found nothing, in the MIR configuration only. The tree's
+construction and the search's navigation were never at
+fault -- the keys the search compared were misread.
+`Ord::cmp` is served by the modelled value comparison in
+every configuration (the claim is not a retired family),
+and that comparison judged a stored `String` -- one
+loaded out of a collection's storage, which takes the
+real aggregate form -- only against a bare string side.
+Two aggregate-shaped sides fell to the structural
+comparison, which orders the aggregates by their
+bookkeeping fields and resolves the buffer pointer to
+the single element at its recorded projection (the
+first byte): two stored strings sharing a first byte, a
+capacity and a length ordered `Equal` however their
+remaining bytes differed, and a stored string against a
+local aggregate string could stop on the structural
+mismatch outright. The B-tree search, comparing the
+probe key against the keys in node storage, therefore
+found every probe equal to the first key (inserts
+replaced it, the length stayed 1) or walked past the
+key it sought. The equality comparison already judged
+the same pair by the two texts; the ordering comparison
+now does the same -- when a side denotes its string in
+the real aggregate form or the element form and the
+partner is an aggregate that denotes its string in
+either form, the pair orders as the two texts. No
+`Builtin` kind retires in this pass; the fix is the one
+partner arm in `values_cmp`, and it is not B-tree- or
+`String`-specific: sorting or binary-searching stored
+strings, and ordering a `(String, i32)` pair, stood on
+the same judgement.
+
+The pinned battery (`driver_btree_string_keys`, 12
+tests, both configurations unless noted):
+`format!`-built keys (the headline shape), a 60-key
+tree with splits, height growth, overwrite / remove
+churn and the key-value ends, the empty key,
+shared-prefix keys and long heap keys, keys built by a
+collect into a `Vec` first, unsorted word keys, ranges
+over `String` keys and the set's range (MIR
+configuration; the default configuration keeps the
+range step's recorded stop, pinned), a `BTreeSet<String>`,
+the entry API, the stored-string ordering judgement
+pinned directly (element pairs, element against local,
+pair fields, `binary_search`, a `sort_by` over stored
+strings), and `String` values as the control.
+
+Named remainders, all verified identical on the base:
+a `collect`-built `BTreeMap` stops at the bulk build in
+both configurations (the collect entry's family);
+ordering two `Box<String>` values read out of a `Vec`
+answers `Greater` for an ascending pair in the MIR
+configuration (the stored-box pair presentation of the
+box-pointee comparison); `slice::sort` /
+`sort_unstable` with the default comparator over a
+collected `Vec<String>` leave the order untouched in
+the MIR configuration (the function-item comparator
+route; a `sort_by` closure over the same vector orders
+correctly); the `&mut I` blanket-adapter composition
+stop and the hand-written-`Drop` value-type drop stop
+stand as recorded by the iteration lanes.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, btree-range 16, snapshot-len 12,
+collect-in-place 9). Suites, recounted from the raw
+`test result` lines: driver driver 2,767 passed / 3 failed
+(2,758 + the 12 new; the failures are the base's
+two known-red element-copy tests,
+`pair_collect_trusted_len` and
+`adapters_over_owned_vec`, and the stdout-bounding
+guest that hangs identically on the pristine base
+in this environment and was killed in-suite); workspace
+952 passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code path
+is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 12.65 s | 2.11x |
+| fib_rec | 9.758 s | 16.78 s | 17.14 s | 1.76x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.64 s | 1.99x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.61x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.28 s | 0.57 s | 2.13x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.
