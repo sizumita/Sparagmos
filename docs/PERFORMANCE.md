@@ -4378,3 +4378,40 @@ path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 35 (element-copy denomination)
+
+Bulk element copies and whole-sequence reads of
+multi-field aggregate elements are denominated by the
+whole element: the modelled Clone's element extraction
+serves a handle-held block from its held fiction, and
+the typed bulk read, the element-position write and
+the absorbed pointer offset all record the whole
+element type beside the width (never for a one-byte
+element). Proof file driver_elem_copy_denom.rs, 9
+tests, both configurations.
+
+Suites (raw test result lines, SPARAGMOS_MIR_SYSROOT
+unset): driver 2,758 passed / 0 failed (2,749 on the
+base + the 9 new); workspace 952 passed / 0 failed
+(unchanged). All 30 sysroot proof files green: 331
+passed / 0 failed (322 recorded + the 9 new).
+
+End-to-end driver runs (sparagmos-driver run,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 12.21 s | 2.04x |
+| fib_rec | 9.758 s | 16.78 s | 16.47 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.39 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.69 s | 2.47x |
+| string_concat_s | 0.267 s | 0.28 s | 0.27 s | 1.01x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

@@ -3833,7 +3833,8 @@ impl<'a> Interpreter<'a> {
                     }
                 };
                 let elem_size = baked_size.or_else(|| self.offset_elem_size_of(body, ptr_op));
-                self.ptr_offset_value(frames, base, count, elem_size, false)
+                let elem_ty = self.offset_elem_ty_of(body, ptr_op);
+                self.ptr_offset_value(frames, base, count, elem_size, false, elem_ty.as_ref())
             }
             Rvalue::BoxDerefTransmute(operand) => {
                 // The cast yields a pointer to the box's pointee.

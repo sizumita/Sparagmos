@@ -1777,6 +1777,27 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The pointee type an offset operand's declared type
+    /// names (the type [`Self::offset_elem_size_of`] prices
+    /// to a size): the denomination an absorbed offset over
+    /// an element block records beside the width, so the
+    /// block's untyped whole-sequence readers can price
+    /// its elements at the type the guest's own pointer
+    /// arithmetic denominated them in.
+    pub(crate) fn offset_elem_ty_of(&self, body: &Body, op: &Operand) -> Option<Ty> {
+        let place = match op {
+            Operand::Copy(place) | Operand::Move(place) => place,
+            Operand::Constant(_) => return None,
+        };
+        if !place.projection.is_empty() {
+            return None;
+        }
+        match body.local_tys.get(place.local.0)? {
+            Ty::Ref(pointee) => Some((**pointee).clone()),
+            _ => None,
+        }
+    }
+
     /// The canonical address of a pointer value: the address
     /// is the pointer's identity for every address purpose in
     /// the model — pointer-to-integer casts produce it,
@@ -5753,6 +5774,7 @@ impl<'a> Interpreter<'a> {
         elem_size: Option<u64>,
         disp: Option<i128>,
         count: i128,
+        elem_ty: Option<&Ty>,
     ) -> Option<InterpResult<Vec<RefProj>>> {
         let size = elem_size?;
         if !self.is_elem_block(id) {
@@ -5855,6 +5877,29 @@ impl<'a> Interpreter<'a> {
         // accesses already follow; a conflicting later
         // denomination poisons the record, as there).
         self.record_elem_block_width(id, size);
+        // The offset's pointee type, when the caller knows
+        // it, is the same denomination in stronger form:
+        // record it beside the width (first writer wins, as
+        // there) so the block's whole loads can decode its
+        // elements at the type they were addressed with,
+        // instead of refusing for want of a type on record.
+        // The type must price at the offset's own element
+        // size: a denomination that disagrees with the
+        // width the offset itself used is not this block's.
+        if let Some(ty) = elem_ty {
+            // A one-byte element denominates nothing its
+            // width does not already say, and letting it
+            // claim the block is what breaks mixed blocks:
+            // a raw table's control-byte arithmetic would
+            // otherwise denominate the whole table in bytes
+            // ahead of its bucket accesses.
+            if size > 1
+                && self.ty_size_full(ty) == Some(size)
+                && self.alloc_ty(id).is_none()
+            {
+                self.record_alloc_ty(id, ty.clone());
+            }
+        }
         Some(Ok(vec![RefProj::Index(idx)]))
     }
 
@@ -5871,6 +5916,7 @@ impl<'a> Interpreter<'a> {
         count: i128,
         elem_size: Option<u64>,
         wrapping: bool,
+        elem_ty: Option<&Ty>,
     ) -> InterpResult<Value> {
         if count == 0 {
             return Ok(base);
@@ -5915,11 +5961,11 @@ impl<'a> Interpreter<'a> {
         };
         match base {
             Value::Ref(target) => Ok(Value::Ref(
-                self.offset_target(target, frames, count, elem_size, disp, wrapping)?,
+                self.offset_target(target, frames, count, elem_size, disp, wrapping, elem_ty)?,
             )),
             Value::FatRef { base, len } => match *base {
                 Value::Ref(_) => {
-                    let base = self.ptr_offset_value(frames, *base, count, elem_size, wrapping)?;
+                    let base = self.ptr_offset_value(frames, *base, count, elem_size, wrapping, elem_ty)?;
                     Ok(Value::FatRef {
                         base: Box::new(base),
                         len,
@@ -5975,7 +6021,7 @@ impl<'a> Interpreter<'a> {
             },
             Value::DynRef { base, vtable } => match *base {
                 Value::Ref(_) => {
-                    let base = self.ptr_offset_value(frames, *base, count, elem_size, wrapping)?;
+                    let base = self.ptr_offset_value(frames, *base, count, elem_size, wrapping, elem_ty)?;
                     Ok(Value::DynRef {
                         base: Box::new(base),
                         vtable,
@@ -6005,6 +6051,7 @@ impl<'a> Interpreter<'a> {
         elem_size: Option<u64>,
         disp: Option<i128>,
         wrapping: bool,
+        elem_ty: Option<&Ty>,
     ) -> InterpResult<RefTarget> {
         match target {
             RefTarget::Place {
@@ -6067,7 +6114,7 @@ impl<'a> Interpreter<'a> {
                 // is attempted and the displacement is carried,
                 // as for a static.
                 if let Some(absorbed) =
-                    self.alloc_offset_absorb(id, &projection, elem_size, disp, count)
+                    self.alloc_offset_absorb(id, &projection, elem_size, disp, count, elem_ty)
                 {
                     return absorbed.map(|projection| RefTarget::Alloc { id, projection });
                 }

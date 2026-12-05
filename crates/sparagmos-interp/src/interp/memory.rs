@@ -7175,6 +7175,28 @@ impl<'a> Interpreter<'a> {
             projection.first()
         {
             let (offset, len) = (*offset, *len);
+            // A whole-value write at a window position with
+            // no following step: the window is the pointer's
+            // provenance (a spare-capacity slice the store's
+            // destination was indexed out of), and the value
+            // -- denominated by the caller's type as one
+            // element -- occupies the window's first element.
+            // Composing has no step to compose with, and the
+            // demote below would price the window in the
+            // block's units and splice the value's fields
+            // across them; the element position at the
+            // window's head is the position the store
+            // denotes.
+            if projection.len() == 1 && root_ty.is_some() {
+                return self.alloc_element_write(
+                    frames,
+                    id,
+                    original,
+                    &[RefProj::Index(offset)],
+                    value,
+                    root_ty,
+                );
+            }
             let composed: Option<Vec<RefProj>> =
                 match projection.get(1) {
                     Some(RefProj::Index(j)) => {
@@ -9359,10 +9381,34 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         // The recording `shaped_store` keeps, for a bulk
         // access that knows its element type (see there).
+        // The access denominates the block by the whole
+        // element type, not only by its width: the type is
+        // the same evidence in stronger form, and a block
+        // left memory-resident by typed accesses (its
+        // handle fiction flushed element by element) is
+        // otherwise left with a width and no type, which
+        // the block's untyped whole-sequence readers (a
+        // modelled clone's element extraction) cannot
+        // price -- they fall to the base position's first
+        // element and distribute its fields as the
+        // sequence. First writer wins, as for the width;
+        // the type stands only when it prices at the
+        // width on record (a caller's narrower unit -- a
+        // shaped access's lane -- is not the block's
+        // element type, and recording it would misprice
+        // every later access).
         if let (Resolved::Alloc { id, .. }, Some(ty)) = (target, elem) {
             if self.is_elem_block(*id) {
                 if let Some(size) = self.ty_size(ty) {
+                    let width_ok = size > 1
+                        && match self.elem_block_width(*id) {
+                            Some(w) => w == size,
+                            None => true,
+                        };
                     self.record_elem_block_width(*id, size);
+                    if width_ok && self.alloc_ty(*id).is_none() {
+                        self.record_alloc_ty(*id, ty.clone());
+                    }
                 }
             }
         }
@@ -9776,6 +9822,9 @@ fn truncate_to_declared_array(
                 if let Some(size) = self.ty_size_full(ty) {
                     if size > 0 {
                         self.record_elem_block_width(*id, size);
+                        if size > 1 && self.alloc_ty(*id).is_none() {
+                            self.record_alloc_ty(*id, ty.clone());
+                        }
                     }
                 }
             }
