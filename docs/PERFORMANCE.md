@@ -3029,3 +3029,180 @@ median of 5):
 Every kernel is within noise of pass 25.
 vec_push_sum_s remains above the gate at 2.39x, the
 standing performance debt, unchanged in kind.
+## 2026-12-05 — phase 2, pass 29 (core error-type formatting through collected bodies)
+
+The twenty-ninth phase-2 pass closes the family
+lane 26 left named: core error-type formatting
+through collected bodies. The census for the
+family: `Utf8Error`'s `Display` unserved in both
+configurations (its `Debug` and accessors already
+native-identical), the `Utf8Chunks` iterator's own
+`Debug` stopping in the MIR configuration on a
+displaced-pointer read inside core's lossy `Debug`
+rendering, and — lane 27's remainder — the MIR
+configuration's `Ipv4Addr::to_string` stopping at
+a displaced-pointer read inside its `Display`
+body. All three trace to one root.
+
+Rust 1.100's `fmt` bodies for these types read
+their literal pieces out of a single packed
+constant template block: the `Arguments` pieces
+array is materialised as one `Bytes` constant
+(`Utf8Error::fmt`'s block is 49 bytes:
+`[26, "invalid utf-8 sequence of ", 192, 18,
+" bytes from index ", 192, 0]`). `Arguments::new`
+forms pointers offset INTO the block, and
+`fmt::write` copies the piece bytes out through
+`Vec::append_elements` / `copy_nonoverlapping`.
+The interpreter's pointer-offset judgement for a
+bare value target (`offset_target`'s
+`RefTarget::Value` arm) resolved an in-bounds
+offset eagerly: it extracted the element AT the
+offset and made that scalar the pointer's new
+base. A single load through such a pointer still
+denotes the right byte, but the base no longer
+carries the sequence, so the copy's sibling reads
+(projecting `Index(i)` for each following element)
+hit the extracted scalar and stopped (`index 16
+past the end of the stored value (length 16)`);
+through `println!` the stop surfaced as the
+exit-cleanup already-borrowed panic.
+Guest-authored bodies never hit it because guest
+format pieces are individual `Str` constants; the
+packed block is how collected core/std bodies
+spell their templates. `Ipv4Addr`'s `Display`
+builds its pieces the same way, and core's lossy
+`Debug` string form walks the same template
+machinery — the two displaced-pointer stops (2
+bytes in) are the same eager extraction seen from
+the read side.
+
+The fix is one judgement, in
+`crates/sparagmos-interp/src/interp/address.rs`
+(+41 lines, the pass's only source change): for a
+`Value::Tuple` / `Value::Bytes` target with an
+empty projection path, an in-bounds offset whose
+count is denominated in the value's own index
+units (always for `Tuple`; for `Bytes` only when
+the element size is one byte or unknown — a byte
+constant's indices denominate in bytes) now keeps
+the parent value and records the offset as an
+`Index` projection — the parent-preserving form
+the one-past-the-end case and the already
+projected arm already produce. Out-of-range and
+negative counts, and wider-element counts over a
+`Bytes` value, keep the eager path and its
+verdicts, including its errors. There is no type-
+or family-specific condition anywhere: the rule
+is about value shape and denomination only.
+
+Measured over the battery below, in the MIR
+configuration everything is native-identical:
+`Utf8Error`'s `Display` through `format!`,
+`println!` and `write!` into a `String`, across
+the invalid-byte and incomplete-sequence shapes
+(`error_len` 1, 2 and 3, `valid_up_to` at the
+start, middle and end of a slice), and with
+width flags (this `Display` impl ignores width
+natively, and the MIR configuration now matches);
+`String::from_utf8`'s error `Display` and
+`Debug`; the `FromUtf8Error` `Display` chain;
+a `Utf8Error` inside a guest error enum's
+`Display` and inside `Box<dyn Error>`. The
+mechanism generalises past the family: the
+`ParseIntError` `Display` bodies (empty, invalid
+digit, overflow) and both `CharTryFromError`
+`Display` bodies — the same packed-template walk —
+are native-identical in the MIR configuration
+too. The `Utf8Chunks` `Debug` renders the lossy
+source string natively, escapes included, before
+and after a `next()` step. `Ipv4Addr`'s `Display`
+(`println!` and `to_string`) is native-identical
+in the MIR configuration, and stays served by
+the default configuration's model. On the base
+commit every one of these guests fails in the
+MIR configuration (the template-walk guests exit
+101 through the cleanup cascade; the chunks and
+`Ipv4Addr` guests exit 2 on the displaced read).
+
+Four remainders, recorded here:
+
+- `Utf8Error`'s `Display` in the DEFAULT
+  configuration still stops: the structural
+  formatter refuses ADT values ("its impl lives
+  in unconverted code"). No collected body exists
+  in that configuration; serving it would take a
+  per-type model. The pass claims the MIR
+  configuration for this family.
+- `Utf8Error::to_string` on this base still
+  routes through the `ToStringToString` claim to
+  the structural formatter in the MIR
+  configuration as well. With lane 27's
+  retirement of that kind (PR #1207, in flight)
+  composed with this pass's fix, the composition
+  was verified fully native-identical in a local
+  experiment; it closes when #1207 lands and
+  this branch is rebased, and is deliberately
+  not pinned in the battery.
+- `Ipv4Addr` with width flags (`{:>20}`) in the
+  MIR configuration stops in `Formatter::pad` at
+  the modelled `str::Chars` state judgement
+  ("type mismatch in std::str::Chars state:
+  expected an element pointer into a value
+  snapshot, found reference") — the pad path
+  meeting modelled iterator state, a different
+  mechanism from this pass's. The default
+  configuration serves it through its model, and
+  plain width on `str` / integer values works in
+  both configurations.
+- The `Utf8Chunks` `Debug` in the DEFAULT
+  configuration still renders its `source` field
+  as a byte list and stops direct chunk stepping
+  at the modelled `next` — pre-existing,
+  unchanged by this pass.
+
+Proof: driver_utf8_error_fmt.rs, nine tests —
+the both-configuration control (the error's
+`Debug` and accessors), the `Display` routes and
+shapes, the incomplete-sequence forms, the
+`from_utf8` chain, the guest-enum and boxed
+forms, the chunks `Debug`, the `Ipv4Addr`
+template walk in both configurations, and the
+neighbouring core error `Display` bodies. The
+existing sysroot proofs stay green (fmt 9, io 6,
+readline 7, uninit-read 5, str-claims 7,
+const-views 10, enum-str 11, vec-string-bytes 9,
+boxed-enum-cast 8, vec-string-growth 10,
+alloc-claims 7, drain-splice 9, rc-raw 10,
+extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal
+23, slice-first 21, panic-claims 20, str-lossy
+11 — 233 in all, 242 with the new file). Suites,
+recounted from the raw `test result` lines:
+driver 2,669 passed / 0 failed (2,660 + 9 new);
+workspace 951 passed / 0 failed (951 + 0 — the
+fix carries no new workspace unit test, its
+proof is the driver battery).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5; the comparison column is
+pass 25, the latest entry on this branch's base —
+passes 26–28 are the sibling lanes landing
+separately):
+
+| kernel | legacy ea7df229 | pass 25 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 12.15 s | 2.03x |
+| fib_rec | 9.758 s | 16.68 s | 16.97 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.39 s | 10.37 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.62x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.55x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.69 s | 2.46x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.04x |
+
+Every kernel is within noise of pass 25.
+vec_push_sum_s remains above the gate at 2.46x,
+the standing performance debt, unchanged in kind.
