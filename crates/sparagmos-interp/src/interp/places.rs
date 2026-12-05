@@ -2501,6 +2501,34 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // The chain's base holds no real aggregate: the
+        // vector is in its abstract or modelled form (a
+        // string's bare text above all), so the first-element
+        // reference the fallback below forms denotes the
+        // value itself, and a write through the pointer the
+        // guest forms from it meets the abstract form where
+        // its buffer belongs. Materialise the root first --
+        // the preparation the buffer-chain reads perform
+        // (see `materialise_string_root_for_chain`), entered
+        // here with the chain's own two wrapper steps
+        // appended to the base -- and take the buffer
+        // pointer of the aggregate it leaves, exactly as
+        // for a vector born in the real form.
+        if let Resolved::Place { .. } = base {
+            let mut chain = base.clone();
+            if let Resolved::Place { projection, .. } = &mut chain {
+                projection.push(RefProj::Field(0));
+                projection.push(RefProj::Field(0));
+            }
+            self.materialise_string_root_for_chain(frames, &chain);
+            if let Ok(held) = self.read_resolved_peek(frames, base) {
+                if crate::builtins::vec_real_aggregate_parts(&held).is_some() {
+                    if let Some(ptr) = Self::real_vec_buffer_ptr(&held) {
+                        return Ok(Resolved::Value(ptr, Vec::new()));
+                    }
+                }
+            }
+        }
         let target = match base {
             Resolved::Place {
                 frame_pos,

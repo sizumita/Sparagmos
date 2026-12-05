@@ -3206,3 +3206,132 @@ separately):
 Every kernel is within noise of pass 25.
 vec_push_sum_s remains above the gate at 2.46x,
 the standing performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 27 (String::retain real-body execution)
+
+The twenty-seventh phase-2 pass closes the
+`String::retain` family under the MIR sysroot. The
+census differs from the retirement passes: the claim
+(`Builtin::StringRetain`) already sits in the alloc
+family's retirement list (pass 14), so std's own
+body was demanded all along -- and stopped, or
+silently lost its compaction, over every string the
+value model had not itself built in the real
+aggregate form. The body takes its buffer pointer
+out of the receiver through the `as_mut_vec` field
+chain, compacts the buffer in place with `ptr::copy`
+over that pointer, and commits the new length
+through `set_len` -- directly, or from the panic
+guard's `Drop` when the predicate panics.
+
+Three mechanism defects stood between the body and
+native-identical runs, none of them retain-specific:
+
+- The buffer-chain read went through the borrowing
+  read (`read_resolved_ref_typed`, the ordinary
+  `read_place` path), which never performed the
+  materialisation preparation the owned read
+  performs. Over the abstract string form (what the
+  `ToOwned` / `From` conversions leave in the slot)
+  the structural walk stands still, so the pointer
+  the body took was the string value itself, interned
+  as a constant block, and the compaction copy's
+  destination resolved to a constant aggregate --
+  the family's recorded stop ("expected mutable
+  place, found constant aggregate"). The borrowing
+  read now prepares the root exactly as the owned
+  read does, and the preparation also rebuilds a
+  modelled-form vector (the element list a
+  conversion or a literal leaves in the vector
+  position -- a string `from_utf8` built over a
+  `vec!` is the canonical case) in its real
+  aggregate form in the slot, the conversion the
+  codec store path applies to the same forms.
+- A byte-priced write into a handle-held element
+  block whose held value is a complete byte tuple --
+  exactly the blocks the string/vector
+  materialisation mints -- was served from guest
+  memory alone, on the premise that the held value's
+  slots at byte positions are uninitialised and
+  defer to memory on read. Their element readers
+  consult the held value, so the write landed in
+  memory nobody read back: the compaction copy (and
+  any raw `as_mut_ptr` write over a modelled
+  element-list vector -- a `vec!` literal, a
+  `to_vec` result) was silently lost, and the
+  retained string came out as its uncompacted prefix
+  at the truncated length. The route now applies
+  only where the held value does not cover the
+  position; a covered position falls through to the
+  projected write that updates the held value.
+- The buffer-chain completion that forms the
+  pointer at a place walk's end (`buf_chain_pointer`)
+  performs the same preparation before falling back
+  to a first-element reference over the abstract
+  form.
+
+Two neighbouring shapes stay as they stand,
+recorded as remainders:
+
+- A `String` nested in a guest struct's field: the
+  place walk loses the declared type at the ADT
+  field step (the interpreter keeps no field-type
+  table for ADT instances), so neither the chain
+  preparation nor the buffer-chain completion, both
+  keyed on the root local's type, engages for it,
+  and the body stops with the family's original
+  constant-aggregate error.
+- A raw pointer formed by `String::as_ptr` /
+  `String::as_mut_ptr` over a string still in the
+  abstract form denotes the string value itself:
+  reads through it see the right bytes, its identity
+  compares equal to the source literal's address,
+  and a write through it stops at the place walk.
+
+Proof: driver_string_retain.rs, nineteen tests --
+retain over every formation (`from`, `to_owned`,
+`to_string`, `from_utf8(vec!...)`, `collect`,
+push-built, `format!`-built), closures capturing
+mutable state and a threshold, remove-all /
+remove-none, the empty string, multi-byte UTF-8
+(char-boundary-exact compaction), the predicate
+panicking mid-way and on the first / last char
+(the panic guard's truncation reproduced exactly,
+observed through `catch_unwind`), retain through
+`&mut` parameter and `Box` deref chains, retain
+composed with `push_str` / `pop` / `push`, spare
+capacity and pre-shrunk strings, and the raw-write
+siblings (`into_bytes` + `as_mut_ptr`, a `vec!`
+literal's buffer). The existing sysroot proofs
+stay green (fmt 9, io 6, readline 7, uninit-read
+5, str-claims 7, const-views 10, enum-str 11,
+vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11).
+Suites, recounted from the raw `test result`
+lines: driver 2,679 passed / 0 failed (2,660 + 19
+new); workspace 951 passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 25 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 12.41 s | 2.07x |
+| fib_rec | 9.758 s | 16.68 s | 17.49 s | 1.79x |
+| matmul_kernel | 5.350 s | 10.39 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.62x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.55x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.69 s | 2.47x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.05x |
+
+Every kernel is within noise of pass 25 (the host
+carried the sibling lanes' suite runs during this
+pass; the fib_rec figure carries that contention).
+vec_push_sum_s remains above the gate at 2.47x, the
+standing performance debt, unchanged in kind.

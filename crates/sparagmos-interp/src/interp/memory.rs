@@ -2912,12 +2912,58 @@ impl<'a> Interpreter<'a> {
         let Ok(mut value) = self.load_local(frame, *local) else {
             return;
         };
-        if !matches!(value, Value::Str(_)) {
+        if matches!(value, Value::Str(_)) {
+            let name = name.clone();
+            self.materialise_str_slot_for_ty(&mut value, &name);
+            let _ = self.store_local(frames, frame, *local, value);
             return;
         }
-        let name = name.clone();
-        self.materialise_str_slot_for_ty(&mut value, &name);
-        let _ = self.store_local(frames, frame, *local, value);
+        // A root already in aggregate form whose vector is
+        // still in its modelled form (the element list a
+        // collection conversion or a literal formation
+        // leaves in the vector position): the chain walk
+        // takes the buffer pointer out of the vector
+        // fields, and the modelled form has no buffer field
+        // to take it from -- the walk stands still on the
+        // element list, and the pointer it manufactures
+        // denotes the value itself, which no write can
+        // mutate through (the compaction copy of an executed
+        // `String::retain` body over a string a conversion
+        // built from such a vector is the canonical case).
+        // Convert the vector to its real aggregate form in
+        // the slot -- the conversion the codec store path
+        // applies to the same forms (see `fat_shaped_value`)
+        // -- so the chain read takes the fresh element
+        // block pointer.
+        let converted = match name.as_str() {
+            "std::vec::Vec" | "alloc::vec::Vec" => {
+                match self.vec_modelled_to_real_form(&value) {
+                    Some(real) => {
+                        value = real;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            "std::string::String" | "alloc::string::String" => {
+                let mut done = false;
+                if let Value::Enum { fields, .. } = &mut value {
+                    if fields.len() == 1 {
+                        if let Some(real) =
+                            self.vec_modelled_to_real_form(&fields[0])
+                        {
+                            fields[0] = real;
+                            done = true;
+                        }
+                    }
+                }
+                done
+            }
+            _ => false,
+        };
+        if converted {
+            let _ = self.store_local(frames, frame, *local, value);
+        }
     }
 
     pub(crate) fn materialise_string_slot(&self, slot: &mut Value) {
@@ -3430,6 +3476,19 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         ty: Option<&Ty>,
     ) -> InterpResult<Cow<'x, Value>> {
+        // The same preparation the owned read performs (see
+        // `read_resolved_typed`): a buffer-chain read over a
+        // string or vector root still in an abstract or
+        // modelled form materialises the root first, so the
+        // projection below walks the real aggregate. The
+        // ordinary place read (`read_place`) reaches this
+        // borrowing form, not the owned one: without the
+        // preparation here, the chain reads an executed body
+        // performs -- the buffer pointer an executed
+        // `Vec::as_mut_ptr` takes out of the wrapper chain
+        // above all -- stood still on the abstract form and
+        // took the string value itself for the pointer.
+        self.materialise_string_root_for_chain(frames, target);
         match target {
             Resolved::Value(base, projection) => {
                 let value = match self.value_target_value(base, projection) {
@@ -8050,7 +8109,45 @@ impl<'a> Interpreter<'a> {
                             },
                             _ => None,
                         };
-                        if let Some(pos) = pos {
+                        // The route above is for positions
+                        // the held value does not denominate:
+                        // its slots there are uninitialised
+                        // and defer to the memory bytes. A
+                        // held value that is itself a byte
+                        // sequence covering the position --
+                        // the element block a string or
+                        // vector materialisation fills with
+                        // its bytes -- denominates the
+                        // position as its own element: the
+                        // block's element readers consult the
+                        // held value, not the memory, so a
+                        // memory-only write there is lost to
+                        // them. Those writes decline this
+                        // route and take the projected write
+                        // below (the entry mirror keeps the
+                        // memory image in step).
+                        let held_covers = pos.is_some_and(|pos| {
+                            let store = self.alloc_handles.borrow();
+                            match store.get(id) {
+                                Some(Value::Bytes(bytes)) => {
+                                    (pos as usize) < bytes.len()
+                                }
+                                Some(Value::Tuple(items)) => {
+                                    (pos as usize) < items.len()
+                                        && items.iter().all(|item| {
+                                            matches!(
+                                                item,
+                                                Value::Uninit
+                                            ) || Self::byte_sized_scalar(
+                                                item,
+                                            )
+                                            .is_some()
+                                        })
+                                }
+                                _ => false,
+                            }
+                        });
+                        if let Some(pos) = pos.filter(|_| !held_covers) {
                             let extent = self
                                 .alloc_entry(*id)
                                 .map(|info| info.size)
