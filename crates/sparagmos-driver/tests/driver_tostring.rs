@@ -44,12 +44,7 @@
 //! `Ipv4Addr` (its `Display` body reads through a pointer
 //! displaced from the value's start, which stops in the MIR
 //! configuration exactly where the same body's `println!`
-//! already stops on the base commit); a counted handle to
-//! an unsized pointee (`Rc<str>` / `Arc<str>`) whose
-//! pointee no earlier deref coercion in the program has
-//! realised (the in-body `Deref` chain's pointer arithmetic
-//! trips the `offset_from_unsigned` precondition; the
-//! coerced forms are pinned here); the guest-error `expect`
+//! already stops on the base commit); the guest-error `expect`
 //! guest in the MIR configuration (the program's only
 //! `Debug`-formatting demand is the panic payload itself,
 //! and the `Formatter`'s `Write` body is collected only
@@ -537,7 +532,8 @@ fn to_string_of_boxed_dyn_display() {
 /// default body, and the unsized-pointee handles
 /// (`Rc<str>`, `Arc<str>`) whose pointee an earlier deref
 /// coercion in the program has realised (the un-coerced
-/// sole-demand form is recorded in the module docs).
+/// sole-demand form is pinned in
+/// `driver_rc_str_deref.rs`).
 const HANDLES_GUEST: &str = r#"
 fn main() {
     let rc: std::rc::Rc<str> = std::rc::Rc::from("rcstr");

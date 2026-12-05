@@ -4127,3 +4127,122 @@ is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 38 (counted handles to an unsized pointee)
+
+The thirty-eighth phase-2 pass closes the counted
+handles' unsized remainder: an `Rc<str>` / `Arc<str>`
+as a program's sole demand for the family — no
+guest-level deref coercion realising the pointee
+first — aborted in the in-body `Deref` chain. The
+chain (`to_string` through `<Rc<str> as Display>::fmt`,
+`Formatter::pad` and the extend specialisation)
+builds a slice iterator over the pointee's bytes and
+asks for the order of its two pointers: the start is
+the fat data pointer's first-element spelling (the
+shared prefix into the counted allocation's value
+field, then an index step), the end is the same base
+advanced by the length, a step the pointer arithmetic
+carries as a byte displacement. Neither position's
+address can be priced — the handle-held allocation
+records neither a root type nor a layout, and the
+value walk cannot denominate the shared prefix's
+fields either (the two count cells are scalar leaves
+under one-field wrappers, and a scalar leaf carries
+no width in the value) — so both pointers fell back
+to unrelated identity carves, whose order is
+arbitrary, the end priced below the start, and the
+`offset_from_unsigned` precondition
+(`self >= origin`) aborted the guest. The comparison
+side now decides the pair from the projection steps
+themselves, as the distance side already did: a zero
+index step is the sequence position itself, zero
+displacement in every denomination, so a byte
+displacement against it is decided by its sign (and a
+zero displacement continues to the steps that
+follow). No `Builtin` kind retires in this pass; the
+fix is one arm pair in `compare_projections`, plus a
+unit test pinning the step-level judgement (including
+the nonzero-index case, which stays undecided).
+
+The pinned battery (`driver_rc_str_deref`, 12 tests,
+both configurations): the sole-demand `to_string` /
+`format!` / `Display` forms for `Rc<str>` and
+`Arc<str>`; the construction routes (from `&str`,
+from a moved `String`, from an in-place `String`,
+from an `Rc<String>`'s `&str`, from a `Box<str>`);
+clone / drop with `strong_count` and a downgrade /
+upgrade round trip for both handles; the handle
+passed by value and by reference into a function;
+the handle in a guest struct's field; comparisons
+through the deref (`==` / `!=` / `<` / `cmp` /
+`partial_cmp`, handle against handle); the `str`
+surface (`chars`, `bytes`, `contains`, `trim`,
+`to_uppercase`); the empty and multi-byte pointees
+and `get_mut` mutation; and the sized controls
+(`Rc<[u8]>`, `Rc<String>`, `Rc<i32>`) beside them.
+
+Four adjacent shapes stay open, each verified
+identical on the base commit and recorded with its
+blocking mechanism in the test file's module docs:
+`to_owned` through the handle (the modelled
+`String`'s drop releases the handle's own
+allocation, in both configurations); `Rc<str>` from
+a `String` local after an `as_str` borrow of it (the
+`From` model's input judgement refuses the form the
+borrow's preparation leaves); `split` through the
+handle (the modelled `Split` iterator's `next`
+refuses the state the handle-derived haystack
+builds); and the unsized `into_raw` / `from_raw`
+round trip (conversion stops on a `Cast Transmute`
+in the `from_raw` chain).
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, btree-iter-real 13, vec-literal
+23, slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, collect-in-place 9, btree-range 16,
+snapshot-len 12), with two known-red exceptions on
+this base, in the element-copy write-path family
+whose own pass is in flight: elem0-denom 8 of 9
+(`pair_collect_trusted_len`) and into-iter-real 11
+of 12 (`adapters_over_owned_vec`), both failing with
+the base commit's signature. Suites, recounted from
+the raw `test result` lines: driver 2,765 passed /
+2 failed in the summed lines — the base's 2,758
+tests plus the 12 new make 2,770; the
+`driver_stdout_memory` binary printed no result
+line (its `collected_large_child_stdout_stays_bounded`
+test hangs on the pristine base in this environment
+and the binary was stopped after five minutes, its
+other two tests ok), so 2,767 counted + its 3 =
+2,770, and the 2 failures are exactly the known-red
+pair; workspace 953 passed / 0 failed (952 + the 1
+new unit test). The tostring growth test takes ~10
+minutes under the host's parallel-lane load; it
+passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the whole measurement window; no kernel's
+code path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 12.36 s | 2.07x |
+| fib_rec | 9.758 s | 16.78 s | 18.29 s | 1.87x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.81 s | 2.02x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.63x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.42 s | 1.53x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.69 s | 2.46x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.03x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

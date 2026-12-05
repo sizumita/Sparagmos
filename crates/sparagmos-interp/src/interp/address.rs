@@ -1380,6 +1380,42 @@ fn compare_projections(a: &[RefProj], b: &[RefProj]) -> Option<std::cmp::Orderin
                     (RefProj::Index(m), RefProj::Index(n)) => Some(m.cmp(n)),
                     (RefProj::Field(m), RefProj::Field(n)) => Some(m.cmp(n)),
                     (RefProj::ByteOffset(m), RefProj::ByteOffset(n)) => Some(m.cmp(n)),
+                    // A byte displacement against a zero index
+                    // step: the index step is the sequence
+                    // position itself -- its displacement is
+                    // zero in every denomination, the same zero
+                    // step the prefix rule above recognises --
+                    // so the displacement's sign against zero
+                    // decides, and a zero displacement is the
+                    // same position, priced by the steps that
+                    // follow. The two spellings are the ones the
+                    // pointer formations themselves produce: a
+                    // fat pointer's data pointer enters its
+                    // first element (an index step), while a
+                    // pointer advance over the same base is
+                    // carried as a byte displacement (the end
+                    // pointer of a slice iterator built over a
+                    // counted handle's unsized pointee, above
+                    // all) -- and the positions' own pricing
+                    // cannot always denominate the steps they
+                    // share (a handle-held allocation records
+                    // neither a root type nor a layout), so the
+                    // order must be decidable from the steps
+                    // alone, as here.
+                    (RefProj::ByteOffset(d), RefProj::Index(0)) => {
+                        if *d == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        Some(d.cmp(&0))
+                    }
+                    (RefProj::Index(0), RefProj::ByteOffset(d)) => {
+                        if *d == 0 {
+                            i += 1;
+                            continue;
+                        }
+                        Some(0.cmp(d))
+                    }
                     (
                         RefProj::Subslice { offset: m, .. },
                         RefProj::Subslice { offset: n, .. },
@@ -1399,6 +1435,72 @@ fn compare_projections(a: &[RefProj], b: &[RefProj]) -> Option<std::cmp::Orderin
 }
 
 
+
+
+#[test]
+fn positional_order_decides_byte_displacement_against_zero_index() {
+    // The two spellings of a sequence position the pointer
+    // formations produce -- a fat pointer's data pointer
+    // entering its first element (an index step) and a
+    // pointer advance over the same base carried as a byte
+    // displacement -- must order against each other from the
+    // steps alone: a zero index step is the position itself,
+    // zero displacement in every denomination, so the
+    // displacement's sign decides. (The positions' shared
+    // prefix cannot always be priced instead: the counted
+    // handle's allocation this pair is taken from records
+    // neither a root type nor a layout, and its count-cell
+    // fields carry no width in the value.)
+    use std::cmp::Ordering;
+    let alloc = |projection: Vec<RefProj>| RefTarget::Alloc {
+        id: 7,
+        projection,
+    };
+    let start = alloc(vec![RefProj::Field(2), RefProj::Index(0)]);
+    let end = alloc(vec![RefProj::Field(2), RefProj::ByteOffset(5)]);
+    assert_eq!(
+        positional_order(&end, &start),
+        Some(Ordering::Greater),
+        "the displaced end orders after the first element"
+    );
+    assert_eq!(
+        positional_order(&start, &end),
+        Some(Ordering::Less),
+        "the first element orders before the displaced end"
+    );
+    let back = alloc(vec![RefProj::Field(2), RefProj::ByteOffset(-2)]);
+    assert_eq!(
+        positional_order(&back, &start),
+        Some(Ordering::Less),
+        "a negative displacement orders before the first element"
+    );
+    // A zero displacement is the same position as the zero
+    // index step: the steps that follow decide.
+    let zero_then_one = alloc(vec![
+        RefProj::Field(2),
+        RefProj::ByteOffset(0),
+        RefProj::Index(1),
+    ]);
+    let index_then_one = alloc(vec![
+        RefProj::Field(2),
+        RefProj::Index(0),
+        RefProj::Index(1),
+    ]);
+    assert_eq!(
+        positional_order(&zero_then_one, &index_then_one),
+        Some(Ordering::Equal),
+        "a zero displacement over the zero index step is the same position"
+    );
+    // A nonzero index step against a byte displacement is
+    // not decidable from the steps alone (the element size
+    // is the missing denomination) and stays undecided.
+    let third = alloc(vec![RefProj::Field(2), RefProj::Index(3)]);
+    assert_eq!(
+        positional_order(&third, &end),
+        None,
+        "a nonzero index step against a byte displacement stays undecided"
+    );
+}
 
 
 #[test]

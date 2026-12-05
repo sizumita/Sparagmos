@@ -1077,15 +1077,12 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// the `str` specialisation) run `fmt::write` over a real
 /// `String` sink from std's own MIR, so a guest `Display`
 /// body executes against the collected `Formatter`
-/// machinery like any body-served formatting. Two measured
-/// limits ride on other families' machinery, not on this
+/// machinery like any body-served formatting. One measured
+/// limit rides on other families' machinery, not on this
 /// body: a `Display` body that reads through a pointer
 /// displaced from its value's start (`Ipv4Addr`'s) stops
 /// in this configuration exactly where the same body's
-/// `println!` already stops, and a counted handle to an
-/// unsized pointee (`Rc<str>` / `Arc<str>`) whose pointee
-/// no earlier deref coercion in the program has realised
-/// trips the in-body `Deref` chain's pointer arithmetic. The
+/// `println!` already stops. The
 /// lossy-conversion entry (`ToStringLossy`: `OsStr` /
 /// `Path` / `CStr`) is a different claim and stays
 /// claimed in every configuration.
