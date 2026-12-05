@@ -6037,6 +6037,36 @@ impl<'a> Interpreter<'a> {
                                 Value::Bytes(bytes) => bytes.len(),
                                 _ => unreachable!(),
                             };
+                            // An in-bounds offset likewise keeps
+                            // the position as an index projection
+                            // on the constant itself: the position
+                            // denotes the constant's element at
+                            // the count, and a sequence read
+                            // through the pointer ranges over the
+                            // constant's own elements from there.
+                            // The eager form this replaces
+                            // substituted the element value itself
+                            // as the pointer's base, which denotes
+                            // the position for a single read but
+                            // holds no sequence: a bulk copy out of
+                            // a constant byte block (the pieces a
+                            // collected `fmt` body reads out of
+                            // its template block, offset one byte
+                            // in) read its first byte from the
+                            // extracted scalar and stopped when
+                            // the sibling walk projected the
+                            // element index into that scalar, past
+                            // its word. A byte constant's index
+                            // denominates in bytes, so the form
+                            // serves a byte-sized or untyped
+                            // element count; a wider element over
+                            // a byte constant keeps the eager
+                            // form's verdict below, as do
+                            // out-of-range and negative counts.
+                            let index_denominated =
+                                matches!(&*v, Value::Tuple(_))
+                                    || elem_size == Some(1)
+                                    || elem_size.is_none();
                             if count >= 0
                                 && usize::try_from(count).ok() == Some(len)
                                 && (matches!(&*v, Value::Tuple(_))
@@ -6045,6 +6075,17 @@ impl<'a> Interpreter<'a> {
                                 Ok(RefTarget::Value(
                                     v,
                                     vec![RefProj::Index(len)],
+                                ))
+                            } else if index_denominated
+                                && count > 0
+                                && usize::try_from(count)
+                                    .map_or(false, |n| n < len)
+                            {
+                                Ok(RefTarget::Value(
+                                    v,
+                                    vec![RefProj::Index(
+                                        count as usize,
+                                    )],
                                 ))
                             } else {
                                 let extracted = self.offset_value_target(
