@@ -183,7 +183,11 @@ fn assert_mir_run(tag: &str, src: &str, code: i32, stdout: &str, stderr: &str) {
 /// panic: exit code 101, no stdout, and the native panic
 /// report for the bound search (the location is inside
 /// std's own source, so the toolchain path prefix is the
-/// one part not pinned).
+/// one part not pinned: a host with the rust-src
+/// component reports the remapped `.../lib/rustlib/src/
+/// rust/` layout and a host without it the
+/// `/rustc/<commit>/` layout, so the assertion pins the
+/// path from `library/` down).
 fn assert_range_panic(tag: &str, src: &str, mir: bool) {
     let extra: Vec<String> = if mir {
         let Some(sysroot) = mir_sysroot() else {
@@ -218,7 +222,7 @@ fn assert_range_panic(tag: &str, src: &str, mir: bool) {
     );
     assert!(
         stderr.ends_with(
-            "lib/rustlib/src/rust/library/alloc/src/collections/btree/search.rs:121:21:\n\
+            "library/alloc/src/collections/btree/search.rs:121:21:\n\
              range start is greater than range end in BTreeMap\n\
              note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
         ),
