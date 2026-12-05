@@ -3471,3 +3471,132 @@ where no kernel's code path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 31 (B-tree range iteration)
+
+The thirty-first phase-2 pass makes `BTreeMap::range` /
+`range_mut` and `BTreeSet::range` iterate under the MIR
+sysroot. No `Builtin` kind retires in this pass: the
+range constructors were never claimed, and their
+(generic) bodies already run in every configuration --
+the bound search included, so the reversed-bounds panic
+(`range start is greater than range end in BTreeMap`,
+from std's own `search.rs`) fires natively at
+construction with no iteration involved. What no
+configuration served was the step: the returned types
+(the map's `Range` / `RangeMut`, a pair of leaf-edge
+cursors over the tree's node storage, and the set's
+`Range`, which wraps the map's) are rejected outright by
+the modelled state machine, and the demand walk
+collected no step instance for them, so every
+configuration stopped at the first `next` with the
+runtime-support error.
+
+The range iterators therefore join the borrowed B-tree
+family the pass-20 retirement arranged for `Iter` /
+`Keys` / `Values`, on the same terms -- their state is a
+node range over the same node storage, stepped by the
+same navigation machinery (the eager leaf-edge cursors
+of `LeafRange` where `Iter`'s are the lazy form). The
+driver's borrowed-iterator type predicate and the
+interpreter's matching tag predicate name the three
+range types alongside the family's, so under the sysroot
+their step / back-step / `size_hint` / consumer
+instances are demanded like the family's and the
+conversion prefers the collected bodies for them,
+adapters wrapping a range included, recursively; the
+consumer pre-emption stands down for them as for the
+family. The blanket `IntoIterator::into_iter` identity
+(the value transformation and its type-level mirror)
+names the range types alongside `Iter` / `Keys` /
+`Values`, which is what a `for` loop over a range runs.
+No other mechanism change was needed: the real step
+bodies navigate the node storage the unclaimed
+construction built, exactly as pass 20 found for its
+family. In the default configuration none of the
+arrangement is consulted and the step keeps its
+recorded stop, pinned by a test below.
+
+The pinned battery (`driver_btree_range_real`, 16
+tests, MIR configuration unless noted): the full
+bound-pair matrix (Included / Excluded / Unbounded in
+every position, plus the `Range` / `RangeFrom` /
+`RangeTo` / `RangeInclusive` argument forms); absent-key
+bounds; empty ranges and ranges over an empty map;
+`next` / `next_back` meeting in the middle and the
+fused tail; the consumers `count`, `sum`, `nth`,
+`for_each` and the type's own `last` / `min` / `max`
+overrides, with `size_hint` at the trait default
+`(0, None)` the type natively answers (a range stores
+no length); the adapters `take`, `rev`, `enumerate`,
+`map` and a `for` loop; a cloned range stepped
+independently of the original, two clones stepped
+alternately, and the range's `Debug` list; the set's
+range in all bound forms; `range_mut` writes read back
+through the map, including `String` values mutated in
+place; a range taken after insert / remove churn; a
+100-entry multi-level tree ranged across node
+boundaries and drained from both ends; `&str` keys and
+a guest-defined `Ord` key type; a range handed to a
+generic consumer by value; zero-sized values and a
+one-entry map at exact boundaries; and the
+reversed-bounds panic at construction, byte-identical
+in both configurations.
+
+Three adjacent observations, outside the family, all
+pre-existing and verified identical on the base commit.
+Owned `String` keys are broken under the MIR sysroot
+before any iteration: inserting six distinct `String`
+keys leaves a map of length 1 whose `get` finds
+nothing -- the search / insert key comparison misreads
+`String` keys in node storage in that configuration
+(the default configuration is correct) -- so a range
+over such a map inherits the tree as built; `&str`
+keys, guest `Ord` types and `String` values all range
+correctly. A `BTreeMap` built by `collect` (the bulk
+bottom-up build) stops with a value-comparison type
+mismatch in both configurations, at the build itself;
+insert-built maps range correctly. And composing any
+borrowed B-tree iterator through the `&mut I` blanket
+impl -- `(&mut it).take(2)` -- stops with a
+field-projection type mismatch in the MIR
+configuration, identically for the family's `Iter` on
+the base: the blanket-adapter family's remainder, not
+the range step's.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7, uninit-read
+5, str-claims 7, const-views 10, enum-str 11,
+vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12, btree-iter-real
+13, elem0-denom 9, vec-literal 23, slice-first 21,
+panic-claims 20, str-lossy 11, tostring 15,
+utf8-error-fmt 9, string-retain 19, zst-vec 18).
+Suites, recounted from the raw `test result` lines:
+driver 2,737 passed / 0 failed (2,721 + the 16 new);
+workspace 952 passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). A first measurement window ran against
+the lanes' own suite load and read high on the large
+kernels (fib_rec 34.6 s, matmul_kernel 19.9 s); the
+figures below are the re-measurement on the quieted
+host and sit within noise of pass 29, as expected --
+no kernel's code path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 29 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.15 s | 12.12 s | 2.03x |
+| fib_rec | 9.758 s | 16.97 s | 17.23 s | 1.77x |
+| matmul_kernel | 5.350 s | 10.37 s | 10.37 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.67 s | 2.40x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

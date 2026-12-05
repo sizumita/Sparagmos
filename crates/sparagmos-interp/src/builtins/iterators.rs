@@ -7789,19 +7789,29 @@ pub fn btree_iterator_tag(self_ty: &str) -> bool {
 }
 
 /// Whether this type tag names a borrowed B-tree iterator
-/// (the `Iter` of `BTreeMap` / `BTreeSet` and the map's
-/// `Keys` / `Values` projections): the family whose
-/// constructors' claims phase 2 of the migration retires
-/// under a MIR sysroot (see `mir_std_retires_claim`). In
-/// that configuration the constructors build the real
+/// (the `Iter` of `BTreeMap` / `BTreeSet`, the map's
+/// `Keys` / `Values` projections, and the range iterators
+/// -- the map's `Range` / `RangeMut` and the set's `Range`,
+/// which wraps the map's): the family whose constructors'
+/// claims phase 2 of the migration retires under a MIR
+/// sysroot (see `mir_std_retires_claim`). In that
+/// configuration the constructors build the real
 /// node-range state and the collected step bodies navigate
 /// the tree's node storage; in every other configuration
 /// the modelled state machine steps the snapshot state the
 /// constructor models build, and this predicate is not
-/// consulted. A reference-wrapped tag names the blanket
-/// `&mut I` / `&I` impl, whose step is the pointee's, so
-/// the prefix is stripped before judging, as for the hash
-/// tags.
+/// consulted. The range constructors were never claimed --
+/// their (generic) bodies already build the real leaf-range
+/// state in every configuration -- but their steps belong
+/// to the family on the same terms: the state is a pair of
+/// node cursors over the same node storage, stepped by the
+/// same navigation machinery, so under the sysroot the
+/// collected step and consumer bodies are the faithful
+/// execution for them too, where in the default
+/// configuration no model steps them at all. A
+/// reference-wrapped tag names the blanket `&mut I` / `&I`
+/// impl, whose step is the pointee's, so the prefix is
+/// stripped before judging, as for the hash tags.
 pub fn btree_borrowed_iterator_tag(self_ty: &str) -> bool {
     let bare = self_ty
         .strip_prefix("&mut ")
@@ -7816,6 +7826,12 @@ pub fn btree_borrowed_iterator_tag(self_ty: &str) -> bool {
         "alloc::collections::btree_map::Keys<",
         "std::collections::btree_map::Values<",
         "alloc::collections::btree_map::Values<",
+        "std::collections::btree_set::Range<",
+        "alloc::collections::btree_set::Range<",
+        "std::collections::btree_map::Range<",
+        "alloc::collections::btree_map::Range<",
+        "std::collections::btree_map::RangeMut<",
+        "alloc::collections::btree_map::RangeMut<",
     ]
     .iter()
     .any(|prefix| bare.starts_with(prefix))
@@ -8322,6 +8338,9 @@ fn into_iter_identity(ty: &str) -> bool {
         || ty.starts_with("std::collections::btree_map::Iter<")
         || ty.starts_with("std::collections::btree_map::Keys<")
         || ty.starts_with("std::collections::btree_map::Values<")
+        || ty.starts_with("std::collections::btree_set::Range<")
+        || ty.starts_with("std::collections::btree_map::Range<")
+        || ty.starts_with("std::collections::btree_map::RangeMut<")
         || ty.starts_with("std::collections::btree_set::IntoIter<")
         || ty.starts_with("std::collections::btree_map::IntoIter<")
         || ty.starts_with("std::slice::IterMut<")
