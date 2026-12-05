@@ -3471,3 +3471,68 @@ where no kernel's code path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 33 (fix-forward: impl-scan collect pre-emption)
+
+The thirty-third phase-2 pass is a fix-forward for
+the two official losses the pass-28 head recorded
+(run 47487953888: `tests/ui/impl-trait/example-calendar.rs`
+in exec and `tests/run-make/crate-loading` in
+procedure, both "type mismatch in interp
+conversion"; the previous head passed both).
+Conversion resolves a collect call's callee on two
+paths. The direct path pre-empts the `Vec` collect
+entries -- the nested specialization entry and the
+in-place entry -- to their builtin, honouring the
+body-served exception, because the builtin is the
+entry's own semantics. The impl-scan path, taken
+when the call is converted through the collected
+impl targets, bound a collected body instead: a
+body collected at one instance -- the generic
+definition's body, whose baked builtin tags are
+that instance's -- was put behind every instance's
+call, and the tags and the argument values then
+disagreed (a `size_hint` served under another
+instance's iterator type, whose state shape it does
+not have). The two losses are that one binding seen
+from two call sites. The impl-scan path now applies
+the same pre-emption as the direct path, with the
+same body-served exception, so these calls reach
+the builtin whichever resolution path converts
+them.
+
+The pinned battery (`driver_fix1210_nested_collect`,
+2 tests, the default configuration): a `Map` over a
+`slice::Iter` collected inside a hand-written
+iterator's `next` alongside a `Map` over a
+`vec::IntoIter` collected at another call site (the
+calendar record's shape in miniature), and the
+neighbouring shape -- the same collect family
+reached from a generic helper -- pinned so the
+pre-emption cannot overreach into collects the
+collected bodies or the builtin already serve
+correctly. The pass-28 family stays green
+(`driver_zst_vec`, 18 tests).
+
+Suites, recounted from the raw `test result` lines:
+driver 2,723 passed / 0 failed (2,721 + the 2 new);
+workspace 952 passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass; every figure is within noise of pass 25.
+
+| kernel | legacy ea7df229 | pass 25 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 12.06 s | 2.02x |
+| fib_rec | 9.758 s | 16.68 s | 16.49 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.39 s | 10.23 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.58x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.49x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.30 s | 1.50x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.68 s | 2.42x |
+| string_concat_s | 0.267 s | 0.27 s | 0.27 s | 1.00x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

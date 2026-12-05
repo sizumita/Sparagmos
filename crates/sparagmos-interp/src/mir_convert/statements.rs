@@ -1109,6 +1109,27 @@ impl<'a> Converter<'a> {
         // conversion leaves unsupported, while the builtin's
         // structural comparison is exact.
         let targets = self.impl_targets.as_ref()?;
+        // The `Vec` collect entries the direct resolution
+        // pre-empts to their builtin (see `resolve_body_callee`:
+        // the nested specialization entry and the in-place
+        // entry) are pre-empted here too: binding a collected
+        // body for one of these calls through the impl scan
+        // would put a body collected at one instance -- the
+        // generic definition's body, whose baked builtin tags
+        // are that instance's -- behind every instance's call,
+        // and the tags and the argument values then disagree
+        // (a `size_hint` served under another instance's
+        // iterator type, whose state shape it does not have).
+        // The builtin is the entry's own semantics, exactly as
+        // on the direct path; the body-served exception is the
+        // same one the direct path honours.
+        if let Some((name, _, _)) = self.resolve_external_callee(func) {
+            if Self::vec_from_iter_nested_entry(&name)
+                && !self.body_served_iterator_arg(func)
+            {
+                return None;
+            }
+        }
         let key = self.find_impl_callee(func)?;
         targets.contains(&key).then_some(key)
     }
