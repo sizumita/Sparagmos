@@ -3472,6 +3472,146 @@ where no kernel's code path is touched by this pass.
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
 
+## 2026-12-05 — phase 2, pass 30 (in-place collect through the real specialisation)
+
+A collect whose iterator chain resolves to std's
+in-place specialisation selects its entry through a
+function-pointer constant inside the demanded
+`FromIterator` instance body. The const-fn demand pass
+converted that entry body, but the reachability
+fixpoint never fed the newly converted const-fn bodies
+into the reachable walk, so the chain behind the
+pointer (`SourceIter::as_inner`,
+`SpecInPlaceCollect::collect_in_place`,
+`in_place_collect::needs_realloc`, the shrink/grow
+runtime entries) was never collected, and conversion
+pre-empted the call with the nested-collect model,
+whose allocation is always fresh: the reuse the
+in-place entry exists to perform was unobservable, and
+`capacity()` after an identity or adapter collect read
+the model's capacity, not std's. Separately, the plain
+Vec-to-Vec collect — std's dedicated `SpecFromIter`
+implementation for `Vec<T>`, the `from_parts` short
+circuit — was never demanded for a modelled `IntoIter`
+source, and conversion preferred the model for it, so
+the slide-the-remainder-to-the-front behaviour and its
+capacity were the model's as well.
+
+The fix is in the demand/conversion priority, not in
+any collect shape. The fixpoint now feeds
+`new_const_fn_bodies` into the walk inputs, gated on
+the MIR sysroot configuration (in the default
+configuration the walk is unchanged; ungated, the newly
+walked real-layout bodies bind against modelled states
+and break the default chain collect). The
+function-pointer terminator route
+(`vec_from_iter_value_terminator`) declines the nested
+model under the MIR sysroot when the entry's body is
+collected, dispatching through the pointer to the body
+instead. And for a `Vec` target fed by a `vec::IntoIter`
+source under the MIR sysroot, the `SpecFromIter`
+instance body is demanded (`consumer_instance_needs_body`)
+and preferred over the consumer model
+(`consumer_builtin_preempts`, `consumer_prefers_body`)
+— the same inversion the hash and btree targets
+already had. One leaf is shared by both configurations:
+the modelled `size_hint` gains `Enumerate` and `Take`
+arms answering std's formulas. On the base both
+adapters answered the trait default `(0, None)` in both
+configurations; the nested entry reads a `TrustedLen`
+source's upper bound as its exact capacity and panics
+`capacity overflow` when it is `None`, so an enumerate
+or take collect through the real entry could not run at
+all. The default configuration's reported `size_hint`
+for these two adapters changes from the trait default
+to std's values; nothing else in the default
+configuration changes.
+
+Measured in the MIR configuration against native, all
+exact: identity collect reuses the allocation
+(capacity 64, where the model gave 10); a map over a
+32-of-64 source reuses (64), a map over a full source
+allocates fresh (10); filter reuses (64); chain gives
+5; enumerate collects at 3 (was the capacity-overflow
+panic); take collects at 4 (was 2); an advanced
+`IntoIter` whose remainder is at least half the
+capacity slides and keeps 40, below half it delegates
+to a fresh exact allocation; `size_hint` compositions
+are exact across into_iter / map / filter / chain /
+enumerate / skip / take; a `String` collect from `&str`
+parts lands at capacity 8, a `Box<[i32]>` collect, a
+`VecDeque` collect at 4, a nested collect at
+capacities [2, 1], and a direct `FromIterator::from_iter`
+call all match native; a panicking map closure is
+caught with drops = 14, exactly native (the default
+configuration's 5 is unchanged from the base).
+
+Remainders. A multi-field aggregate element carrying
+an allocation-holding field, written by the real
+collect bodies into a fresh buffer, loses every field
+past the first: a `(String, i32)` element reads its
+`i32` back uninitialised, and a zip pair `(u32, u32)`
+is stored as its first field alone. The root is the
+interpreter's element-copy denomination machinery, not
+the collect route — the identical loss reproduces on
+the base with no collect involved (cloning a
+`Vec<(String, i32)>` in the MIR configuration fails
+the same way), while push and extend of the same
+elements are exact. Two existing proofs' MIR halves
+pin the exposure: `driver_elem0_denom`'s
+`pair_collect_trusted_len` and `driver_into_iter_real`'s
+`adapters_over_owned_vec` (its zip line); their default
+halves are exact. The collect routes become exact for
+these elements when the value-tree snapshot family's
+fix lands. A `Vec<()>` identity collect stops in the
+modelled step in the MIR configuration (the real-form
+ZST `IntoIter`'s count lives in its end pointer's
+bits); the base stops too, with a different message.
+Collecting a `String` from chars gives capacity 5
+against native 8 (the string's own `FromIterator`
+growth rounding), identical on the base.
+
+The new proof file is `driver_collect_in_place`
+(9 tests). The existing sysroot proofs stay green at
+their recorded counts (fmt 9, io 6, readline 7,
+uninit 5, str-claims 7, const-views 10, enum-str 11,
+vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice 9,
+rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, btree-iter-real 13, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+utf8-error-fmt 9, string-retain 19, zst-vec 18), with
+three MIR-configuration exceptions: elem0-denom 8 of 9
+and into-iter-real 11 of 12 (the aggregate-element
+remainder above), and tostring 14 of 15 —
+`to_string_generic_bound_and_growth`'s MIR guest does
+not terminate on the base either (verified against a
+sibling build carrying none of this pass's changes);
+its default half is exact. Suites, recounted from the
+raw `test result` lines: driver 2,727 passed / 3
+failed (2,721 base + the 9 new = 2,730; the three
+failures are the three MIR halves above); workspace
+952 passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by this
+pass; every figure is within noise of pass 25.
+
+| kernel | legacy ea7df229 | pass 25 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 11.78 s | 1.97x |
+| fib_rec | 9.758 s | 16.68 s | 15.43 s | 1.58x |
+| matmul_kernel | 5.350 s | 10.39 s | 9.72 s | 1.82x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.56x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.66 s | 2.38x |
+| string_concat_s | 0.267 s | 0.27 s | 0.31 s | 1.18x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.
+
 ## 2026-12-05 — phase 2, pass 31 (B-tree range iteration)
 
 The thirty-first phase-2 pass makes `BTreeMap::range` /

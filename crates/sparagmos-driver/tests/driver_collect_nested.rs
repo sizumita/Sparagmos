@@ -30,12 +30,15 @@
 //! the block never demotes.
 //!
 //! The in-place collect entry (`from_iter_in_place`)
-//! keeps the shared model in every configuration: it is
-//! reached only through the conversion pre-emption for
-//! function-pointer calls, and its own body chain (the
-//! `SourceIter` / `in_place_collect` machinery) is not
-//! resolved by demand. The in-place guest below pins that
-//! the route keeps serving native-identical results.
+//! keeps the shared model in the default configuration;
+//! under the MIR sysroot its body chain (the `SourceIter`
+//! / `in_place_collect` machinery) is demanded behind the
+//! function-pointer constant that selects it, and the
+//! real bodies run — the family `driver_collect_in_place`
+//! pins, including the allocation reuse that route makes
+//! observable. The in-place guest below pins that the
+//! route keeps serving native-identical results in both
+//! configurations.
 //!
 //! The MIR sysroot is a host artifact, not a repo one:
 //! the tests locate it through `SPARAGMOS_MIR_SYSROOT`,
@@ -292,8 +295,10 @@ fn direct_collect_entries() {
 /// The in-place entry's route: a collect whose source is
 /// a vector's own iterator under a `Map` (an
 /// `InPlaceIterable` source). The entry keeps the shared
-/// model through the conversion pre-emption in every
-/// configuration; its results stay native-identical.
+/// model through the conversion pre-emption in the
+/// default configuration and runs its real body chain
+/// under the MIR sysroot; its results stay
+/// native-identical in both.
 const IN_PLACE_GUEST: &str = r#"fn main() {
     let src: Vec<String> = vec![String::from("aa"), String::from("bbb")];
     let v: Vec<String> = src.into_iter().map(|s| s).collect();

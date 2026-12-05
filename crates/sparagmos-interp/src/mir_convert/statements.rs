@@ -316,30 +316,33 @@ impl<'a> Converter<'a> {
         if !self.mir_std && self.fmt_foreign_self(&name, func) {
             return None;
         }
-        // The in-place collect entry point (`std::vec::
-        // in_place_collect::from_iter_in_place`) reaches the
-        // program whenever a collected body materializes it as a
-        // function-pointer constant — `SpecFromIter::from_iter`
-        // calls it through exactly that shape, which the driver's
-        // name-based collection never sees as a call target, so
-        // the const-fn demand pass converts its body. That body
-        // drives the raw allocation machinery the value model
-        // does not serve and bottoms out in leaf specialization
-        // calls (`SourceIter::as_inner` and friends) that have
-        // no bodies at all. The builtin is the function's own
-        // semantics in the model — drain the iterator into a
-        // fresh `Vec`; the allocation reuse the real body
-        // performs is unobservable — so it pre-empts the
-        // collected body here, exactly as the registry pre-empts
-        // collection for directly named calls. The same holds
-        // for the nested specialization entry the builtin also
-        // serves. The one exception is a body-served iterator
-        // (see `body_served_iterator_arg`): the builtin's
-        // drain drives the modelled `next` state machine,
-        // which cannot step a hash table or a concrete
-        // collection iterator, so for those sources the
-        // collected body chain is the only faithful execution
-        // and the pre-emption is lifted.
+        // The two `Vec::from_iter` specialization entries
+        // (the nested entry, `SpecFromIterNested::from_iter`,
+        // and the in-place entry,
+        // `std::vec::in_place_collect::from_iter_in_place`)
+        // are pre-empted here for directly named calls: the
+        // builtin is the entries' own semantics in the model
+        // — drain the iterator into a fresh `Vec`. The
+        // in-place entry is in fact reached only through a
+        // function-pointer constant (the const-selected
+        // pointer inside `SpecFromIter::from_iter`), a route
+        // `vec_from_iter_value_terminator` converts; this
+        // check covers the direct shape and the nested
+        // entry's direct calls. The exceptions: a body-served
+        // iterator (see `body_served_iterator_arg`), whose
+        // source the builtin's drain cannot step through the
+        // modelled `next` state machine (a hash table or a
+        // concrete collection iterator), so for those sources
+        // the collected body chain is the only faithful
+        // execution; and, under the MIR-std configuration,
+        // the function-pointer route itself, where the
+        // collected body chain behind the constant is
+        // demanded by the reach walk and outranks the model
+        // (see `vec_from_iter_value_terminator`) — the
+        // allocation reuse those bodies perform is
+        // observable through the collected vector's
+        // capacity, so the model is not a faithful stand-in
+        // there.
         if Self::vec_from_iter_nested_entry(&name)
             && !self.body_served_iterator_arg(func)
         {
@@ -786,6 +789,33 @@ impl<'a> Converter<'a> {
                 }
             }
         }
+        // A `Vec` target collected from the vector's own
+        // by-value iterator, under the MIR sysroot, is not
+        // pre-empted either: std's dedicated
+        // `SpecFromIter<T, IntoIter<T>> for Vec<T>` impl
+        // reuses the source allocation (the `Vec::from_parts`
+        // short circuit), and the collected instance body is
+        // the faithful execution, while the builtin's drain
+        // builds a fresh vector and loses the reuse --
+        // observable through `capacity()`. The demand side
+        // collects the instance body for exactly this
+        // (target, source) pair under this configuration
+        // (see the driver's reach rules).
+        if kind == crate::builtins::Builtin::IteratorCollect && self.mir_std {
+            if let Some(target_ty) = raw_generic_args.get(1) {
+                let target_tag = crate::builtins::ty_tag(target_ty, self.names);
+                if target_tag.starts_with("std::vec::Vec<")
+                    || target_tag.starts_with("alloc::vec::Vec<")
+                {
+                    let tag = crate::builtins::ty_tag(iter_ty, self.names);
+                    if tag.starts_with("std::vec::IntoIter<")
+                        || tag.starts_with("alloc::vec::IntoIter<")
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         let tag = crate::builtins::ty_tag(iter_ty, self.names);
         // Under a MIR sysroot the borrowed B-tree iterators
         // are not pre-empted either: the builtin's drain
@@ -1040,6 +1070,43 @@ impl<'a> Converter<'a> {
                 let target_tag = crate::builtins::ty_tag(target_ty, self.names);
                 if crate::builtins::hash_collection_tag(&target_tag)
                     || crate::builtins::btree_collection_tag(&target_tag)
+                {
+                    return self.resolve_body_callee(func).is_some();
+                }
+            }
+        }
+        // A `Vec` target collected from the vector's own
+        // by-value iterator, under the MIR sysroot: std's
+        // dedicated `SpecFromIter<T, IntoIter<T>> for Vec<T>`
+        // impl reuses the source allocation (the
+        // `Vec::from_parts` short circuit, sliding an
+        // advanced iterator's remainder to the front when at
+        // least half the capacity remains), and the instance
+        // body the reachability walk collects for exactly
+        // this (target, source) pair is the faithful
+        // execution. The modelled rule below keeps the
+        // builtin's drain for this iterator, which builds a
+        // fresh vector and loses the reuse -- observable
+        // through `capacity()` -- so the body wins whenever
+        // the program has a clean one, the same inversion as
+        // the hash/B-tree targets above.
+        if self.mir_std
+            && matches!(
+                kind,
+                crate::builtins::Builtin::IteratorCollect
+                    | crate::builtins::Builtin::FromIteratorFromIter
+            )
+            && (tag.starts_with("std::vec::IntoIter<")
+                || tag.starts_with("alloc::vec::IntoIter<"))
+        {
+            let target_ty = match kind {
+                crate::builtins::Builtin::IteratorCollect => raw_generic_args.get(1),
+                _ => raw_generic_args.first(),
+            };
+            if let Some(target_ty) = target_ty {
+                let target_tag = crate::builtins::ty_tag(target_ty, self.names);
+                if target_tag.starts_with("std::vec::Vec<")
+                    || target_tag.starts_with("alloc::vec::Vec<")
                 {
                     return self.resolve_body_callee(func).is_some();
                 }
@@ -1490,15 +1557,22 @@ impl<'a> Converter<'a> {
     /// is the decoded function-pointer value, not an
     /// `FnDef`-typed constant — so neither the driver's
     /// name-based collection nor the direct-call resolution
-    /// ever sees the callee's name, and the call would
-    /// otherwise dispatch through the value to the collected
-    /// body, whose raw-allocation machinery the value model
-    /// does not serve. The builtin is the entry's own semantics
-    /// in the model (drain the iterator into a fresh `Vec`; the
-    /// allocation management is unobservable), so the call
-    /// converts to it directly. The stepping dispatch key is
-    /// the iterator argument's own type, which is the entry's
-    /// last generic argument.
+    /// ever sees the callee's name. The builtin is the entry's
+    /// own semantics in the model (drain the iterator into a
+    /// fresh `Vec`), so when no collected body serves the
+    /// entry the call converts to it directly. The allocation
+    /// reuse the real body performs is observable (the
+    /// collected vector keeps the source allocation's
+    /// capacity), so under the MIR-std configuration a
+    /// collected body outranks the model here as everywhere
+    /// else in this configuration: the constant-fn demand
+    /// collects the entry's body and the reach walk resolves
+    /// the chain behind it, and the call dispatches through
+    /// the value to that body. A body that failed conversion
+    /// in the previous fixpoint round keeps the model, the
+    /// honest fallback `resolve_body_callee` documents. The
+    /// stepping dispatch key is the iterator argument's own
+    /// type, which is the entry's last generic argument.
     fn vec_from_iter_value_terminator(
         &self,
         body: &mir::Body,
@@ -1521,6 +1595,17 @@ impl<'a> Converter<'a> {
         else {
             return Ok(None);
         };
+        // Under the MIR-std configuration the collected body
+        // outranks the model (see the doc above): decline the
+        // pre-emption and let the indirect-call path dispatch
+        // through the value to the body. A body the previous
+        // fixpoint round failed to convert keeps the model.
+        if self.mir_std
+            && self.bodies.contains_key(name)
+            && !self.unconverted.contains_key(name)
+        {
+            return Ok(None);
+        }
         if args.len() != 1 {
             return Ok(None);
         }
