@@ -2456,17 +2456,23 @@ fn btree_collection_ty(ty: &Ty) -> bool {
 /// judging (the `&mut I` blanket `Iterator` impl names the
 /// reference as its `Self` type).
 /// Whether this type is a borrowed B-tree iterator (the
-/// `Iter` of `BTreeMap` / `BTreeSet` and the map's `Keys` /
-/// `Values` projections), judged by the ADT definition
-/// name, as in `btree_iterator_ty`. The `&mut I` / `&I`
-/// blanket impls name the reference as their `Self` type,
-/// so a reference is peeled before judging. Under a MIR
-/// sysroot the family's claims are retired (see
+/// `Iter` of `BTreeMap` / `BTreeSet`, the map's `Keys` /
+/// `Values` projections, and the range iterators -- the
+/// map's `Range` / `RangeMut` and the set's `Range`, which
+/// wraps the map's), judged by the ADT definition name, as
+/// in `btree_iterator_ty`. The `&mut I` / `&I` blanket
+/// impls name the reference as their `Self` type, so a
+/// reference is peeled before judging. Under a MIR sysroot
+/// the family's claims are retired (see
 /// `mir_std_retires_claim` in sparagmos-interp), so the
 /// step and consumer instances are demanded like the
 /// body-served iterators'; in every other configuration
 /// the modelled state machine serves them and this
-/// predicate is not consulted.
+/// predicate is not consulted. The range constructors
+/// were never claimed and their bodies are demanded as
+/// ordinary generic call edges in every configuration;
+/// what this predicate adds for them under the sysroot is
+/// the step and consumer instances, which no model steps.
 fn btree_borrowed_iter_ty(ty: &Ty) -> bool {
     if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
         return btree_borrowed_iter_ty(&inner);
@@ -2484,6 +2490,12 @@ fn btree_borrowed_iter_ty(ty: &Ty) -> bool {
             | "alloc::collections::btree_map::Keys"
             | "std::collections::btree_map::Values"
             | "alloc::collections::btree_map::Values"
+            | "std::collections::btree_set::Range"
+            | "alloc::collections::btree_set::Range"
+            | "std::collections::btree_map::Range"
+            | "alloc::collections::btree_map::Range"
+            | "std::collections::btree_map::RangeMut"
+            | "alloc::collections::btree_map::RangeMut"
     )
 }
 
