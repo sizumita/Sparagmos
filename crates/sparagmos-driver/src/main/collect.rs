@@ -1406,6 +1406,28 @@ fn collect() -> ControlFlow<()> {
         reach_input.extend(new_coroutine_bodies.iter().cloned());
         reach_input.extend(new_dyn_bodies.iter().cloned());
         reach_input.extend(new_const_bodies.iter().cloned());
+        // The constant-function bodies join the walk like
+        // every other pass's bodies: a function demanded
+        // through a materialized `FnDef` constant (the
+        // `SpecFromIter::from_iter` specialization calling
+        // `from_iter_in_place` through exactly that shape is
+        // the standing case) is converted by the constant-fn
+        // pass, but conversion alone does not resolve the
+        // body chain behind it -- the callees only the body
+        // itself names (`SourceIter::as_inner` and the rest
+        // of the in-place machinery) are demanded by walking
+        // it here, as for the bodies of every other pass.
+        // Under the default configuration the walk is
+        // skipped: the entries behind such constants keep
+        // the builtin model there by design (the conversion
+        // pre-empts them on every route), so the bodies are
+        // never executed, and demanding their chains only
+        // puts real-layout bodies in the program where the
+        // modelled consumers' preference rules can bind
+        // them against modelled states.
+        if conv.mir_std {
+            reach_input.extend(new_const_fn_bodies.iter().cloned());
+        }
         let reached = sparagmos_driver::reach::collect_reachable(
             &mut conv,
             &reach_input,
@@ -1423,6 +1445,9 @@ fn collect() -> ControlFlow<()> {
         alias_sources.extend(new_coroutine_bodies.iter().cloned());
         alias_sources.extend(new_dyn_bodies.iter().cloned());
         alias_sources.extend(new_const_bodies.iter().cloned());
+        if conv.mir_std {
+            alias_sources.extend(new_const_fn_bodies.iter().cloned());
+        }
         for ((name, body), (def_id, def_name)) in reached
             .bodies
             .into_iter()

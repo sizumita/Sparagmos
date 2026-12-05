@@ -7156,6 +7156,69 @@ impl<'a> Interpreter<'a> {
                 self.size_hint_parts(frames, inner_ty, fields[0].clone())?;
             return Ok(hint(lower, upper));
         }
+        if self_ty.starts_with("std::iter::Enumerate<") {
+            // `Enumerate::size_hint` is its inner iterator's,
+            // unchanged: the paired counter neither adds nor
+            // drops items. (This arm was missing, so the
+            // fallback below answered the trait default
+            // `(0, None)`; the collected `TrustedLen` nested
+            // collect entry reads the upper bound as an exact
+            // capacity and panics with `capacity overflow`
+            // when it is `None` -- the shape an in-place
+            // collect impl's fallback selection reaches for
+            // an `Enumerate` source.)
+            let fields = iterator_fields(&state, self_ty)?;
+            if fields.len() != 2 {
+                return Err(InterpError::type_mismatch(
+                    "Enumerate state",
+                    "[iterator, count]",
+                    format!("{} field(s)", fields.len()),
+                ));
+            }
+            let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+            let (lower, upper) =
+                self.size_hint_parts(frames, inner_ty, fields[0].clone())?;
+            return Ok(hint(lower, upper));
+        }
+        if self_ty.starts_with("std::iter::Take<") {
+            // `Take::size_hint`, std's own formula: at zero
+            // remaining the pair is `(0, Some(0))`; otherwise
+            // the lower bound is the inner lower bound
+            // clamped to the remaining count, and the upper
+            // bound is the inner one when it is known and
+            // smaller, and the remaining count itself in
+            // every other case (an unknown inner upper bound
+            // still yields `Some(remaining)`).
+            let fields = iterator_fields(&state, self_ty)?;
+            if fields.len() != 2 {
+                return Err(InterpError::type_mismatch(
+                    "Take state",
+                    "[iterator, remaining]",
+                    format!("{} field(s)", fields.len()),
+                ));
+            }
+            let remaining = match fields[1] {
+                Value::Uint(v) => v,
+                ref other => {
+                    return Err(InterpError::type_mismatch(
+                        "Take remaining count",
+                        "unsigned integer",
+                        other.kind_name(),
+                    ))
+                }
+            };
+            if remaining == 0 {
+                return Ok(hint(0, Some(0)));
+            }
+            let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+            let (lower, upper) =
+                self.size_hint_parts(frames, inner_ty, fields[0].clone())?;
+            let upper = match upper {
+                Some(x) if x < remaining => Some(x),
+                _ => Some(remaining),
+            };
+            return Ok(hint(lower.min(remaining), upper));
+        }
         if self_ty.starts_with("std::iter::FlatMap<")
             || self_ty.starts_with("std::iter::Flatten<")
             || self_ty

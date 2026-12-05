@@ -2038,6 +2038,41 @@ fn consumer_instance_needs_body(
             }
         }
     }
+    // A `Vec` target collected from the vector's own
+    // by-value iterator, under the MIR sysroot: std carries
+    // a dedicated `SpecFromIter<T, IntoIter<T>> for Vec<T>`
+    // impl -- the `Vec::from_parts` short circuit that
+    // reuses the source allocation (sliding an advanced
+    // iterator's remainder to the front when at least half
+    // the capacity remains) -- alongside the trait-default
+    // impl the generic `FromIterator` body names. The
+    // dedicated impl is discovered only by resolving the
+    // `SpecFromIter` call inside a demanded instance body
+    // with the concrete iterator type; the modelled-source
+    // rule below skips the instance body for `vec::IntoIter`,
+    // so the generic chain's default impl serves and the
+    // allocation reuse -- observable through `capacity()` --
+    // is lost. Demand the instance body for exactly this
+    // (target, source) pair under the MIR sysroot; the
+    // default configuration keeps the modelled chain.
+    if mir_std
+        && matches!(
+            canonical,
+            "std::iter::Iterator::collect" | "std::iter::FromIterator::from_iter"
+        )
+        && vec_into_iter_ty(ty)
+    {
+        let target_arg = if canonical == "std::iter::Iterator::collect" {
+            1
+        } else {
+            0
+        };
+        if let Some(GenericArgKind::Type(target)) = args.0.get(target_arg) {
+            if vec_container_ty(target) {
+                return true;
+            }
+        }
+    }
     if iterator_self_modelled(ty) && !(mir_std && btree_borrowed_iter_ty(ty)) {
         return false;
     }

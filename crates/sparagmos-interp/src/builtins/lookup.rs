@@ -1049,12 +1049,24 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// its default and `TrustedLen` impls) is retired here:
 /// its bodies run the real `with_capacity` + first-element
 /// write + `spec_extend` chain from std's own MIR. The
-/// in-place collect entry shares this kind's model, but
-/// it is reached only through the conversion pre-emption
-/// for function-pointer calls, and its own body chain
-/// (the `SourceIter` / `in_place_collect` machinery) is
-/// not resolved by demand, so that entry keeps the model
-/// in every configuration through that route.
+/// in-place collect entry (`from_iter_in_place`) shares
+/// this kind's model in the default configuration: it is
+/// reached only through a function-pointer constant (the
+/// const-selected pointer inside the `SpecFromIter`
+/// specialization for an in-place-collectible source), a
+/// route the conversion pre-empts there. Under this
+/// configuration the pre-emption is lifted for that route
+/// too: the driver's reach walk demands the body chain
+/// behind the constant (the `SourceIter` /
+/// `in_place_collect` machinery), the conversion binds
+/// the collected bodies, and the entry's allocation
+/// reuse -- observable through the collected vector's
+/// `capacity()` -- executes from std's own MIR. The
+/// dedicated `SpecFromIter<T, IntoIter<T>> for Vec<T>`
+/// short circuit (the `Vec::from_parts` reuse behind a
+/// plain by-value `Vec` collect) is bound the same way:
+/// the consumer pre-emption stands down for exactly that
+/// (target, source) pair under this configuration.
 /// `String::from_utf8_lossy` is not
 /// part of this family either: it retires with the `str`
 /// UTF-8 conversion family (see `mir_std_str_kind`), its
