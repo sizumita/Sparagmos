@@ -2875,3 +2875,157 @@ median of 5):
 Every kernel is within noise of pass 24.
 vec_push_sum_s remains above the gate at 2.38x, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 26 (ToString retirement)
+
+The twenty-sixth phase-2 pass retires the
+`ToString::to_string` claim under the MIR sysroot.
+The census for the family: one `Builtin` kind
+(`ToStringToString`, registered for
+`std::string::ToString::to_string` and
+`alloc::string::ToString::to_string`). The claim's
+model served every instance itself -- the receiver
+for `str`, host formatting for the primitives, the
+`fmt::Arguments` receiver through `format_arguments`,
+and everything else through the fmt engine's Display
+path with the receiver's type tag. Under this
+configuration the kind retires with the alloc family
+(`mir_std_alloc_kind` admits `ToStringToString`): the
+trait's default body and the `str` specialisation run
+`fmt::write` over a real `String` sink from std's own
+MIR, so a guest `Display` body executes against the
+collected `Formatter` machinery like any body-served
+formatting. The unconfigured behaviour is
+bit-identical: the model serves every instance there
+as before.
+
+What the retirement unlocks is the shape the claim
+could not serve in this configuration: a guest
+`Display` body that writes through the `Formatter`
+(padding, precision, composed writes). The model
+drove the guest body without ever demanding the
+`Formatter`'s `Write::write_str` body, so the first
+such write stopped the run ("the concrete
+implementation body is not in the program"); the real
+`to_string` body's own `fmt::write` chain demands it.
+Everything the model already served in this
+configuration measures native-identical through the
+real bodies: `str` / `String`, `char`, `bool`, the
+integer and float surfaces (extremes and the special
+values included), `Cow<str>`, `fmt::Arguments`,
+`Box<dyn Display>`, the sized counted handles, a
+generic `T: ToString` bound in guest code, and
+outputs that grow the sink far past its initial
+capacity.
+
+One mechanism fix rides with the retirement, in the
+`Result::expect` / `unwrap_failed` model the real
+`to_string` body bottoms out in when a `Display` impl
+returns `Err`: the panic the body raises formats the
+error through `unwrap_failed`, whose builtin arm
+rendered the error with an empty type tag, so the fmt
+engine could neither serve an ADT error's `Debug`
+body nor find its recorded shape, and the panic
+stopped instead of firing (exit 2, "no derived-Debug
+shape was recorded for its type"). The arm now takes
+the tag from the error's own `&dyn Debug` vtable
+identity -- the call's generic arguments when the
+conversion recorded them -- the same evidence the
+`AssertFailed` operands use. With it, the
+erroring-`Display` guest produces the native panic
+(`a Display implementation returned an error
+unexpectedly: Error`, caught as a `String` payload)
+in this configuration, and a guest error type's
+`expect` produces the native report in the default
+configuration (identically broken on the base
+commit); the uncaught form prints the native report
+and exits 101.
+
+Remainders, each measured against the base commit
+(9839f365):
+
+- A `Display` impl that returns `Err` in the default
+  configuration: the claim's model raises a hard
+  error there instead of the `expect` panic. The
+  model is untouched in that configuration, so the
+  divergence is the base commit's own; the MIR
+  configuration matches native and is pinned.
+- `Ipv4Addr::to_string` in this configuration: its
+  `Display` body reads through a pointer displaced
+  from the value's start, which stops exactly where
+  the same body's `println!` already stops on the
+  base commit -- the type's `Display` is not
+  body-servable in this configuration through any
+  entry, and the model was the only serving path.
+  (`Ipv6Addr`, whose body makes no such read, is
+  served and pinned.)
+- A counted handle to an unsized pointee
+  (`Rc<str>` / `Arc<str>`) whose pointee no earlier
+  deref coercion in the program has realised: the
+  in-body `Deref` chain's pointer arithmetic trips
+  the `ptr::offset_from_unsigned` precondition and
+  the run aborts. The coerced forms, and the sized
+  handles in every form, are native-identical and
+  pinned.
+- A guest error type's `expect` in this
+  configuration: the program's only `Debug`-formatting
+  demand is the panic payload itself, and the
+  `Formatter`'s `Write` body is collected only
+  through a program's own formatting demand, so the
+  payload's `Debug` body stops on the un-demanded
+  `Formatter` dispatch. The default configuration is
+  pinned.
+- The neighbouring `Result::unwrap` model (not this
+  family): its payload renders the error through the
+  value model's own structural Display in both
+  configurations on the base commit (`variant 0 (7,
+  "nope")` for a guest ADT error where native renders
+  the derived form). Observed while measuring this
+  family; unchanged here.
+
+Proof: new `crates/sparagmos-driver/tests/driver_tostring.rs`,
+15 tests -- both configurations for the
+already-served surface (`str` / `String`, `char` /
+`bool`, integers, floats, custom `Display`,
+`Cow<str>`, `fmt::Arguments`, format composition, a
+panicking `Display`, `Box<dyn Display>`, the counted
+handles, a generic bound and sink growth), MIR-only
+for the erroring `Display` and the std `Display`
+types, and the guest-error `expect` in the default
+configuration. All existing sysroot proof files stay
+green at their recorded counts (fmt 9, io 6,
+readline 7, uninit-read 5, str-claims 7, const-views
+10, enum-str 11, vec-string-bytes 9, boxed-enum-cast
+8, vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12, btree-iter-real
+13, elem0-denom 9, vec-literal 23, slice-first 21,
+panic-claims 20, str-lossy 11).
+
+Suites, recounted from the raw `test result` lines:
+driver 2,675 passed / 0 failed (2,660 + 15 new);
+workspace 952 in total (951 + the one new
+retirement-predicate unit test), 949 passed -- the
+three failures are the `sparagmos-jit` float tests
+(`jit_f32_arithmetic_and_rem`, `jit_f64_arithmetic`,
+`jit_f64_rem`), verified to fail identically on the
+unmodified base commit in this environment.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5):
+
+| kernel | legacy ea7df229 | pass 25 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 11.75 s | 1.96x |
+| fib_rec | 9.758 s | 16.68 s | 16.09 s | 1.65x |
+| matmul_kernel | 5.350 s | 10.39 s | 10.01 s | 1.87x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.58x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.30 s | 1.51x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.67 s | 2.39x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.03x |
+
+Every kernel is within noise of pass 25.
+vec_push_sum_s remains above the gate at 2.39x, the
+standing performance debt, unchanged in kind.

@@ -7841,11 +7841,29 @@ impl<'a> Interpreter<'a> {
                     }
                     other => self.resolve_value(frames, other)?,
                 };
+                // The error's concrete type tag: the error
+                // arrives as a `&dyn Debug`, so the tag is the
+                // vtable's recorded identity (the call's
+                // generic arguments name the same type when
+                // the conversion recorded them). With no tag
+                // the fmt engine can neither serve the type's
+                // `Debug` body nor find its recorded shape,
+                // and an ADT error (a unit struct above all:
+                // `core::fmt::Error`, the error every
+                // `Display`-returning-`Err` `expect` reports)
+                // stops the panic the body raises.
+                let error_tag = match &vals[1] {
+                    Value::DynRef { vtable, .. } => self
+                        .vtable_template_at(*vtable)
+                        .map(|t| t.concrete)
+                        .unwrap_or_default(),
+                    _ => generic_args.get(1).cloned().unwrap_or_default(),
+                };
                 let rendered = self.format_value(
                     frames,
                     &error,
                     FmtTrait::Debug,
-                    "",
+                    &error_tag,
                     &FmtOptions::new(),
                     0,
                 )?;
