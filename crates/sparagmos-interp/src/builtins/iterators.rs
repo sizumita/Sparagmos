@@ -9376,7 +9376,13 @@ fn vec_into_iter_zst_item(
         if matches!(&**v, Value::FatRef { .. }) {
             if let Ok((elems, _)) = interp.slice_elements(frames, v) {
                 if let Some(item) = elems.get(idx).cloned() {
-                    return Some(item);
+                    // An uninitialised slot is an elided
+                    // store: the element is the type's single
+                    // value, which the reading below supplies
+                    // -- the slot itself is no element value.
+                    if item != Value::Uninit {
+                        return Some(item);
+                    }
                 }
             }
         }

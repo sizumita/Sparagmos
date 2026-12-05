@@ -846,6 +846,48 @@ impl<'a> Interpreter<'a> {
         elems.map(|elems| elems.truncated(len))
     }
 
+    /// The elements of a vector in its real aggregate form
+    /// whose buffer is held as a fat pointer value (the
+    /// value-tree snapshot a storage-less buffer's
+    /// construction leaves in the pointer slot -- the unsize
+    /// coercion of a zero-sized array constant, above all):
+    /// the fat pointer's own elements, read through the fat
+    /// pointer's element reading (which judges the
+    /// storage-less base the snapshot denotes), truncated to
+    /// the length the aggregate records. `None` when the
+    /// value is not such a vector or the snapshot's elements
+    /// cannot be read. The slice readings consult this after
+    /// [`Self::real_form_vec_elems`] declines: the buffer's
+    /// elements are the snapshot's, never the aggregate's
+    /// bookkeeping fields. Consumers that need the elements
+    /// as owned values (a by-value iterator's state, a boxed
+    /// slice conversion) keep the plain reading's decline
+    /// instead -- the snapshot's slots are elided-store
+    /// slots, whose single values only a typed or place-rooted
+    /// reading supplies.
+    pub(super) fn snapshot_buffer_vec_elems(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+    ) -> Option<SliceElems<'static>> {
+        let (_, len) = crate::builtins::vec_real_aggregate_parts(value)?;
+        let ptr = Self::real_vec_buffer_ptr(value)?;
+        let snapshot = match &ptr {
+            Value::FatRef { .. } => ptr.clone(),
+            Value::Ref(_) => match self.deref_value(frames, &ptr) {
+                Ok(Resolved::Value(root, _))
+                    if matches!(root, Value::FatRef { .. }) =>
+                {
+                    root
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let (elems, _) = self.slice_elements_ref(frames, &snapshot).ok()?;
+        Some(SliceElems::Values(Cow::Owned(elems.into_vec())).truncated(len))
+    }
+
     pub(super) fn slice_elements_ref<'x>(
         &self,
         frames: &'x [Frame],
@@ -1002,6 +1044,27 @@ impl<'a> Interpreter<'a> {
                         return Ok((elems, *len));
                     }
                 }
+                // A fat pointer whose base denotes no storage
+                // at all (a bare address no allocation or
+                // static stands behind -- the dangling pointer
+                // a zero-sized buffer's construction forms):
+                // its elements were never stored anywhere, so
+                // each element slot is the uninitialised slot
+                // an elided store leaves; a consumer holding
+                // the element type (the elided-store rescue
+                // for a place-rooted snapshot, the drop glue's
+                // elided plans) supplies the type's single
+                // value from the slot, exactly as for an elided
+                // store into materialised storage.
+                if matches!(&**base, Value::Ref(RefTarget::Address(_)))
+                    && self.deref_value(frames, base).is_err()
+                {
+                    let elems = vec![Value::Uninit; *len as usize];
+                    return Ok((
+                        SliceElems::Values(Cow::Owned(elems)),
+                        *len,
+                    ));
+                }
                 let base = self.resolve_ref(frames, base)?;
                 // A fat pointer of length 1 over a scalar
                 // pointee (a `Box<T>` allocation reinterpreted
@@ -1042,7 +1105,12 @@ impl<'a> Interpreter<'a> {
                         if crate::builtins::vec_real_aggregate_parts(&base)
                             .is_some() =>
                     {
-                        match self.real_form_vec_elems(frames, &base) {
+                        match self
+                            .real_form_vec_elems(frames, &base)
+                            .or_else(|| {
+                                self.snapshot_buffer_vec_elems(frames, &base)
+                            })
+                        {
                             Some(elems) => {
                                 elems.truncated(*len as usize)
                             }
@@ -1071,7 +1139,12 @@ impl<'a> Interpreter<'a> {
                 // aggregate form (see `real_form_vec_elems`):
                 // its elements are its buffer's, not its
                 // bookkeeping fields'.
-                let elems = match self.real_form_vec_elems(frames, &resolved) {
+                let elems = match self
+                    .real_form_vec_elems(frames, &resolved)
+                    .or_else(|| {
+                        self.snapshot_buffer_vec_elems(frames, &resolved)
+                    })
+                {
                     Some(elems) => elems,
                     None => elements_of(resolved)?,
                 };

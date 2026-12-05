@@ -2763,6 +2763,68 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The drop glue's translation of a vector in its real
+    /// aggregate form (see [`Self::vec_from_real_form`]): the
+    /// plain translation where it reads the buffer, and where
+    /// it declines because the buffer is a storage-less
+    /// snapshot -- the fat pointer value a zero-sized buffer's
+    /// construction leaves in the pointer slot, whose own base
+    /// denotes no storage -- a translation to the recorded
+    /// length of uninitialised slots. A storage-less buffer
+    /// holds no stored element values, so the slots are the
+    /// elided-store form: the glue's element plans supply each
+    /// element type's single value where it has one (see
+    /// `DropPlan::Elided`), exactly as for an elided store
+    /// into materialised storage. The plain translation's
+    /// other callers (a function's return, a clone) keep the
+    /// real form when it declines: a value the caller goes on
+    /// using must keep the buffer its later operations
+    /// address, and the recorded length they consult is the
+    /// aggregate's own.
+    pub(crate) fn vec_drop_translation(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+    ) -> Option<InterpResult<Value>> {
+        if let Some(translated) = self.vec_from_real_form(frames, value) {
+            return Some(translated);
+        }
+        let (buf, len) = crate::builtins::vec_real_aggregate_parts(value)?;
+        if len == 0 {
+            return None;
+        }
+        let prev_cap =
+            crate::builtins::vec_real_aggregate_cap(&buf).unwrap_or(0);
+        let ptr = Self::real_vec_buffer_ptr(value)?;
+        // The fat pointer value the buffer pointer denotes:
+        // the pointer slot either holds the snapshot itself or
+        // a reference to it (entered at its first element).
+        let snapshot = match &ptr {
+            Value::FatRef { .. } => Some(ptr.clone()),
+            Value::Ref(_) => match self.deref_value(frames, &ptr) {
+                Ok(Resolved::Value(v, _)) => Some(v),
+                _ => None,
+            },
+            _ => None,
+        };
+        let is_storageless_snapshot = match &snapshot {
+            Some(Value::FatRef { base, .. }) => {
+                self.deref_value(frames, base).is_err()
+            }
+            _ => false,
+        };
+        if !is_storageless_snapshot {
+            return None;
+        }
+        let elems = vec![Value::Uninit; len];
+        Some(Ok(crate::builtins::vec_with_len(
+            elems,
+            len,
+            &Value::Uninit,
+            prev_cap,
+        )))
+    }
+
     /// Materialise, in the slot itself, the storage a
     /// string's raw parts denote, when the slot holds the
     /// abstract string form: a fresh allocation holding the
