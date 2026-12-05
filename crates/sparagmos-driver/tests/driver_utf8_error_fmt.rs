@@ -44,12 +44,14 @@
 //! mechanism fix; its `Utf8Chunks` `Debug` likewise keeps
 //! the structural byte-list rendering of `source`, and its
 //! modelled iterator step still rejects the chunks iterator
-//! (lane 26's record). `Utf8Error::to_string` is also not in
-//! the battery: on this base the `ToString` claim still
-//! routes it to the structural formatter in both
-//! configurations; with lane 27's retirement of that claim
-//! (PR #1207) the call runs the real body through the walk
-//! fixed here, verified by hand during this lane.
+//! (lane 26's record). `Utf8Error::to_string` is pinned in
+//! the MIR configuration only: on the base this lane
+//! branched from, the `ToString` claim still routed it to
+//! the structural formatter, and lane 27's retirement of
+//! that claim (PR #1207) is what lets the call run the real
+//! body through the walk fixed here; the default
+//! configuration still routes it to the structural
+//! formatter and stops with the `Display` remainder above.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -180,9 +182,10 @@ fn utf8_error_debug_and_accessors() {
     );
 }
 
-/// `Display` through `println!`, `format!` and `write!` into
-/// a `String`: every route runs the collected body's
-/// template walk.
+/// `Display` through `println!`, `format!`, `write!` into
+/// a `String` and `ToString::to_string` (the last runs the
+/// real `ToString` body since lane 27 retired its claim):
+/// every route runs the collected body's template walk.
 const DISPLAY_ROUTES_GUEST: &str = r#"
 fn main() {
     let bytes = [0x66u8, 0x80];
@@ -190,6 +193,9 @@ fn main() {
     println!("{}", e);
     let s = format!("[{}]", e);
     println!("{}", s);
+    let t = e.to_string();
+    println!("{}", t);
+    println!("[{}]", e.to_string());
     use std::fmt::Write as _;
     let mut w = String::new();
     write!(w, "{}", e).unwrap();
@@ -210,6 +216,8 @@ fn utf8_error_display_routes() {
             "invalid utf-8 sequence of 1 bytes from index 1\n",
             "[invalid utf-8 sequence of 1 bytes from index 1]\n",
             "invalid utf-8 sequence of 1 bytes from index 1\n",
+            "[invalid utf-8 sequence of 1 bytes from index 1]\n",
+            "invalid utf-8 sequence of 1 bytes from index 1\n",
             "err=invalid utf-8 sequence of 1 bytes from index 1!\n",
         ),
         "",
@@ -225,6 +233,7 @@ const DISPLAY_SHAPES_GUEST: &str = r#"
 fn main() {
     let e = std::str::from_utf8(&[0xE2u8, 0x82, 0x41]).unwrap_err();
     println!("{}", e);
+    println!("{}", e.to_string());
     let e = std::str::from_utf8(&[0x61u8, 0xF0, 0x9F, 0x92, 0x41]).unwrap_err();
     println!("{}", e);
     let e = std::str::from_utf8(&[0x80u8]).unwrap_err();
@@ -243,6 +252,7 @@ fn utf8_error_display_shapes_and_flags() {
         DISPLAY_SHAPES_GUEST,
         0,
         concat!(
+            "invalid utf-8 sequence of 2 bytes from index 0\n",
             "invalid utf-8 sequence of 2 bytes from index 0\n",
             "invalid utf-8 sequence of 3 bytes from index 1\n",
             "invalid utf-8 sequence of 1 bytes from index 0\n",
@@ -263,6 +273,7 @@ fn main() {
     println!("{}", e);
     let e2 = std::str::from_utf8(&[0x61u8, 0xF0, 0x9F, 0x92]).unwrap_err();
     println!("{}", e2);
+    println!("{}", e2.to_string());
     let e3 = std::str::from_utf8(&[0xC3u8]).unwrap_err();
     println!("{}", e3);
 }
@@ -276,6 +287,7 @@ fn utf8_error_display_incomplete() {
         0,
         concat!(
             "incomplete utf-8 byte sequence from index 0\n",
+            "incomplete utf-8 byte sequence from index 1\n",
             "incomplete utf-8 byte sequence from index 1\n",
             "incomplete utf-8 byte sequence from index 0\n",
         ),
@@ -291,6 +303,7 @@ const FROM_UTF8_GUEST: &str = r#"
 fn main() {
     let fe = String::from_utf8(vec![0xFFu8, 0x41]).unwrap_err();
     println!("{}", fe);
+    println!("{}", fe.to_string());
     println!("{:?}", fe);
     println!("{}", fe.utf8_error());
     println!("{:?}", fe.into_bytes());
@@ -306,6 +319,7 @@ fn from_utf8_error_display_chain() {
         FROM_UTF8_GUEST,
         0,
         concat!(
+            "invalid utf-8 sequence of 1 bytes from index 0\n",
             "invalid utf-8 sequence of 1 bytes from index 0\n",
             "FromUtf8Error { bytes: [255, 65], error: Utf8Error { valid_up_to: 0, error_len: Some(1) } }\n",
             "invalid utf-8 sequence of 1 bytes from index 0\n",
