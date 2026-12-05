@@ -578,4 +578,26 @@ mod tests {
         ));
     }
 
+    /// The `ToString::to_string` claim retires under a MIR
+    /// sysroot with the alloc family, under both registry
+    /// spellings: the trait's default body (and the `str`
+    /// specialisation) run `fmt::write` over a real
+    /// `String` sink from std's own MIR. The
+    /// lossy-conversion entry (`OsStr` / `Path` / `CStr`
+    /// `to_string_lossy`, which reads its bytes out of the
+    /// path value) is a different claim and does not
+    /// retire.
+    #[test]
+    fn mir_std_retires_to_string_with_the_alloc_family() {
+        assert!(mir_std_retires_claim(
+            "std::string::ToString::to_string"
+        ));
+        assert!(mir_std_retires_claim(
+            "alloc::string::ToString::to_string"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsStr::to_string_lossy"
+        ));
+    }
+
 }

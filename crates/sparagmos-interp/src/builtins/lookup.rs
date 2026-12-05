@@ -1060,7 +1060,23 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// UTF-8 conversion family (see `mir_std_str_kind`), its
 /// real body looping over the `Utf8Chunks` iterator whose
 /// step the conversion serves from its collected body
-/// under this configuration.
+/// under this configuration. The `ToString::to_string`
+/// entry is retired here: the trait's default body (and
+/// the `str` specialisation) run `fmt::write` over a real
+/// `String` sink from std's own MIR, so a guest `Display`
+/// body executes against the collected `Formatter`
+/// machinery like any body-served formatting. Two measured
+/// limits ride on other families' machinery, not on this
+/// body: a `Display` body that reads through a pointer
+/// displaced from its value's start (`Ipv4Addr`'s) stops
+/// in this configuration exactly where the same body's
+/// `println!` already stops, and a counted handle to an
+/// unsized pointee (`Rc<str>` / `Arc<str>`) whose pointee
+/// no earlier deref coercion in the program has realised
+/// trips the in-body `Deref` chain's pointer arithmetic. The
+/// lossy-conversion entry (`ToStringLossy`: `OsStr` /
+/// `Path` / `CStr`) is a different claim and stays
+/// claimed in every configuration.
 fn mir_std_alloc_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1107,6 +1123,7 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
             | Builtin::StringReserve
             | Builtin::StringTryReserve
             | Builtin::StringFromUtf8
+            | Builtin::ToStringToString
             | Builtin::BoxNew
             | Builtin::BoxNewUninit
             | Builtin::BoxAssumeInitIntoVec
