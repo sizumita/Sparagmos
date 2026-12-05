@@ -2873,17 +2873,31 @@ impl<'a> Interpreter<'a> {
             return;
         }
         if projection.is_empty()
-            || !matches!(projection.first(), Some(RefProj::Field(_)))
+            || !matches!(
+                projection.first(),
+                Some(RefProj::Field(_)) | Some(RefProj::Index(_))
+            )
         {
             return;
         }
-        if !matches!(slot, Value::Str(_)) {
-            return;
-        }
-        let Some(Ty::Adt(name)) = root_ty else {
+        let Some(root_ty) = root_ty else {
             return;
         };
-        self.materialise_str_slot_for_ty(slot, name);
+        let Some((prefix, name)) =
+            self.find_string_position(root_ty, slot, projection, false)
+        else {
+            return;
+        };
+        if let Ok(sub) = navigate_mut(
+            slot,
+            &prefix,
+            "<projected write>",
+            "string position",
+        ) {
+            if matches!(sub, Value::Str(_)) {
+                self.materialise_str_slot_for_ty(sub, &name);
+            }
+        }
     }
 
     /// Rewrite a slot holding the abstract string form as
@@ -2938,93 +2952,401 @@ impl<'a> Interpreter<'a> {
         if !self.program.mir_std {
             return;
         }
-        let Resolved::Place {
-            frame_pos,
-            local,
-            projection,
-        } = target
+        match target {
+            Resolved::Place {
+                frame_pos,
+                local,
+                projection,
+            } => {
+                if projection.len() < 2 {
+                    return;
+                }
+                let Some(frame) = frames.get(*frame_pos) else {
+                    return;
+                };
+                let root_ty = self
+                    .program()
+                    .get(&frame.func)
+                    .and_then(|body| body.local_ty(Local(*local)))
+                    .cloned();
+                let Some(root_ty) = root_ty else {
+                    return;
+                };
+                let Ok(mut root) = self.load_local(frame, *local) else {
+                    return;
+                };
+                let Some((prefix, name)) = self.find_string_position(
+                    &root_ty, &root, projection, true,
+                ) else {
+                    return;
+                };
+                let place_desc = describe_resolved(*local, &prefix);
+                let Ok(slot) = navigate_mut(
+                    &mut root, &prefix, &frame.func, &place_desc,
+                ) else {
+                    return;
+                };
+                if self.materialise_chain_slot(slot, &name) {
+                    let _ = self.store_local(frames, frame, *local, root);
+                }
+            }
+            Resolved::Alloc { id, projection } => {
+                self.materialise_alloc_string_position(
+                    frames, *id, projection, true,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The first `String`/`Vec` position a projection
+    /// enters, as the prefix of steps that reach it and
+    /// the position's ADT name: the declared type is
+    /// walked from the root's declared type through the
+    /// field and index steps, by the conversion-recorded
+    /// field-type table (for ADTs and tuples) and the
+    /// type itself (for slices and arrays). In chain mode
+    /// the steps still ahead of the position must be the
+    /// buffer chain's own two wrapper steps; in write mode
+    /// they must begin with a field step (the write
+    /// addresses the position's interior). The root itself
+    /// is the prefix of length zero, the case the
+    /// preparations were built for; a container nested in
+    /// a guest struct's field, or in a vector's element, is
+    /// the same position one or more steps in, and its
+    /// chain and interior writes need the same
+    /// materialisation -- the walk that takes the buffer
+    /// pointer out of the field's chain otherwise stands
+    /// still on the abstract form exactly as at the root,
+    /// and the pointer it manufactures denotes the string
+    /// value itself, which no write can mutate through.
+    ///
+    /// The walk is keyed on declared types throughout:
+    /// the field-type table records no type for a field
+    /// whose type mentions a generic parameter at its
+    /// head, so type tracking ends there and no position
+    /// is found inside a generic frame -- the boundary
+    /// the root keying has always kept. (A preparation
+    /// keyed on the value's form alone, generalised over
+    /// positions, rewrote modelled std-internal state on
+    /// generic frames and was withdrawn for it; the
+    /// declared-type keying is what makes the position
+    /// generalisation safe.)
+    fn find_string_position(
+        &self,
+        root_ty: &Ty,
+        root_value: &Value,
+        projection: &[RefProj],
+        chain: bool,
+    ) -> Option<(Vec<RefProj>, String)> {
+        let mut cur_ty = root_ty.clone();
+        let mut path: Vec<RefProj> = Vec::new();
+        let mut step_idx = 0usize;
+        let mut downcast: Option<usize> = None;
+        loop {
+            if let Ty::Adt(name) = &cur_ty {
+                if matches!(
+                    name.as_str(),
+                    "std::string::String"
+                        | "alloc::string::String"
+                        | "std::vec::Vec"
+                        | "alloc::vec::Vec"
+                ) {
+                    let rest = &projection[step_idx..];
+                    let hit = if chain {
+                        rest.len() >= 2
+                            && rest[0] == RefProj::Field(0)
+                            && rest[1] == RefProj::Field(0)
+                    } else {
+                        matches!(rest.first(), Some(RefProj::Field(_)))
+                    };
+                    if hit {
+                        return Some((path, name.clone()));
+                    }
+                }
+            }
+            match projection.get(step_idx) {
+                Some(RefProj::Downcast(v)) => {
+                    downcast = Some(*v as usize);
+                    path.push(RefProj::Downcast(*v));
+                    step_idx += 1;
+                }
+                Some(RefProj::Field(idx)) => {
+                    let idx = *idx;
+                    // The variant the field step selects: a
+                    // downcast step names it; otherwise the
+                    // value at the position names its own
+                    // (an enum value), and any other
+                    // aggregate form is the single-variant
+                    // case.
+                    let variant = match downcast {
+                        Some(v) => v,
+                        None => {
+                            match self.project_position(root_value, &path) {
+                                Some(Value::Enum { variant, .. }) => {
+                                    *variant as usize
+                                }
+                                _ => 0,
+                            }
+                        }
+                    };
+                    cur_ty = self.adt_field_ty(&cur_ty, variant, idx)?;
+                    downcast = None;
+                    path.push(RefProj::Field(idx));
+                    step_idx += 1;
+                }
+                Some(RefProj::Index(idx)) => {
+                    let idx = *idx;
+                    cur_ty = match &cur_ty {
+                        Ty::Slice(elem) => (**elem).clone(),
+                        Ty::Array(elem, _) => (**elem).clone(),
+                        _ => return None,
+                    };
+                    downcast = None;
+                    path.push(RefProj::Index(idx));
+                    step_idx += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The first string position a projection enters in
+    /// a stored value's own form: the longest prefix the
+    /// value's aggregate form exposes whose value is the
+    /// abstract string form, with the mode's steps still
+    /// ahead of it (the chain's two wrapper steps in chain
+    /// mode, a field step in write mode). The wrapper
+    /// steps stand still on the abstract form, so the
+    /// walk never descends into a string: the first bare
+    /// string the steps reach is the position.
+    ///
+    /// This is the form-keyed counterpart of
+    /// `find_string_position`, for an allocation whose
+    /// block carries no recorded type to walk: an element
+    /// block's fiction is the interpreter's own
+    /// denomination of the buffer's contents (a tuple of
+    /// the elements' aggregate values), so a bare string
+    /// inside it stands at a string position of the
+    /// guest's data -- there is no generic frame and no
+    /// modelled local whose state the keying could
+    /// rewrite, the hazard that keeps the place-rooted
+    /// preparations keyed on declared types.
+    fn find_string_form_position(
+        &self,
+        root_value: &Value,
+        projection: &[RefProj],
+        chain: bool,
+    ) -> Option<Vec<RefProj>> {
+        let mut cur = root_value;
+        let mut path: Vec<RefProj> = Vec::new();
+        let mut step_idx = 0usize;
+        loop {
+            if matches!(cur, Value::Str(_)) {
+                let rest = &projection[step_idx..];
+                let hit = if chain {
+                    rest.len() >= 2
+                        && rest[0] == RefProj::Field(0)
+                        && rest[1] == RefProj::Field(0)
+                } else {
+                    matches!(rest.first(), Some(RefProj::Field(_)))
+                };
+                if hit {
+                    return Some(path);
+                }
+                // The wrapper steps stand still on the
+                // abstract form: a step into the string
+                // stays at the string, whose position was
+                // judged above with more steps ahead of it
+                // than any later judgement would have.
+                return None;
+            }
+            match projection.get(step_idx) {
+                Some(step @ (RefProj::Field(idx) | RefProj::Index(idx))) => {
+                    let idx = *idx;
+                    cur = match cur {
+                        Value::Enum { fields, .. } => fields.get(idx)?,
+                        Value::Tuple(items) => items.get(idx)?,
+                        _ => return None,
+                    };
+                    path.push(step.clone());
+                    step_idx += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// The declared type a walk over allocation `id`'s
+    /// whole value starts from: an element block's record
+    /// denominates its elements, so the walk starts from
+    /// the slice of the recorded element type (the
+    /// denomination the write paths canonicalise to); any
+    /// other block starts from its recorded root type.
+    fn alloc_walk_root_ty(&self, id: u64) -> Option<Ty> {
+        match self.alloc_ty(id) {
+            Some(elem) if self.is_elem_block(id) => {
+                Some(Ty::Slice(Box::new(elem)))
+            }
+            other => other,
+        }
+    }
+
+    /// The allocation-rooted form of the string-position
+    /// preparations (see `find_string_position`):
+    /// materialise the `String`/`Vec` position
+    /// `projection` enters in allocation `id`'s whole
+    /// value, when the position holds the abstract string
+    /// form (in write mode) or the abstract or modelled
+    /// form (in chain mode). The whole value is the
+    /// handle table's for a handle-held block and the
+    /// loaded element sequence / aggregate otherwise; the
+    /// materialised whole value is stored back into the
+    /// handle table, the demote the projected write paths
+    /// run for the same blocks (the block's byte-priced
+    /// regions keep being served from its memory). A
+    /// block with no whole value, or no string position,
+    /// stands exactly as it is.
+    fn materialise_alloc_string_position(
+        &self,
+        frames: &[Frame],
+        id: u64,
+        projection: &[RefProj],
+        chain: bool,
+    ) {
+        if !self.program.mir_std {
+            return;
+        }
+        let Some(mut root) = self.alloc_value(id) else {
+            return;
+        };
+        let found = match self.alloc_walk_root_ty(id) {
+            Some(root_ty) => self
+                .find_string_position(&root_ty, &root, projection, chain)
+                .map(|(prefix, name)| (prefix, name, chain)),
+            None => self
+                .find_string_form_position(&root, projection, chain)
+                .map(|prefix| (prefix, "alloc::string::String".to_string(), true)),
+        };
+        let Some((prefix, name, full)) = found else {
+            return;
+        };
+        let place_desc = format!("allocation #{id}");
+        let Ok(slot) =
+            navigate_mut(&mut root, &prefix, "<allocation>", &place_desc)
         else {
             return;
         };
-        if projection.len() < 2
-            || projection[0] != RefProj::Field(0)
-            || projection[1] != RefProj::Field(0)
-        {
-            return;
-        }
-        let Some(frame) = frames.get(*frame_pos) else {
-            return;
+        let changed = if full {
+            self.materialise_chain_slot(slot, &name)
+        } else if matches!(slot, Value::Str(_)) {
+            self.materialise_str_slot_for_ty(slot, &name);
+            true
+        } else {
+            false
         };
-        let root_ty = self
-            .program()
-            .get(&frame.func)
-            .and_then(|body| body.local_ty(Local(*local)));
-        let Some(Ty::Adt(name)) = root_ty else {
-            return;
-        };
-        if !matches!(
-            name.as_str(),
-            "std::string::String"
-                | "alloc::string::String"
-                | "std::vec::Vec"
-                | "alloc::vec::Vec"
-        ) {
-            return;
+        if changed {
+            let was_held = self.alloc_is_handle_held(id);
+            self.alloc_handles.borrow_mut().insert(id, root);
+            if !was_held {
+                self.mark_alloc_demoted(id);
+            }
         }
-        let Ok(mut value) = self.load_local(frame, *local) else {
-            return;
-        };
-        if matches!(value, Value::Str(_)) {
-            let name = name.clone();
-            self.materialise_str_slot_for_ty(&mut value, &name);
-            let _ = self.store_local(frames, frame, *local, value);
-            return;
+    }
+
+    /// The value at a step prefix of `root` (the read
+    /// side of the navigation the string-position walk
+    /// rides on): field and index steps navigate the
+    /// aggregate's fields and elements; a downcast step
+    /// names a variant of the value already there and
+    /// does not move. `None` when the stored form does
+    /// not expose the position.
+    fn project_position<'v>(
+        &self,
+        root: &'v Value,
+        path: &[RefProj],
+    ) -> Option<&'v Value> {
+        let mut cur = root;
+        for step in path {
+            cur = match step {
+                RefProj::Field(idx) | RefProj::Index(idx) => match cur {
+                    Value::Enum { fields, .. } => fields.get(*idx)?,
+                    Value::Tuple(items) => items.get(*idx)?,
+                    _ => return None,
+                },
+                RefProj::Downcast(_) => cur,
+                _ => return None,
+            };
         }
-        // A root already in aggregate form whose vector is
-        // still in its modelled form (the element list a
-        // collection conversion or a literal formation
-        // leaves in the vector position): the chain walk
-        // takes the buffer pointer out of the vector
-        // fields, and the modelled form has no buffer field
-        // to take it from -- the walk stands still on the
-        // element list, and the pointer it manufactures
-        // denotes the value itself, which no write can
-        // mutate through (the compaction copy of an executed
-        // `String::retain` body over a string a conversion
-        // built from such a vector is the canonical case).
-        // Convert the vector to its real aggregate form in
-        // the slot -- the conversion the codec store path
-        // applies to the same forms (see `fat_shaped_value`)
-        // -- so the chain read takes the fresh element
-        // block pointer.
-        let converted = match name.as_str() {
+        Some(cur)
+    }
+
+    /// Materialise, in the slot itself, the container a
+    /// buffer-chain position of the named `String`/`Vec`
+    /// type holds, when the slot holds the abstract string
+    /// form or the modelled vector form, and report whether
+    /// the slot changed. The two forms and why the chain
+    /// needs the real aggregate:
+    ///
+    /// - The abstract string form (a modelled mutator
+    ///   rewrote the text back as a plain string, or a
+    ///   `format!` result was born abstract): the structural
+    ///   chain read stands still on it, so a collected body
+    ///   reading its buffer pointer out of the chain would
+    ///   take the string value for the pointer, and the
+    ///   capacity for the length. Materialising the slot
+    ///   (see `materialise_string_slot`) gives the chain
+    ///   the aggregate it addresses.
+    /// - A root already in aggregate form whose vector is
+    ///   still in its modelled form (the element list a
+    ///   collection conversion or a literal formation
+    ///   leaves in the vector position): the chain walk
+    ///   takes the buffer pointer out of the vector fields,
+    ///   and the modelled form has no buffer field to take
+    ///   it from -- the walk stands still on the element
+    ///   list, and the pointer it manufactures denotes the
+    ///   value itself, which no write can mutate through
+    ///   (the compaction copy of an executed `String::retain`
+    ///   body over a string a conversion built from such a
+    ///   vector is the canonical case). Convert the vector
+    ///   to its real aggregate form in the slot -- the
+    ///   conversion the codec store path applies to the
+    ///   same forms (see `fat_shaped_value`) -- so the chain
+    ///   read takes the fresh element block pointer.
+    ///
+    /// The model's own synthesised positions over the
+    /// abstract form -- the whole value, its first field,
+    /// its length slot -- are not buffer interior and keep
+    /// their answers, as does any slot of another form.
+    fn materialise_chain_slot(&self, slot: &mut Value, name: &str) -> bool {
+        if matches!(slot, Value::Str(_)) {
+            self.materialise_str_slot_for_ty(slot, name);
+            return true;
+        }
+        match name {
             "std::vec::Vec" | "alloc::vec::Vec" => {
-                match self.vec_modelled_to_real_form(&value) {
+                match self.vec_modelled_to_real_form(slot) {
                     Some(real) => {
-                        value = real;
+                        *slot = real;
                         true
                     }
                     None => false,
                 }
             }
             "std::string::String" | "alloc::string::String" => {
-                let mut done = false;
-                if let Value::Enum { fields, .. } = &mut value {
+                if let Value::Enum { fields, .. } = slot {
                     if fields.len() == 1 {
                         if let Some(real) =
                             self.vec_modelled_to_real_form(&fields[0])
                         {
                             fields[0] = real;
-                            done = true;
+                            return true;
                         }
                     }
                 }
-                done
+                false
             }
             _ => false,
-        };
-        if converted {
-            let _ = self.store_local(frames, frame, *local, value);
         }
     }
 
@@ -7648,6 +7970,39 @@ impl<'a> Interpreter<'a> {
     /// types (see `wrapper_descent_sanctioned`). Callers without
     /// evidence use `write_resolved`, whose judgments are the
     /// shape-only ones.
+    /// Whether a resolved target denotes one element of a
+    /// storage-less buffer: a fat pointer value whose base
+    /// is a bare address no allocation, static or place
+    /// stands behind (the dangling pointer a zero-sized
+    /// buffer's construction forms), at an in-bounds index
+    /// step. The buffer's elements were never stored
+    /// anywhere -- each is the uninitialised slot an elided
+    /// store leaves -- so a write at such a position has no
+    /// storage to update. The judgement is the write side
+    /// of the element reading's (see `slice_elements_ref`):
+    /// the same base shape, the same deref failure.
+    fn storage_less_fat_elem(
+        &self,
+        frames: &[Frame],
+        base: &Value,
+        projection: &[RefProj],
+    ) -> bool {
+        let Value::FatRef {
+            base: inner,
+            len,
+        } = base
+        else {
+            return false;
+        };
+        if !matches!(&**inner, Value::Ref(RefTarget::Address(_))) {
+            return false;
+        }
+        if self.deref_value(frames, inner).is_ok() {
+            return false;
+        }
+        matches!(projection, [RefProj::Index(i)] if (*i as u128) < *len)
+    }
+
     pub(crate) fn write_resolved_typed(
         &self,
         frames: &mut Vec<Frame>,
@@ -7813,11 +8168,31 @@ impl<'a> Interpreter<'a> {
             return self.write_resolved_typed(frames, &crossed, value, None);
         }
         match target {
-            Resolved::Value(..) => Err(InterpError::type_mismatch(
-                "assignment",
-                "mutable place",
-                "constant aggregate",
-            )),
+            Resolved::Value(base, projection) => {
+                // A write at an element position of a
+                // storage-less fat pointer (see
+                // `storage_less_fat_elem`): the denoted
+                // element is an elided-store slot no storage
+                // backs, so the write updates nothing -- the
+                // slot's readers supply the element type's
+                // single value, exactly as the element
+                // reading of such a pointer answers (see
+                // `slice_elements_ref`). The in-place
+                // collect's element transfer over a drained
+                // zero-sized buffer is the standing case: it
+                // writes each element back through the
+                // source buffer's fat pointer, whose base is
+                // the dangling address the buffer's
+                // construction formed.
+                if self.storage_less_fat_elem(frames, base, projection) {
+                    return Ok(());
+                }
+                Err(InterpError::type_mismatch(
+                    "assignment",
+                    "mutable place",
+                    "constant aggregate",
+                ))
+            }
             Resolved::Static { name, projection } => {
                 if self.static_is_handle_held(name) {
                     let mut store = self.static_handles.borrow_mut();
@@ -7912,6 +8287,15 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
+                // Prepare the string position the write
+                // enters, as the place-rooted write does
+                // (see `materialise_alloc_string_position`):
+                // a projected write into a nested string's
+                // interior navigates the aggregate's fields,
+                // and the abstract form has none.
+                self.materialise_alloc_string_position(
+                    frames, *id, raw_projection, false,
+                );
                 // A bare uninitialised value at an element
                 // position of a memory-resident block is a
                 // clearing of that element's bytes, not a
@@ -8710,6 +9094,15 @@ impl<'a> Interpreter<'a> {
                 Ok(result)
             }
             Resolved::Alloc { id, projection } => {
+                // Prepare the string position the
+                // modification enters (see
+                // `materialise_alloc_string_position`): a
+                // length-slot update over a nested string's
+                // vector judges the slot it navigates to,
+                // and the abstract form is no vector value.
+                self.materialise_alloc_string_position(
+                    frames, *id, projection, false,
+                );
                 let root_ty = self.alloc_ty(*id);
                 let root_ty = match root_ty {
                     Some(element_ty) if self.is_elem_block(*id) => {

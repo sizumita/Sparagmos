@@ -4246,3 +4246,135 @@ code path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-05 — phase 2, pass 37 (nested-position assignment)
+
+The thirty-seventh phase-2 pass closes the
+nested-position assignment family two earlier passes
+recorded: a real-body mutation of a `String` held in
+a guest struct's field stopped with "expected
+mutable place, found constant aggregate", because
+the string-position preparations were keyed on the
+place's *root* local -- a field step through an ADT
+(or an element index) lost the declared type on the
+way in, so the preparation never fired at the
+position the mutation actually entered; and the
+destructor write-back of a zero-sized drain stopped
+with the same error where the in-place collect's
+element transfer wrote the moved-out marker through
+the source buffer's storage-less fat pointer. No
+`Builtin` kind retires in this pass; the fix is in
+how an assignment or mutation place recovers the
+position it enters:
+
+- One walk (`find_string_position`) over the
+  declared type, the stored value and the projection
+  serves both the buffer-chain preparation and the
+  write preparation, for place roots and allocation
+  roots alike: the first prefix whose declared type
+  is the `String`/`Vec` ADT is the position, and the
+  position's own form is materialised there. The
+  declared type at each field step comes from the
+  conversion-recorded field-type table, which
+  declines a field whose type mentions a generic
+  parameter at its head -- the keying that keeps the
+  preparation off modelled std-internal state on
+  generic frames, the boundary the root-position
+  pass recorded when its unkeyed generalisation was
+  withdrawn; place roots remain keyed on declared
+  types exactly as before.
+- An allocation root walks from the block's recorded
+  type (an element block's, the slice of its element
+  type). An element block with no recorded type is
+  walked by its stored value's own form instead: the
+  block's fiction is the interpreter's own
+  denomination of the buffer's contents, so a bare
+  string form inside it stands at a string position
+  of the guest's data -- no generic frame, and no
+  modelled local, is involved in that keying. The
+  buffer-chain pointer formation now attempts the
+  chain preparation for allocation bases as well as
+  place bases.
+- Writing through a fat pointer whose base is a bare
+  address with no dereferenceable storage -- the
+  dangling base a storage-less (zero-sized) buffer
+  denotes -- is a no-op at an in-bounds element
+  index: the elements are elided-store slots, which
+  have no storage for the write to update, the same
+  judgement the read side makes of that base. This
+  is the drain/collect write-back: the source
+  elements' moved-out markers land on slots that do
+  not exist.
+
+Two remainders of the family stay open, both
+pristine-identical on the base. An element field
+mutation reached through an iterator or a slice
+over the vector's memory-backed buffer block still
+stops ("expected Uint(U8), found ADT value"): that
+block's elements are denominated only through its
+element records -- no root type, no loadable whole
+value -- and the chain read that forms the string's
+buffer pointer there is a shared-reference read
+path, where no write-back preparation can run; the
+index form of the same mutation is closed by this
+pass. A push-built zero-sized vector's partial
+drain under the MIR sysroot still stops on the
+buffer's stored-value length accounting (the
+snapshot pass's remainder), and the default
+configuration's modelled drain counts one fewer
+drop than native on that shape.
+
+The battery is `driver_nested_assign.rs` (15
+tests): field retain / remove / push_str, a
+tuple-struct field, a two-level nested field, a
+vector element's field by index, a field reached
+through `&mut`, format-born and `Vec`-field forms,
+and the zero-sized drain shapes (collect, partial,
+macro-built), with three controls pinning that
+modelled std-internal state is not rewritten (a
+generic wrapper read, a `RefCell` field read, a
+`RefCell` scalar mutation -- all native-identical
+in both configurations). The existing sysroot
+proofs stay green at their recorded counts (fmt 9,
+io 6, readline 7, uninit-read 5, str-claims 7,
+const-views 10, enum-str 11, vec-string-bytes 9,
+boxed-enum-cast 8, vec-string-growth 10,
+alloc-claims 7, drain-splice 9, rc-raw 10,
+extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, snapshot-len 12, collect-in-place 9,
+btree-range 16, nested-assign 15). Suites,
+recounted from the raw `test result` lines: driver
+2,770 passed / 2 failed of 2,772 run (2,758 on the
+base + the 15 new - 1 skipped: the large-child
+stdout test hangs in this environment, on pristine
+main identically; the 2 failures are the
+element-copy pair red since the in-place collect
+pass, with the same signatures, awaiting their own
+fix); workspace 952 passed / 0 failed (unchanged).
+The tostring growth test alone takes ~13 minutes
+of wall time in this environment under parallel
+load; it passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 11.46 s | 1.92x |
+| fib_rec | 9.758 s | 16.78 s | 16.28 s | 1.67x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.20 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.40 s | 1.48x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.52x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.68 s | 2.42x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.04x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.
