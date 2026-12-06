@@ -5890,3 +5890,86 @@ driver's collection scan.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-07 — phase 2, pass 51 (fs entry inners)
+
+The fs entry family (census (b)-9) shrinks from
+eight claimed kinds to five. The inner helpers of
+`std::fs::read`, `std::fs::read_to_string` and
+`std::fs::write` retire: their real bodies compose
+`File::open` / `File::create` over the still-claimed
+`FsOpen` model and run native-identical under the
+MIR sysroot across the write/read battery —
+missing-file and is-a-directory errors with their
+raw OS codes, a 1000-byte roundtrip, and paths
+built by `PathBuf` joins. Retiring the
+`read_to_string` inner also repairs its InvalidData
+message under the MIR configuration: the body-built
+error prints the native `stream did not contain
+valid UTF-8`, where the retired model printed a
+generic `invalid data`; the proof battery pins each
+configuration's message.
+
+The other five kinds stay claimed, each with a
+measured stop. The shared open body behind
+`File::open` / `File::create` and the
+`create_dir` body bottom out in the libc crate's
+`open64` / `mkdir` leaves, which have no claim and
+no converted body — the sys layer under them calls
+libc directly rather than the kept `FsSys` shim, so
+retiring them waits on libc-leaf enrolment at the
+shim boundary. `DirEntry::path`, `DirEntry::file_name`
+and `DirEntry::metadata` stop on the entry shape the
+modelled `read_dir` producer builds: it snapshots
+each entry as an enum of path and name, while the
+real bodies read std's own entry layout (the dirent
+name bytes and the `Arc` root path), so the
+accessors stop on an uninitialized read / an
+`ArcInner` assignment mismatch until the producer
+builds the real layout.
+
+Two modelled divergences pre-date this pass and are
+pinned, not introduced: the modelled
+`DirEntry::metadata` follows symlinks (the host
+`fs::metadata` of the entry path) where native
+`lstat` does not, in both configurations; and the
+OS-error `Display` path stops under the MIR
+configuration for errors of any provenance, so the
+battery prints error kind and raw code instead of
+the message.
+
+Proof: `driver_fs_retire` — ten tests (write/read,
+read_to_string, open-options and create-dir guests,
+and a directory-listing guest over a harness-built
+fixture with a symlink), each in the MIR and default
+configurations, every run in a fresh scratch
+directory. Suites, recounted from the raw
+`test result` lines with SPARAGMOS_MIR_SYSROOT
+unset: driver 2,973 passed / 1 failed of 2,974 —
+the base's 2,964 plus the ten new battery tests;
+the sole failure is
+`driver_stdout_memory::collected_large_child_stdout_stays_bounded`,
+the documented host hang, ended by killing its
+guest process (the documented skip on this host).
+Workspace 960 passed / 0 failed — the base's 959
+plus the one new predicate unit test.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). No kernel's code path is
+touched by this pass — the change is confined to
+the fs claim predicate.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 12.19 s | 2.04x |
+| fib_rec | 9.758 s | 16.85 s | 15.64 s | 1.60x |
+| matmul_kernel | 5.350 s | 10.49 s | 10.24 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.30 s | 1.50x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.67 s | 2.40x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.04x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

@@ -1083,6 +1083,18 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   `Option`'s `unwrap_failed` with this family, whose
 ///   retirement is what makes the leaf reachable from a
 ///   body-served caller at all.
+/// - the fs entry family: the `std::fs` whole-file
+///   read / read_to_string / write inners, whose bodies
+///   compose the `File` surface over the `OpenOptions`
+///   entry. The remaining members of the census family
+///   stay claimed (see `mir_std_fs_kind`): the open and
+///   create entries bottom out in libc leaves no claim
+///   serves, and the `DirEntry` accessors read a layout
+///   the modelled directory snapshot does not build.
+///   What the retired bodies bottom out in beyond the
+///   open entry -- the `std::sys::fs` layer -- stays
+///   claimed at the shim boundary in every
+///   configuration.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1107,6 +1119,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_cstr_kind(kind)
             || mir_std_str_surface_kind(kind)
             || mir_std_cmp_kind(kind)
+            || mir_std_fs_kind(kind)
     )
 }
 
@@ -1443,9 +1456,10 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
 /// bottom out in the `std::sys::fs` layer that stays
 /// claimed, as designed), the `components` constructor,
 /// the `Path` -> `PathBuf` conversion. The filesystem
-/// entry points proper (the `std::fs` operations and the
-/// `std::sys::fs` layer) are not part of this family and
-/// stay claimed.
+/// entry points proper (the `std::fs` operations) are
+/// the fs entry family's (see `mir_std_fs_kind`); the
+/// `std::sys::fs` layer both families bottom out in is
+/// not part of either and stays claimed.
 ///
 /// Fourteen kinds of the census family stay claimed even
 /// under the sysroot, because their collected bodies stop
@@ -1493,6 +1507,55 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
             | Builtin::PathIsDir
             | Builtin::PathComponents
             | Builtin::PathToPathBuf
+    )
+}
+
+/// The [`Builtin`] kinds of the fs entry family
+/// (see [`mir_std_retires_claim`]): the `std::fs`
+/// whole-file read / read_to_string / write inners.
+/// Their bodies compose `File::open` / `File::create`
+/// and the buffered read/write surface over the
+/// `OpenOptions` entry, which stays claimed (below),
+/// so the entries run std's own composition -- the
+/// capacity probe, the read loop, the UTF-8 check
+/// that makes `read_to_string`'s failure a body-built
+/// error with std's own message -- over the modelled
+/// open.
+///
+/// Five kinds of the census family stay claimed even
+/// under the sysroot, because their collected bodies
+/// stop on shapes the modelled entries serve today
+/// (measured against the pre-retirement configuration,
+/// in both directions):
+///
+/// * `FsOpen`'s body bottoms out in the sys layer's
+///   `File::open`, which calls the libc crate's
+///   `open64` directly: that leaf has no claim and no
+///   converted body, so the body stops there. (The
+///   `std::sys::fs` functions that do bottom out in
+///   the kept `FsSys` shim -- the metadata and
+///   read_dir entries -- are not the path the open
+///   entry takes.) `FsDirCreate` stops at the same
+///   layer: the sys builder's create calls the libc
+///   `mkdir`, likewise unclaimed.
+/// * The `DirEntry` accessors (`DirEntryPath`,
+///   `DirEntryFileName`, `DirEntryMetadata`) read
+///   std's real entry layout -- the sys entry's
+///   dirent name bytes and the `Arc` root path the
+///   path accessor clones and pushes onto -- while
+///   the modelled `ReadDir` snapshot builds each
+///   entry as the (full path, file name) pair the
+///   modelled accessors read. Over that value the
+///   bodies stop: an `ArcInner` assignment mismatch
+///   (path, metadata) and a read of an uninitialised
+///   place (file name). Retiring them waits on the
+///   snapshot producer building the real layout.
+fn mir_std_fs_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+            | Builtin::FsReadInner
+            | Builtin::FsReadToStringInner
+            | Builtin::FsWriteInner
     )
 }
 

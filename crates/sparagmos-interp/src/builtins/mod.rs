@@ -717,10 +717,9 @@ mod tests {
     /// spellings the registry serves, the `PathBuf`
     /// mutation surface, the `components` constructor and
     /// the `std::sys::path` `absolute` entry. The
-    /// filesystem entry points proper (a neighbouring
-    /// family's claims) and the lossy conversion over path
-    /// bytes -- a different claim the doc pins as claimed
-    /// in every configuration -- do not retire.
+    /// lossy conversion over path bytes -- a different
+    /// claim the doc pins as claimed in every
+    /// configuration -- does not retire.
     #[test]
     fn mir_std_retires_path_family_but_not_fs_or_lossy() {
         assert!(mir_std_retires_claim("std::path::Path::_starts_with"));
@@ -748,10 +747,45 @@ mod tests {
         assert!(!mir_std_retires_claim(
             "std::path::PathBuf::into_boxed_path"
         ));
-        assert!(!mir_std_retires_claim("std::fs::read::inner"));
         assert!(!mir_std_retires_claim(
             "std::ffi::OsStr::to_string_lossy"
         ));
+    }
+
+    /// The fs entry family's whole-file inners retire
+    /// under a MIR sysroot: their bodies compose the
+    /// `File` surface over the `OpenOptions` entry. The
+    /// open and create entries themselves do not
+    /// retire: the open body bottoms out in the libc
+    /// `open64` leaf and the create body in the libc
+    /// `mkdir`, neither of which any claim serves. The
+    /// `DirEntry` accessors do not retire either: their
+    /// bodies read std's real entry layout, which the
+    /// modelled `ReadDir` snapshot does not build. The
+    /// `std::sys::fs` layer under all of them is the
+    /// shim boundary and stays claimed.
+    #[test]
+    fn mir_std_retires_fs_entry_inners_only() {
+        assert!(mir_std_retires_claim("std::fs::read::inner"));
+        assert!(mir_std_retires_claim(
+            "std::fs::read_to_string::inner"
+        ));
+        assert!(mir_std_retires_claim("std::fs::write::inner"));
+        assert!(!mir_std_retires_claim(
+            "std::fs::OpenOptions::_open"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::fs::DirBuilder::_create"
+        ));
+        assert!(!mir_std_retires_claim("std::fs::DirEntry::path"));
+        assert!(!mir_std_retires_claim(
+            "std::fs::DirEntry::file_name"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::fs::DirEntry::metadata"
+        ));
+        assert!(!mir_std_retires_claim("std::sys::fs::metadata"));
+        assert!(!mir_std_retires_claim("std::sys::fs::read_dir"));
     }
 
     /// The C string family's claims retire under a MIR
