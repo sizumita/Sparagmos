@@ -154,8 +154,14 @@ impl<'a> Interpreter<'a> {
     /// available from the compiler). Instances with bodies — a
     /// guest impl, a generic instantiation's shim — always take
     /// the normal call path and never reach here, so the
-    /// collected-body priority is untouched. Returns the result
-    /// value, or an error for a Self type outside the model.
+    /// collected-body priority is untouched. The one body that
+    /// does reach here is std's own `Instant::elapsed`: its
+    /// `Instant::now() - *self` is a `Sub::sub` call, and
+    /// conversion emits the builtin node for that call inside
+    /// the collected body too, so the point-point instance is
+    /// completed below alongside the point-duration ones.
+    /// Returns the result value, or an error for a Self type
+    /// outside the model.
     pub(crate) fn time_add_sub(
         &self,
         name: &str,
@@ -180,13 +186,43 @@ impl<'a> Interpreter<'a> {
                             vals[0].kind_name(),
                         )
                     })?;
-                    let dur = duration_pair(&vals[1]).ok_or_else(|| {
-                        InterpError::type_mismatch(
-                            name,
-                            "a Duration value",
-                            vals[1].kind_name(),
-                        )
-                    })?;
+                    let dur = match duration_pair(&vals[1]) {
+                        Some(dur) => dur,
+                        None => {
+                            // The point-point subtraction:
+                            // `Sub<Instant> for Instant`, whose
+                            // result is the saturating duration
+                            // since the right-hand instant.
+                            // std's own `Instant::elapsed` body
+                            // routes through this instance
+                            // (`Instant::now() - *self`), so the
+                            // completion serves it now that the
+                            // `elapsed` claim is retired under a
+                            // MIR sysroot; a guest's direct
+                            // `later - earlier` takes the same
+                            // route. The operand shapes keep the
+                            // two instances apart: a `Duration`
+                            // operand reads as a duration pair
+                            // above, and only a time value falls
+                            // through to here.
+                            if sub && !system {
+                                if let Some(other) = time_pair(&vals[1]) {
+                                    return match checked_time_sub(base, other, system) {
+                                        Some(pair) => self.duration_value(
+                                            pair.0 as u64,
+                                            pair.1 as u64,
+                                        ),
+                                        None => self.duration_value(0, 0),
+                                    };
+                                }
+                            }
+                            return Err(InterpError::type_mismatch(
+                                name,
+                                "a Duration value",
+                                vals[1].kind_name(),
+                            ));
+                        }
+                    };
                     let pair = if sub {
                         checked_time_sub(base, dur, system)
                     } else {

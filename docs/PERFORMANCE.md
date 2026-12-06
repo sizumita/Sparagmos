@@ -5193,3 +5193,89 @@ path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 45 (time arithmetic)
+
+This pass retires the remaining-claims census's
+thirteen-kind time arithmetic family under the MIR
+sysroot: the `Duration` constructors (`new`,
+`from_secs`, `from_millis`, `from_micros`,
+`from_nanos`) and the `Instant` / `SystemTime`
+checked arithmetic and elapsed-time surface
+(`checked_add`, `checked_sub`, `duration_since`
+in its three `Instant` forms, `elapsed`, and
+`SystemTime`'s `duration_since` / `elapsed`). A
+new `mir_std_time_kind` predicate joins the
+retirement chain; the bodies are pure value
+arithmetic over the stored (seconds, nanoseconds)
+pairs and bottom out in the clock readings, which
+stay claimed at the shim boundary, so the default
+configuration is untouched. Proof file
+driver_time_retire.rs, 9 tests, both
+configurations (the host carries the release MIR
+sysroot, so the MIR halves execute).
+
+One shared-judgement fix the retirement required:
+std's `Instant::elapsed` body computes
+`Instant::now() - *self`, and conversion emits
+the time completion's builtin node for that
+`Sub::sub` call inside the collected body too;
+the completion served only the point-duration
+instances and rejected the point-point one with a
+type mismatch (on the base, a guest's direct
+`later - earlier` stopped identically in both
+configurations). The completion now serves
+`Sub<Instant> for Instant` as the saturating
+duration since the right-hand instant, told
+apart from the point-duration instance by the
+operand's shape; every previously served shape
+is unchanged.
+
+The bodies also restore three behaviours the
+default configuration's models get wrong, each
+measured on the base in both configurations and
+pinned in the proof file's default halves as the
+models' remainders: `Instant::duration_since`
+and `elapsed` saturate at zero where the models
+panic; `SystemTime`'s checked subtraction admits
+pre-epoch results where the model returns
+`None`; and `Duration`'s `Debug` renders std's
+human form (`1.501s`) where the default surface
+renders the modelled value structurally. Under
+the MIR sysroot the `Duration::new` overflow
+panic also gains the body's own location inside
+`core` (`library/core/src/time.rs:281:18`); the
+model's report carries none. Census family
+(b)-6 is closed: 13 of 13 kinds retired.
+
+Suites (raw test result lines, SPARAGMOS_MIR_SYSROOT
+unset): driver 2,873 passed / 1 failed — the
+base's 2,865 plus the 9 new; the one failure is
+driver_stdout_memory's
+collected-large-child-stdout test, which hangs
+on the base identically on this host and was
+terminated by exact PID — an environment skip,
+not a code failure; workspace 954 passed / 0
+failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). The host carried heavy
+parallel-lane load through the measurement
+window (load average peaked above 30; fib_rec's
+three runs spread 16.8–20.2 s); no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 41 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.36 s | 12.51 s | 2.09x |
+| fib_rec | 9.758 s | 16.68 s | 19.19 s | 1.97x |
+| matmul_kernel | 5.350 s | 10.50 s | 10.74 s | 2.01x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.62x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.70 s | 2.52x |
+| string_concat_s | 0.267 s | 0.28 s | 0.29 s | 1.10x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
