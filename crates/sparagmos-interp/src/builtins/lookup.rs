@@ -1006,6 +1006,30 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   kind; they enrol per iterator type, through the same
 ///   tags.
 ///
+/// - the path surface family: the `Path` extraction and
+///   query surface (`parent` / `file_name` / `file_stem` /
+///   `extension` under both of their registry claims, the
+///   prefix queries, `is_absolute`, the `is_file` / `is_dir`
+///   metadata queries), the `PathBuf` construction and
+///   mutation surface (`new` / `with_capacity`, `push` /
+///   `_push`, `pop`, the extension and file-name setters,
+///   `join` / `_join`, `with_extension`, `to_path_buf`,
+///   `into_boxed_path`), the `components` constructor, and
+///   the `std::sys::path` `absolute` entry. Their bodies are
+///   byte manipulation over the path's `OsStr` byte
+///   representation, which the real `PathBuf` layout (an
+///   `OsString` over the `Vec<u8>` storage the alloc family
+///   already executes) carries unchanged; the metadata
+///   queries bottom out in the `std::sys::fs` layer, which
+///   stays claimed at the shim boundary in every
+///   configuration, and the `components` state the
+///   constructor builds is the real cursor layout, stepped
+///   by the collected step bodies (see
+///   `path_components_iterator_tag`). The lossy-conversion
+///   entry over path bytes (`to_string_lossy`) is a
+///   different claim and stays claimed in every
+///   configuration.
+///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
 /// claims stay in the registry because every other
@@ -1023,6 +1047,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_alloc_kind(kind)
             || mir_std_panic_kind(kind)
             || mir_std_iter_kind(kind)
+            || mir_std_path_kind(kind)
     )
 }
 
@@ -1257,6 +1282,65 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
             | Builtin::PanicOnOrdViolation
             | Builtin::PanicArcOverflow
             | Builtin::LenMismatchFail
+    )
+}
+
+/// The [`Builtin`] kinds of the path surface family
+/// (see [`mir_std_retires_claim`]): the prefix queries,
+/// the absoluteness query and the metadata queries (which
+/// bottom out in the `std::sys::fs` layer that stays
+/// claimed, as designed), the `components` constructor,
+/// the `Path` -> `PathBuf` conversion. The filesystem
+/// entry points proper (the `std::fs` operations and the
+/// `std::sys::fs` layer) are not part of this family and
+/// stay claimed.
+///
+/// Fourteen kinds of the census family stay claimed even
+/// under the sysroot, because their collected bodies stop
+/// on shapes the modelled entries serve today (measured
+/// against the pre-retirement configuration, in both
+/// directions):
+///
+/// * The extraction entries (`PathParent`, `PathFileName`,
+///   `PathFileStem`, `PathExtension`, `PathPart`) and
+///   `PathBufPop` stop over a memory-backed path (a
+///   `PathBuf`'s buffer, a boxed path): their bodies read
+///   a byte subrange of the path's storage through a
+///   pointer displaced from a value boundary, which the
+///   byte view declines. `PathFileStem` / `PathExtension`
+///   additionally stop on two-byte file names in any
+///   composition: `split_file_at_dot`'s `b".."` guard
+///   flattens a text value through a byte-array shape,
+///   which `flatten_scalar` does not serve for the text
+///   form.
+/// * `PathBufPush`, `PathBufSetFileName` (the same `_push`
+///   seam), `PathJoin` and `PathBufNew` form one
+///   interlocked set: `_push`'s inlined
+///   `as_encoded_bytes().last()` constant index resolves
+///   to a value without a length over a `PathBuf::new`
+///   buffer grown by body writes, while the modelled
+///   push refuses a body-built (ADT-form) buffer -- so
+///   neither arrangement serves the composition, and the
+///   modelled set (which serves every composition the
+///   default configuration serves) stands.
+/// * `PathBufSetExtension` and `PathWithExtension` stop
+///   on the displaced-pointer byte read above (the stem
+///   read), and `PathBufIntoBoxedPath` on the same read
+///   in a following `parent`.
+/// * `SysPathAbsolute`'s body composes the modelled
+///   `PathBuf::push` over the body-built buffer
+///   `env::current_dir` returns, which the modelled push
+///   refuses (the interlocked-set judgement above).
+fn mir_std_path_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::PathStartsWith
+            | Builtin::PathEndsWith
+            | Builtin::PathIsAbsolute
+            | Builtin::PathIsFile
+            | Builtin::PathIsDir
+            | Builtin::PathComponents
+            | Builtin::PathToPathBuf
     )
 }
 

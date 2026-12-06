@@ -1797,6 +1797,7 @@ fn consumer_instance_needs_body(
                 || (mir_std && btree_body_served_iter_ty(ty))
                 || (mir_std && str_lossy_body_served_iter_ty(ty))
                 || (mir_std && enrolled_source_body_served_iter_ty(ty))
+                || (mir_std && path_body_served_iter_ty(ty))
                 || (str_iter_ty(ty) && !str_split_char_ty(ty))
                 || foreign_adt_ty(ty)
                 || peekable_ty(ty)
@@ -1827,6 +1828,7 @@ fn consumer_instance_needs_body(
                 || (mir_std && vec_ref_container_ty(ty))
                 || (mir_std && btree_ref_container_ty(ty))
                 || (mir_std && str_lossy_iter_ty(ty))
+                || (mir_std && path_components_iter_ty(ty))
         };
     }
     // The nested / in-place collect entries for `Vec`: the
@@ -1869,7 +1871,8 @@ fn consumer_instance_needs_body(
                 if body_served_iterator_ty(ty)
                     || (mir_std && btree_body_served_iter_ty(ty))
                     || (mir_std && str_lossy_body_served_iter_ty(ty))
-                    || (mir_std && enrolled_source_body_served_iter_ty(ty)))
+                    || (mir_std && enrolled_source_body_served_iter_ty(ty))
+                    || (mir_std && path_body_served_iter_ty(ty)))
         }) || last_ty.is_some_and(|ty| guest_stepped_iterator_ty(ty));
     }
     // `Vec::extend_trusted`: the builtin drains the iterator
@@ -1902,7 +1905,8 @@ fn consumer_instance_needs_body(
                 if body_served_iterator_ty(ty)
                     || (mir_std && btree_body_served_iter_ty(ty))
                     || (mir_std && str_lossy_body_served_iter_ty(ty))
-                    || (mir_std && enrolled_source_body_served_iter_ty(ty)))
+                    || (mir_std && enrolled_source_body_served_iter_ty(ty))
+                    || (mir_std && path_body_served_iter_ty(ty)))
         }) || last_ty.is_some_and(|ty| guest_stepped_iterator_ty(ty));
     }
     // `SpecExtend::spec_extend`: the builtin serves only the
@@ -1968,6 +1972,7 @@ fn consumer_instance_needs_body(
             };
             return (mir_std && btree_body_served_iter_ty(ty))
                 || (mir_std && enrolled_source_body_served_iter_ty(ty))
+                || (mir_std && path_body_served_iter_ty(ty))
                 || !iterator_back_modelled(ty);
         }
         "std::iter::Iterator::size_hint" => {
@@ -1992,7 +1997,8 @@ fn consumer_instance_needs_body(
             };
             return body_served_iterator_ty(ty)
                 || (mir_std && btree_body_served_iter_ty(ty))
-                || (mir_std && enrolled_source_body_served_iter_ty(ty));
+                || (mir_std && enrolled_source_body_served_iter_ty(ty))
+                || (mir_std && path_body_served_iter_ty(ty));
         }
         "std::iter::ExactSizeIterator::len" => {
             // `len` likewise: the builtin serves the call
@@ -2008,7 +2014,8 @@ fn consumer_instance_needs_body(
             };
             return !slice_iter_len_modelled(ty)
                 || (mir_std && btree_body_served_iter_ty(ty))
-                || (mir_std && enrolled_source_iter_ty(ty));
+                || (mir_std && enrolled_source_iter_ty(ty))
+                || (mir_std && path_body_served_iter_ty(ty));
         }
         _ => return false,
     };
@@ -2083,6 +2090,7 @@ fn consumer_instance_needs_body(
     if iterator_self_modelled(ty)
         && !(mir_std && btree_borrowed_iter_ty(ty))
         && !(mir_std && enrolled_source_iter_ty(ty))
+        && !(mir_std && path_body_served_iter_ty(ty))
     {
         return false;
     }
@@ -2678,6 +2686,56 @@ fn enrolled_source_body_served_iter_ty(ty: &Ty) -> bool {
     args.0.iter().any(|arg| {
         matches!(arg, GenericArgKind::Type(inner)
             if enrolled_source_body_served_iter_ty(inner))
+    })
+}
+
+/// Whether this type is one of the path component
+/// iterators (the `Components` state `Path::components`
+/// builds and the `Iter` projection over it), judged by
+/// the ADT definition name,
+/// as in `btree_borrowed_iter_ty`. A reference is peeled
+/// before judging (the `&mut I` / `&I` blanket impls name
+/// the reference as their `Self` type). Under a MIR
+/// sysroot the `components` constructor's claim is retired
+/// (see `mir_std_retires_claim` in sparagmos-interp), so
+/// the step and consumer instances are demanded like the
+/// body-served iterators'; in every other configuration
+/// the modelled state machine serves them and this
+/// predicate is not consulted.
+fn path_components_iter_ty(ty: &Ty) -> bool {
+    if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
+        return path_components_iter_ty(&inner);
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    matches!(
+        def.name().as_str(),
+        "std::path::Components" | "std::path::Iter"
+    )
+}
+
+/// Whether this type's step bottoms out in a path
+/// component iterator: the iterator itself, or an adapter
+/// whose generic arguments recursively contain one,
+/// judged exactly as `btree_body_served_iter_ty` judges
+/// the borrowed B-tree iterators. Under a MIR sysroot
+/// such an adapter's own step instance is demanded
+/// alongside the component iterator's (see
+/// `path_components_iter_ty`): the modelled state machine
+/// composes an adapter's step out of the inner steps it
+/// models, and the retired component state is not one of
+/// them.
+fn path_body_served_iter_ty(ty: &Ty) -> bool {
+    if path_components_iter_ty(ty) {
+        return true;
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(_, args))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    args.0.iter().any(|arg| {
+        matches!(arg, GenericArgKind::Type(inner)
+            if path_body_served_iter_ty(inner))
     })
 }
 
