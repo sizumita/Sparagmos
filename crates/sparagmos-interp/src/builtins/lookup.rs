@@ -1039,6 +1039,14 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   report and calls the panic entry -- is not one of the
 ///   family's kinds and stays claimed in every
 ///   configuration, like the panic entry itself.
+/// - the time arithmetic family: the `Duration`
+///   constructors and the `Instant` / `SystemTime`
+///   checked arithmetic and elapsed-time surface --
+///   pure value arithmetic over the stored (seconds,
+///   nanoseconds) pairs, bottoming out in the clock
+///   readings (`Instant::now` / `SystemTime::now`),
+///   which stay claimed at the shim boundary in every
+///   configuration.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1059,6 +1067,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_iter_kind(kind)
             || mir_std_path_kind(kind)
             || mir_std_cell_kind(kind)
+            || mir_std_time_kind(kind)
     )
 }
 
@@ -1383,6 +1392,49 @@ fn mir_std_cell_kind(kind: Builtin) -> bool {
             | Builtin::RefCellGetMut
             | Builtin::RefCellReplace
             | Builtin::RefCellAsPtr
+    )
+}
+
+/// The [`Builtin`] kinds of the time arithmetic family
+/// (see [`mir_std_retires_claim`]): the `Duration`
+/// constructors and the `Instant` / `SystemTime` checked
+/// arithmetic and elapsed-time surface. Their bodies are
+/// pure value arithmetic over the stored (seconds,
+/// nanoseconds) pairs; the only leaves they bottom out in
+/// are the clock readings (`Instant::now` /
+/// `SystemTime::now`), which are the shim boundary and
+/// stay claimed in every configuration, so the values the
+/// bodies compute over are the readings the claims
+/// produce, in the layout the constant decoder already
+/// gives them. Two behaviours the real bodies restore
+/// over the models' copies, both measured against the
+/// native compiler: `Instant::duration_since` and
+/// `Instant::elapsed` saturate at zero when the other
+/// instant is the later one, where the models still
+/// raise the pre-saturation panic; and `SystemTime`'s
+/// checked subtraction admits results before the Unix
+/// epoch, where the models' shared pair subtraction
+/// rejects a negative seconds count. Those divergences
+/// are the default configuration's remainders (the
+/// models serve every other configuration unchanged);
+/// under a MIR sysroot the bodies' own branch order
+/// replaces them.
+fn mir_std_time_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::DurationNew
+            | Builtin::DurationFromSecs
+            | Builtin::DurationFromMillis
+            | Builtin::DurationFromMicros
+            | Builtin::DurationFromNanos
+            | Builtin::TimeCheckedAdd(_)
+            | Builtin::TimeCheckedSub(_)
+            | Builtin::InstantDurationSince
+            | Builtin::InstantCheckedDurationSince
+            | Builtin::InstantSaturatingDurationSince
+            | Builtin::InstantElapsed
+            | Builtin::SystemTimeDurationSince
+            | Builtin::SystemTimeElapsed
     )
 }
 
