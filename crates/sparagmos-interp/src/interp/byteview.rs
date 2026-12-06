@@ -3722,7 +3722,7 @@ impl<'a> Interpreter<'a> {
         elem: Option<&Ty>,
     ) -> usize {
         let Some(elem) = elem else { return 1 };
-        let Some(elem_size) = self.ty_size(elem) else {
+        let Some(elem_size) = self.ty_size_full(elem) else {
             return 1;
         };
         let Resolved::Place {

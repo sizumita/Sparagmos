@@ -513,6 +513,42 @@ impl<'a> Converter<'a> {
         }
     }
 
+    /// The wrapper-entry depth a pointer cast from `source` to
+    /// `target` denotes when the source pointee is a sequence
+    /// whose element type peels (see [`Self::wrapper_peel`])
+    /// exactly onto the target pointee: the cast denotes the
+    /// sequence's first element entered through the peel's
+    /// wrapper layers (`*mut [MaybeUninit<T>]` to `*mut T`, the
+    /// second cast of `<[MaybeUninit<T>]>::as_mut_ptr`, whose
+    /// result the merge code of the stable sort dereferences as
+    /// an element). `None` when the source pointee is not a
+    /// sequence, or its element's peel lands anywhere else (the
+    /// peel continuing into an array the innermost wrapper holds
+    /// is a different denotation, the array's own first element
+    /// past the sequence's element).
+    pub(super) fn cast_slice_elem_entry_depth(
+        &self,
+        source: &mir::Ty,
+        target: &mir::Ty,
+    ) -> Option<u32> {
+        fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
+            match ty {
+                mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                _ => None,
+            }
+        }
+        let src = pointee(source)?;
+        let tgt = pointee(target)?;
+        let elem = match src {
+            mir::Ty::Array(elem, _) | mir::Ty::Slice(elem) => (**elem).clone(),
+            _ => return None,
+        };
+        match self.wrapper_peel(elem, tgt) {
+            Some((depth, false)) => Some(depth),
+            _ => None,
+        }
+    }
+
     /// Whether a pointer cast from `source` to `target` is the
     /// reverse of [`Converter::cast_enters_first_element`]: the
     /// source pointee is an element type and the target pointee is

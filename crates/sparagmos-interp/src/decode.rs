@@ -484,7 +484,7 @@ impl<'a> Interpreter<'a> {
                 Rc::from(fill.as_slice()),
             ),
             // DataPtr, RawPtrAggregate, Unsize, BoxDerefTransmute,
-            // PtrField, PtrFieldFirstElem, PtrFirstElem,
+            // PtrField, PtrFieldFirstElem, PtrFirstElemField, PtrFirstElem,
             // PtrArrayBase, Reinterpret,
             // ShapedLoad,
             // PtrOffset, Ref, CopyForDeref,

@@ -1511,6 +1511,7 @@ fn body_stack_charge(body: &Body, size_of: &mut dyn FnMut(usize, &Ty) -> u64) ->
                             | Rvalue::DataPtr(op)
                             | Rvalue::PtrField(op, _)
                             | Rvalue::PtrFieldFirstElem(op, _)
+                            | Rvalue::PtrFirstElemField(op, _)
                             | Rvalue::PtrCastUnits(op, _)
                             | Rvalue::PtrFirstElem(op)
                             | Rvalue::PtrArrayBase(op)

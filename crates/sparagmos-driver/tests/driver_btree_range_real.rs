@@ -40,10 +40,11 @@
 //!   `&str` keys and guest `Ord` types range correctly
 //!   (see the guests below), as do `String` values.
 //! - A `BTreeMap` built by `collect` (the bulk bottom-up
-//!   build) stops with a value-comparison type mismatch in
-//!   both configurations, identically on the base: the
-//!   build itself, before any range is taken. Insert-built
-//!   maps range correctly.
+//!   build) is covered by `driver_btree_collect_build.rs`;
+//!   a range over a collect-built map is exercised there
+//!   (in the MIR configuration; the default
+//!   configuration's range step keeps the stop the intro
+//!   records).
 //! - Composing a range (or an `Iter`) through the
 //!   `&mut I` blanket `Iterator` impl -- `(&mut r).take(2)`
 //!   -- stops with a field-projection type mismatch in the
