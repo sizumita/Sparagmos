@@ -365,6 +365,41 @@ fn already_sorted_input() {
     );
 }
 
+/// Two instances of one trait item demanded in a single
+/// program: the `usize` sort's machinery demands
+/// `PartialOrd::lt` for `usize` through direct calls (the
+/// `integer_min` / `integer_max` bodies), and the `String`
+/// sort reaches `lt` for `String` only as the function item
+/// inside the `FnMut::call_mut` shim's generic arguments --
+/// never as a constant operand of its own. The demand scan
+/// follows the shim's arguments, so both instances are
+/// collected and each call binds its own; when the scan did
+/// not follow them, the `String` instance was never
+/// collected and the shim call resolved by plain name to
+/// the `usize` body, whose first statement loads a `usize`
+/// through the `&String` it was handed and the guest
+/// stopped on the transmute mismatch that load flattens
+/// through. The `usize` sort runs first so both demands
+/// exist before the `String` sort executes.
+const MIXED_INSTANCE_GUEST: &str = r#"fn main() {
+    let mut u: Vec<usize> = vec![5usize, 3, 9, 1];
+    u.sort_unstable();
+    println!("u {:?}", u);
+    let mut v: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| format!("{}", s)).collect();
+    v.sort_unstable();
+    println!("sorted {:?}", v);
+}
+"#;
+
+#[test]
+fn mixed_instance_sort_unstable() {
+    assert_both(
+        "mixedinst",
+        MIXED_INSTANCE_GUEST,
+        "u [1, 3, 5, 9]\nsorted [\"a\", \"b\", \"c\", \"d\"]\n",
+    );
+}
+
 /// Insert-built (push) against collect-built: both
 /// routes leave the elements in the aggregate form and
 /// both were no-ops on the base.
