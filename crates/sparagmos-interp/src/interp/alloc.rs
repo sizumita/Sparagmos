@@ -1258,6 +1258,91 @@ impl<'a> Interpreter<'a> {
         Some(out)
     }
 
+    /// Account a zero-sized write at an element position
+    /// of an element block in the block's held value. The
+    /// write carries no bytes, so the block's byte image
+    /// cannot record it (the write itself stays the no-op
+    /// `write_resolved_typed` performs), but the position
+    /// it names is one of the block's elements: the held
+    /// tuple is the block's element sequence -- the
+    /// accounting every element consumer of a handle-held
+    /// block reads (see `elem_block_elements`) -- and a
+    /// buffer built by pushes of a zero-sized element
+    /// stands or falls by it, since those pushes are
+    /// exactly these writes. The tuple grows to the
+    /// written position with uninitialised slots (the
+    /// elided-store form a never-written element slot
+    /// takes) and the written slot takes the written
+    /// value, as a sized element write leaves it. Only a
+    /// whole-element position is accounted -- the block's
+    /// root or one index step, in the block's own
+    /// denomination: a write into an element's interior
+    /// or at any other shape keeps the plain no-op, as
+    /// does a block whose held value is not the element
+    /// tuple (a different fiction, whose accounting is
+    /// its own).
+    pub(crate) fn account_zero_sized_element_write(
+        &self,
+        target: &Resolved,
+        value: &Value,
+    ) {
+        let Resolved::Alloc { id, projection } = target else {
+            return;
+        };
+        let id = *id;
+        if !self.is_elem_block(id) {
+            return;
+        }
+        let translated = self.elem_block_projection(id, projection);
+        let position = match translated.as_slice() {
+            [] => 0,
+            [RefProj::Index(k)] => *k,
+            _ => return,
+        };
+        let mut store = self.alloc_handles.borrow_mut();
+        let Some(Value::Tuple(items)) = store.get_mut(&id) else {
+            return;
+        };
+        if items.len() <= position {
+            items.resize(position + 1, Value::Uninit);
+        }
+        items[position] = value.clone();
+    }
+
+    /// The element at a bare element position of an
+    /// element block, for drop glue's per-element sessions
+    /// (see `read_at_raw` in the glue module): the block
+    /// as a whole has no value while part of it stands
+    /// unwritten -- a buffer's spare capacity is exactly
+    /// that -- so `alloc_value` declines it, yet one
+    /// element position reads on its own through the same
+    /// per-element reading the whole value composes. A
+    /// position that stands unwritten (a spare-capacity
+    /// slot, a moved-out element) has no glue, exactly as
+    /// the whole-value decline answered for it. `None`
+    /// when the projection is not a bare element position
+    /// of an element block, or the position's element is
+    /// uninitialised or unreadable.
+    pub(crate) fn elem_block_element(
+        &self,
+        id: u64,
+        projection: &[RefProj],
+    ) -> Option<Value> {
+        if !self.is_elem_block(id) {
+            return None;
+        }
+        let translated = self.elem_block_projection(id, projection);
+        let [RefProj::Index(k)] = translated.as_slice() else {
+            return None;
+        };
+        let elems = self.elem_block_elements(id)?;
+        let elem = elems.get(*k)?;
+        if value_wholly_uninit(elem) {
+            return None;
+        }
+        Some(elem.clone())
+    }
+
     /// The heap allocation whose range contains `addr`,
     /// with the address's offset inside it: the heap half
     /// of `resolve_address`, for consumers that hold a

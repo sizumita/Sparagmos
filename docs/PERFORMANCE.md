@@ -4469,3 +4469,126 @@ path is touched by this pass.
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind. loop_sum sits at
 the gate edge under load, as in passes 34–35.
+
+## 2026-12-06 — phase 2, pass 39 (push-built zero-sized vector tail drops)
+
+The thirty-ninth phase-2 pass closes the push-built
+zero-sized vector's tail drops: under the MIR
+sysroot, `truncate` on a push-built `Vec<Z>` (Z
+zero-sized, with a destructor) stopped with "index N
+past the end of the stored value (length 0)", `clear`
+stopped the same way, and a partial drain stopped on
+the same accounting, where a macro-built `vec![...]`
+vector of the same type worked throughout. The
+discriminator was the construction route. A zero-sized
+element write carries no bytes, so the typed write
+path returns before recording anything — the no-op a
+`ThinBox`'s unit header needs — but a push of a
+zero-sized element is exactly that write, at an
+element position of the vector's element block, and
+the block's held tuple is the element sequence every
+consumer of the block reads: unrecorded, the sequence
+stood at length 0 however many pushes had run, and
+std's `drop_in_place` shim body, which issues one
+Drop terminator per tail element at a place
+projecting an index step into the block, projected
+that index into the empty tuple and stopped. The
+write now accounts its position in the held tuple —
+grown with uninitialised slots, the written slot
+taking the written value — while staying a
+byte-level no-op (`account_zero_sized_element_write`:
+whole-element positions of an element block only;
+interior writes and other fictions keep the plain
+no-op). At the same seam, the per-element sessions
+over a SIZED push-built buffer silently dropped
+nothing: the buffer's spare capacity stands
+unwritten, so the block has no whole value, the glue
+read answered "uninitialised" for the block, and
+every element session skipped its destructor
+(`Vec<W>` truncate dropped zero elements where the
+native run drops the tail). The glue read now falls
+back to the one element position the session is
+rooted at, read through the block's per-element
+reading (`elem_block_element`); an unwritten position
+still answers nothing, as the decline did. No
+`Builtin` kind retires in this pass.
+
+The pinned battery (`driver_zst_truncate`, 14 tests):
+push-built `Vec<Z>` truncate / truncate-to-zero and
+re-push / clear / partial drain / full drain /
+split_off / retain / extend-then-truncate /
+resize_with-then-truncate with exact drop counts
+(the partial drain's drop totals are pinned for the
+MIR configuration, whose real drain destructor drops
+the un-yielded remainder; the default
+configuration's completion and resulting length are
+pinned separately), the macro-built truncate
+control, the `Vec<()>` truncate / full drain / clear
+forms, and the sized sibling (`Vec<W>` truncate with
+spare capacity). All outputs and drop counts are
+native-identical where pinned.
+
+Two neighbouring behaviours stay open, each verified
+identical on the base commit: a zero-sized drain
+over a nonzero-start range yields fewer items than
+the range holds (short by the range start) in both
+configurations and for every construction route —
+the modelled drain step's zero-sized bounds read the
+end field's terminal index (range-relative) against
+the front pointer's index (absolute); slice
+iterators over the same ranges count exactly — and
+the default configuration's modelled drain
+destructor shares that shortfall, dropping one fewer
+element for a partial drain of a drop-carrying
+zero-sized vector (the MIR configuration's drop
+totals stay exact, as pinned).
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, btree-range 16, snapshot-len 12,
+collect-in-place 9, fix1210-nested-collect 2,
+uninit-fatref 4, elem-copy-denom 9,
+btree-string-keys 12, nested-assign 15,
+rc-str-deref 12 — 331 in all) plus the 14 new.
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 2,825
+passed / 1 failed in the summed lines — the base's
+2,812 tests plus the 14 new make 2,826, and the one
+failure is `driver_stdout_memory`'s
+`collected_large_child_stdout_stays_bounded`, which
+hangs on the pristine base in this environment and
+whose guest was stopped after five minutes (the
+binary's other two tests ok); workspace 953 passed /
+0 failed (the first attempt's
+`sparse_allocation_keeps_resident_pages_low` failure
+under parallel-lane load passed on the full re-run).
+The tostring growth test takes ~13 minutes under
+the host's parallel-lane load; it passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 11.93 s | 1.99x |
+| fib_rec | 9.758 s | 16.78 s | 16.08 s | 1.65x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.71 s | 2.54x |
+| string_concat_s | 0.267 s | 0.28 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

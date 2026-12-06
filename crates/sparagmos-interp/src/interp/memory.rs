@@ -8042,6 +8042,15 @@ impl<'a> Interpreter<'a> {
         if matches!(target, Resolved::Alloc { .. }) {
             if let Some(ty) = root_ty {
                 if self.ty_size_full(ty) == Some(0) {
+                    // The write itself stays a no-op, but an
+                    // element position of an element block is
+                    // accounted in the block's held value: the
+                    // block's element sequence is the only
+                    // record of how many elements stand in it,
+                    // and a zero-sized buffer's pushes are
+                    // exactly these writes (see
+                    // `account_zero_sized_element_write`).
+                    self.account_zero_sized_element_write(target, &value);
                     return Ok(());
                 }
             }
