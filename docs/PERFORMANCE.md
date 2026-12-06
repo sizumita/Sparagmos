@@ -5973,3 +5973,126 @@ the fs claim predicate.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-07 — phase 2, pass 52 (str pattern search machinery)
+
+This pass retires one of the two claims of census
+family (b)-10, the `str` pattern search machinery.
+`StrSearcherNew` retires: the MIR sysroot is built
+with `-Zalways-encode-mir`, so the constructor's
+body — and the `TwoWaySearcher::new` it calls —
+is collected from core's own MIR, and the search
+state the collected `Searcher` step bodies (and
+the modelled matches / split steps that read the
+same state) run over is the state the body itself
+built: the `Empty` and `Byte` payloads and the
+`TwoWay` payload with its critical-factorization
+preprocessing. The modelled constructor served
+every other configuration by filling the same
+field shape by hand, and still does. The census
+premise had already spot-checked the body
+(`core::str::pattern::StrSearcher::new` present
+in the release sysroot's libcore); this pass is
+the behavioural proof.
+
+The family's other kind, `Memchr` (both
+directions), stays claimed, for a measured
+reason. Core's scan is word-at-a-time for
+haystacks of 16 bytes or more — it reads `usize`
+words through raw pointers and tests them with
+the SWAR zero-byte trick — and a word load over
+byte-denominated storage returns only the
+storage's first byte today, in every
+configuration: `(*(bytes.as_ptr() as *const
+u64)).read_unaligned()` over a `[u8; 8]` yields
+`0x0000000000000001` where the bytes assemble to
+`0x0807060504030201` (the `from_le_bytes`
+assembly of the same bytes is exact). Measured
+with both kinds provisionally retired, the
+body-served scan registers a hit only at
+word-start offsets and in the scalar tail
+(position matrix over lengths 16..=100: hits
+exactly at offsets `== 0 (mod 8)` plus the
+tail), and misses the needle everywhere else;
+the body's scalar path (haystacks under 16
+bytes) is exact. The defect is the shared load
+judgement over byte-denominated storage, not
+the search, so the claim stays until that
+judgement is fixed; the model's linear scan
+computes the same result in the meantime. The
+same defect has a second measured instance
+outside this family's claims: the `char`
+searcher's backward step calls the unclaimed
+`memrchr_aligned` helper, whose collected body
+binds the collected `memrchr` body (not this
+claim), so under the MIR sysroot a backward
+`char` search over a haystack of 16 bytes or
+more can miss a last occurrence that sits
+mid-word (`rfind('b')` over a 32-byte haystack
+whose last byte is the needle answers `None`,
+identically on the base commit). In the default
+configuration the same helper is the stopper
+for backward searches (one-byte `&str` needles
+and `char` alike): its call has no converted
+body there.
+
+The pinned battery is new:
+`driver_str_search_retire`, 7 tests. The
+searcher battery covers find / rfind over
+empty, one-byte, multi-byte, periodic and
+long-period needles (including a 41-byte needle
+over a 201-byte haystack, which exercises the
+searcher's memory fields), needle == haystack,
+needle longer than haystack, and the split /
+splitn / rsplit / rsplitn / matches /
+match_indices / trim compositions over them —
+native-identical in both configurations. Two
+shape groups are pinned under the MIR sysroot
+only, both verified to stop identically on the
+base commit in the default configuration:
+`rfind` with a one-byte `&str` needle (the
+`Byte` payload's backward step reaches the
+unconverted `memrchr_aligned` call in the
+default configuration) and the `&String`
+pattern spelling (no `Pattern::into_searcher`
+body is collected there). The `Memchr` shapes
+are pinned as controls, exact through the model
+in both configurations (byte `contains` over
+literal, owned and 300-byte haystacks, hits at
+word boundaries and in the tail alike), as are
+the forward `char` searches. One neighbouring
+limit is recorded, not pinned: `RMatchIndices`
+iteration is not runtime-supported in either
+configuration — the modelled iterator
+machinery's enrolment surface, not this family.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+2,971 passed / 0 failed — the base's 2,964 plus
+this pass's 7 battery tests; workspace 960
+passed / 0 failed — the base's 959 plus the one
+retirement-predicate unit test. The
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). No kernel's code path is
+touched by this pass — the change is a
+retirement predicate, its registry docs and
+the battery.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 12.17 s | 2.03x |
+| fib_rec | 9.758 s | 16.85 s | 17.04 s | 1.75x |
+| matmul_kernel | 5.350 s | 10.49 s | 10.43 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.71x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.43 s | 1.57x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.63x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.72 s | 2.56x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.06x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
