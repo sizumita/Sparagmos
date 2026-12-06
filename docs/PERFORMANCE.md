@@ -5052,3 +5052,144 @@ path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt (~2.5x), unchanged in kind.
+
+
+## 2026-12-06 — phase 2, pass 44 (Cell / RefCell bodies)
+
+The fortieth phase-2 pass retires the cell family
+under the MIR sysroot: `Cell::new` / `get` / `set` /
+`replace` / `into_inner` and `RefCell::new` / `borrow`
+/ `borrow_mut` / `try_borrow` / `try_borrow_mut` /
+`get_mut` / `replace` / `as_ptr` (13 kinds) now run
+from std's own MIR — field accesses over the real
+layout (the borrow flag in field 0, the `UnsafeCell`
+value in field 1) — instead of the modelled claims.
+The double-borrow leaf those bodies call,
+`panic_already_borrowed`, is a panic-report leaf, not
+a cell kind, and stays claimed in every configuration.
+The default configuration is untouched.
+
+Retirement alone exposed the two spellings of the
+guard's value reference. The modelled guard stores
+the reference to the cell's value through the
+`UnsafeCell` wrapper (the cell target extended by
+`[Field(1), Field(0)]`); a guard the real borrow
+bodies build stores the `NonNull` that
+`UnsafeCell::get` produced — the same place with the
+cast's spelling, the `UnsafeCell` field itself
+(`[Field(1)]`), one projection step shallower.
+Consumers written against the modelled spelling read
+and wrote through the shallower one as the value's
+own place, and the sequence machinery misread the
+wrapper aggregate as a one-element sequence (a
+`borrow_mut()[0] = 9` write truncated a
+`RefCell<Vec<i32>>` to `[9]`; a guard index read
+stopped on the wrapper). The guard deref (both the
+`Deref` and `DerefMut` arms) and the structural fmt
+engine's guard forwarding now normalize the spelling
+at the one shared judgement (`refcell_guard_value_target`:
+when the guard's flag reference shows the value
+reference is exactly its sibling shallower spelling,
+extend it through the wrapper; any other shape is
+returned as peeled).
+
+The real `borrow` body's failure path also formats
+its `BorrowError` payload through the panic entry,
+where the modelled `borrow_mut` leaf raises a static
+message and never formats. The structural fmt engine
+had no rendering for the borrow errors — a gap that
+also predates this pass in the default configuration,
+where formatting a `try_borrow` error value stopped
+the same way. Their `Display` is a fixed message, and
+the engine now serves it like the other fixed core
+renderings (`BorrowError` → "RefCell already mutably
+borrowed", `BorrowMutError` → "RefCell already
+borrowed"); both borrow-conflict panics now exit 101
+with the native message and location.
+
+The pinned battery (`driver_cell_refcell`, 10
+tests): the `Cell` scalar surface (get / set /
+replace / into_inner / swap / take) and `Cell<String>`,
+cells nested in structs and vector elements, `RefCell`
+borrow / borrow_mut with guard index read and write,
+sequential borrows releasing the flag, `try_borrow` /
+`try_borrow_mut` including the conflict errors'
+`Display` and `Debug`, `get_mut` / `replace` /
+`as_ptr`, `Ref::map` / `RefMut::map`, `Rc<RefCell>`
+and thread-local cells, `Cell::set` dropping the
+replaced value (the real body drops it; the default
+configuration's modelled `set` does not — a
+default-only defect this pass leaves named), both
+borrow-conflict panics, and a guard value formatted
+into a panic payload. Default-configuration controls
+pin the same surface with no sysroot.
+
+Three neighbouring behaviours stay open. Formatting
+a `Ref` / `RefMut` guard itself (`Display` / `Debug`)
+through the converted fmt bodies, while the cell's
+value still sits in the form aggregate construction
+stored (the `UnsafeCell` as a one-field wrapper
+aggregate at its place), misreads the wrapper as the
+value: the converted bodies read through the inlined
+`NonNull` deref, which denotes the `UnsafeCell` place
+itself. Pointer writes through that place (`replace`,
+`borrow_mut` mutation) store the bare value there and
+guards over it format correctly, as do scalar
+pointees and every codec-mediated read; the existing
+`driver_nested_assign` control
+`refcell_field_read_control` pins exactly the broken
+shape and is the one red test on sysroot hosts (its
+MIR variant skips in CI, as before). Writing a
+`String` field through a `RefMut` deref
+(`*s.borrow_mut() += "!"`) stops on a field write
+through a reference, and dropping a guard of a
+one-element `Vec<RefCell<T>>` misreads the flag's
+denomination through the one-element element block;
+both are verified identical on the base commit in
+both configurations.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, btree-range 16, snapshot-len 12,
+collect-in-place 9, fix1210-nested-collect 2,
+uninit-fatref 4, elem-copy-denom 9,
+btree-string-keys 12, rc-str-deref 12 — 316 in all)
+plus nested-assign at 14 of its 15 (the one failure
+is the guard-formatting remainder above) and the 10
+new. Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver 2,852
+passed / 1 failed — the base's 2,843 plus the 10 new
+make 2,853, and the one failure is
+`refcell_field_read_control` above (the
+`driver_stdout_memory` hang documented on earlier
+passes did not recur; its three tests pass);
+workspace 954 passed / 0 failed (the base's 953 plus
+the one new retirement-predicate unit test).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 39 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.93 s | 11.78 s | 1.97x |
+| fib_rec | 9.758 s | 16.08 s | 15.99 s | 1.64x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.01 s | 1.87x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.61x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.71 s | 0.67 s | 2.39x |
+| string_concat_s | 0.267 s | 0.31 s | 0.28 s | 1.04x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.
