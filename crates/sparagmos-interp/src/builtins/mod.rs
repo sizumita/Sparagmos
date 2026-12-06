@@ -630,14 +630,19 @@ mod tests {
     /// retire under a MIR sysroot with the panic family:
     /// `Result::expect`'s leaf, the radix and logarithm
     /// guards, the sort order guard, the `Arc` counter
-    /// guard and the `copy_from_slice` length entry. The
-    /// leaves a sibling family's model shadows -- the
-    /// `Option::unwrap` method model, the `RefCell` borrow
-    /// model and the `Index` models raise those reports
-    /// themselves, so no converted body calls the leaf --
-    /// do not retire.
+    /// guard and the `copy_from_slice` length entry.
+    /// `Option`'s `unwrap_failed` retires with them: the
+    /// `Option::unwrap` method claim's retirement (the
+    /// comparison / leaf family) makes the collected
+    /// `unwrap` body its caller. The leaves a sibling
+    /// family's model still shadows -- the `RefCell`
+    /// borrow model and the `Index` models raise those
+    /// reports themselves, so no converted body calls the
+    /// leaf -- do not retire.
     #[test]
     fn mir_std_retires_panic_report_leaves_with_body_served_callers() {
+        assert!(mir_std_retires_claim("core::option::unwrap_failed"));
+        assert!(mir_std_retires_claim("std::option::unwrap_failed"));
         assert!(mir_std_retires_claim("core::result::unwrap_failed"));
         assert!(mir_std_retires_claim("std::result::unwrap_failed"));
         assert!(mir_std_retires_claim(
@@ -653,7 +658,6 @@ mod tests {
         assert!(mir_std_retires_claim(
             "core::slice::copy_from_slice_impl::len_mismatch_fail"
         ));
-        assert!(!mir_std_retires_claim("core::option::unwrap_failed"));
         assert!(!mir_std_retires_claim(
             "core::cell::panic_already_borrowed"
         ));
@@ -800,6 +804,47 @@ mod tests {
         assert!(!mir_std_retires_claim(
             "std::ffi::OsStr::to_string_lossy"
         ));
+    }
+
+    /// The comparison / `Option` / `Result` leaf
+    /// family's claims retire under a MIR sysroot: the
+    /// comparison trait methods under their trait-item
+    /// names, and the `Option` / `Result` inherent
+    /// leaves under their impl-path spellings. The
+    /// neighbouring core value leaves outside the
+    /// tranche (the `Clone` / `Deref` / `Index` claims)
+    /// do not retire with it.
+    #[test]
+    fn mir_std_retires_cmp_and_option_result_leaves() {
+        assert!(mir_std_retires_claim("core::cmp::PartialEq::eq"));
+        assert!(mir_std_retires_claim("core::cmp::PartialEq::ne"));
+        assert!(mir_std_retires_claim(
+            "core::cmp::PartialOrd::partial_cmp"
+        ));
+        assert!(mir_std_retires_claim("core::cmp::PartialOrd::lt"));
+        assert!(mir_std_retires_claim("core::cmp::Ord::cmp"));
+        assert!(mir_std_retires_claim(
+            "core::option::Option<T>::unwrap"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::result::Result<T, E>::unwrap"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::option::Option<T>::is_some"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::option::Option<T>::is_none"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::result::Result<T, E>::is_ok"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::result::Result<T, E>::is_err"
+        ));
+        assert!(mir_std_retires_claim("core::option::Option<T>::take"));
+        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
+        assert!(!mir_std_retires_claim("core::ops::Index::index"));
     }
 
     #[test]

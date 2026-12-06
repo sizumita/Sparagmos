@@ -96,11 +96,13 @@
 //! - The `Result::unwrap` model's structural renderer
 //!   renders the family's error values without their
 //!   field names (`variant 0 (1)` for the interior-NUL
-//!   error, and likewise for the others) in both
-//!   configurations — the unwrap claim is the core
-//!   value family's, and its renderer is that family's
-//!   remainder. The battery pins the renderings as
-//!   controls, unchanged by this family.
+//!   error, and likewise for the others) in the
+//!   default configuration. Under the MIR sysroot the
+//!   unwrap claim has since retired with the core
+//!   value family (the comparison / `Option` /
+//!   `Result` leaf tranche), so the collected body
+//!   produces the native renderings there. The battery
+//!   pins both halves as they stand.
 //!
 //! Every expectation below is the native compiler's
 //! own output for the same guest (exit code, stdout,
@@ -239,15 +241,52 @@ fn assert_both(
 }
 
 /// A failing guest: exit code 101, empty stdout, and
-/// the panic report `report` (with its location line)
-/// on stderr.
-fn assert_unwrap_both(tag: &str, src: &str, location: &str, report: &str) {
-    let stderr = format!(
-        "\nthread 'main' (1) panicked at {{path}}:{location}:\n{report}\n\
-         note: run with `RUST_BACKTRACE=1` environment variable \
-         to display a backtrace\n"
+/// the panic report on stderr, with the report's
+/// rendering differing by configuration — the
+/// `Result::unwrap` model's structural rendering in
+/// the default configuration, the native rendering
+/// under the MIR sysroot, where the collected unwrap
+/// body runs since the core value family's tranche.
+fn assert_unwrap_split(
+    tag: &str,
+    src: &str,
+    location: &str,
+    default_report: &str,
+    mir_report: &str,
+) {
+    let stderr = |report: &str| {
+        format!(
+            "\nthread 'main' (1) panicked at {{path}}:{location}:\n{report}\n\
+             note: run with `RUST_BACKTRACE=1` environment variable \
+             to display a backtrace\n"
+        )
+    };
+    let dir = temp_dir(tag);
+    let guest = fixture(&dir, "guest.rs", src);
+    let out = run_driver(&guest, &[], &[]);
+    assert_run(
+        &format!("{tag}/default"),
+        &out,
+        101,
+        "",
+        &stderr(default_report)
+            .replace("{path}", &guest.display().to_string()),
     );
-    assert_both(tag, src, 101, "", &stderr);
+    let Some(sysroot) = mir_sysroot() else {
+        return;
+    };
+    let out = run_driver(
+        &guest,
+        &["--mir-sysroot", sysroot.to_str().unwrap()],
+        &[],
+    );
+    assert_run(
+        &format!("{tag}/mir"),
+        &out,
+        101,
+        "",
+        &stderr(mir_report).replace("{path}", &guest.display().to_string()),
+    );
 }
 
 /// A guest the conversion stops in both
@@ -898,17 +937,17 @@ fn main() {
     );
 }
 
-/// Controls for the `Result::unwrap` model's
-/// structural renderer over the family's error
-/// values: native locations, the renderings the
-/// renderer produces today, identical in both
-/// configurations and unchanged by this family (the
-/// native renderings name the variants; the
-/// renderer's field-name gap is the core family's
-/// remainder, recorded in the module docs).
+/// Controls for the `Result::unwrap` renderings over
+/// the family's error values: native locations in
+/// both configurations; the default configuration
+/// shows the method model's structural rendering
+/// (its field-name gap is the core family's
+/// remainder, recorded in the module docs), and
+/// under the MIR sysroot the retired unwrap body
+/// produces the native renderings.
 #[test]
 fn unwrap_from_bytes_with_nul_rendering() {
-    assert_unwrap_both(
+    assert_unwrap_split(
         "unwrapwithnul",
         r#"use std::ffi::CStr;
 
@@ -919,12 +958,14 @@ fn main() {
 "#,
         "4:51",
         "called `Result::unwrap()` on an `Err` value: variant 0 (1)",
+        "called `Result::unwrap()` on an `Err` value: \
+         InteriorNul { position: 1 }",
     );
 }
 
 #[test]
 fn unwrap_cstring_new_rendering() {
-    assert_unwrap_both(
+    assert_unwrap_split(
         "unwrapnew",
         r#"fn main() {
     let _c = std::ffi::CString::new("a\0b").unwrap();
@@ -934,12 +975,14 @@ fn unwrap_cstring_new_rendering() {
         "2:45",
         "called `Result::unwrap()` on an `Err` value: \
          variant 0 (1, variant 0 (97, 0, 98))",
+        "called `Result::unwrap()` on an `Err` value: \
+         NulError(1, [97, 0, 98])",
     );
 }
 
 #[test]
 fn unwrap_from_bytes_until_nul_rendering() {
-    assert_unwrap_both(
+    assert_unwrap_split(
         "unwrapuntilnul",
         r#"use std::ffi::CStr;
 
@@ -950,5 +993,7 @@ fn main() {
 "#,
         "4:50",
         "called `Result::unwrap()` on an `Err` value: variant 0 (())",
+        "called `Result::unwrap()` on an `Err` value: \
+         FromBytesUntilNulError(())",
     );
 }

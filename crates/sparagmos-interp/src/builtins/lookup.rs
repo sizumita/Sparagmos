@@ -1069,6 +1069,20 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   lowercasing leaves, whose bodies run over the OS
 ///   string's byte form. The members that stay claimed
 ///   are named in `mir_std_str_surface_kind`'s docs.
+/// - the comparison / `Option` / `Result` leaf family:
+///   the `PartialEq` / `PartialOrd` / `Ord` method claims,
+///   whose models compare structurally (the derived
+///   semantics), and the `Option` / `Result` inherent
+///   leaves (`unwrap`, `is_some` / `is_none`, `is_ok` /
+///   `is_err`, `take`). Their real bodies are the impl
+///   bodies the compiler itself selected for each call --
+///   derived, hand-written and primitive alike -- running
+///   on the real-address memory model; the failure leaves
+///   they bottom out in are the panic-report family's,
+///   retired above -- `Result`'s from the start, and
+///   `Option`'s `unwrap_failed` with this family, whose
+///   retirement is what makes the leaf reachable from a
+///   body-served caller at all.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1092,6 +1106,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_time_kind(kind)
             || mir_std_cstr_kind(kind)
             || mir_std_str_surface_kind(kind)
+            || mir_std_cmp_kind(kind)
     )
 }
 
@@ -1386,17 +1401,22 @@ fn mir_std_iter_kind(kind: Builtin) -> bool {
 /// order, wording and report location replace the
 /// models' copies.
 ///
-/// Five family members stay claimed in every
-/// configuration because a sibling family's model shadows
-/// the leaf: the model raises the report itself and no
-/// converted body ever calls the leaf, so retiring the
-/// claim would change nothing observable. `Option`'s
-/// `unwrap_failed` is shadowed by the `Option::unwrap`
-/// method model, `panic_already_borrowed` by the
-/// `RefCell` borrow model, and the slice / string
-/// index-failure entries (`slice_index_fail`,
-/// `slice_error_fail` and the `RangeError` forwarder) by
-/// the `Index` models, which compute their reports
+/// `Option`'s `unwrap_failed` joins the family here:
+/// while the `Option::unwrap` method claim stood, the
+/// method model raised the report itself and no
+/// converted body ever called the leaf, so the leaf
+/// stayed claimed in every configuration; with the
+/// method claim retired (see `mir_std_cmp_kind`), the
+/// collected `unwrap` body calls the leaf, and the
+/// leaf's own body -- a single `panic!` with the
+/// caller's location -- produces the report. Four
+/// family members still stay claimed in every
+/// configuration because a sibling family's model
+/// shadows them the same way: `panic_already_borrowed`
+/// by the `RefCell` borrow model, and the slice /
+/// string index-failure entries (`slice_index_fail`,
+/// `slice_error_fail` and the `RangeError` forwarder)
+/// by the `Index` models, which compute their reports
 /// through the shared message helpers; those leaves
 /// retire when the shadowing families do. The panic
 /// entry points themselves are the shim boundary and
@@ -1407,6 +1427,7 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
         Builtin::AssertFailed
             | Builtin::VecRemoveAssertFailed
             | Builtin::VecInsertAssertFailed
+            | Builtin::OptionUnwrapFailed
             | Builtin::ResultUnwrapFailed
             | Builtin::FromAsciiRadixPanic
             | Builtin::PanicForNonpositiveArgument
@@ -1609,6 +1630,42 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
             | Builtin::CStringFromVecUnchecked
             | Builtin::CStringFromRaw
             | Builtin::CStringIntoString
+    )
+}
+
+/// The [`Builtin`] kinds of the comparison / `Option` /
+/// `Result` leaf family (see [`mir_std_retires_claim`]):
+/// the comparison trait methods and the `Option` /
+/// `Result` inherent leaves. The claims are keyed by the
+/// trait item / inherent method name, so retirement is
+/// per method, not per instance: under a MIR sysroot the
+/// reach walk demands the selected impl body for every
+/// instance a converted body names, exactly as it does
+/// for the other families, and conversion binds the body
+/// in place of the structural model. The
+/// `Option::unwrap` body bottoms out in
+/// `core::option::unwrap_failed`, retired with the
+/// panic-report family above now that this family's
+/// retirement makes the leaf reachable from a body at
+/// all (see `mir_std_panic_kind`). The `Result::unwrap`
+/// body bottoms out in `core::result::unwrap_failed`,
+/// retired with the same family, so its error is
+/// formatted by the real `fmt` machinery.
+fn mir_std_cmp_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::PartialEqEq
+            | Builtin::PartialEqNe
+            | Builtin::PartialCmp
+            | Builtin::OrdCmp
+            | Builtin::PartialOrdRel(_)
+            | Builtin::OptionUnwrap
+            | Builtin::ResultUnwrap
+            | Builtin::OptionIsSome
+            | Builtin::OptionIsNone
+            | Builtin::ResultIsOk
+            | Builtin::ResultIsErr
+            | Builtin::OptionTake
     )
 }
 

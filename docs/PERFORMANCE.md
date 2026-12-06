@@ -5517,3 +5517,152 @@ at pass 42's level, as expected.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 48 (comparison / Option / Result leaves)
+
+This pass retires tranche 1 of the census's core
+value / trait leaf family ((b)-2): the comparison /
+ordering cluster — `PartialEqEq`, `PartialEqNe`,
+`PartialCmp`, `OrdCmp`, `PartialOrdRel` — and the
+`Option` / `Result` leaves — `OptionUnwrap`,
+`ResultUnwrap`, `OptionIsSome`, `OptionIsNone`,
+`ResultIsOk`, `ResultIsErr`, `OptionTake` — twelve
+claims in all, under the MIR sysroot, via the new
+`mir_std_cmp_kind` predicate. The comparison claims
+are suffix-claimed for every instance, so the reach
+walk now demands the impl body the compiler selected
+for each comparison a converted body names —
+derived, hand-written and primitive alike — and
+conversion binds it in place of the structural
+comparison model. The default configuration is
+untouched: across the measurement matrix (native /
+default / MIR per guest), the default
+configuration's output is byte-identical to the
+base's for every guest.
+
+Retired, each verified end to end against the
+native run: the comparison cluster over primitives,
+derived and hand-written impls (including a
+parity-only hand-written `PartialEq` and `Cow`),
+strings, slices, vectors, `BTreeMap` / `BTreeSet` /
+`HashMap` key judgements, `dedup` / `binary_search`
+/ `min` / `max`, sorts (including `sort_by` over the
+`Ord::cmp` fn item and a raw-pointer sort), `i128` /
+`u128`, and `f64` `partial_cmp` with NaN; the
+`Option` / `Result` leaves including `take`'s drop
+counting. Two behaviours change under the MIR
+sysroot, both toward the native run: `Result::unwrap`
+on an `Err(String)` reports natively (the method
+model rendered the error's stored form; the
+collected body bottoms out in the already-retired
+`core::result::unwrap_failed` leaf, whose report
+the real `fmt` machinery formats), and a trait
+method demanded as a value (`map(Option::unwrap)`,
+`sort_by(Ord::cmp)`, comparison function pointers)
+runs — the claims kept those body-less in every
+configuration, so the shape stopped at conversion;
+the value demand now collects the body under the
+MIR sysroot (the default configuration still stops,
+and the battery pins that half as it stands).
+
+`Option`'s `unwrap_failed` leaf retires with this
+pass (census family (b)-7): while the `Option::unwrap`
+method claim stood, the method model raised the
+report itself and the leaf stayed claimed as
+shadowed; with the method claim retired, the
+collected `unwrap` body calls the leaf, and the
+leaf's own body produces the native report —
+verified for `unwrap` and `expect` on `None`. The
+shadowed set drops from five to four; the remaining
+four retire with the `RefCell` model (family (b)-5)
+and the `Index` models (a later (b)-2 tranche).
+
+The pinned battery (`driver_cmp_leaves`, 16 tests):
+the comparison cluster across primitives, derived
+and manual impls, strings and slices, the ordered
+and hashed collections, wide integer / float /
+tuple / unit shapes and a bulk sort; the nested-vec
+equality shapes that are exact in both
+configurations; the bulk-built nested-vec remainder
+and the trait-methods-as-values shape, each pinned
+in both halves; the `Option` / `Result` leaves with
+drop counting; and the `unwrap` / `expect` panic
+reports for `None`, `Err(String)` and `Err(i32)`,
+native-identical in both configurations.
+
+Two measured limits are recorded in the battery.
+`Result::unwrap` on an `Err` holding a
+guest-defined error type stops under the MIR
+sysroot in the panic entry's own formatting (the
+retired leaf's `panic!` renders the error's
+`{:?}` through a `Formatter` whose `Write` sink has
+no body in the program — the panic-report
+family's remainder, the same stop a bare `panic!`
+with a guest-ADT `{:?}` produces); the default
+configuration's model rendering is pinned as it
+stands (it names the error `variant 0 (9)` where
+the native report names the variant — a
+pre-existing model defect, identical on the base in
+both configurations). And `Vec<Vec<i32>>` equality
+in the `Vec` form stops under the MIR sysroot when
+either side was bulk-built (a `collect` or a
+`clone`): the body-served `Vec` equality chain
+reaches the byte-range reader with the outer buffer
+as its range, and the reader rejects the `Vec`
+elements as non-scalar. The same buffers compare
+exactly through the slice form, through `cmp`, and
+element by element, and element-built pairs compare
+exactly in the `Vec` form, so the defect is the
+bulk-built buffer's denomination in the equality
+chain — the bulk-built-buffer family (the
+collect-built B-tree read of pass 40 and the
+realloc-grown pair `Debug` are its siblings), not
+the comparison bodies. In the default configuration
+the structural model compares the same values
+exactly; the battery pins both halves.
+
+The other 31 (b)-2 claims stay, each with its
+blocker recorded in the pull request: the `Clone` /
+`Deref` / `AsRef` / `Index` cluster (whose
+retirement also un-shadows the three index panic
+leaves), the `From` / `Into` / `ToOwned` conversion
+claims (`Vec::from` over a slice verified broken on
+the base in both configurations — a
+conversion-level defect ahead of the claim), the
+pointer / memory leaves, the operator leaves
+conversion maps directly, the fn-pointer cast
+leaves, the dyn `Any` machinery, the waker host
+surface, the range leaves and the parse leaves.
+
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 2,878
+passed / 3 failed of 2,881 — the base's 2,865 plus
+the 16 new battery tests; of the three failures,
+one is the stdout-memory test, whose guest hangs on
+this host on the base identically and was killed
+(the documented environment exception), and two are
+`driver_value_equality` tests that pass standalone
+(17 / 17) — load flakes under the host's
+parallel-lane suites. Workspace 955 passed / 0
+failed (the base's 954 plus the one new unit test
+pinning the predicate's retired / kept split).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 41 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.36 s | 12.17 s | 2.03x |
+| fib_rec | 9.758 s | 16.68 s | 16.54 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.50 s | 10.69 s | 2.00x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.69x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.69 s | 2.47x |
+| string_concat_s | 0.267 s | 0.28 s | 0.26 s | 0.97x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

@@ -33,17 +33,19 @@
 //! - `core::slice::copy_from_slice_impl::len_mismatch_fail`,
 //!   reached from the collected `copy_from_slice` body.
 //!
-//! Five sibling leaves stay claimed in every
+//! Four sibling leaves stay claimed in every
 //! configuration, because a neighbouring family's model
 //! shadows them -- the model raises the report itself
 //! and no converted body calls the leaf, so retiring
 //! the claim would change nothing observable. They
-//! retire when the shadowing family does:
-//!
-//! - `core::option::unwrap_failed`, shadowed by the
-//!   `Option::unwrap` method model (the battery below
-//!   pins that model's native-identical report as a
-//!   control).
+//! retire when the shadowing family does. The fifth,
+//! `core::option::unwrap_failed`, has since retired
+//! with the `Option::unwrap` method claim itself (the
+//! comparison / leaf family): the collected `unwrap`
+//! body now calls the leaf, whose own body produces
+//! the report the battery below pins (the pin is the
+//! native report either way, so it stands as the
+//! control for both arrangements).
 //! - `core::cell::panic_already_borrowed`, shadowed by
 //!   the `RefCell` borrow model, which raises the
 //!   message directly (without the caller's location;
@@ -495,9 +497,12 @@ fn len_mismatch() {
     );
 }
 
-/// The shadowed `Option` leaf's control: the
-/// `Option::unwrap` method model serves this report in
-/// both configurations, native-identically.
+/// The `Option` leaf's control: the report is
+/// native-identical in both configurations -- served
+/// by the `Option::unwrap` method model in the default
+/// configuration, and by the leaf's own body (reached
+/// from the collected `unwrap` body) under the MIR
+/// sysroot, now that both claims have retired.
 #[test]
 fn option_unwrap_none_control() {
     assert_panic_both(
