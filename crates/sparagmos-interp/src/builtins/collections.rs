@@ -47,6 +47,37 @@ impl<'a> Interpreter<'a> {
         pointee_ty: Option<Ty>,
         context: &'static str,
     ) -> InterpResult<Value> {
+        // The allocation holding the element tuple needs
+        // the layout record the allocator's own blocks
+        // carry (element count x element size, at the
+        // element alignment): without it the address
+        // machine cannot price an element step over the
+        // buffer, so a stepped pointer into the box (the
+        // end pointer the real `slice::Iter` constructor
+        // builds over it, above all) prices at the
+        // buffer's own address and the step body's
+        // emptiness comparison collapses. The block the
+        // real `into_boxed_slice` body produces carries
+        // the record from its allocator call; this
+        // modelled construction must record the same.
+        let layout = match &pointee_ty {
+            Some(Ty::Slice(elem)) => match (self.ty_size(elem), self.ty_align(elem)) {
+                (Some(size), Some(align)) => Some((size, align)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let record_layout = |boxed: &Value, count: usize| {
+            if let Some((size, align)) = layout {
+                if let Some((id, _)) = box_alloc_pointer(boxed) {
+                    self.record_alloc_layout(
+                        id,
+                        size.saturating_mul(count as u64),
+                        align,
+                    );
+                }
+            }
+        };
         // A vector in its real aggregate form: the
         // elements live behind the buffer pointer, and
         // the aggregate's own fields are the bookkeeping
@@ -66,14 +97,20 @@ impl<'a> Interpreter<'a> {
                         value.kind_name(),
                     )
                 })?;
+            let count = elems.len();
             let boxed = self.new_box(Value::Tuple(elems));
             if let Some(ty) = pointee_ty {
                 self.record_box_ty(&boxed, ty);
             }
+            record_layout(&boxed, count);
             return Ok(boxed);
         }
+        let mut count = 0usize;
         let boxed = match value {
-            Value::Enum { fields, .. } => self.new_box(Value::Tuple(fields)),
+            Value::Enum { fields, .. } => {
+                count = fields.len();
+                self.new_box(Value::Tuple(fields))
+            }
             Value::SparseVec { mut elems, len, .. } => {
                 let len = usize::try_from(len).map_err(|_| {
                     unsupported(format!(
@@ -89,9 +126,13 @@ impl<'a> Interpreter<'a> {
                 if elems.len() < len {
                     elems.resize(len, Value::Uninit);
                 }
+                count = elems.len();
                 self.new_box(Value::Tuple(elems))
             }
-            Value::Tuple(items) => self.new_box(Value::Tuple(items)),
+            Value::Tuple(items) => {
+                count = items.len();
+                self.new_box(Value::Tuple(items))
+            }
             other => {
                 return Err(InterpError::type_mismatch(
                     context,
@@ -103,6 +144,7 @@ impl<'a> Interpreter<'a> {
         if let Some(ty) = pointee_ty {
             self.record_box_ty(&boxed, ty);
         }
+        record_layout(&boxed, count);
         Ok(boxed)
     }
 }

@@ -993,6 +993,18 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   and bottom out in the panic entry points
 ///   (`panic_fmt` / `panic_nounwind_fmt`), which are the
 ///   shim boundary and stay claimed in every configuration.
+/// - the iterator-enrolment family: the source-iterator
+///   constructors (`<[T]>::iter`, the `slice::Iter` /
+///   `IterMut` slice views, `<[T]>::windows`, `str::chars`,
+///   `str::bytes`, `iter::empty`), whose bodies build the
+///   iterators' real field layouts over the source storage
+///   the address model denotes, so the collected step and
+///   consumer bodies the conversion and demand enrol for
+///   the family's tags (see `enrolled_source_iterator_tag`)
+///   read the state those bodies wrote. The adapter and
+///   consumer trait leaves themselves are not claimed by
+///   kind; they enrol per iterator type, through the same
+///   tags.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1010,6 +1022,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_str_kind(kind)
             || mir_std_alloc_kind(kind)
             || mir_std_panic_kind(kind)
+            || mir_std_iter_kind(kind)
     )
 }
 
@@ -1161,6 +1174,38 @@ fn mir_std_alloc_kind(kind: Builtin) -> bool {
 /// model-served.
 fn mir_std_str_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::StrFromUtf8 | Builtin::StringFromUtf8Lossy)
+}
+
+/// The [`Builtin`] kinds of the iterator-enrolment
+/// family (see [`mir_std_retires_claim`]): the
+/// source-iterator constructors and the slice views --
+/// `<[T]>::iter`, the `Iter` / `IterMut` `as_slice` /
+/// `into_slice` / `as_mut_slice` views, `<[T]>::windows`,
+/// `str::chars`, `str::bytes` and `iter::empty`. Their
+/// real bodies assemble the iterator state over the
+/// source storage itself (a front element pointer and
+/// the past-the-end pointer the address model denotes,
+/// the string's own byte storage for the `str` pair), in
+/// the field layouts the modelled constructors imitate;
+/// with the claims retired, the step and consumer bodies
+/// the enrolment tags name execute against that state
+/// instead of the modelled state machine's snapshot
+/// states, which no real body reads faithfully (the
+/// `Formatter::pad` walk over a `Chars` state is the
+/// measured case). The `IterMut` constructor
+/// (`<[T]>::iter_mut`) has no claim to retire -- its body
+/// is collected in every configuration -- so the mutable
+/// iterator enrols through its steps and views alone.
+fn mir_std_iter_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::SliceIter
+            | Builtin::SliceIterAsSlice
+            | Builtin::SliceWindows
+            | Builtin::StrChars
+            | Builtin::StrBytes
+            | Builtin::IterEmpty
+    )
 }
 
 /// The [`Builtin`] kinds of the panic-report family

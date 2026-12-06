@@ -3685,6 +3685,28 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 let root_ty = self.alloc_ty(*id);
+                // An element block's recorded type is its
+                // ELEMENT type (the denomination the
+                // sequence accesses record, see
+                // `read_seq_at_with_elem`): the walk root
+                // must be the sequence of those elements,
+                // not the element itself. Walked as the
+                // element, a reference element's `Index`
+                // step denominates through the reference
+                // (a `&u8` element's step priced at the
+                // `u8` target's one byte), and every
+                // address over the block -- a `Vec<&T>`
+                // buffer above all -- misprices by the
+                // target's size instead of the pointer's.
+                let root_ty = match &root_ty {
+                    Some(t)
+                        if self.is_elem_block(*id)
+                            && !matches!(t, Ty::Array(..) | Ty::Slice(..)) =>
+                    {
+                        Some(Ty::Slice(Box::new(t.clone())))
+                    }
+                    _ => root_ty,
+                };
                 let offset = self
                     .projection_offset(root_ty.as_ref(), projection, leaf_ty)
                     .or_else(|| {

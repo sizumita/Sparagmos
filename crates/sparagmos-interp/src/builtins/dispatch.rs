@@ -5429,8 +5429,18 @@ impl<'a> Interpreter<'a> {
                         || source.starts_with("alloc::vec::Vec<")
                         || source.starts_with("std::borrow::Cow<")
                         || source.starts_with("alloc::borrow::Cow<")
-                        || source.starts_with("&["))
+                        || source.starts_with("&[")
+                        || source.starts_with('['))
                 {
+                    // `From<[T; N]> for Box<[T]>` moves the
+                    // array's elements into the box the same
+                    // way (the array aggregate's fields are the
+                    // element sequence `boxed_slice_value`
+                    // boxes); left to the catch-all `Box` arm,
+                    // the box would hold the aggregate verbatim
+                    // and its buffer would carry no layout
+                    // record for stepped pointers to price
+                    // against.
                     // `From<Vec<T>> for Box<[T]>` is
                     // `Vec::into_boxed_slice` by definition, and
                     // `From<Cow<'_, [T]>> for Box<[T]>` hands over
@@ -8623,6 +8633,26 @@ impl<'a> Interpreter<'a> {
                 let boxed = self.new_box(v);
                 if let Some(ty) = pointee_ty {
                     self.record_box_ty(&boxed, ty);
+                }
+                // Without a guest allocator the storage is
+                // the model's own, but the block must still
+                // carry the layout the allocator's block
+                // would have carried: a stepped pointer into
+                // the pointee (a slice iterator's end pointer
+                // over an array the `vec!` construction boxed
+                // first, above all) prices against the
+                // recorded layout, and with none on record
+                // the step prices at the block's own address.
+                if let Some((size, align)) = self.layout_of(tag) {
+                    if size > 0 {
+                        if let Some((id, _)) = box_alloc_pointer(&boxed) {
+                            self.record_alloc_layout(
+                                id,
+                                u64::try_from(size).unwrap_or(u64::MAX),
+                                u64::try_from(align).unwrap_or(u64::MAX),
+                            );
+                        }
+                    }
                 }
                 Ok(boxed)
             }

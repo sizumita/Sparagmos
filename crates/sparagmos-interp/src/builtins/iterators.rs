@@ -7963,6 +7963,69 @@ pub fn str_lossy_body_served_iterator_tag(self_ty: &str) -> bool {
         .any(|arg| str_lossy_body_served_iterator_tag(arg))
 }
 
+/// Whether this type tag names one of the source iterators
+/// the iterator-enrolment family retires under a MIR
+/// sysroot (see `mir_std_retires_claim`): the slice
+/// iterators (`slice::Iter` / `slice::IterMut` and the
+/// `Windows` view over the same storage), the string
+/// iterators (`str::Chars`, whose one field is a byte
+/// `slice::Iter`, and `str::Bytes`, the `Copied` adapter
+/// over one), and the empty iterator. Their constructors'
+/// claims are retired in that configuration, so the state
+/// is the real field layout the collected constructor body
+/// builds over the source storage -- a front element
+/// pointer and the past-the-end pointer (or, for a
+/// zero-sized element, the element count carried in that
+/// pointer's own bits) for the slice family -- and the
+/// collected step and consumer bodies are the faithful
+/// execution; in every other configuration the modelled
+/// state machine steps the state the constructor models
+/// build, and this predicate is not consulted. A
+/// reference-wrapped tag names the blanket `&mut I` / `&I`
+/// impl, whose step is the pointee's, so the prefix is
+/// stripped before judging, as for the B-tree tags.
+pub fn enrolled_source_iterator_tag(self_ty: &str) -> bool {
+    let bare = self_ty
+        .strip_prefix("&mut ")
+        .or_else(|| self_ty.strip_prefix('&'))
+        .unwrap_or(self_ty);
+    bare.starts_with("std::slice::Iter<")
+        || bare.starts_with("core::slice::Iter<")
+        || bare.starts_with("std::slice::IterMut<")
+        || bare.starts_with("core::slice::IterMut<")
+        || bare.starts_with("std::slice::Windows<")
+        || bare.starts_with("core::slice::Windows<")
+        || bare.starts_with("std::iter::Empty<")
+        || bare.starts_with("core::iter::Empty<")
+        || self_ty_is(bare, "std::str::Chars")
+        || self_ty_is(bare, "core::str::Chars")
+        || self_ty_is(bare, "std::str::Bytes")
+        || self_ty_is(bare, "core::str::Bytes")
+}
+
+/// Whether this type tag names an iterator whose step
+/// bottoms out in an enrolled source iterator: the source
+/// iterator itself, or an adapter (or a reference to one)
+/// whose generic arguments contain one, judged recursively
+/// exactly as `btree_body_served_iterator_tag` judges the
+/// borrowed B-tree iterators. Under a MIR sysroot such an
+/// adapter's own step body is the faithful execution -- the
+/// modelled state machine composes an adapter's step out of
+/// the inner steps it models, and the enrolled source's
+/// real-layout state is not one of the states those
+/// compositions read -- so the conversion prefers the
+/// adapter's collected body and the driver's demand
+/// collects it, the arrangement the body-served iterators
+/// use.
+pub fn enrolled_source_body_served_iterator_tag(self_ty: &str) -> bool {
+    if enrolled_source_iterator_tag(self_ty) {
+        return true;
+    }
+    generic_args_of(self_ty)
+        .iter()
+        .any(|arg| enrolled_source_body_served_iterator_tag(arg))
+}
+
 /// Whether this type is one of the concrete collection
 /// iterators whose `next` the modelled state machine does
 /// not step -- the `LinkedList` / `VecDeque` / `BinaryHeap`
