@@ -285,6 +285,21 @@ impl<'a> Interpreter<'a> {
                 // A freed allocation holds nothing to read glue
                 // from, as with a null pointer below.
                 let Ok(base) = self.alloc_base(*id) else {
+                    // A per-element glue session over an
+                    // element block whose whole value stands
+                    // declined (part of the block unwritten
+                    // -- a buffer's spare capacity): the one
+                    // element position the session is rooted
+                    // at reads on its own (see
+                    // `elem_block_element`), and anything
+                    // else -- a freed block, an unwritten
+                    // position -- answers nothing, as the
+                    // decline did.
+                    if let Some(elem) =
+                        self.elem_block_element(*id, projection)
+                    {
+                        return Ok(Some(elem));
+                    }
                     return Ok(None);
                 };
                 (base, projection, self.alloc_ty(*id))
