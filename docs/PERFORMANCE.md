@@ -4415,3 +4415,57 @@ this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 36 (sort default comparator)
+
+The ordering comparison's untagged judgement no
+longer substitutes a stored aggregate's interior
+pointer for the aggregate itself. A comparator
+reached as a function value -- the default comparator
+of `sort` / `sort_unstable`, a function item handed to
+`sort_by` -- is served by the runtime name fallback
+with no generic arguments, and the stored-box
+judgement's first-field descent mistook the pointer
+it reaches inside any wrapper-form aggregate for a
+box pointer: a stored `String`'s descent ends at its
+text buffer, so two stored strings ordered by first
+byte alone (`Equal` whenever the first bytes agreed)
+and a collect-built `Vec<String>` sort came out
+untouched. A pair of stored aggregates now declines
+the untagged judgement and is ordered by the ordinary
+comparison's descent to the values held; the tagged
+judgement and the mixed stored-box / bare-pointee
+substitution are unchanged. Proof file
+driver_sort_default_cmp.rs, 17 tests, both
+configurations.
+
+Suites (raw test result lines, SPARAGMOS_MIR_SYSROOT
+unset): driver 2,828 passed / 1 failed (2,812 on the
+base + the 17 new; the one failure is
+driver_stdout_memory's
+collected_large_child_stdout_stays_bounded, whose
+guest hangs on this host on the pristine base as
+well -- killed by exact PID after ~5 minutes and
+counted as an environment skip); workspace 953
+passed / 0 failed (unchanged).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 12.03 s | 2.01x |
+| fib_rec | 9.758 s | 16.78 s | 17.04 s | 1.75x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.21 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.30 s | 1.49x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.69 s | 2.47x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind. loop_sum sits at
+the gate edge under load, as in passes 34–35.
