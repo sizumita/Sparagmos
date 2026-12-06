@@ -457,3 +457,99 @@ fn main() {
         "err display: RefCell already mutably borrowed\n",
     );
 }
+#[test]
+fn mir_refcell_guard_formatting() {
+    // Formatting a guard itself through the converted fmt
+    // bodies: the guard's value pointer denotes the cell's
+    // `UnsafeCell` place (the wrapper-only denotation the
+    // transmute that forms the guard's `NonNull` keeps), and
+    // the pointee is a `String` held in its data form, so the
+    // dereference entry must judge the wrapper by that
+    // collapsed payload form. Before that judgement the walk
+    // entered the string's buffer chain at the wrapper
+    // position and the format read a fabricated buffer (the
+    // guest stopped, or panicked `RefCell already borrowed`
+    // from the stdout cleanup at exit).
+    assert_mir_output(
+        "mir-guard-display",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow();
+    println!("[{}] {}", b, b.len());
+}
+"#,
+        "[hello] 5\n",
+    );
+    assert_mir_output(
+        "mir-guard-mut-display",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow_mut();
+    println!("[{}]", b);
+}
+"#,
+        "[hello]\n",
+    );
+    assert_mir_output(
+        "mir-guard-debug",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow();
+    println!("[{:?}]", b);
+}
+"#,
+        "[\"hello\"]\n",
+    );
+    assert_mir_output(
+        "mir-guard-clone-display",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow();
+    let b2 = std::cell::Ref::clone(&b);
+    println!("[{}]", b2);
+}
+"#,
+        "[hello]\n",
+    );
+    assert_mir_output(
+        "mir-guard-display-via-fn",
+        r#"use std::cell::RefCell;
+fn show<T: std::fmt::Display>(x: &T) { println!("[{}]", x); }
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow();
+    show(&b);
+}
+"#,
+        "[hello]\n",
+    );
+    assert_mir_output(
+        "mir-guard-format-string",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow();
+    let s = format!("[{}]", b);
+    println!("{}", s);
+}
+"#,
+        "[hello]\n",
+    );
+    // The same guard over a vector: the payload is the
+    // vector's aggregate form, the entry's original evidence.
+    assert_mir_output(
+        "mir-guard-vec-display",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(vec![1, 2, 3]);
+    let b = c.borrow();
+    println!("{:?}", b);
+}
+"#,
+        "[1, 2, 3]\n",
+    );
+}
