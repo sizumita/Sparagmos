@@ -8302,7 +8302,21 @@ impl<'a> Interpreter<'a> {
                 // call's own generic arguments (the `Self` and
                 // `Rhs` type tags).
                 let path_cmp = self.comparison_is_path(frames, generic_args, &vals);
-                let eq = if path_cmp {
+                // `CString` equality is the derived one over
+                // the owned buffer; the buffer is read
+                // through the family's deref reader, so a
+                // value in the form a converted body built
+                // compares against the model's own form (the
+                // structural comparison below judges the two
+                // stored forms different values). Recognised
+                // the same way as the path types.
+                let cstring_cmp =
+                    self.comparison_is_cstring(frames, generic_args, &vals);
+                let eq = if cstring_cmp {
+                    let lhs = self.c_string_cmp_bytes(frames, &vals[0])?;
+                    let rhs = self.c_string_cmp_bytes(frames, &vals[1])?;
+                    lhs == rhs
+                } else if path_cmp {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
                     path_components(&lhs) == path_components(&rhs)
@@ -8349,7 +8363,12 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::PartialCmp => {
                 arity(2)?;
-                let ord = if self.comparison_is_path(frames, generic_args, &vals) {
+                let ord = if self.comparison_is_cstring(frames, generic_args, &vals)
+                {
+                    let lhs = self.c_string_cmp_bytes(frames, &vals[0])?;
+                    let rhs = self.c_string_cmp_bytes(frames, &vals[1])?;
+                    Some(lhs.cmp(&rhs))
+                } else if self.comparison_is_path(frames, generic_args, &vals) {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
                     Some(path_ordering(&lhs, &rhs))
@@ -8404,7 +8423,12 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::OrdCmp => {
                 arity(2)?;
-                let ord = if self.comparison_is_path(frames, generic_args, &vals) {
+                let ord = if self.comparison_is_cstring(frames, generic_args, &vals)
+                {
+                    let lhs = self.c_string_cmp_bytes(frames, &vals[0])?;
+                    let rhs = self.c_string_cmp_bytes(frames, &vals[1])?;
+                    Some(lhs.cmp(&rhs))
+                } else if self.comparison_is_path(frames, generic_args, &vals) {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
                     Some(path_ordering(&lhs, &rhs))
@@ -8460,7 +8484,12 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::PartialOrdRel(op) => {
                 arity(2)?;
-                let ord = if self.comparison_is_path(frames, generic_args, &vals) {
+                let ord = if self.comparison_is_cstring(frames, generic_args, &vals)
+                {
+                    let lhs = self.c_string_cmp_bytes(frames, &vals[0])?;
+                    let rhs = self.c_string_cmp_bytes(frames, &vals[1])?;
+                    Some(lhs.cmp(&rhs))
+                } else if self.comparison_is_path(frames, generic_args, &vals) {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
                     Some(path_ordering(&lhs, &rhs))

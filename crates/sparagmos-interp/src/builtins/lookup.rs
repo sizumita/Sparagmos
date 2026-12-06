@@ -1047,6 +1047,19 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   readings (`Instant::now` / `SystemTime::now`),
 ///   which stay claimed at the shim boundary in every
 ///   configuration.
+/// - the C string family: the `CStr` constructors and
+///   conversions (`from_bytes_with_nul`,
+///   `from_bytes_until_nul`, `to_str`, `to_string_lossy`)
+///   and the `CString` conversion surface
+///   (`from_vec_unchecked`, `from_raw`, `into_string`),
+///   whose bodies are ordinary `core` / `alloc` code over
+///   the byte storage. What those bodies bottom out in --
+///   the allocator entry points and the runtime `strlen`
+///   leaf the `from_raw` length recomputation calls --
+///   stays claimed at the shim boundary in every
+///   configuration. Two family members stay claimed (see
+///   `mir_std_cstr_kind`): `CString::new`'s specialization
+///   entry and `into_boxed_c_str`.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1068,6 +1081,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_path_kind(kind)
             || mir_std_cell_kind(kind)
             || mir_std_time_kind(kind)
+            || mir_std_cstr_kind(kind)
     )
 }
 
@@ -1435,6 +1449,69 @@ fn mir_std_time_kind(kind: Builtin) -> bool {
             | Builtin::InstantElapsed
             | Builtin::SystemTimeDurationSince
             | Builtin::SystemTimeElapsed
+    )
+}
+
+/// The [`Builtin`] kinds of the C string family
+/// (see [`mir_std_retires_claim`]): the `CStr`
+/// constructors and conversions and the `CString`
+/// conversion surface. Their bodies are ordinary
+/// `core` / `alloc` code over the byte storage: the
+/// NUL validation walks behind `from_bytes_with_nul`
+/// and `from_bytes_until_nul`, the UTF-8 validation
+/// behind `to_str` and `into_string` (the latter's
+/// error hands the string back), the lossy conversion,
+/// `from_vec_unchecked`'s trailing-NUL append, and
+/// `from_raw`'s length recomputation and owned-box
+/// rebuild. The leaves those bodies bottom out in stay
+/// claimed in every configuration: the allocator entry
+/// points, and the runtime `strlen` (`LibcStrlen`) the
+/// `from_raw` body's length walk calls -- the FFI
+/// boundary proper is phase 3 (Issue #1164) and is not
+/// part of this family.
+///
+/// Two family members stay claimed in every
+/// configuration, each blocked outside the family:
+///
+/// - `CString::new`'s specialization entry
+///   (`CStringSpecNewImpl`): the specialized bodies
+///   (for `&str` and `&[u8]`) and the `Vec<u8>` /
+///   `String` inputs run native-identical from std's
+///   own MIR, but the default specialization's body
+///   routes every other input through its
+///   `Into<Vec<u8>>` conversion, which the conversion
+///   serves with the `From::from` model -- and that
+///   model has no arm for a reference source, so
+///   `CString::new(&[u8; N])` stops with the model's
+///   type mismatch where the claim's model serves it.
+///   The missing arms are the `From` / `Into` family's
+///   remainder (the same gap as `Vec::from(&v[..])`);
+///   the entry retires when that family does. The
+///   body-built `NulError`'s stored form is also one
+///   the `Result::unwrap` model's structural renderer
+///   cannot walk (it renders the model's own form), so
+///   an unwrapped `CString::new` failure would degrade
+///   under this configuration as well.
+/// - `CString::into_boxed_c_str`
+///   (`CStringIntoBoxedCStr`): the body's box rebuild
+///   is a `Box<[u8]>`-to-`Box<CStr>` transmute, and
+///   the conversion stops on that cast in every
+///   configuration (`unsupported rvalue: Cast
+///   Transmute` -- the unsized-transmute remainder a
+///   guest-level `mem::transmute` between the same
+///   box types hits identically on the unmodified
+///   tree). The entry retires when the conversion
+///   serves that cast.
+fn mir_std_cstr_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::CStrFromBytesWithNul
+            | Builtin::CStrFromBytesUntilNul
+            | Builtin::CStrToStr
+            | Builtin::CStrToStringLossy
+            | Builtin::CStringFromVecUnchecked
+            | Builtin::CStringFromRaw
+            | Builtin::CStringIntoString
     )
 }
 

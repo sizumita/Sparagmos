@@ -5,7 +5,7 @@
 use super::*;
 use crate::error::{InterpError, InterpResult};
 use crate::interp::{
-    Frame, Interpreter,
+    layered_wrapper_pointer, Frame, Interpreter,
 };
 use crate::value::{RefProj, RefTarget, Value};
 
@@ -485,6 +485,14 @@ impl<'a> Interpreter<'a> {
     /// reference over the owned buffer, terminator
     /// included. The base is the inner box's allocation
     /// pointer and the length is the buffer's byte count.
+    /// The inner box arrives in any of the forms the
+    /// family's constructors produce: the model's own
+    /// box (a stored fat reference, or the one-field
+    /// aggregate over the allocation pointer), and the
+    /// layered wrapper aggregate a converted body builds
+    /// for its `Box<[u8]>` (a `Unique` over a `NonNull`
+    /// over the fat pointer), whose chain bottom is the
+    /// fat reference over the buffer itself.
     pub(super) fn c_string_deref(
         &self,
         frames: &[Frame],
@@ -512,11 +520,28 @@ impl<'a> Interpreter<'a> {
                         len,
                     })
                 }
-                other => Err(InterpError::type_mismatch(
-                    "Deref for CString",
-                    "a boxed byte slice",
-                    other.kind_name(),
-                )),
+                other => match layered_wrapper_pointer(other) {
+                    Some(fat @ Value::FatRef { .. }) => Ok(fat),
+                    Some(pointer) => {
+                        let buf = self.resolve_value(frames, &pointer)?;
+                        let len = buf.len().ok_or_else(|| {
+                            InterpError::type_mismatch(
+                                "Deref for CString",
+                                "a byte buffer value",
+                                buf.kind_name(),
+                            )
+                        })?;
+                        Ok(Value::FatRef {
+                            base: Box::new(pointer),
+                            len,
+                        })
+                    }
+                    None => Err(InterpError::type_mismatch(
+                        "Deref for CString",
+                        "a boxed byte slice",
+                        other.kind_name(),
+                    )),
+                },
             },
             ref other => Err(InterpError::type_mismatch(
                 "Deref for CString",
@@ -524,6 +549,75 @@ impl<'a> Interpreter<'a> {
                 other.kind_name(),
             )),
         }
+    }
+
+    /// Whether a comparison call compares owned C
+    /// strings: the call's generic arguments name
+    /// `CString` as their subject (`cstring_cmp_subject`),
+    /// or — for a call the converter kept in generic
+    /// form, which carries no type tags — both operands
+    /// are `CString` values by shape and content
+    /// (`is_c_string_value`). A named subject still has
+    /// to yield both operands' bytes through
+    /// [`Self::c_string_cmp_bytes`]: a side in a form the
+    /// deref reader does not serve keeps the structural
+    /// comparison, as before.
+    pub(super) fn comparison_is_cstring(
+        &self,
+        frames: &[Frame],
+        generic_args: &[String],
+        vals: &[Value],
+    ) -> bool {
+        if vals.len() != 2 {
+            return false;
+        }
+        if cstring_cmp_subject(generic_args) {
+            return self.c_string_cmp_bytes(frames, &vals[0]).is_ok()
+                && self.c_string_cmp_bytes(frames, &vals[1]).is_ok();
+        }
+        if !generic_args.is_empty() {
+            return false;
+        }
+        vals.iter().all(|v| self.is_c_string_value(frames, v))
+    }
+
+    /// Whether a value is an owned C string, judged by
+    /// the bytes its comparison reading yields: a
+    /// well-formed C string buffer is non-empty, and its
+    /// terminator is its last byte and its only NUL.
+    fn is_c_string_value(&self, frames: &[Frame], value: &Value) -> bool {
+        let Ok(bytes) = self.c_string_cmp_bytes(frames, value) else {
+            return false;
+        };
+        bytes.last() == Some(&0) && !bytes[..bytes.len() - 1].contains(&0)
+    }
+
+    /// The bytes a comparison operand denotes for a
+    /// `CString` comparison: the owned buffer, terminator
+    /// included. An owned operand reads through the
+    /// family's deref reader, so every stored form of
+    /// the value serves — the model's own box and the
+    /// layered wrapper aggregate a converted body builds
+    /// alike; a borrowed operand (the `&CStr` side of a
+    /// cross-type comparison) is the fat reference
+    /// itself. `CString`'s `PartialEq` / `Ord` are the
+    /// derived ones over that buffer, so the byte
+    /// reading is the comparison.
+    pub(super) fn c_string_cmp_bytes(
+        &self,
+        frames: &[Frame],
+        value: &Value,
+    ) -> InterpResult<Vec<u8>> {
+        if matches!(value, Value::FatRef { .. }) {
+            return self.arg_bytes(frames, value);
+        }
+        if let Ok(resolved) = self.resolve_value(frames, value) {
+            if matches!(resolved, Value::FatRef { .. }) {
+                return self.arg_bytes(frames, &resolved);
+            }
+        }
+        let fat = self.c_string_deref(frames, value)?;
+        self.arg_bytes(frames, &fat)
     }
 
     /// The `Box<CStr>` over the C string a fat reference
@@ -593,6 +687,32 @@ impl<'a> Interpreter<'a> {
 /// family's own module, and nowhere else.
 ///
 /// [`lookup`]: super::lookup
+/// Whether a comparison call's generic arguments name
+/// the owned C string type as their subject: `CString`
+/// itself, or a `Box` whose pointee tag names it
+/// (std's comparison impls for `Box<CString>` are the
+/// pointee's own derived ones, so the box names the
+/// subject through itself).
+fn cstring_cmp_subject(generic_args: &[String]) -> bool {
+    generic_args.iter().take(2).any(|tag| {
+        let tag = tag
+            .strip_prefix("&mut ")
+            .or_else(|| tag.strip_prefix('&'))
+            .unwrap_or(tag);
+        if tag == "std::ffi::CString" {
+            return true;
+        }
+        let Some(pointee) = box_pointee_tag(tag) else {
+            return false;
+        };
+        let pointee = pointee
+            .strip_prefix("&mut ")
+            .or_else(|| pointee.strip_prefix('&'))
+            .unwrap_or(pointee);
+        pointee == "std::ffi::CString"
+    })
+}
+
 pub(crate) fn ffi_lookup(canonical: &str) -> Option<Builtin> {
     Some(match canonical {
         "core::ffi::c_str::strlen::runtime::strlen" => Builtin::LibcStrlen,
