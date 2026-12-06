@@ -5666,3 +5666,114 @@ path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 49 (RefCell guard formatting)
+
+The fix-forward for the remainder pass 44 named:
+formatting a `Ref` / `RefMut` guard itself through
+the converted fmt bodies, while the cell's value still
+sits in the wrapper-aggregate form at the `UnsafeCell`
+place, misread the wrapper as the value. The visible
+failure was the `driver_nested_assign` control
+`refcell_field_read_control` (the one red test on
+sysroot hosts): through `println!` the write itself
+went wrong inside the converted write machinery and
+the raised borrow flag it left behind made the exit
+cleanup's `borrow_mut` on the stdout cell panic
+`RefCell already borrowed`; through `format!` the same
+misread stopped on a fabricated buffer read (an index
+past the end of the stored bytes).
+
+The guard's value pointer keeps the wrapper-only
+denotation by design: the transmute that forms the
+guard's `NonNull` retargets only prefix-field
+crossings (`prefix_retarget`), and wrapper crossings
+are reconciled at the access points instead. The
+access point that failed is the dereference entry in
+the place walk (`peel_maybe_uninit_entry`): its
+payload evidence (`wrapper_payload_matches`) accepted
+an ADT pointee's payload only in aggregate form. A
+`String` payload sits in the wrapper in its data form
+(`Value::Str` — the `String` value form itself), so
+the entry was refused, the walk stayed on the wrapper,
+and the string's buffer chain entered at the wrapper
+position, fabricating the buffer pointer (the cell
+place extended by an element step) and a shifted
+length. The evidence now also accepts the pointee's
+collapsed value forms: the string data form for a
+`String` pointee, and the sparse form for a `Vec`
+pointee (the same judgement; no dedicated guest — a
+sparse vector arises only past the materialisation
+limit). Each is by definition the ADT's complete
+value in that form, and neither can be a field of the
+ADT's own aggregate value (a `String`'s declared field
+is its byte vector, whose forms are the aggregate and
+sparse vector forms; a `Vec`'s fields are its
+bookkeeping), so a one-field stored enum holding one
+is the wrapper layer. Scalar pointees and
+aggregate-form payloads judged exactly as before.
+
+The pinned battery: `driver_cell_refcell` gains
+`mir_refcell_guard_formatting` (a `Ref` guard's
+`Display` and `Debug`, a `RefMut` guard's `Display`,
+a cloned guard, a guard formatted through a generic
+function, a guard formatted into a `String`, and a
+vector guard as the aggregate-form control), and
+`driver_nested_assign` gains
+`refcell_guard_format_control` (the plain-cell sibling
+of the field control, both configurations). The new
+tests and the named control were verified failing on
+the base commit in the MIR configuration and pass
+with the fix; the vector control passed throughout.
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, btree-range 16, snapshot-len 12,
+collect-in-place 9, fix1210-nested-collect 2,
+uninit-fatref 4, elem-copy-denom 9,
+btree-string-keys 12, rc-str-deref 12 — 316 in all)
+plus nested-assign at 16 of its 16 and cell-refcell
+at 11 of its 11. Suites, recounted from the raw
+`test result` lines with SPARAGMOS_MIR_SYSROOT unset:
+driver 2,901 passed / 0 failed — the base's 2,899
+(the recorded 2,898 passed / 1 failed at the parent
+commit, the one failure this pass fixes) plus the 2
+new tests; workspace 956 passed / 0 failed, the
+base's count. The `driver_stdout_memory` test
+completed unaided this pass; the tostring growth
+test took its documented long window and passed.
+
+Pass 44's two other named neighbours stay open,
+unchanged: writing a `String` field through a
+`RefMut` deref stops on a field write through a
+reference, and dropping a guard of a one-element
+`Vec<RefCell<T>>` misreads the flag's denomination
+through the one-element element block.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass beyond the two evidence arms in the
+dereference entry.
+
+| kernel | legacy ea7df229 | pass 44 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.78 s | 12.09 s | 2.02x |
+| fib_rec | 9.758 s | 15.99 s | 15.93 s | 1.63x |
+| matmul_kernel | 5.350 s | 10.01 s | 10.19 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.62x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.56x |
+| vec_push_sum_s | 0.279 s | 0.67 s | 0.67 s | 2.38x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.04x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

@@ -2296,6 +2296,26 @@ impl<'a> Interpreter<'a> {
             (Ty::FnPtr | Ty::FnDef(_), Value::FnPtr(_)) => true,
             (Ty::Closure(..), Value::Closure { .. }) => true,
             (Ty::Coroutine(..), Value::Coroutine { .. }) => true,
+            // A pointee whose complete value the model holds
+            // in a collapsed form: the field is the ADT's own
+            // value in that form, and the ADT's aggregate value
+            // never holds that form as a field (a `String`'s
+            // declared field is its byte vector, whose forms
+            // are the aggregate and sparse vector forms; a
+            // `Vec`'s own fields are its bookkeeping), so a
+            // stored enum whose sole field it is can only be
+            // the wrapper layer around it. The string data
+            // form is the `String` value form itself (see
+            // `Value::Str`), and the sparse form is a `Vec`
+            // value form (see `Value::SparseVec`).
+            (Ty::Adt(name), Value::Str(_)) if is_string_adt_name(name) => {
+                true
+            }
+            (Ty::Adt(name), Value::SparseVec { .. })
+                if name == "std::vec::Vec" || name == "alloc::vec::Vec" =>
+            {
+                true
+            }
             (
                 Ty::Adt(name),
                 Value::Enum {
