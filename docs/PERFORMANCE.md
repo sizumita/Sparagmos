@@ -4756,3 +4756,156 @@ loop_sum sits at the gate's noise edge this run
 (pass 39 measured 1.99x on the same code path);
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 42 (iterator enrolment, first tranche)
+
+The fortieth phase-2 pass enrols the source
+iterators of the modelled-iterator family (census
+(b)-1, first tranche). Under the MIR sysroot the
+constructors of the slice iterators (`<[T]>::iter`,
+the `slice::Iter` / `IterMut` `as_slice` /
+`into_slice` / `as_mut_slice` views, `<[T]>::windows`),
+of `str::chars` / `str::bytes` and of `iter::empty`
+retire (`mir_std_iter_kind`), so their real bodies
+build the iterator state in its real field layout
+over the source storage the address model denotes --
+a front element pointer and the past-the-end pointer
+for the slice family, the wrapped byte `slice::Iter`
+for `Chars`, the `Copied` adapter over one for
+`Bytes` -- and the steps (`next` / `next_back`),
+`size_hint`, the exact length and the consumers over
+these iterators, and over adapters wrapping them
+recursively, are served by their real bodies through
+the enrolment tags (`enrolled_source_iterator_tag`,
+mirrored in the demand walk). The trait leaves are
+not retired by kind; they enrol per iterator type.
+`<[T]>::iter_mut` has no claim to retire -- its body
+is collected in every configuration -- so `IterMut`
+enrols through its steps and views alone. The
+headline closure is the `Formatter::pad` remainder:
+the pad walk counts the text through `Chars::count`,
+whose real body (`count_chars`) reads no modelled
+`Chars` state faithfully, and
+`format!("{:>20}", Ipv4Addr::new(127, 0, 0, 1))`
+is native-identical under the sysroot again.
+
+The borrowed `IntoIterator` entries over a `Vec`
+enrol with the family: the conversion now prefers
+the collected impl body for the `&Vec<T>` /
+`&mut Vec<T>` forms (the demand walk collects them
+under the same judgment), and those bodies delegate
+to the enrolled `iter` / `iter_mut` constructors.
+On the base the `&mut Vec<T>` route stopped outright
+under the sysroot, and the `&Vec<T>` route composed
+the builtin's modelled state with the enrolled step
+bodies -- two denominations that never meet, so the
+step's emptiness comparison never fired and a `for`
+loop over `&Vec<()>` spun.
+
+Two address-model defects the enrolment exposed are
+fixed in this pass, because the enrolled bodies do
+the raw pointer arithmetic the modelled machine's
+own accounting avoided. A `Box<[T]>` the modelled
+conversions build (`From<Vec<T>>`,
+`From<Cow<'_, [T]>>`, `From<&[T]>`) carried no
+layout record on its buffer allocation, so a stepped
+pointer into the box priced at the buffer's own
+address and iteration over such a box answered
+`None` at the first step under the sysroot (the
+`driver_boxed_enum_cast` sysroot proofs walked over
+exactly this); the conversion's box now records the
+layout the allocator's own block would have carried,
+the `Box::new` fallback records it too, and
+`From<[T; N]>` -- which fell to the catch-all `Box`
+arm and boxed the array aggregate verbatim -- routes
+through the same element-sequence construction. And
+an element block's recorded type is its element
+type, which the address walk priced an `Index` step
+over through the element itself: for a reference
+element the step denominated by the referenced
+type's size (one byte for `&u8`, zero for `&()`), so
+every address over a `Vec<&T>` buffer mispriced and
+reference-element iterators answered `None`; the
+walk now denominates an element block's steps by its
+recorded element type itself. Neither defect is
+iterator-specific -- raw `*const &()` arithmetic in
+a guest with no iterators reproduced the second on
+the base, in the MIR configuration only.
+
+The pinned battery (`driver_iter_enroll`, 13 tests):
+slice steps and consumers (front/back steps,
+`as_slice`, `nth`, `count`, `collect`, `fold`,
+`sum`, `for_each`, reverse), zero-sized elements,
+`IterMut` steps / views / write-through, `Chars` /
+`Bytes` steps and consumers, the `Ipv4Addr` pad
+shape, `Empty` and `Windows`, adapters over the
+enrolled sources, the consumer set including
+`try_fold`, mutation visible through a `Cell` behind
+an enrolled iterator, iteration over a `Box<[T]>`
+however it was built, reference-element iteration
+and pointer arithmetic, the borrowed `for` entries
+over a `Vec`, and the `Chars` / `Bytes` `Debug`
+shapes under the sysroot -- native-identical in both
+configurations except the `Debug` shapes, which are
+pinned for the sysroot configuration (in the default
+configuration `{:?}` of a `Chars` stops, identically
+on the base).
+
+Named remainders, each verified on the base commit:
+a `&str` range index (`&s[a..b]`) under the sysroot
+panics with a slice-range message where the native
+run either succeeds (a valid range) or reports the
+char boundary -- the `str` residual family's, not
+this one; and of the family's eighteen kinds, the
+owned `vec::IntoIter` state remains stepped by the
+modelled machine over the real layout its collected
+constructor builds (its enrolment, and the owned
+forms generally, are the family's later tranches).
+
+The existing sysroot proofs stay green at their
+recorded counts (fmt 9, io 6, readline 7,
+uninit-read 5, str-claims 7, const-views 10,
+enum-str 11, vec-string-bytes 9, boxed-enum-cast 8,
+vec-string-growth 10, alloc-claims 7, drain-splice
+9, rc-raw 10, extend-bulk 5, aggregate-elements 4,
+collect-nested 7, into-iter-real 12,
+btree-iter-real 13, elem0-denom 9, vec-literal 23,
+slice-first 21, panic-claims 20, str-lossy 11,
+tostring 15, utf8-error-fmt 9, string-retain 19,
+zst-vec 18, btree-range 16, snapshot-len 12,
+collect-in-place 9, fix1210-nested-collect 2,
+uninit-fatref 4, elem-copy-denom 9,
+btree-string-keys 12, nested-assign 15,
+rc-str-deref 12 — 331 in all) plus the 13 new.
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 2,855
+passed / 0 failed — the base's 2,842 plus the 13
+new, with `driver_stdout_memory`'s
+`collected_large_child_stdout_stays_bounded` skipped
+(it hangs on the pristine base in this environment);
+workspace 953 passed / 0 failed. The tostring growth
+test took ~18 minutes while a second lane's suite
+ran concurrently on the host; it passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass; the base commit's binary, measured in the
+same window, reads the same (loop_sum 12.30 s,
+fib_rec 16.59 s, matmul_kernel 10.57 s), so the
+table's drift against pass 39 is the host window's,
+not this pass's.
+
+| kernel | legacy ea7df229 | pass 39 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.93 s | 12.25 s | 2.05x |
+| fib_rec | 9.758 s | 16.08 s | 17.00 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.35 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.65x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.71 s | 0.70 s | 2.51x |
+| string_concat_s | 0.267 s | 0.31 s | 0.29 s | 1.07x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

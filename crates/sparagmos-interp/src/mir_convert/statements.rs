@@ -453,6 +453,9 @@ impl<'a> Converter<'a> {
                     && (crate::builtins::btree_body_served_iterator_tag(&tag)
                         || crate::builtins::str_lossy_body_served_iterator_tag(
                             &tag,
+                        )
+                        || crate::builtins::enrolled_source_body_served_iterator_tag(
+                            &tag,
                         )))
         })
     }
@@ -828,6 +831,15 @@ impl<'a> Converter<'a> {
         if self.mir_std && crate::builtins::btree_borrowed_iterator_tag(&tag) {
             return false;
         }
+        // The enrolled source iterators stand down the same
+        // way under a MIR sysroot: their constructors are
+        // retired there, so the state is the real layout over
+        // the source storage, which the builtin's drain --
+        // driving the modelled `next` state machine -- does
+        // not read (see `enrolled_source_iterator_tag`).
+        if self.mir_std && crate::builtins::enrolled_source_iterator_tag(&tag) {
+            return false;
+        }
         match kind {
             crate::builtins::Builtin::IteratorLen => crate::builtins::iterator_len_modelled(&tag),
             _ => crate::builtins::iterator_consumer_modelled(&tag),
@@ -967,6 +979,9 @@ impl<'a> Converter<'a> {
                         && (crate::builtins::btree_body_served_iterator_tag(&tag)
                             || crate::builtins::str_lossy_body_served_iterator_tag(
                                 &tag,
+                            )
+                            || crate::builtins::enrolled_source_body_served_iterator_tag(
+                                &tag,
                             ))))
                     && self.resolve_body_callee(func).is_some();
             }
@@ -976,6 +991,10 @@ impl<'a> Converter<'a> {
                     || (self.mir_std
                         && (tag.starts_with("std::vec::Vec<")
                             || tag.starts_with("alloc::vec::Vec<")
+                            || tag.starts_with("&std::vec::Vec<")
+                            || tag.starts_with("&alloc::vec::Vec<")
+                            || tag.starts_with("&mut std::vec::Vec<")
+                            || tag.starts_with("&mut alloc::vec::Vec<")
                             || tag.starts_with("&std::collections::BTreeMap<")
                             || tag.starts_with("&std::collections::BTreeSet<")
                             || tag.starts_with("&alloc::collections::BTreeMap<")
@@ -1021,7 +1040,10 @@ impl<'a> Converter<'a> {
                 // whenever the program has a clean one.
                 return (crate::builtins::body_served_iterator_tag(&tag)
                     || (self.mir_std
-                        && crate::builtins::btree_body_served_iterator_tag(&tag)))
+                        && (crate::builtins::btree_body_served_iterator_tag(&tag)
+                            || crate::builtins::enrolled_source_body_served_iterator_tag(
+                                &tag,
+                            ))))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::IteratorSizeHint => {
@@ -1038,7 +1060,10 @@ impl<'a> Converter<'a> {
                 // has a clean one, exactly as for `next`.
                 return (crate::builtins::body_served_iterator_tag(&tag)
                     || (self.mir_std
-                        && crate::builtins::btree_body_served_iterator_tag(&tag)))
+                        && (crate::builtins::btree_body_served_iterator_tag(&tag)
+                            || crate::builtins::enrolled_source_body_served_iterator_tag(
+                                &tag,
+                            ))))
                     && self.resolve_body_callee(func).is_some();
             }
             _ => {}
@@ -1121,6 +1146,15 @@ impl<'a> Converter<'a> {
         // collected bodies are the faithful execution, as
         // for the body-served iterators above.
         if self.mir_std && crate::builtins::btree_borrowed_iterator_tag(&tag) {
+            return self.resolve_body_callee(func).is_some();
+        }
+        // Under a MIR sysroot the enrolled source iterators
+        // are body-served for the same tail entries (the back
+        // step, the consumers, the exact length): their
+        // states are the real layouts the retired
+        // constructors build over the source storage, which
+        // none of the modelled judgements below read.
+        if self.mir_std && crate::builtins::enrolled_source_iterator_tag(&tag) {
             return self.resolve_body_callee(func).is_some();
         }
         let modelled = match kind {
