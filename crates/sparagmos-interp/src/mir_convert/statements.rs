@@ -456,6 +456,9 @@ impl<'a> Converter<'a> {
                         )
                         || crate::builtins::enrolled_source_body_served_iterator_tag(
                             &tag,
+                        )
+                        || crate::builtins::path_body_served_iterator_tag(
+                            &tag,
                         )))
         })
     }
@@ -840,6 +843,14 @@ impl<'a> Converter<'a> {
         if self.mir_std && crate::builtins::enrolled_source_iterator_tag(&tag) {
             return false;
         }
+        // The path component iterators are not pre-empted
+        // either, on the same terms: the retired
+        // `components` constructor builds the real cursor
+        // state, which the modelled `next` state machine
+        // does not read.
+        if self.mir_std && crate::builtins::path_body_served_iterator_tag(&tag) {
+            return false;
+        }
         match kind {
             crate::builtins::Builtin::IteratorLen => crate::builtins::iterator_len_modelled(&tag),
             _ => crate::builtins::iterator_consumer_modelled(&tag),
@@ -982,6 +993,9 @@ impl<'a> Converter<'a> {
                             )
                             || crate::builtins::enrolled_source_body_served_iterator_tag(
                                 &tag,
+                            )
+                            || crate::builtins::path_body_served_iterator_tag(
+                                &tag,
                             ))))
                     && self.resolve_body_callee(func).is_some();
             }
@@ -1003,7 +1017,10 @@ impl<'a> Converter<'a> {
                             || tag.starts_with("&mut std::collections::BTreeSet<")
                             || tag.starts_with("&mut alloc::collections::BTreeMap<")
                             || tag.starts_with("&mut alloc::collections::BTreeSet<")
-                            || crate::builtins::str_lossy_iterator_tag(&tag))))
+                            || crate::builtins::str_lossy_iterator_tag(&tag)
+                            || crate::builtins::path_components_iterator_tag(
+                                &tag,
+                            ))))
                     && self.resolve_body_callee(func).is_some();
             }
             crate::builtins::Builtin::VecSpecExtend => {
@@ -1042,6 +1059,9 @@ impl<'a> Converter<'a> {
                     || (self.mir_std
                         && (crate::builtins::btree_body_served_iterator_tag(&tag)
                             || crate::builtins::enrolled_source_body_served_iterator_tag(
+                                &tag,
+                            )
+                            || crate::builtins::path_body_served_iterator_tag(
                                 &tag,
                             ))))
                     && self.resolve_body_callee(func).is_some();
@@ -1155,6 +1175,12 @@ impl<'a> Converter<'a> {
         // constructors build over the source storage, which
         // none of the modelled judgements below read.
         if self.mir_std && crate::builtins::enrolled_source_iterator_tag(&tag) {
+            return self.resolve_body_callee(func).is_some();
+        }
+        // The path component iterators are body-served for
+        // the same consumer-side entries, on the same terms
+        // as the borrowed B-tree iterators above.
+        if self.mir_std && crate::builtins::path_body_served_iterator_tag(&tag) {
             return self.resolve_body_callee(func).is_some();
         }
         let modelled = match kind {

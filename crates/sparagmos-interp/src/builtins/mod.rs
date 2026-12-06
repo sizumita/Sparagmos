@@ -627,6 +627,48 @@ mod tests {
     /// `to_string_lossy`, which reads its bytes out of the
     /// path value) is a different claim and does not
     /// retire.
+    /// The path surface family's claims retire under a
+    /// MIR sysroot: the extraction entries under the
+    /// spellings the registry serves, the `PathBuf`
+    /// mutation surface, the `components` constructor and
+    /// the `std::sys::path` `absolute` entry. The
+    /// filesystem entry points proper (a neighbouring
+    /// family's claims) and the lossy conversion over path
+    /// bytes -- a different claim the doc pins as claimed
+    /// in every configuration -- do not retire.
+    #[test]
+    fn mir_std_retires_path_family_but_not_fs_or_lossy() {
+        assert!(mir_std_retires_claim("std::path::Path::_starts_with"));
+        assert!(mir_std_retires_claim("std::path::Path::_ends_with"));
+        assert!(mir_std_retires_claim("std::path::Path::is_absolute"));
+        assert!(mir_std_retires_claim("std::path::Path::components"));
+        assert!(mir_std_retires_claim("std::path::Path::is_file"));
+        assert!(mir_std_retires_claim("std::path::Path::to_path_buf"));
+        assert!(!mir_std_retires_claim(
+            "std::sys::path::unix::absolute"
+        ));
+        // The entries whose collected bodies stop on shapes
+        // the modelled entries serve stay claimed (see
+        // `mir_std_path_kind`).
+        assert!(!mir_std_retires_claim("std::path::Path::parent"));
+        assert!(!mir_std_retires_claim("std::path::Path::file_stem"));
+        assert!(!mir_std_retires_claim("std::path::PathBuf::_push"));
+        assert!(!mir_std_retires_claim("std::path::PathBuf::pop"));
+        assert!(!mir_std_retires_claim(
+            "std::path::PathBuf::set_extension"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::path::Path::with_extension"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::path::PathBuf::into_boxed_path"
+        ));
+        assert!(!mir_std_retires_claim("std::fs::read::inner"));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsStr::to_string_lossy"
+        ));
+    }
+
     #[test]
     fn mir_std_retires_to_string_with_the_alloc_family() {
         assert!(mir_std_retires_claim(

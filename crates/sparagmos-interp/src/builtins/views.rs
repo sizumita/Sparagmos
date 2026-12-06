@@ -2276,6 +2276,40 @@ impl<'a> Interpreter<'a> {
                 )),
             };
         }
+        // A path component viewed as a path: the
+        // component's own bytes are the sub-path it denotes
+        // (the root is `/`, `.` and `..` are themselves, a
+        // normal component is its name) -- exactly the
+        // `AsRef<Path> for Component` body, whose value the
+        // `FromIterator` / `Extend` chains for `PathBuf`
+        // consume. A prefix component has no such byte
+        // form here and keeps the unsupported error (it
+        // does not occur on this platform).
+        if self.program().mir_std
+            && (base_ty == "std::path::Component"
+                || base_ty.starts_with("std::path::Component<"))
+            && target_ty == "std::path::Path"
+        {
+            let bytes = match &value {
+                Value::Enum { variant: 1, .. } => Some(b"/".to_vec()),
+                Value::Enum { variant: 2, .. } => Some(b".".to_vec()),
+                Value::Enum { variant: 3, .. } => Some(b"..".to_vec()),
+                Value::Enum {
+                    variant: 4, fields, ..
+                } if fields.len() == 1 => match &fields[0] {
+                    Value::Bytes(b) => Some(b.clone()),
+                    Value::Str(text) => Some(text.clone().into_bytes()),
+                    Value::FatRef { .. } => {
+                        self.byte_slice_of_fat_ref(frames, &fields[0])
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(bytes) = bytes {
+                return Ok(crate::builtins::sub_path_value(&bytes));
+            }
+        }
         if base_ty == target_ty {
             return Ok(value);
         }

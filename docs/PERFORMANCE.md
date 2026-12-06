@@ -4909,3 +4909,146 @@ not this pass's.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 43 (path query claims)
+
+The fortieth phase-2 pass retires the path family's
+query claims under the MIR sysroot (census family
+(b)-3): `PathStartsWith`, `PathEndsWith`,
+`PathIsAbsolute`, `PathIsFile`, `PathIsDir`,
+`PathComponents` and `PathToPathBuf` — seven of the
+family's twenty-one kinds. The prefix queries run
+their collected bodies over the real cursor state the
+retired `components` constructor builds (their
+`_starts_with` / `_ends_with` entries judge component
+prefixes of the real parse, not of the modelled
+snapshot); the metadata queries run std's own bodies
+over the `std::sys::fs` layer, which stays claimed as
+designed; `absolute` is not part of this pass (see
+below). The components enrolment mirrors the borrowed
+B-tree arrangement on both sides: a tag predicate
+(`path_components_iterator_tag`, recursive through
+adapters as `path_body_served_iterator_tag`) on the
+conversion side and the matching demand predicates
+(`path_components_iter_ty`, `path_body_served_iter_ty`)
+on the driver's reach side judge the `next` /
+`next_back` / consumer / `size_hint` / `len` /
+`into_iter` entries, the modelled-self consumer rule
+stands down for the family, the `Vec` collect chain's
+nested entry (`SpecFromIterNested::from_iter`) keeps
+its collected body for a path source (the
+`body_served_iterator_arg` exception), and the
+trusted-extend entry prefers the body on the same
+terms. One model judgement grows an arm, gated on the
+MIR configuration: `AsRef::as_ref` for a
+`std::path::Component` viewed as a `Path` answers the
+component's own bytes in the model's path form (the
+root, `.` and `..` as themselves, a normal component
+as its name, read through the fat window when the
+component's field is one) — the value the
+`FromIterator` / `Extend` chains for `PathBuf`
+consume.
+
+Fourteen kinds of the family stay claimed, each
+against a named seam, measured in both directions
+against the pre-retirement configuration so that no
+composition the modelled entries serve is traded for
+a stop:
+
+* The extraction entries (`PathParent`, `PathFileName`,
+  `PathFileStem`, `PathExtension`, `PathPart`) and
+  `PathBufPop` stop over a memory-backed path (a
+  `PathBuf`'s buffer, a boxed path): their bodies read
+  a byte subrange of the path's storage through a
+  pointer displaced from a value boundary, which the
+  byte view declines. `PathFileStem` / `PathExtension`
+  additionally stop on two-byte file names in any
+  composition: `split_file_at_dot`'s `b".."` guard
+  flattens a text value through a byte-array shape,
+  which `flatten_scalar` does not serve for the text
+  form (the byte form is served).
+* `PathBufPush`, `PathBufSetFileName`, `PathJoin` and
+  `PathBufNew` form one interlocked set: `_push`'s
+  inlined `as_encoded_bytes().last()` constant index
+  resolves to a value without a length over a
+  `PathBuf::new` buffer grown by body writes, while
+  the modelled push refuses a body-built (ADT-form)
+  buffer — neither arrangement serves the composition,
+  and the modelled set, which serves every composition
+  the default configuration serves, stands.
+  `PathBufSetExtension` and `PathWithExtension` stop
+  on the displaced-pointer read (the stem read), and
+  `PathBufIntoBoxedPath` on the same read in a
+  following `parent`.
+* `SysPathAbsolute`'s body composes the modelled
+  `PathBuf::push` over the body-built buffer
+  `env::current_dir` returns, which the modelled push
+  refuses (the interlocked set above).
+
+One composition stays open under both arrangements:
+collecting a `Components` into a `PathBuf`. The
+pre-retirement configuration stops at the modelled
+`AsRef::as_ref` for `Component` (not runtime-supported);
+with that step served (above), the chain reaches the
+modelled push's refusal of the body-built buffer the
+`FromIterator` body constructs. Collecting the same
+components into a `Vec` is exact in both
+configurations and is what the battery pins.
+
+The pinned battery (`driver_path_retire`, 11 tests):
+the extraction matrix (fifteen paths: root, trailing
+separators, dotfiles, `..`, the two-byte stem seam's
+neighbours) as the cross-configuration control, the
+components walk (forward / reverse / count /
+ancestors, plus `iter()` under the sysroot), the
+prefix queries, the mutation surface as the control
+(one mutation per fresh buffer under the sysroot —
+a second mutation of a rewritten buffer stops in the
+modelled entries' buffer judgement, identically on
+the base), the constructors, and `absolute` + the
+metadata queries against a fixture directory. All
+outputs are native-identical where pinned.
+
+The existing sysroot proofs stay green at their
+recorded counts (the pass-35 list — 331 in all — plus
+sort-default-cmp 17, zst-truncate 14 and
+btree-collect-build 11) plus the 11 new. Suites,
+recounted from the raw `test result` lines with
+SPARAGMOS_MIR_SYSROOT unset: driver 2,853 passed /
+1 failed in the summed lines — the base's 2,843
+tests plus the 11 new make 2,854 (the base figure
+corrects the earlier two-log assembly, which missed
+the `driver_tail_call` (3) and `driver_unsafe_binder`
+(7) binaries), and the one failure is
+`driver_stdout_memory`'s
+`collected_large_child_stdout_stays_bounded`, which
+hangs on the pristine base in this environment and
+whose guest was stopped after five minutes (counted
+as an environment skip; the binary's other tests
+ok). The `collections` hash-map rehash test that
+failed on the base measurement passed here.
+Workspace 954 passed / 0 failed (the base's 953 plus
+the one new unit test pinning the family's retirement
+verdicts). The tostring growth test takes ~15
+minutes under the host's parallel-lane load; it
+passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 39 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.93 s | 11.54 s | 1.93x |
+| fib_rec | 9.758 s | 16.08 s | 16.14 s | 1.65x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.48 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.60x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.50x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.55x |
+| vec_push_sum_s | 0.279 s | 0.71 s | 0.70 s | 2.50x |
+| string_concat_s | 0.267 s | 0.31 s | 0.28 s | 1.06x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt (~2.5x), unchanged in kind.
