@@ -421,6 +421,27 @@ fn main() {
 }
 
 #[test]
+fn refcell_guard_format_control() {
+    // The plain-cell sibling of the field control above:
+    // formatting the guard itself (not a read through it)
+    // runs the converted `Ref` fmt bodies, whose deref of
+    // the guard's value pointer meets the value still in
+    // its wrapper-aggregate form at the `UnsafeCell` place
+    // with the `String` payload in data form.
+    assert_ok(
+        "refcell-guard-format",
+        r#"use std::cell::RefCell;
+fn main() {
+    let c = RefCell::new(String::from("hello"));
+    let b = c.borrow();
+    println!("[{}] {}", b, b.len());
+}
+"#,
+        "[hello] 5\n",
+    );
+}
+
+#[test]
 fn refcell_scalar_mutation_control() {
     // Control (verified identical on the parent base):
     // a modelled read-modify-write through a `RefCell`
