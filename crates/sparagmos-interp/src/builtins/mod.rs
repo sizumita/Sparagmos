@@ -578,6 +578,46 @@ mod tests {
         ));
     }
 
+    /// The panic-report leaves whose callers are body-served
+    /// retire under a MIR sysroot with the panic family:
+    /// `Result::expect`'s leaf, the radix and logarithm
+    /// guards, the sort order guard, the `Arc` counter
+    /// guard and the `copy_from_slice` length entry. The
+    /// leaves a sibling family's model shadows -- the
+    /// `Option::unwrap` method model, the `RefCell` borrow
+    /// model and the `Index` models raise those reports
+    /// themselves, so no converted body calls the leaf --
+    /// do not retire.
+    #[test]
+    fn mir_std_retires_panic_report_leaves_with_body_served_callers() {
+        assert!(mir_std_retires_claim("core::result::unwrap_failed"));
+        assert!(mir_std_retires_claim("std::result::unwrap_failed"));
+        assert!(mir_std_retires_claim(
+            "core::num::from_ascii_bytes_radix_panic"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::num::imp::int_log10::panic_for_nonpositive_argument"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::slice::sort::shared::smallsort::panic_on_ord_violation"
+        ));
+        assert!(mir_std_retires_claim("alloc::sync::panic_arc_overflow"));
+        assert!(mir_std_retires_claim(
+            "core::slice::copy_from_slice_impl::len_mismatch_fail"
+        ));
+        assert!(!mir_std_retires_claim("core::option::unwrap_failed"));
+        assert!(!mir_std_retires_claim(
+            "core::cell::panic_already_borrowed"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::slice::index::slice_index_fail"
+        ));
+        assert!(!mir_std_retires_claim("core::str::slice_error_fail"));
+        assert!(!mir_std_retires_claim(
+            "core::slice::index::RangeError::report"
+        ));
+    }
+
     /// The `ToString::to_string` claim retires under a MIR
     /// sysroot with the alloc family, under both registry
     /// spellings: the trait's default body (and the `str`
