@@ -5398,3 +5398,122 @@ The large kernels sit at the gate's noise edge this
 run under the recorded load; vec_push_sum_s remains
 above the gate, the standing performance debt,
 unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 47 (str / OsStr residual surface)
+
+The forty-third phase-2 pass retires ten of the
+remaining-claims census's sixteen `str` / `OsStr`
+residual claims (family (b)-4) under the MIR
+sysroot. The retirement is one new predicate,
+`mir_std_str_surface_kind`, beside the earlier
+family predicates in `mir_std_retires_claim`; the
+default configuration is untouched.
+
+Retired, each verified end to end against the
+native run: `StrLen` and `StrIsEmpty` (the fat
+pointer's length word, read by the real bodies);
+`StrAsBytes` (the byte view of the string's own
+storage through the body's transmute);
+`StrStartsWith` and `StrEndsWith` (the `Pattern`
+prefix / suffix predicates as byte comparisons, for
+every pattern shape — `&str`, `char`, `&[char]`,
+closures, function items); `StrTrim` on all three
+sides (the whitespace trim over the real
+`char::is_whitespace` tables, including the
+non-ASCII points U+00A0, U+2003, U+2009, U+3000,
+U+0085 and the C0 whitespace controls);
+`StrTrimMatches` on all three sides;
+`OsStrToAsciiLowercase` and `OsStrMakeAsciiCase`
+(the ASCII leaves over the OS string's
+byte-denominated form); and `FromUtf8` — the second
+registration claiming `std::str::from_utf8`. The
+registry chain resolves that name to the already
+retired `StrFromUtf8`, so this kind is the shadowed
+registration; listing it in the predicate is the
+lookup-path alignment that keeps the two
+registrations retired together, and the error's
+values and its full `Debug` / `Display` reports are
+native-identical under the MIR sysroot.
+
+The other six stay claimed, each for a measured
+reason. `StrContains`: core's `is_contained_in`
+takes the `simd_contains` fast path for needles of
+2..=32 bytes against a haystack long enough to fill
+a vector block, and constructing the `Simd` probes
+stops (the splat leaves the value in integer form);
+every other pattern shape is served exactly by the
+body, but the common case is the SIMD one.
+`StrAsBytesMut` and `StrMakeAsciiCase`: the
+`*mut str as *mut [u8]` cast passes the reference
+value through unchanged, so the byte-slice
+reference still denotes the abstract string form
+and an index write through it is refused.
+`ToUppercase` and `ToLowercase`: the bodies run
+until a character whose mapping lives in the
+conversion tables' packed multi-character branch
+(U+FB00, U+1FB3 and their kin), which maps a
+`[u16; 3]` through `array::map` — and the
+`array::map` machinery assigns an aggregate where a
+`u16` element belongs; that defect is pre-existing
+in every configuration, has no `str` involvement
+(a six-line guest over a local `[u16; 3]` stops the
+same way on the base commit), and the kinds also
+claim the `char` spellings, whose iterator values
+belong to family (b)-1's enrolment.
+`OsStringIntoBoxedOsStr`: the body's `Box<OsStr>`
+construction is an unsized `mem::transmute` the
+conversion does not serve; in the default
+configuration the model's box is exact, and under
+the MIR sysroot the same guest already stops on
+the base commit at a read through a pointer
+displaced from a value boundary.
+
+The pinned battery (`driver_str_residual`, 16
+tests) covers the retired surface in both
+configurations, the kept kinds' model-served
+shapes as controls (including the SIMD-triggering
+`contains` shape and the full case-mapping
+special-case battery), and the boxed-OS-string
+model in the default configuration. One neighbouring
+defect rides on other machinery: under the MIR
+sysroot, identically on the base commit, iterating
+a `String`'s byte slice through `map` / `sum`
+leaves the string's stored length at 1, so a later
+range read of the string panics; the battery's
+byte-view guest avoids that shape, and the default
+configuration is exact there.
+
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 2,880
+passed / 1 failed, identical on the base commit —
+the one failure in both runs is
+`driver_stdout_memory::collected_large_child_stdout_stays_bounded`,
+whose guest does not terminate on this host in
+either tree (killed by exact PID both times; the
+documented environment skip). The battery's 16
+tests pass on both trees: the models were already
+output-exact on the pinned shapes, and this pass
+changes the serving path, not the outputs. The
+count that moves is the predicate's unit test:
+workspace 955 passed / 0 failed against the base's
+954.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass; the figures sit
+at pass 42's level, as expected.
+
+| kernel | legacy ea7df229 | pass 42 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.25 s | 12.50 s | 2.09x |
+| fib_rec | 9.758 s | 17.00 s | 16.56 s | 1.70x |
+| matmul_kernel | 5.350 s | 10.35 s | 10.32 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.69 s | 2.47x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

@@ -1923,12 +1923,18 @@ pub enum Builtin {
     /// recognition in comparisons consults.
     PathBufIntoBoxedPath,
     /// `std::str::from_utf8(&[u8]) -> Result<&str, Utf8Error>`:
-    /// a non-inline library method, so no MIR body is available;
     /// the validation is a pure function of the bytes, answered
     /// with the host's own `std::str::from_utf8` (the same
     /// rules). The error value is std's shape: the
     /// `Utf8Error` struct's `valid_up_to` and `error_len`
-    /// fields.
+    /// fields. This registration is the second claim on the
+    /// name: the registry chain resolves it to
+    /// `StrFromUtf8` (the `fs` fragment's arm precedes this
+    /// family's), so the model below serves no lookup path
+    /// today; under a MIR sysroot the kind retires with the
+    /// `str` / `OsStr` residual surface, so the two
+    /// registrations stay aligned if the shadowing arm is
+    /// ever removed (see `mir_std_str_surface_kind`).
     FromUtf8,
     /// The C library `strlen`, reached as
     /// `core::ffi::c_str::strlen::runtime::strlen`: the

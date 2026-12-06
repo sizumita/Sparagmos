@@ -1060,6 +1060,15 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   configuration. Two family members stay claimed (see
 ///   `mir_std_cstr_kind`): `CString::new`'s specialization
 ///   entry and `into_boxed_c_str`.
+/// - the `str` / `OsStr` residual surface: the inherent
+///   `str` methods whose bodies are byte-level reads and
+///   slices over the string's own storage (length, the
+///   byte view, the prefix / suffix pattern predicates,
+///   the whitespace and pattern trims), the second
+///   `from_utf8` claim, and the `OsStr` ASCII-case and
+///   lowercasing leaves, whose bodies run over the OS
+///   string's byte form. The members that stay claimed
+///   are named in `mir_std_str_surface_kind`'s docs.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1082,6 +1091,94 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_cell_kind(kind)
             || mir_std_time_kind(kind)
             || mir_std_cstr_kind(kind)
+            || mir_std_str_surface_kind(kind)
+    )
+}
+
+/// The [`Builtin`] kinds of the `str` / `OsStr` residual
+/// surface (see [`mir_std_retires_claim`]): the inherent
+/// `str` methods whose real bodies are byte-level reads
+/// and slices over the string's own storage, the second
+/// `from_utf8` claim, and the `OsStr` ASCII leaves.
+///
+/// - `len` / `is_empty` read the fat pointer's length
+///   word; `as_bytes` re-denominates the same storage as
+///   a byte slice (its body is a transmute of the
+///   reference);
+/// - `starts_with` / `ends_with` run the `Pattern`
+///   prefix / suffix predicates, which are byte
+///   comparisons over the two strings for every pattern
+///   shape (`&str`, `char`, `&[char]`, closures and
+///   function items alike);
+/// - `trim` and its sides run the whitespace trim over
+///   the real `char::is_whitespace` tables, and the
+///   `trim_matches` family runs the pattern searcher's
+///   own stepping (the `TwoWaySearcher` state the
+///   modelled constructor builds in core's real field
+///   shape);
+/// - `FromUtf8` is the second claim on
+///   `std::str::from_utf8`: the registry chain resolves
+///   the name to `StrFromUtf8` (the `fs` fragment's arm
+///   precedes the `strings` fragment's), so this kind is
+///   the shadowed registration, and listing it here is
+///   the lookup-path alignment that keeps the two
+///   registrations retired together -- if the shadowing
+///   arm is ever removed, the surviving claim retires
+///   under this configuration instead of silently
+///   re-activating the model;
+/// - the `OsStr` leaves (`to_ascii_lowercase`, the
+///   in-place ASCII case pair) run over the OS string's
+///   byte-denominated form.
+///
+/// Six sibling kinds stay claimed in every
+/// configuration, each for a measured reason:
+///
+/// - `StrContains`: the body-served `is_contained_in`
+///   takes core's `simd_contains` fast path for needles
+///   of 2..=32 bytes against a haystack long enough to
+///   fill a vector block, and constructing the `Simd`
+///   probes stops on a value the splat leaves in integer
+///   form (see the family's battery). The remaining
+///   pattern shapes the body serves exactly are the
+///   ones `starts_with` / `ends_with` retire beside it;
+/// - `StrAsBytesMut` and `StrMakeAsciiCase` (whose body
+///   is the byte view's own case loop over
+///   `as_bytes_mut`'s result): the `*mut str as
+///   *mut [u8]` cast passes the reference value through
+///   unchanged, so the byte-slice reference still
+///   denotes the abstract string form and an index
+///   write through it is refused; the read side is
+///   served by `StrAsBytes` above;
+/// - `ToUppercase` / `ToLowercase`: the bodies run
+///   until a character whose case mapping lives in the
+///   conversion tables' packed multi-character branch,
+///   which maps a `[u16; 3]` through `array::map` --
+///   and the `array::map` machinery (the `Drain` /
+///   `try_from_fn` element hand-off) assigns an
+///   aggregate where a `u16` element belongs, in every
+///   configuration (a pre-existing defect with no `str`
+///   involvement; the battery pins the shapes that do
+///   run). The kinds also claim the `char` spellings,
+///   whose iterator values belong to the modelled
+///   iterator state machine's enrolment, not to this
+///   family;
+/// - `OsStringIntoBoxedOsStr`: the body's
+///   `Box<OsStr>` construction is an unsized
+///   `mem::transmute` the conversion does not serve,
+///   so the body cannot be collected at all.
+fn mir_std_str_surface_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::StrLen
+            | Builtin::StrIsEmpty
+            | Builtin::StrAsBytes
+            | Builtin::StrTrim(_)
+            | Builtin::StrStartsWith
+            | Builtin::StrEndsWith
+            | Builtin::StrTrimMatches(_)
+            | Builtin::FromUtf8
+            | Builtin::OsStrToAsciiLowercase
+            | Builtin::OsStrMakeAsciiCase(_)
     )
 }
 

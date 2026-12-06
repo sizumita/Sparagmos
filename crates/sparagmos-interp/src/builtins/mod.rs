@@ -528,12 +528,60 @@ mod tests {
     /// the sysroot configuration executes is std's own body
     /// for the method spelling (as it always was) and for
     /// the module spelling alike; a neighbouring `str`
-    /// claim outside the family does not retire.
+    /// claim outside every family does not retire.
     #[test]
     fn mir_std_retires_from_utf8_under_both_spellings() {
         assert!(mir_std_retires_claim("core::str::from_utf8"));
         assert!(mir_std_retires_claim("core::str::<impl str>::from_utf8"));
-        assert!(!mir_std_retires_claim("core::str::<impl str>::len"));
+        assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
+    }
+
+    /// The `str` / `OsStr` residual surface retires under
+    /// a MIR sysroot: the byte-level `str` reads and
+    /// slices, the pattern predicates and trims, and the
+    /// `OsStr` ASCII leaves. The siblings whose bodies
+    /// stop on machinery outside the family -- the SIMD
+    /// search fast path, the mutable byte view's cast,
+    /// the case tables' packed branch, the boxed `OsStr`
+    /// transmute -- do not retire.
+    #[test]
+    fn mir_std_retires_str_osstr_residual_surface() {
+        assert!(mir_std_retires_claim("core::str::<impl str>::len"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::is_empty"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::as_bytes"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::trim"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::trim_start"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::trim_end"));
+        assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::starts_with"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::ends_with"));
+        assert!(mir_std_retires_claim(
+            "core::str::<impl str>::trim_matches"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::str::<impl str>::as_bytes_mut"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::str::<impl str>::make_ascii_uppercase"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::str::<impl str>::to_uppercase"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::str::<impl str>::to_lowercase"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::ffi::OsStr::to_ascii_lowercase"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::ffi::OsStr::make_ascii_lowercase"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::ffi::OsStr::make_ascii_uppercase"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsString::into_boxed_os_str"
+        ));
     }
 
     /// The lossy UTF-8 conversion's claim retires under a
