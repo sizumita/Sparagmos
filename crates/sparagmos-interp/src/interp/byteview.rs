@@ -7305,6 +7305,76 @@ pub(crate) fn refcell_guard_ref(field: &Value) -> Option<&RefTarget> {
     }
 }
 
+/// The reference a guard's value field (field 0) denotes, in
+/// the spelling the guard's consumers are written against.
+/// The modelled guard stores the reference to the cell's value
+/// through the `UnsafeCell` wrapper (the cell target extended
+/// by `[Field(1), Field(0)]`); a guard core's own borrow bodies
+/// built stores the `NonNull` that `UnsafeCell::get` produced --
+/// the same place with the cast's spelling, the `UnsafeCell`
+/// field itself (`[Field(1)]`), one projection step shallower.
+/// The two spellings denote the same storage, but the value
+/// machinery below the guard deref reads and writes through the
+/// reference with the value's own type, where the shallower
+/// spelling lands on the wrapper aggregate instead. When the
+/// guard's flag reference (field 1) shows the value reference
+/// is exactly its sibling shallower spelling -- the flag target
+/// is the cell target extended by `[Field(0)]`, the value
+/// target the same cell target extended by `[Field(1)]` --
+/// extend the value target through the wrapper so both guard
+/// shapes reach consumers identically. Any other shape (a
+/// `Ref::map` component reference, a dyn-based guard, a value
+/// target with no projection root in common with the flag
+/// target) is returned as peeled.
+pub(crate) fn refcell_guard_value_target(fields: &[Value]) -> Option<RefTarget> {
+    let value = refcell_guard_ref(&fields[0])?;
+    let deep = fields
+        .get(1)
+        .and_then(refcell_guard_ref)
+        .and_then(|flag| {
+            let (vroot, vproj) = target_root_projection(value)?;
+            let (froot, fproj) = target_root_projection(flag)?;
+            if vroot != froot || fproj.len() != vproj.len() {
+                return None;
+            }
+            let (fcell, fstep) = fproj.split_at(fproj.len() - 1);
+            let (vcell, vstep) = vproj.split_at(vproj.len() - 1);
+            if fcell == vcell
+                && fstep == [RefProj::Field(0)]
+                && vstep == [RefProj::Field(1)]
+            {
+                value.projected(RefProj::Field(0))
+            } else {
+                None
+            }
+        });
+    Some(deep.unwrap_or_else(|| value.clone()))
+}
+
+/// The root identity and projection of a projection-carrying
+/// reference target, for the sibling-spelling comparison in
+/// [`refcell_guard_value_target`]: two targets share a root
+/// when they name the same frame place, static, or allocation.
+/// A constant-aggregate target's root is its stored value,
+/// which carries no identity two references can share, so it
+/// reports no root.
+fn target_root_projection(target: &RefTarget) -> Option<(String, &[RefProj])> {
+    match target {
+        RefTarget::Place {
+            frame,
+            local,
+            projection,
+        } => Some((format!("place:{frame}:{local}"), projection)),
+        RefTarget::Static { name, projection } => {
+            Some((format!("static:{name}"), projection))
+        }
+        RefTarget::Alloc { id, projection } => {
+            Some((format!("alloc:{id}"), projection))
+        }
+        _ => None,
+    }
+}
+
 /// Extend a `RefCell` place target with a field path inside the
 /// cell. Only place targets can be extended; guard construction
 /// starts from `Interpreter::refcell_place`, which has already

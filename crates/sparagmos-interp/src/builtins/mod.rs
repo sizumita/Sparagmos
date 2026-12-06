@@ -618,6 +618,39 @@ mod tests {
         ));
     }
 
+    /// The cell family's claims retire under a MIR
+    /// sysroot: the `Cell` surface and the `RefCell`
+    /// surface, whose real bodies are field accesses over
+    /// the types' own layout. The double-borrow leaf the
+    /// `RefCell` bodies bottom out in is a panic-report
+    /// leaf, not a cell kind, and does not retire.
+    #[test]
+    fn mir_std_retires_cell_family_but_not_the_borrow_leaf() {
+        for name in [
+            "std::cell::Cell<T>::new",
+            "std::cell::Cell<T>::get",
+            "std::cell::Cell<T>::set",
+            "std::cell::Cell<T>::replace",
+            "std::cell::Cell<T>::into_inner",
+            "std::cell::RefCell<T>::new",
+            "std::cell::RefCell<T>::borrow",
+            "std::cell::RefCell<T>::borrow_mut",
+            "std::cell::RefCell<T>::try_borrow",
+            "std::cell::RefCell<T>::try_borrow_mut",
+            "std::cell::RefCell<T>::get_mut",
+            "std::cell::RefCell<T>::replace",
+            "std::cell::RefCell<T>::as_ptr",
+        ] {
+            assert!(mir_std_retires_claim(name), "{name} must retire");
+        }
+        assert!(!mir_std_retires_claim(
+            "std::cell::panic_already_borrowed"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::cell::panic_already_borrowed"
+        ));
+    }
+
     /// The `ToString::to_string` claim retires under a MIR
     /// sysroot with the alloc family, under both registry
     /// spellings: the trait's default body (and the `str`

@@ -1029,6 +1029,16 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   entry over path bytes (`to_string_lossy`) is a
 ///   different claim and stays claimed in every
 ///   configuration.
+/// - the cell family: the `Cell` and `RefCell` surfaces,
+///   whose bodies are field accesses over the real layout
+///   (the `UnsafeCell` value slot, and for `RefCell` the
+///   borrow flag the `Ref` / `RefMut` guards hold a
+///   reference to and release from their own drop glue).
+///   What those bodies bottom out in on a double borrow --
+///   `panic_already_borrowed`, a leaf that formats the
+///   report and calls the panic entry -- is not one of the
+///   family's kinds and stays claimed in every
+///   configuration, like the panic entry itself.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1048,6 +1058,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_panic_kind(kind)
             || mir_std_iter_kind(kind)
             || mir_std_path_kind(kind)
+            || mir_std_cell_kind(kind)
     )
 }
 
@@ -1341,6 +1352,37 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
             | Builtin::PathIsDir
             | Builtin::PathComponents
             | Builtin::PathToPathBuf
+    )
+}
+
+/// The [`Builtin`] kinds of the cell family (see
+/// [`mir_std_retires_claim`]): the `Cell` surface and the
+/// `RefCell` surface. The real bodies are field accesses
+/// over the types' own layout -- `Cell` is an `UnsafeCell`
+/// around the value; `RefCell` adds the borrow flag (itself
+/// a `Cell`) whose count the `Ref` / `RefMut` guards the
+/// borrow entries construct hold and release through their
+/// own collected drop glue, so the flag's state transitions
+/// execute exactly as std performs them. The double-borrow
+/// leaf those bodies call (`panic_already_borrowed`) is a
+/// panic-report leaf, not a cell kind: it stays claimed in
+/// every configuration.
+fn mir_std_cell_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::CellNew
+            | Builtin::CellGet
+            | Builtin::CellSet
+            | Builtin::CellReplace
+            | Builtin::CellIntoInner
+            | Builtin::RefCellNew
+            | Builtin::RefCellBorrow
+            | Builtin::RefCellBorrowMut
+            | Builtin::RefCellTryBorrow
+            | Builtin::RefCellTryBorrowMut
+            | Builtin::RefCellGetMut
+            | Builtin::RefCellReplace
+            | Builtin::RefCellAsPtr
     )
 }
 

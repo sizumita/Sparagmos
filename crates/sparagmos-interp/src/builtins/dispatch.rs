@@ -6697,8 +6697,8 @@ impl<'a> Interpreter<'a> {
                     let guard = self.resolve_value(frames, &vals[0])?;
                     match crate::interp::refcell_guard_fields(&guard) {
                         Some(fields) => {
-                            match crate::interp::refcell_guard_ref(&fields[0]) {
-                                Some(target) => Ok(Value::Ref(target.clone())),
+                            match crate::interp::refcell_guard_value_target(fields) {
+                                Some(target) => Ok(Value::Ref(target)),
                                 None => Ok(fields[0].clone()),
                             }
                         }
@@ -10609,8 +10609,8 @@ impl<'a> Interpreter<'a> {
                     let guard = self.resolve_value(frames, &vals[0])?;
                     match crate::interp::refcell_guard_fields(&guard) {
                         Some(fields) => {
-                            match crate::interp::refcell_guard_ref(&fields[0]) {
-                                Some(target) => Ok(Value::Ref(target.clone())),
+                            match crate::interp::refcell_guard_value_target(fields) {
+                                Some(target) => Ok(Value::Ref(target)),
                                 None => Ok(fields[0].clone()),
                             }
                         }

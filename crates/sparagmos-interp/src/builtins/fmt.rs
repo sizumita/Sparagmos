@@ -2073,6 +2073,27 @@ impl<'a> Interpreter<'a> {
                 return Ok(text);
             }
         }
+        // The `RefCell` borrow errors are fieldless, and
+        // their `Display` is a fixed message (the same text
+        // the panic leaves raise). The real `borrow` body's
+        // failure path formats the error through the panic
+        // payload, which the structural engine renders, so
+        // the messages are served here like the other fixed
+        // core renderings.
+        if trait_ == FmtTrait::Display {
+            let message = match pointee_tag(ty) {
+                "std::cell::BorrowError" | "core::cell::BorrowError" => {
+                    Some("RefCell already mutably borrowed")
+                }
+                "std::cell::BorrowMutError" | "core::cell::BorrowMutError" => {
+                    Some("RefCell already borrowed")
+                }
+                _ => None,
+            };
+            if let Some(message) = message {
+                return Ok(pad_width(message, options));
+            }
+        }
         // A `Backtrace` value is the status and the rendered
         // trace the capture builtin recorded (see
         // `backtrace_value`); both `Display` and `Debug`
@@ -2679,6 +2700,22 @@ impl<'a> Interpreter<'a> {
         if matches!(trait_, FmtTrait::Display | FmtTrait::Debug) {
             if let Some(elem_ty) = guard_elem_tag(ty) {
                 if let Value::Enum { fields, .. } = value {
+                    // A guard core's own borrow bodies built
+                    // stores the value reference with the
+                    // `UnsafeCell::get` cast spelling (the
+                    // `UnsafeCell` field itself, one projection
+                    // step shallower than the modelled guard's
+                    // spelling); resolving it as the guarded
+                    // value would format the wrapper aggregate
+                    // instead. Normalize it through the flag
+                    // reference's sibling spelling, as the
+                    // guard deref does.
+                    let normalized = if fields.len() >= 2 {
+                        crate::interp::refcell_guard_value_target(fields)
+                            .map(Value::Ref)
+                    } else {
+                        None
+                    };
                     // The reference can sit inside one-field
                     // wrapper aggregates (the storage form a
                     // guard built by a converted body -- a
@@ -2698,6 +2735,10 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                     if let Some(first) = first {
+                        let first = match &normalized {
+                            Some(target) if matches!(first, Value::Ref(_)) => target,
+                            _ => first,
+                        };
                         if matches!(
                             first,
                             Value::Ref(_)
