@@ -5279,3 +5279,122 @@ path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 46 (C string family)
+
+The forty-first phase-2 pass retires seven of the
+remaining-claims census's nine CStr/CString claims
+under the MIR sysroot: `CStr::from_bytes_with_nul`,
+`CStr::from_bytes_until_nul`, `CStr::to_str`,
+`CStr::to_string_lossy`, `CString::from_vec_unchecked`,
+`CString::from_raw` and `CString::into_string`, via
+the `mir_std_cstr_kind` predicate beside the earlier
+families'. Each was verified end to end against the
+native run, error values included: the interior-NUL
+error carries its position, the until-nul error its
+unit payload, `to_str`'s `Utf8Error` its exact
+`valid_up_to` / `error_len` pair, the lossy
+conversion its replacement placement, and
+`into_string`'s error hands the string back in the
+real aggregate form. The default configuration is
+bit-identical throughout (verified guest by guest
+against the unmodified driver). What the bodies
+bottom out in stays claimed at the shim boundary:
+the allocator entry points, and the runtime
+`strlen` leaf `from_raw`'s length recomputation
+calls.
+
+Two shared judgements the retirement required,
+because a body-built `CString` is stored in the real
+aggregate form (the layered wrapper aggregate a
+converted body builds for its `Box<[u8]>`) while the
+family's kept models store their own box form. The
+deref reader (`c_string_deref`) now accepts the
+layered wrapper form, its chain bottom the fat
+reference over the buffer, so every reader behind it
+(the `Deref` model, the kept `into_boxed_c_str`
+model, `as_c_str`) serves a body-built value. And
+`CString` comparisons judge by the owned buffer's
+bytes read through that reader — recognised by the
+call's type tags, or, for a call kept in generic
+form, by both operands' shape and content — where
+the structural comparison judged a body-built value
+and a model-built one different values (equality
+false) and the ordering comparison stopped on the
+pair. Hashing and sorting across the two forms
+verify native-identical with the comparisons in
+place.
+
+The other two stay claimed, each blocked outside
+the family. `CString::new`'s specialization entry:
+the specialized bodies and the `Vec<u8>` / `String`
+inputs run native-identical from std's own MIR, but
+the default specialization routes every other input
+through its `Into<Vec<u8>>` conversion, served by
+the `From::from` model, which has no arm for a
+reference source — `CString::new(&[u8; N])` stops
+with the model's type mismatch where the claim
+serves it (the same `From` / `Into` remainder as
+`Vec::from(&v[..])`); the body-built `NulError`'s
+stored form is also one the `Result::unwrap`
+model's structural renderer cannot walk.
+`CString::into_boxed_c_str`: its body's box rebuild
+is a `Box<[u8]>`-to-`Box<CStr>` transmute, and the
+conversion stops on that cast in every configuration
+(a guest-level transmute between the same box types
+stops identically on the unmodified tree).
+
+Measured limits that ride on other machinery,
+unchanged by this pass: under the MIR sysroot the
+body-served `Debug` for `CStr` / `CString` walks
+the stored fat slice's full length, so the
+terminator shows (`"byte\0"` for native `"byte"`) —
+identical with the claims kept, for model-built and
+body-built values alike, and exact in the default
+configuration; the `Result::unwrap` model's
+structural renderer renders the family's error
+values without their field names in both
+configurations; and in the default configuration a
+guest that Display-formats one of the family's error
+values stops, its `Display` impl living in
+unconverted code there (under the MIR sysroot the
+same guests are native-exact, `Display` included).
+
+The proof battery is new: `driver_cstr_retire`
+(21 tests, both configurations, the MIR halves
+skipping without a sysroot). The existing sysroot
+proofs stay green. Suites, recounted from the raw
+`test result` lines with SPARAGMOS_MIR_SYSROOT
+unset: driver 2,886 passed / 0 failed — the base's
+2,865 plus the 21 new; the stdout-memory test
+completed this run; workspace 955 passed / 0 failed
+(954 plus the one new unit test pinning the
+predicate's retired/kept split).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window (load average 12–15;
+the large kernels' spreads show it — matmul_kernel's
+runs were 11.64 / 11.95 / 17.38 s); the small kernels
+re-measured in the same window land on pass 41's
+figures, and no kernel's code path is touched by
+this pass beyond the comparison dispatch's added
+subject check, of the same kind as the path check
+beside it.
+
+| kernel | legacy ea7df229 | pass 41 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.36 s | 12.64 s | 2.11x |
+| fib_rec | 9.758 s | 16.68 s | 17.35 s | 1.78x |
+| matmul_kernel | 5.350 s | 10.50 s | 11.95 s | 2.23x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.70 s | 0.74 s | 2.65x |
+| string_concat_s | 0.267 s | 0.28 s | 0.29 s | 1.09x |
+
+The large kernels sit at the gate's noise edge this
+run under the recorded load; vec_push_sum_s remains
+above the gate, the standing performance debt,
+unchanged in kind.

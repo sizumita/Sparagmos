@@ -702,6 +702,58 @@ mod tests {
         ));
     }
 
+    /// The C string family's claims retire under a MIR
+    /// sysroot: the `CStr` constructors and conversions
+    /// under both their `std` and `core` spellings, the
+    /// lossy conversion under its `alloc` impl spelling,
+    /// and the `CString` conversion surface. Two members
+    /// do not retire: `CString::new`'s specialization
+    /// entry (its default body routes through the
+    /// `From::from` model, which has no reference-source
+    /// arm) and `into_boxed_c_str` (its body's box
+    /// transmute is a cast the conversion stops on in
+    /// every configuration). The leaves those bodies
+    /// bottom out in -- the runtime `strlen` the
+    /// `from_raw` body calls and the neighbouring
+    /// `OsStr` surface -- are different claims and do
+    /// not retire either.
+    #[test]
+    fn mir_std_retires_cstr_family() {
+        assert!(mir_std_retires_claim(
+            "std::ffi::CStr::from_bytes_with_nul"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::ffi::CStr::from_bytes_with_nul"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::ffi::CStr::from_bytes_until_nul"
+        ));
+        assert!(mir_std_retires_claim("std::ffi::CStr::to_str"));
+        assert!(mir_std_retires_claim(
+            "alloc::ffi::c_str::<impl std::ffi::CStr>::to_string_lossy"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::CString::new::SpecNewImpl::spec_new_impl"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::ffi::CString::from_vec_unchecked"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::ffi::CString::_from_vec_unchecked"
+        ));
+        assert!(mir_std_retires_claim("std::ffi::CString::from_raw"));
+        assert!(mir_std_retires_claim("std::ffi::CString::into_string"));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::CString::into_boxed_c_str"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::ffi::c_str::strlen::runtime::strlen"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsStr::to_string_lossy"
+        ));
+    }
+
     #[test]
     fn mir_std_retires_to_string_with_the_alloc_family() {
         assert!(mir_std_retires_claim(
