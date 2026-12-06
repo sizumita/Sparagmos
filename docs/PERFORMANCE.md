@@ -4592,3 +4592,55 @@ path is touched by this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 40 (collect-built B-tree construction)
+
+A `BTreeMap` (or `BTreeSet`) built by `collect` — the
+bulk bottom-up build over the driftsort-sorted pair
+sequence — stops in both configurations with a
+value-comparison type mismatch, and silently mis-builds
+at neighbouring scales. Two judgements mispriced the
+merge's scratch access: the bulk copy's sequence stride
+priced multi-field tuple elements by `ty_size` (which
+declines them, leaving a one-byte stride), and the
+`as_mut_ptr` cast from a slice of wrappers to the wrapped
+element type denoted the sequence as a whole, so the
+comparator's field projection read the whole stored
+element where its first field belonged. The stride now
+prices by the full layout walk, the cast retargets at
+the first element entered through the wrapper
+(`Rvalue::PtrFirstElemField`), and a pointer already
+denoting an entered element is its own first element
+(the value-fit judgement), so the retarget composes
+with the sort's large-input pointer walks. Proof file
+driver_btree_collect_build.rs, 11 tests, both
+configurations.
+
+Suites (raw test result lines, SPARAGMOS_MIR_SYSROOT
+unset): driver 2,822 passed / 1 failed (2,812 on the
+base + the 11 new; the one failure is
+driver_stdout_memory's collected-large-child-stdout
+test, which hangs on the base identically on this host
+and was terminated by exact PID — an environment skip,
+not a code failure); workspace 953 passed / 0 failed
+(unchanged). All 37 sysroot proof files green: 396
+passed / 0 failed (385 recorded + the 11 new).
+
+End-to-end driver runs (sparagmos-driver run,
+release, gpu-3070; large kernels median of 3, small
+median of 5). No kernel's code path is touched by
+this pass.
+
+| kernel | legacy ea7df229 | pass 35 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.21 s | 12.15 s | 2.03x |
+| fib_rec | 9.758 s | 16.47 s | 16.18 s | 1.66x |
+| matmul_kernel | 5.350 s | 10.39 s | 9.94 s | 1.86x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.66 s | 2.37x |
+| string_concat_s | 0.267 s | 0.27 s | 0.27 s | 1.01x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.

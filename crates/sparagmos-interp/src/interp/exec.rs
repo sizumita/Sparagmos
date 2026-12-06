@@ -3420,6 +3420,39 @@ impl<'a> Interpreter<'a> {
                 let value = self.ptr_field_value(frames, body, value, *depth)?;
                 self.ptr_first_elem_value(frames, body, value, None, None)
             }
+            Rvalue::PtrFirstElemField(operand, depth) => {
+                let value = self.eval_operand(frames, body, operand)?;
+                // The operand's declared type, as for
+                // `PtrFirstElem`: it carries the sequence's
+                // element type the storage judgments in
+                // `ptr_first_elem_value` consult.
+                let elem_string = match operand {
+                    Operand::Copy(place) | Operand::Move(place)
+                        if place.projection.is_empty() =>
+                    {
+                        body.local_ty(place.local)
+                            .and_then(fat_slice_elem_is_string_carrier)
+                    }
+                    _ => None,
+                };
+                let elem_ty = match operand {
+                    Operand::Copy(place) | Operand::Move(place)
+                        if place.projection.is_empty() =>
+                    {
+                        body.local_ty(place.local)
+                            .and_then(|ty| fat_slice_elem_ty(&ty))
+                    }
+                    _ => None,
+                };
+                let value = self.ptr_first_elem_value(
+                    frames,
+                    body,
+                    value,
+                    elem_string,
+                    elem_ty.as_ref(),
+                )?;
+                self.ptr_field_value(frames, body, value, *depth)
+            }
             Rvalue::PtrFirstElem(operand) => {
                 let value = self.eval_operand(frames, body, operand)?;
                 // The operand's declared type, when it is a bare

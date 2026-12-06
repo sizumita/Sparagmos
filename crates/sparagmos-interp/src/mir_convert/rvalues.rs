@@ -319,6 +319,18 @@ impl<'a> Converter<'a> {
                             // the metadata alone would leave the
                             // result denoting the whole aggregate.
                             ir::Rvalue::PtrFirstElem(v)
+                        } else if let Some(depth) = ctx.as_ref().and_then(|src| {
+                            self.cast_slice_elem_entry_depth(src, target)
+                        }) {
+                            // A cast from a sequence of transparent
+                            // wrappers to the wrapped element type
+                            // (`*mut [MaybeUninit<T>]` to `*mut T`):
+                            // the result denotes the first element
+                            // entered through the wrapper layers,
+                            // not the sequence as a whole the
+                            // `DataPtr` fallback below would leave
+                            // it denoting.
+                            ir::Rvalue::PtrFirstElemField(v, depth)
                         } else if let Some(wrap) = ctx
                             .as_ref()
                             .and_then(|src| self.slice_elem_wrap_direction(src, target))

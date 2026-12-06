@@ -1040,6 +1040,19 @@ pub enum Rvalue {
     /// [`Rvalue::PtrField`] and [`Rvalue::PtrFirstElem`], which a
     /// single cast statement cannot express as two rvalues.
     PtrFieldFirstElem(Operand, u32),
+    /// The mirror of [`Rvalue::PtrFieldFirstElem`]: a pointer
+    /// cast from a sequence OF transparent wrappers to the
+    /// wrapped element type (`*mut [MaybeUninit<T>]` cast to
+    /// `*mut T`, the second cast of `<[MaybeUninit<T>]>::as_mut_ptr`).
+    /// The result denotes the sequence's first element entered
+    /// through the wrapper layers -- the composition of
+    /// [`Rvalue::PtrFirstElem`] and [`Rvalue::PtrField`] in that
+    /// order, which a single cast statement cannot express as two
+    /// rvalues. Without the retarget the result denotes the
+    /// sequence as a whole, and a field projection through it
+    /// walks the sequence's stored form instead of the element's
+    /// field (the driftsort scratch reads of the sort merge).
+    PtrFirstElemField(Operand, u32),
     /// A pointer cast from an array / slice / `str` pointee to the
     /// element type itself - what `<[T]>::as_ptr`, `<[T; N]>::as_ptr`
     /// and `str::as_ptr` return, and what `&arr as *const T` writes.

@@ -3526,6 +3526,40 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // A place target whose projection ends in a field entry
+        // directly behind an element index can already denote
+        // the entered element itself: the position is the
+        // element, entered through its wrapper, and a
+        // first-element step appended behind the entry would
+        // walk into the element's own first field instead.
+        // This is the shape a pointer retargeted by an
+        // element-entry cast (`PtrFirstElemField`) takes, where
+        // the entry the first-element step would perform has
+        // already happened. The shape alone does not decide
+        // it: a field behind an element index can also be a
+        // genuine field holding the very sequence this cast
+        // ranges over (a vector field inside a sequence
+        // element, whose first element the step must denote),
+        // so the value at the target must also judge as the
+        // single element the cast's element type names (see
+        // `seq_target_denotes_single`).
+        if let (Value::Ref(RefTarget::Place { projection, .. }), Some(elem)) =
+            (&value, elem_ty)
+        {
+            let entered_shape = projection.len() >= 2
+                && matches!(
+                    projection.last(),
+                    Some(RefProj::Field(_)) | Some(RefProj::Downcast(_))
+                )
+                && matches!(projection[projection.len() - 2], RefProj::Index(_));
+            if entered_shape {
+                if let Ok(resolved) = self.deref_value(frames, &value) {
+                    if self.seq_target_denotes_single(frames, &resolved, elem) {
+                        return Ok(value);
+                    }
+                }
+            }
+        }
         match value {
             Value::Ref(RefTarget::Place {
                 frame,
