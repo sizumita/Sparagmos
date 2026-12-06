@@ -1164,20 +1164,54 @@ fn mir_std_str_kind(kind: Builtin) -> bool {
 }
 
 /// The [`Builtin`] kinds of the panic-report family
-/// (see [`mir_std_retires_claim`]): the comparison-failure
+/// (see [`mir_std_retires_claim`]): the failure-report
 /// entry points whose real bodies format the report and
 /// call the (still claimed) panic entry. `assert_failed`
 /// and `assert_failed_inner` share one kind, so both
 /// spellings retire together; the `Vec` helpers are the
 /// nested functions inside `Vec::remove` / `insert_mut`,
 /// whose bodies are a single formatted `panic!` over their
-/// two scalar arguments.
+/// two scalar arguments. The report leaves whose callers
+/// are themselves body-served retire with them:
+/// `Result::expect`'s leaf `unwrap_failed` (its message
+/// formats the error through the real `fmt` machinery),
+/// the radix guard behind `from_str_radix`, the integer
+/// logarithm's nonpositive-argument guard, the sort
+/// machinery's total-order guard, the `Arc` counter
+/// overflow guard behind `Weak::upgrade`, and
+/// `copy_from_slice`'s length-mismatch entry -- each body
+/// selects or formats its message from its arguments and
+/// bottoms out in the panic entry, so std's own branch
+/// order, wording and report location replace the
+/// models' copies.
+///
+/// Five family members stay claimed in every
+/// configuration because a sibling family's model shadows
+/// the leaf: the model raises the report itself and no
+/// converted body ever calls the leaf, so retiring the
+/// claim would change nothing observable. `Option`'s
+/// `unwrap_failed` is shadowed by the `Option::unwrap`
+/// method model, `panic_already_borrowed` by the
+/// `RefCell` borrow model, and the slice / string
+/// index-failure entries (`slice_index_fail`,
+/// `slice_error_fail` and the `RangeError` forwarder) by
+/// the `Index` models, which compute their reports
+/// through the shared message helpers; those leaves
+/// retire when the shadowing families do. The panic
+/// entry points themselves are the shim boundary and
+/// stay claimed (see [`mir_std_retires_claim`]).
 fn mir_std_panic_kind(kind: Builtin) -> bool {
     matches!(
         kind,
         Builtin::AssertFailed
             | Builtin::VecRemoveAssertFailed
             | Builtin::VecInsertAssertFailed
+            | Builtin::ResultUnwrapFailed
+            | Builtin::FromAsciiRadixPanic
+            | Builtin::PanicForNonpositiveArgument
+            | Builtin::PanicOnOrdViolation
+            | Builtin::PanicArcOverflow
+            | Builtin::LenMismatchFail
     )
 }
 

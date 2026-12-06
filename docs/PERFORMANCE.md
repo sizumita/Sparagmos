@@ -4644,3 +4644,115 @@ this pass.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-06 — phase 2, pass 41 (panic-report leaves)
+
+The fortieth phase-2 pass retires six of the
+remaining-claims census's eleven panic-report leaf
+claims under the MIR sysroot. Each leaf formats a
+panic report and bottoms out in the kept panic
+entry; the retirement extends the
+`mir_std_panic_kind` predicate lane 25 established,
+so the leaf's real body executes and the modelled
+leaf is never consulted under that configuration.
+The default configuration is untouched.
+
+Retired, each verified end to end against the
+native run: `ResultUnwrapFailed` (reached through
+the body-served `Result::expect`: core error types —
+`String`, integer, `ParseIntError` — now report
+natively, where the leaf model demanded the payload
+through a formatting path the MIR configuration
+could not serve and stopped), `FromAsciiRadixPanic`
+(the report gains the exact core location,
+`library/core/src/num/mod.rs:1885:1`),
+`PanicOnOrdViolation` (the report gains the
+smallsort location), `PanicArcOverflow` (the report
+through a forged `Weak::upgrade` counter is
+native-identical, location included),
+`PanicForNonpositiveArgument` and `LenMismatchFail`
+(both already exact as models; the real bodies now
+serve, verified native-identical).
+
+The other five stay claimed, for a measured reason:
+`OptionUnwrapFailed`, `PanicAlreadyBorrowed`,
+`SliceIndexFail`, `SliceErrorFail` and
+`RangeErrorReport` are shadowed — every caller
+route is itself served by a still-claimed method or
+index model that raises the report itself, so the
+leaf is never a converted call, and flipping the
+predicate changed no output byte (verified per
+kind). The two defects those models carry — the
+range-start branch misjudgement (a start-past-end
+range reported as an end-past-length one) and the
+char-boundary wording (the model's parenthesis
+closes after the byte range where the native one
+closes after "string") — belong to the
+shadowing families and stay open with them; the
+five leaves retire when the method/index models
+(census family (b)-2) and the `RefCell` model
+(family (b)-5) retire.
+
+The pinned battery (`driver_panic_leaves`, 11
+tests): `expect` with `String` / integer /
+`ParseIntError` payloads native-identical under
+the MIR sysroot; `expect` with a guest error type
+pinned exact in the default configuration only (see
+below); the radix, integer-logarithm and
+ord-violation reports with their core locations
+pinned from `library/` onward; the forged Arc
+counter overflow; the length-mismatch report; the
+`Option::unwrap` control (the shadowed leaf's route
+stays native-identical in both configurations);
+and the success paths (`expect` on `Ok`, an
+in-range radix parse, an equal-length
+`copy_from_slice`, `ilog10` of a positive value)
+in both configurations.
+
+Two measured limits are recorded in the battery.
+A guest error type's `expect` report stops under
+the MIR sysroot inside the panic entry's own
+formatting — a bare `panic!` with a `{:?}` of the
+same guest type stops identically with no leaf
+involved, so the gap is the panic-format model's,
+not this family's. And the forged Arc counter's
+run, its report exact, still ends on the forged
+allocation's exit cleanup (a reference-count type
+mismatch), byte-identical on the base commit: the
+forgery is outside anything std's body writes.
+
+The existing sysroot proofs stay green at their
+recorded counts (the pass-39 list, 331 in all,
+plus sort-default-cmp 17 and zst-truncate 14) plus
+the 11 new. Suites, recounted from the raw
+`test result` lines with SPARAGMOS_MIR_SYSROOT
+unset: driver 2,854 passed / 0 failed — the base's
+2,812 plus sort's 17, zst-truncate's 14 and the 11
+new; this run the stdout-memory test completed
+(407 s) instead of hanging; workspace 954 passed /
+0 failed (953 plus the one new unit test pinning
+the predicate's retired/kept split). The tostring
+growth test took ~15 minutes under the host's
+parallel-lane load; it passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5). The host carried parallel-lane load
+through the measurement window; no kernel's code
+path is touched by this pass.
+
+| kernel | legacy ea7df229 | pass 32 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.42 s | 12.36 s | 2.07x |
+| fib_rec | 9.758 s | 16.78 s | 16.68 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.62 s | 10.50 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.65x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.70 s | 2.49x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.06x |
+
+loop_sum sits at the gate's noise edge this run
+(pass 39 measured 1.99x on the same code path);
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
