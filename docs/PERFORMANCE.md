@@ -5777,3 +5777,116 @@ dereference entry.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+
+## 2026-12-07 — phase 2, pass 50 (Fn-shim generic-argument demand)
+
+This pass fixes a synthesis regression the
+comparison retirement (pass 48) carried on its own:
+under the MIR sysroot, sorting a `Vec<String>` by
+its default comparator stopped with `type mismatch
+in transmute: expected a value of the source shape,
+found ADT value`, in two existing battery guests
+(`already_sorted_input`,
+`format_built_collect_sort_unstable`). The stop is
+intrinsic to the retirement, not a composition with
+an intervening landing: pass 48's base with only
+the comparison predicate added reproduces it, and
+the pass's own branch suites did not observe it
+because the two tests' MIR halves were not in the
+failing set the branch counted. The default
+configuration is unaffected throughout.
+
+The mechanism is a demand-extraction gap, not a
+comparison judgement. A generic consumer that
+receives a callable as a value hands it to the
+`Fn`-trait shim (`FnMut::call_mut`) whose constant
+names the item only inside its own generic
+arguments: `insert_tail`'s terminator carries
+`call_mut` with `PartialOrd::lt` for `String`
+nested in the shim's argument list, and no body in
+the program materializes that item as a constant
+operand of its own. The reach walk's `FnDef`
+constant scan visited constant operands and
+closure captures but never descended into the
+generic arguments of a constant's type, so the
+`String` instance was never demanded; the only
+`lt` body the program held was the `usize`
+instance (demanded directly by the
+`integer_min` / `integer_max` bodies). Conversion
+names a function value by its instance when the
+body is collected and falls back to the item's
+plain name when it is not, so the shim call bound
+the `usize` body, whose first statement loads a
+`usize` through the `&String` it was handed — the
+load that flattens through the whole-`String`
+aggregate and raises the transmute mismatch. A
+guest that names the same item as a standalone
+constant (a function-value variable in `main`)
+collects it exactly and always worked; the gap is
+specific to items named only inside another
+constant's generic arguments.
+
+The fix is in the shared scan: `fndef_constants`
+now descends into the generic arguments of every
+`FnDef` (and closure) constant it extracts,
+recursively, following nested function items and
+closure captures the way the capture descent
+already did. The `String` instance becomes a
+demand target, the retirement predicate admits its
+body under the MIR sysroot exactly as for a direct
+constant, and conversion binds the value
+instance-exactly. In the default configuration the
+additional targets are filtered by the same
+exclusions as direct constants (builtin-owned
+instances stay uncollected), and non-builtin items
+named this way are collected as the collection
+completeness the scan already intends; no
+configuration gains a fallback path.
+
+The pinned battery (`driver_sort_default_cmp`, now
+18 tests) gains `mixed_instance_sort_unstable`:
+one guest demanding two instances of one trait
+item — the `usize` sort's direct demand and the
+`String` sort's shim-nested demand in a single
+program — native-identical in both configurations.
+The two regressed tests are green in both
+configurations again, and `driver_cmp_leaves`
+stays 16 / 16. Direct guests beyond the battery:
+`usize::min` / `max` and `cmp::min` / `max` (the
+direct-demand side), `sort_by(String::cmp)` and
+`sort_unstable_by(Ord::cmp)` fn items, and a
+raw-pointer sort are all native-identical in both
+configurations.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+2,961 passed / 1 failed of 2,962 — the base's
+2,961 plus the one new battery test; the sole
+failure is `driver_nested_assign::refcell_field_read_control`,
+the RefCell guard-formatting defect whose
+fix-forward (pass 49) is ahead of this pass in the
+landing queue. The two sort tests this pass fixes
+are in the passed set. Workspace 959 passed / 0
+failed, the base's count unchanged. The
+stdout-memory guest and the tostring growth guest
+both completed unaided on this host this run.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). No kernel's code path is
+touched by this pass — the change is in the
+driver's collection scan.
+
+| kernel | legacy ea7df229 | pass 48 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.24 s | 2.05x |
+| fib_rec | 9.758 s | 16.54 s | 16.85 s | 1.73x |
+| matmul_kernel | 5.350 s | 10.69 s | 10.49 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.62x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.32 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.69 s | 0.66 s | 2.36x |
+| string_concat_s | 0.267 s | 0.26 s | 0.27 s | 1.01x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

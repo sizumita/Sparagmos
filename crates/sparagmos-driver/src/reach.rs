@@ -1280,6 +1280,20 @@ pub fn call_targets(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, GenericAr
 /// the common case: direct construction is an aggregate rvalue,
 /// so the constructor item only ever appears as an `FnDef`
 /// constant when it is used as a value.)
+///
+/// A function item named only inside the *generic arguments* of
+/// another constant's type is materialized the same way: the
+/// `Fn`-trait shim constants (`FnMut::call_mut` and its siblings)
+/// carry the callable they forward to as their first generic
+/// argument, and a generic consumer's body hands the item to the
+/// shim without ever materializing it as an operand of its own —
+/// a sort's generic core calling the default comparator it was
+/// given is the standing shape. Conversion names that item as
+/// the callable value the shim call executes, so its instance is
+/// demanded here exactly as a direct constant's is; without the
+/// descent the demand is invisible and the value resolves by
+/// plain name to whatever instance of the item the program
+/// happens to hold.
 pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, GenericArgs)> {
     fn visit(op: &Operand, out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>) {
         let Operand::Constant(c) = op else { return };
@@ -1287,7 +1301,8 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
         // names no extractable FnDef target.
         match guarded_ty_kind(&c.const_.ty()) {
             Some(TyKind::RigidTy(RigidTy::FnDef(def, args))) => {
-                out.push((def, args));
+                out.push((def, args.clone()));
+                visit_args_fndefs(&args, 0, out);
             }
             // A closure constant materializes its captured
             // environment with it: a function item captured by
@@ -1303,8 +1318,42 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
             // hold.
             Some(TyKind::RigidTy(RigidTy::Closure(_, args))) => {
                 visit_closure_captures(&args, 0, out);
+                visit_args_fndefs(&args, 0, out);
             }
             _ => {}
+        }
+    }
+
+    /// The `FnDef` targets named inside a generic argument
+    /// list: a type argument that is itself a function item
+    /// (the callable an `Fn`-trait shim constant forwards to,
+    /// above all) or a closure type (whose captures and own
+    /// arguments are followed the same way), recursively. The
+    /// recursion is depth-capped, as in the closure-capture
+    /// descent above.
+    fn visit_args_fndefs(
+        args: &GenericArgs,
+        depth: u32,
+        out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>,
+    ) {
+        if depth > 1024 {
+            return;
+        }
+        for arg in &args.0 {
+            let GenericArgKind::Type(ty) = arg else {
+                continue;
+            };
+            match guarded_ty_kind(ty) {
+                Some(TyKind::RigidTy(RigidTy::FnDef(def, fargs))) => {
+                    out.push((def, fargs.clone()));
+                    visit_args_fndefs(&fargs, depth + 1, out);
+                }
+                Some(TyKind::RigidTy(RigidTy::Closure(_, cargs))) => {
+                    visit_closure_captures(&cargs, depth + 1, out);
+                    visit_args_fndefs(&cargs, depth + 1, out);
+                }
+                _ => {}
+            }
         }
     }
 
