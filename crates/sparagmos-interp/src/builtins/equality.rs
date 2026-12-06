@@ -1050,6 +1050,27 @@ impl<'a> Interpreter<'a> {
     /// pointer to the same pointee the bare side snapshots.
     /// A side that is neither keeps the ordinary comparison
     /// in charge (`None`).
+    ///
+    /// The untagged extraction cannot tell a stored box
+    /// from any other aggregate stored in wrapper form:
+    /// the first-field descent reaches an interior pointer
+    /// for a stored `String` (its text buffer), a stored
+    /// `Vec` (its element buffer) and every like shape, and
+    /// that pointer denotes the value's first byte or
+    /// element, not the value. Substituting it for the
+    /// aggregate therefore decides the pair by that first
+    /// byte alone -- two stored strings ordered `Equal`
+    /// whenever their first bytes agreed, which is the
+    /// verdict an untagged comparison (a comparator reached
+    /// as a function value, a generic-form call) handed to
+    /// every sort over stored strings. The untagged signal
+    /// exists only for the mixed pair below (one stored
+    /// box, one bare pointee snapshot), so a pair of stored
+    /// aggregates declines here in the untagged case: the
+    /// ordinary comparison descends them -- boxes included
+    /// -- to the values they hold. The tagged case keeps
+    /// the substitution, as the call's own `Self` tag has
+    /// already proven both sides are boxes.
     fn box_mixed_cmp(
         &self,
         frames: &[Frame],
@@ -1067,6 +1088,9 @@ impl<'a> Interpreter<'a> {
         };
         match (extract(a), extract(b)) {
             (Some(pa), Some(pb)) => {
+                if stored_only {
+                    return None;
+                }
                 if let Some(elem_ty) = elem_ty {
                     let ea = self.box_slice_elements(frames, &pa, elem_ty)?;
                     let eb = self.box_slice_elements(frames, &pb, elem_ty)?;
