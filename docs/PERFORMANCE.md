@@ -6096,3 +6096,124 @@ the battery.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-07 — phase 2, pass 53 (index family)
+
+This pass retires the index-trait claim cluster
+under the MIR sysroot: `Builtin::IndexIndex` and
+`Builtin::IndexMut` (the `std::ops::Index::index`
+and `std::ops::IndexMut::index_mut` registrations;
+no `core::` spellings are registered, so none are
+retired). The three panic-report leaves that were
+shadowed behind the index models retire with
+them — `SliceIndexFail`, `SliceErrorFail` and
+`RangeErrorReport` join `mir_std_panic_kind`,
+leaving `PanicAlreadyBorrowed` as the only
+shadowed leaf (it stays claimed behind the RefCell
+borrow model in every configuration). Census
+effect on landing: family (b)-2 kept kinds 31 → 29,
+family (b)-7 shadowed leaves 4 → 1, total
+retireable backlog 90 → 85.
+
+Under the MIR sysroot the body-served index path
+is native-identical on the measured shapes,
+including the panic reports the retired models got
+wrong: the range branch order (a start past the
+end is reported as a start failure, not an end
+failure, for range, `RangeFrom` and string
+indexing alike), the `RangeToInclusive` end is
+reported as written rather than end + 1 (and
+`..=usize::MAX` reports the end instead of a
+"range end index overflow"), and the char-boundary
+wording (`(bytes 1..3 of string)`, with the
+start/end byte-index phrasing). A `(Bound, Bound)`
+pair index, which the default configuration stops
+on, runs natively under the MIR sysroot and
+exercises `RangeError::report` directly. The new
+battery `driver_index_retire` (21 tests) pins the
+success paths (scalar, range and pair indexing
+over arrays, slices, `Vec`, `VecDeque`, `String`,
+`str`, `Box<[T]>`, `Rc<[T]>`, `Arc<[T]>`, maps and
+nested indexing) and the panic paths (messages and
+locations native-identical under the MIR sysroot;
+the default configuration keeps the model reports,
+pinned as such). A 37-guest probe matrix outside
+the battery is native-identical under the MIR
+sysroot on every guest, and the default
+configuration is byte-identical to the pre-change
+baseline on all 24 round-1 probes.
+
+The retirement exposed three places where a
+body-served production forms a value differently
+from the model production the byte judgements were
+built against; all three are fixed in this pass,
+and the pre-existing `driver_boxed_enum_cast` /
+`driver_enum_str_formation` batteries are their
+regression coverage (the branch suites caught the
+regression — 5 MIR-sysroot failures — that the
+probe matrix did not):
+
+- The array-to-slice unsize production now keeps
+  the `Subslice{0, len}` step on the reference
+  target when the denoted source type is an array
+  of the unsizing length (MIR configuration only).
+  The body-served `Index<RangeFull>` chain reaches
+  the unsize with a bare thin reference where the
+  model handed down the subslice form directly;
+  without the step, a later fat deref denominates
+  the birth array against the slice pointee and
+  appends a `View`, which the element-byte
+  judgement chain declines, so boxed / counted
+  enum-cast formations stored ADT-form elements
+  and byte reads stopped.
+- The counted-slice (`Rc` / `Arc`) `From` site
+  falls back to extracting the argument's slice
+  elements when the resolved fat reference's base
+  is not the materialised element tuple the model
+  produced; the body-served range production
+  resolves to a plain reference base. The fallback
+  is error-to-success only — the original
+  type-mismatch error stands when extraction
+  fails.
+- The union-field shape walk (`shape_step`) gains
+  the `Subslice` arm: a window of an array keeps
+  the array's shape for the steps that follow,
+  mirroring how the ordinary type walk crosses a
+  subslice. Body-served element reads over a
+  union-held cast array produce targets with the
+  subslice step the model replaced with a `View`,
+  and the fieldless-enum discriminant conversion
+  declined them.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+2,985 passed / 0 failed — the base's 2,964 plus
+the 21 new battery tests, fully green; the
+stdout-memory guest and the tostring growth guest
+both completed unaided on this host this run.
+Workspace 960 passed / 0 failed — the base's 959
+plus the one new retirement-predicate unit test;
+the resident-pages test passed in-suite and
+standalone.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). No kernel's code path is
+touched by this pass beyond the three production
+alignments above.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 11.57 s | 1.93x |
+| fib_rec | 9.758 s | 16.85 s | 16.49 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.49 s | 10.33 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.61x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.67 s | 2.39x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.03x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 1.93x this pass, inside the range
+it fluctuates in around the gate.

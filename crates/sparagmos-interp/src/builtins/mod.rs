@@ -654,11 +654,14 @@ mod tests {
     /// `Option`'s `unwrap_failed` retires with them: the
     /// `Option::unwrap` method claim's retirement (the
     /// comparison / leaf family) makes the collected
-    /// `unwrap` body its caller. The leaves a sibling
-    /// family's model still shadows -- the `RefCell`
-    /// borrow model and the `Index` models raise those
-    /// reports themselves, so no converted body calls the
-    /// leaf -- do not retire.
+    /// `unwrap` body its caller. The slice / string
+    /// index-failure leaves retire with them too: the
+    /// `Index` method claims' retirement (the index
+    /// family) makes the collected index impl bodies
+    /// their callers. The one leaf a sibling family's
+    /// model still shadows -- the `RefCell` borrow model
+    /// raises `panic_already_borrowed` itself, so no
+    /// converted body calls the leaf -- does not retire.
     #[test]
     fn mir_std_retires_panic_report_leaves_with_body_served_callers() {
         assert!(mir_std_retires_claim("core::option::unwrap_failed"));
@@ -681,11 +684,11 @@ mod tests {
         assert!(!mir_std_retires_claim(
             "core::cell::panic_already_borrowed"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "core::slice::index::slice_index_fail"
         ));
-        assert!(!mir_std_retires_claim("core::str::slice_error_fail"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim("core::str::slice_error_fail"));
+        assert!(mir_std_retires_claim(
             "core::slice::index::RangeError::report"
         ));
     }
@@ -898,7 +901,24 @@ mod tests {
         assert!(mir_std_retires_claim("core::option::Option<T>::take"));
         assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
         assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
-        assert!(!mir_std_retires_claim("core::ops::Index::index"));
+    }
+
+    /// The index family's claims retire under a MIR
+    /// sysroot: the `Index` / `IndexMut` method claims
+    /// (registered under their `std::` spellings; the
+    /// `core::` spellings name no claim, so a call
+    /// spelled that way is body-served in every
+    /// configuration already). The failure leaves the
+    /// collected index impl bodies call retire with the
+    /// panic family (asserted in
+    /// `mir_std_retires_panic_report_leaves_with_body_served_callers`);
+    /// the neighbouring `Deref` claim, whose places the
+    /// models still price, does not retire.
+    #[test]
+    fn mir_std_retires_index_family() {
+        assert!(mir_std_retires_claim("std::ops::Index::index"));
+        assert!(mir_std_retires_claim("std::ops::IndexMut::index_mut"));
+        assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
     }
 
     #[test]

@@ -5431,6 +5431,15 @@ impl<'a> Interpreter<'a> {
         use crate::ir::ScalarShape;
         Some(match (shape, step) {
             (ScalarShape::Array(elem, _), RefProj::Index(_)) => (**elem).clone(),
+            // A sub-slice step windows the array without
+            // leaving it: the window's shape is the array's
+            // own shape, and the steps that follow judge
+            // within it (the body-served slice productions
+            // carry the step the modelled ones folded into
+            // the index step itself).
+            (ScalarShape::Array(elem, count), RefProj::Subslice { .. }) => {
+                ScalarShape::Array(elem.clone(), *count)
+            }
             (
                 ScalarShape::AdtField { index, inner, .. },
                 RefProj::Field(k),
