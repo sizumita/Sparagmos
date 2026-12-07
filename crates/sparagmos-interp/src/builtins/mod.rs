@@ -931,6 +931,31 @@ mod tests {
     /// neighbouring `contains` claim, whose body takes
     /// the SIMD fast path outside this family, does not
  
+    /// The fmt trait-method leaf retires under a MIR
+    /// sysroot: the `core::fmt` trait methods named by
+    /// their plain trait path, claimed by
+    /// `fmt_trait_method` rather than by `lookup`. The
+    /// neighbouring machinery claims (the `Formatter`
+    /// surface) belong to the fmt family proper, not
+    /// to this leaf; a non-fmt trait method does not
+    /// retire through this leaf either.
+    #[test]
+    fn mir_std_retires_fmt_method_leaf() {
+        assert!(mir_std_retires_claim("std::fmt::Display::fmt"));
+        assert!(mir_std_retires_claim("core::fmt::Display::fmt"));
+        assert!(mir_std_retires_claim("std::fmt::Debug::fmt"));
+        assert!(mir_std_retires_claim("core::fmt::Debug::fmt"));
+        assert!(mir_std_retires_claim("std::fmt::Octal::fmt"));
+        assert!(mir_std_retires_claim("core::fmt::LowerHex::fmt"));
+        assert!(mir_std_retires_claim("std::fmt::UpperHex::fmt"));
+        assert!(mir_std_retires_claim("std::fmt::Binary::fmt"));
+        assert!(mir_std_retires_claim("core::fmt::LowerExp::fmt"));
+        assert!(mir_std_retires_claim("std::fmt::UpperExp::fmt"));
+        assert!(mir_std_retires_claim("std::fmt::Pointer::fmt"));
+        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
+    }
+
     #[test]
     fn mir_std_retires_to_string_with_the_alloc_family() {
         assert!(mir_std_retires_claim(

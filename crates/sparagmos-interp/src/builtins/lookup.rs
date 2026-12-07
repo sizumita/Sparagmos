@@ -1115,6 +1115,22 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   retired above with this family, whose retirement
 ///   is what makes the leaves reachable from a body at
 ///   all (the models raised the reports in their place).
+/// - the `fmt` trait-method leaf: the `core::fmt`
+///   trait methods themselves (`Display::fmt`,
+///   `Debug::fmt`, the radix / exponent / pointer
+///   traits) named by their plain trait path, which
+///   the structural fmt engine serves when a UFCS
+///   call's `Self` instance has no converted body.
+///   The claim is deliberately absent from `lookup`
+///   (see `fmt_trait_method`), so the family's kinds
+///   reach this predicate through that lookup
+///   instead. Under a MIR sysroot the selected impl
+///   body is demanded for every instance a converted
+///   body names -- std's impls and a guest's own
+///   alike -- and conversion binds it in place of
+///   the engine, so a body-less call in that
+///   configuration keeps its missing-body failure
+///   rather than being answered structurally.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1126,7 +1142,7 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 /// only by changing which model claims it.
 pub fn mir_std_retires_claim(canonical: &str) -> bool {
     matches!(
-        lookup_qualified(canonical),
+        lookup_qualified(canonical).or_else(|| fmt_trait_method(canonical)),
         Some(kind) if mir_std_fmt_kind(kind)
             || mir_std_io_kind(kind)
             || mir_std_str_kind(kind)
@@ -1142,6 +1158,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_cmp_kind(kind)
             || mir_std_fs_kind(kind)
             || mir_std_index_kind(kind)
+            || mir_std_fmt_method_kind(kind)
     )
 }
 
@@ -1826,6 +1843,24 @@ fn mir_std_cmp_kind(kind: Builtin) -> bool {
 /// `mir_std_panic_kind`).
 fn mir_std_index_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::IndexIndex | Builtin::IndexMut)
+}
+
+/// The [`Builtin`] kinds of the `fmt` trait-method leaf
+/// (see [`mir_std_retires_claim`]): the `core::fmt`
+/// trait methods themselves, claimed by
+/// [`fmt_trait_method`] rather than by [`lookup`],
+/// because the registry gates driver collection and a
+/// collected impl body must always win over the
+/// structural engine. Under a MIR sysroot the impl
+/// bodies are collected from std's own MIR (a guest's
+/// own impls are collected in every configuration), so
+/// the engine's service is withdrawn: conversion emits
+/// no builtin node for a body-less trait-method call
+/// in that configuration (see the `fmt_trait_method`
+/// arm of the external-callee conversion), and the
+/// runtime name fallback does not re-serve it either.
+fn mir_std_fmt_method_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::FmtMethod(_))
 }
 
 /// The [`Builtin`] kinds of the io / process-lifecycle family
