@@ -723,10 +723,19 @@ pub enum Builtin {
     /// `core::slice::memchr::memchr(needle, haystack) ->
     /// Option<usize>` (and `memrchr`, searching from the
     /// back): a linear scan over the haystack's elements.
-    /// The native word-at-a-time implementation walks raw
-    /// pointers whose distances this value model cannot
-    /// express for value-held slices; the scan computes the
-    /// same result.
+    /// The scan computes the same result as the native
+    /// word-at-a-time implementation. The claim stays in
+    /// every configuration, phase 2's census
+    /// notwithstanding: served by its real body, the
+    /// word-at-a-time scan reads `usize` words through
+    /// raw pointers, and a word load over
+    /// byte-denominated storage returns only the
+    /// storage's first byte today (in every
+    /// configuration), so the body registers hits only
+    /// at word-start offsets and in its scalar tail --
+    /// see `mir_std_str_search_kind`'s docs for the
+    /// measurement. The shared load judgement is the
+    /// blocker, not the search.
     Memchr { reverse: bool },
     /// `std::str::pattern::StrSearcher::new(haystack, needle)`:
     /// the `&str` pattern's searcher constructor. Core defines
@@ -740,6 +749,15 @@ pub enum Builtin {
     /// own constructor computes (see `str_searcher_value`) --
     /// so the converted `Searcher` bodies and the modelled
     /// matches / split steps both read a genuine state.
+    /// The stock-rlib position the first sentences
+    /// describe is the default configuration's: under a
+    /// MIR sysroot (phase 2, Issue #1163) the sysroot is
+    /// built with `-Zalways-encode-mir`, the constructor's
+    /// body (and `TwoWaySearcher::new`'s) is collected
+    /// from core's own MIR, and the kind retires with the
+    /// `str` pattern search family (see
+    /// `mir_std_str_search_kind`); the model serves every
+    /// other configuration.
     StrSearcherNew,
     /// `core::slice::index::RangeError::report(self, len)`: core
     /// forwards to `slice_index_fail`; the same builtin shape.

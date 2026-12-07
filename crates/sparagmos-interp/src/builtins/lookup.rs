@@ -1069,6 +1069,13 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   lowercasing leaves, whose bodies run over the OS
 ///   string's byte form. The members that stay claimed
 ///   are named in `mir_std_str_surface_kind`'s docs.
+/// - the `str` pattern search machinery: the
+///   `StrSearcher` constructor, whose real body builds
+///   the search state over the haystack's own storage
+///   (see `mir_std_str_search_kind`). The family's
+///   byte search (`memchr` / `memrchr`) stays claimed
+///   for a measured reason named in the predicate's
+///   docs.
 /// - the comparison / `Option` / `Result` leaf family:
 ///   the `PartialEq` / `PartialOrd` / `Ord` method claims,
 ///   whose models compare structurally (the derived
@@ -1118,6 +1125,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_time_kind(kind)
             || mir_std_cstr_kind(kind)
             || mir_std_str_surface_kind(kind)
+            || mir_std_str_search_kind(kind)
             || mir_std_cmp_kind(kind)
             || mir_std_fs_kind(kind)
     )
@@ -1208,6 +1216,63 @@ fn mir_std_str_surface_kind(kind: Builtin) -> bool {
             | Builtin::OsStrToAsciiLowercase
             | Builtin::OsStrMakeAsciiCase(_)
     )
+}
+
+/// The [`Builtin`] kinds of the `str` pattern search
+/// machinery (see [`mir_std_retires_claim`]): the
+/// `StrSearcher` constructor for the `&str` pattern.
+///
+/// The constructor's body builds core's
+/// `StrSearcher { haystack, needle, searcher }` in its
+/// real field shape -- the `Empty` and `Byte` payloads
+/// and the `TwoWay` payload with the
+/// critical-factorization preprocessing
+/// `TwoWaySearcher::new` computes -- and the collected
+/// `Searcher` step bodies (and the modelled matches /
+/// split steps that read the same state) run over the
+/// state the body itself built, in place of the
+/// modelled constructor that filled the same fields by
+/// hand. The searcher's stepping is byte-wise, so the
+/// body runs exactly over every needle shape (empty,
+/// one-byte, periodic and long-period alike).
+///
+/// The family's other kind stays claimed in every
+/// configuration, for a measured reason:
+///
+/// - `Memchr` (both directions): core's scan is
+///   word-at-a-time for haystacks of 16 bytes or more
+///   -- it reads `usize` words through raw pointers and
+///   tests them with the SWAR zero-byte trick -- and a
+///   word load over byte-denominated storage returns
+///   only the storage's first byte today, in every
+///   configuration: `(*(bytes.as_ptr() as *const u64))
+///   .read_unaligned()` over a `[u8; 8]` yields
+///   `0x0000000000000001` where the bytes assemble to
+///   `0x0807060504030201` (the `from_le_bytes` assembly
+///   of the same bytes is exact). Served by its body,
+///   the scan therefore registers a hit only at
+///   word-start offsets and in the scalar tail, and
+///   misses the needle everywhere else; the body's
+///   scalar path (haystacks under 16 bytes) is exact.
+///   The defect is the shared load judgement over
+///   byte-denominated storage, not the search itself,
+///   so the claim stays until that judgement is fixed;
+///   the model's linear scan computes the same result
+///   in the meantime. (The `memrchr_aligned` helper
+///   the `char` searcher's backward step calls is a
+///   separate, unclaimed name: the default
+///   configuration stops on its unconverted call,
+///   while under this configuration its body is
+///   collected -- and its inner `memrchr` call binds
+///   the collected body, not this claim, so a backward
+///   `char` search over a haystack of 16 bytes or more
+///   inherits the same word-load defect: `rfind('b')`
+///   over a 32-byte haystack whose last byte is the
+///   needle answers `None`, identically on the base
+///   commit. Both observations are the one shared
+///   load judgement measured above.)
+fn mir_std_str_search_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::StrSearcherNew)
 }
 
 /// The [`Builtin`] kinds of the alloc container family
