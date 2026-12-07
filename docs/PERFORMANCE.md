@@ -6616,3 +6616,122 @@ standing performance debt, unchanged in kind.
 loop_sum reads 2.06x this pass, inside the range
 it fluctuates in around the gate on a shared
 host.
+
+## 2026-12-07 — phase 2, pass 57 (unicode property tables)
+
+This pass retires the unicode property table claim
+under the MIR sysroot: `Builtin::UnicodeLookupSlow`,
+the one claimed kind of census family (b)-13. The
+claim serves the `lookup_slow` of cores eight
+
+## 2026-12-07 — phase 2, pass 57 (unicode property tables)
+
+This pass retires the unicode property table claim
+under the MIR sysroot: `Builtin::UnicodeLookupSlow`,
+the one claimed kind of census family (b)-13. The
+claim serves the `lookup_slow` of core's eight
+generated `unicode_data` property modules
+(`alphabetic`, `case_ignorable`, `cf`, `cn_planes_0_3`,
+`default_ignorable_code_point`, `grapheme_extend`,
+`lt`, `n`); in the shipped core each is
+`#[inline(never)]` and non-generic, so the rmeta
+carries no body for it and the model replays core's
+`skip_search` over the module's seeded table statics.
+The sysroot built by `-Zalways-encode-mir` carries
+the bodies: the collected `lookup_slow` runs its
+const-assert block and calls the shared const-generic
+`skip_search` over the same statics, which the program
+seeds at real addresses, so the body walks the very
+tables the model replays. The retirement is one new
+predicate (`mir_std_unicode_kind`) chained onto
+`mir_std_retires_claim`; no production is touched.
+Census effect on landing: family (b)-13 closed,
+total retireable backlog 81 → 80.
+
+Measured basis (release driver, MIR sysroot
+`~/sysroot-mir-1.100.0-rel`; digests are a count and
+an FNV-style hash over the predicate's true set,
+native rustc 1.100.0 `-O` as ground truth). Over a
+sampled sweep of the whole codepoint space (every
+char below U+3000 plus every seventh char, ~160K
+chars) the body-served digests are native-identical
+for every reachable surface: `is_alphabetic` 28,624
+/ e990d6e84c1be7c4, `is_numeric` 809 /
+1444b7e8f4074983, `is_alphanumeric` 29,316 /
+e19a2ed0529518ac (the `alphabetic` and `n` modules);
+`escape_debug`'s escaped set 136,322 /
+8df774f6161575c7 (the `cf`, `grapheme_extend`,
+`default_ignorable_code_point` and `cn_planes_0_3`
+modules). The two modules whose only consumers are
+unstable methods were measured with bootstrap
+guests: `lt` through `is_titlecase` matches native
+over the sampled sweep (31 / 87fd939e4214d25f, the
+full titlecase set, all of it inside the dense
+range), and `case_ignorable` through
+`is_case_ignorable` matches (1,512 /
+a1085ec436b2ea59). The model configuration is
+native-identical over the full range for the three
+stable predicates (alphabetic 160,254 /
+fae8839a93bba4ce, numeric 2,247 /
+edb29955581cfa40, alphanumeric 161,939 /
+844f8104266fb81b) and for `is_titlecase` (31 /
+87fd939e4214d25f). A full-range body-served sweep
+exceeds the driver's default step budget (1e9 steps,
+exit 2 after 1,928 s) — the interpreted table walk
+is far more expensive per call than the model's
+native replay; that is a step-budget limit, not a
+divergence, and the sampled sweeps above stay well
+inside it. The new battery `driver_unicode_retire`
+(4 tests) pins the stable surfaces in both
+configurations: the three predicates and
+`escape_debug` over spot characters across the
+scripts and planes, a digest of the range below
+U+1000, and the neighbouring `str` case methods as
+a claimed control.
+
+Two neighbouring observations, both outside this
+family and unchanged by it. The case-conversion
+family (b)-4 is an independent mechanism: its
+bodies are blocked on the conversion tables' packed
+multi-char branch (an `array::map` denomination
+defect, reproduced in both configurations on the
+char-level conversion iterators collected into a
+`String`), not on these lookups; the `str` case
+methods answer native-identically through their
+models in both configurations today, and the
+lookups the conversion bodies will call for their
+sigma context (`is_cased`, `is_case_ignorable`) are
+the ones retired here. And `is_lowercase` /
+`is_uppercase` defer to the `lowercase` /
+`uppercase` modules' bitset `lookup`, a name no
+claim serves: the default configuration stops on
+the call (pre-existing), while under the sysroot
+its body is collected and the sampled digests match
+native (lowercase 1,535 / 22649945c87f065e,
+uppercase 1,167 / b113eaab3d5fd951).
+
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 3,006
+passed / 0 failed — the base's 3,002 plus the 4 new
+battery tests, fully green. Workspace 963 passed /
+0 failed — the base's 962 plus the one new
+retirement-predicate unit test.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). No kernel's code path is
+touched by this pass.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 12.29 s | 2.05x |
+| fib_rec | 9.758 s | 16.85 s | 16.94 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.49 s | 10.48 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.72 s | 2.58x |
+| string_concat_s | 0.267 s | 0.27 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

@@ -604,6 +604,47 @@ mod tests {
         assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
     }
 
+    /// The unicode property tables' skiplist lookups
+    /// retire under a MIR sysroot: with the sysroot's
+    /// always-encode-mir build the `#[inline(never)]`
+    /// `lookup_slow` bodies the shipped rmeta omits are
+    /// collected, and they walk the same seeded table
+    /// statics the model replays (see
+    /// `mir_std_unicode_kind`). The modules' `lookup`
+    /// entry is inline and was never claimed, and the
+    /// neighbouring bitset / byte-map modules
+    /// (`lowercase`, `white_space`) are not this claim
+    /// and do not retire.
+    #[test]
+    fn mir_std_retires_unicode_property_lookups() {
+        for module in [
+            "alphabetic",
+            "case_ignorable",
+            "cf",
+            "cn_planes_0_3",
+            "default_ignorable_code_point",
+            "grapheme_extend",
+            "lt",
+            "n",
+        ] {
+            assert!(
+                mir_std_retires_claim(&format!(
+                    "core::unicode::unicode_data::{module}::lookup_slow"
+                )),
+                "{module}::lookup_slow must retire"
+            );
+        }
+        assert!(!mir_std_retires_claim(
+            "core::unicode::unicode_data::alphabetic::lookup"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::unicode::unicode_data::lowercase::lookup"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::unicode::unicode_data::white_space::lookup"
+        ));
+    }
+
     /// The lossy UTF-8 conversion's claim retires under a
     /// MIR sysroot with the `str` conversion family: its
     /// real body loops over the `Utf8Chunks` iterator,
