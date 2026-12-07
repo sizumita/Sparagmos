@@ -5,8 +5,8 @@
 //! claimed in every configuration, for the measured
 //! reasons recorded below; the battery pins the
 //! shapes the models serve exactly, the shapes they
-//! stop on, and the shared defect that blocks the
-//! retirement, in a Barrier-free form.
+//! stop on, and the read-back stop that still
+//! blocks the retirement, in a Barrier-free form.
 //!
 //! The census expected the pair's bodies to run over
 //! the sync machinery, and the bottoming-out leaves
@@ -21,45 +21,44 @@
 //! ran native-identically in every sample taken,
 //! Debug rendering included.
 //! The rendezvous itself does not survive the
-//! deeper `spawn` shapes, and the boundary is
-//! scheduling-dependent. Measured with both kinds
-//! experimentally retired on this base: the
-//! four-party single-generation and the three-party
-//! `spawn`-and-main rendezvous stopped in every
-//! sample (four each) -- in half of them with
-//! `read of uninitialized place` in
-//! `std::sync::Barrier::wait`, at the place the
-//! condvar wait's guard round trip delivers back
-//! to, and in the rest at the independent
-//! `JoinHandle` read-back stop recorded below. Two
-//! barriers alternated between two threads stopped
-//! on the same uninitialized place in two of four
-//! samples and completed in the other two. A
-//! retirement has to be native-identical on every
-//! run, not on most runs, so the pair stays
-//! claimed.
+//! deeper `spawn` shapes. Measured with both kinds
+//! experimentally retired: the four-party
+//! single-generation rendezvous whose handles are
+//! held individually, the three-party two-generation
+//! rendezvous, and two barriers alternated between
+//! two threads are native-identical in every sample
+//! (four each); the same four-party shape joining
+//! its handles out of a `Vec` stops in every sample
+//! at the independent `JoinHandle` read-back stop
+//! recorded below. A retirement has to be
+//! native-identical on every run, not on most runs,
+//! and the `Vec`-join shapes are part of this
+//! family's surface, so the pair stays claimed.
 //!
-//! That defect is not the barrier family's: it
-//! reproduces with no `Barrier` anywhere in the
-//! guest, on the public `Mutex` / `Condvar`
-//! surface alone. A hand-rolled rendezvous over
-//! `Condvar::wait_while` -- the public twin of the
-//! path `Barrier::wait`'s body is built on -- stops
-//! under the MIR sysroot with `read of
-//! uninitialized place _7` in the guest's own wait
-//! function, at the place receiving `wait_while`'s
-//! by-value return after a futex suspension; the
-//! same guest's plain `Condvar::wait` loop (the
-//! guard round trip without the `wait_while`
-//! wrapper) is exact. The blocker therefore rides
-//! on the shared body-served `wait_while` path,
-//! and this family's retirement waits on that
-//! defect, not on anything in the barrier bodies
-//! themselves. The battery pins the `wait_while`
-//! guest at its current behaviour in both
-//! configurations (a stop in each, on different
-//! grounds), and the plain-wait guest as the
-//! control.
+//! One of the two stops that used to bound those
+//! shapes is not the barrier family's and no longer
+//! stops anything: the condvar wait's guard round
+//! trip itself. It reproduced with no `Barrier`
+//! anywhere in the guest, on the public `Mutex` /
+//! `Condvar` surface alone -- a hand-rolled
+//! rendezvous over `Condvar::wait_while`, the
+//! public twin of the path `Barrier::wait`'s body
+//! is built on, stopped under the MIR sysroot with
+//! `read of uninitialized place` at the place
+//! receiving `wait_while`'s by-value return after a
+//! futex suspension, while the same guest's plain
+//! `Condvar::wait` loop was exact. That was a
+//! frame-basing defect (Issue #1240): a spawned
+//! thread's frames could be based inside its
+//! spawner's live stack region, and the suspend
+//! path left the segment base stale for the thread
+//! that resumed next; both judgements are fixed,
+//! and the battery in `driver_condvar_wait_while`
+//! pins the rendezvous shapes. The battery below
+//! pins the `wait_while` guest native-identical
+//! under the MIR sysroot (its default-configuration
+//! stop is unchanged), and the plain-wait guest as
+//! the control.
 //!
 //! The pair also cannot split. Retiring
 //! `BarrierNew` alone was measured: the body builds
@@ -92,8 +91,9 @@
 //! defect above, not by the read-back.
 //!
 //! What the models serve today, pinned below as
-//! controls (all measured on the base commit; this
-//! pass changes no behaviour):
+//! controls (all measured on the base commit; the
+//! guard-round-trip fix recorded above moves none
+//! of them):
 //!
 //! - Solo and zero-party waits, the leader flag,
 //!   and the scoped rendezvous are native-identical
@@ -562,19 +562,21 @@ fn main() {
 }
 
 #[test]
-fn condvar_wait_while_blocker_pin() {
-    // The shared defect that blocks this family's
-    // retirement, in Barrier-free form: a hand-rolled
-    // rendezvous over the public `Condvar::wait_while`
-    // (the public twin of the path `Barrier::wait`'s
-    // body is built on). The default configuration
-    // stops on the unconverted sys condvar wait;
-    // under the MIR sysroot the bodies run and the
-    // run stops at the place receiving `wait_while`'s
-    // by-value return, read uninitialized after the
-    // futex suspension. When that defect is fixed
-    // this guest runs natively (`leaders=2`) and the
-    // barrier pair's retirement re-opens.
+fn condvar_wait_while_rendezvous() {
+    // The shared guard round trip that used to
+    // block this family's retirement, in Barrier-free
+    // form: a hand-rolled rendezvous over the public
+    // `Condvar::wait_while` (the public twin of the
+    // path `Barrier::wait`'s body is built on). The
+    // default configuration stops on the unconverted
+    // sys condvar wait; under the MIR sysroot the
+    // bodies run and the rendezvous is exact -- the
+    // frame-basing defect behind the stop here
+    // (Issue #1240) is fixed, and
+    // `driver_condvar_wait_while` pins the shape
+    // family. The barrier pair's retirement now
+    // waits on the `JoinHandle` read-back stop
+    // pinned below alone.
     assert_split(
         "condvar-wait-while",
         r#"use std::sync::atomic::{AtomicUsize, Ordering};
@@ -645,7 +647,7 @@ fn main() {
 }
 "#,
         &Expect::Stop("std::sys::sync::condvar::futex::Condvar::wait"),
-        &Expect::Stop("read of uninitialized place"),
+        &Expect::Exact(0, "leaders=2\n", ""),
     );
 }
 

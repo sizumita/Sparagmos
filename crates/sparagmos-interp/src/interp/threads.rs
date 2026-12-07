@@ -399,6 +399,7 @@ impl<'a> Interpreter<'a> {
             let parked_frames = frames.split_off(base);
             let below = self.referenced_below_frames(&parked_frames, frames);
             self.current_thread.set(previous);
+            self.thread_stack_base.set(saved_stack_base);
             if let Some(slot) = self.threads.borrow_mut().get_mut(&id) {
                 slot.parked = Some(ParkedThread {
                     frames: parked_frames,
