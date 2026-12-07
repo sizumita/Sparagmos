@@ -7047,3 +7047,94 @@ standing performance debt, unchanged in kind.
 loop_sum reads 2.13x this pass, inside the range
 it fluctuates in around the gate on a shared
 host.
+
+
+## 2026-12-08 — phase 2, pass 61 (thin box demote: the padding's element denomination)
+
+Fix-forward for the one real regression the
+official measurement has recorded against pass 58
+(PR #1242): run 47916375032 (head d8fcdbe7) lost
+`tests/ui/box/thin_new.rs` (exec) to `read of
+uninitialized place`, a record that had passed in
+every one of the 29 recorded runs before it, with
+pass 58 the only change between the heads.
+
+The mechanism, measured on the record's own guest:
+a thin box's slice allocation is a header word
+ahead of its payload -- eight bytes of length, then
+the elements. The header's write demotes the block
+with no type on record and no caller type (it comes
+through a raw pointer), so the fiction is the
+one-item slot tuple holding the length word, and
+the payload's bytes live in guest memory, served by
+the byte routes. An access had recorded the block's
+element width as the header word's eight bytes, and
+pass 58's padding took its width from that record:
+it extended the fiction to two items with the
+uninitialised value, claiming the payload's byte
+range for the fiction. The fiction's new length
+repriced the construction's own judgements (the
+byte route derives a fiction's element width from
+the extent over its length), the payload never
+landed in memory, and the byte-slot read of the
+value region found the padding's uninitialised item
+in the fiction and nothing in memory.
+
+The fix is the padding's own judgement, in the same
+demote path of `write_resolved_typed`: the padding
+claims the fiction as the block's element store for
+the whole extent, and the claim now stands only
+where a type denominates the block's elements --
+the type on record for the block, or the demoting
+write's own type -- with the fiction's items that
+type's values, the validation the read side's
+whole-value load already applies to a held tuple
+(see `elem_block_elements`). The element width an
+access recorded names how that access priced the
+block, not what its elements are, and no longer
+authorises the padding on its own. No thin-box
+shape is named anywhere in the change.
+
+Proof: the official record passes again through the
+subset runner (a one-record survey, exec 1/1). The
+new battery `driver_thin_box_demote` (6 tests) pins
+the slice guests native-exact in the default
+configuration and the `JoinHandle` round trip exact
+in both configurations; `driver_join_handle_vec`
+(4/4) and `driver_barrier_retire` (12/12) are
+unchanged and green, so the read-back pass 58 fixed
+stays fixed. The slice guests' MIR-configuration
+stop (a read through a pointer displaced 4 bytes
+from a value boundary, mid-print) is the base's
+own, measured identical on the pre-#1242 base, and
+is pinned as it stands.
+
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 3,049
+passed / 0 failed -- the base's 3,043 plus the 6
+new battery tests, fully green; the stdout-memory
+guest and the tostring growth guest both completed
+unaided. Workspace 965 passed / 0 failed -- the
+base's 965, unchanged.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). The bench ran while other
+lanes shared this host; the readings sit inside the
+recent passes' ranges under that load, and the one
+path this pass changes (the demote-time padding
+gate) is not on these kernels' paths.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 11.60 s | 1.94x |
+| fib_rec | 9.758 s | 16.85 s | 15.97 s | 1.64x |
+| matmul_kernel | 5.350 s | 10.49 s | 9.87 s | 1.84x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.61x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.75 s | 2.67x |
+| string_concat_s | 0.267 s | 0.27 s | 0.28 s | 1.06x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
