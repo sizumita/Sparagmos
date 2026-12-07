@@ -6486,3 +6486,133 @@ vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
 loop_sum reads 2.06x this pass, inside the range
 it fluctuates in around the gate.
+
+## 2026-12-07 — phase 2, pass 56 (barrier family: measured, kept claimed)
+
+This pass measures the barrier family for
+retirement under the MIR sysroot — census family
+(b)-11, `Builtin::BarrierNew` and
+`Builtin::BarrierWait` (the `std::sync::Barrier::new`
+and `std::sync::Barrier::wait` claims) — and
+retires neither kind. Census effect: none; family
+(b)-11 stays at 2 kinds and the retireable backlog
+is unchanged by this pass. The pass changes no
+production behaviour: the claim site in
+`builtins/sync.rs` gains the measured verdict as a
+comment, `builtins/mod.rs` gains a unit test
+pinning that neither name retires, and the new
+battery `driver_barrier_retire` (12 tests) pins
+the models' current behaviour in both
+configurations plus the two measured blockers.
+
+Measured with both kinds experimentally retired
+on this base (release sysroot
+`~/sysroot-mir-1.100.0-rel`), against native
+controls for every guest: construction and the
+shallow rendezvous shapes are exact — a one-party
+barrier reused across generations, the zero-party
+barrier, a two-party rendezvous, a scoped
+three-party rendezvous of one generation, and a
+scoped two-party rendezvous over two generations
+(four samples). The deeper `spawn` shapes are not
+native-identical, and the boundary is
+scheduling-dependent: the four-party
+single-generation and the three-party
+`spawn`-and-main rendezvous stopped in every
+sample (four each) — in half of them with `read
+of uninitialized place` in
+`std::sync::Barrier::wait`, at the place the
+condvar wait's guard round trip delivers back to,
+and in the rest at the `JoinHandle` read-back
+stop below. Two barriers alternated between two
+threads stopped on the same uninitialized place
+in two of four samples and completed in the other
+two. A retirement has to be native-identical on
+every run, not on most runs.
+
+The uninitialized read is not the barrier
+family's own defect: it reproduces with no
+`Barrier` anywhere in the guest, on a hand-rolled
+rendezvous over the public `Condvar::wait_while`
+— the public twin of the path `Barrier::wait`'s
+body is built on — which stops under the MIR
+sysroot with `read of uninitialized place _7` at
+the place receiving `wait_while`'s by-value
+return after a futex suspension (five of five
+samples). The same guest's plain `Condvar::wait`
+loop is exact, so the futex machinery itself
+serves suspended waiters; the defect rides on
+the shared body-served `wait_while` guard round
+trip, and this family's retirement waits on that
+fix. The pair also cannot split: with only
+`BarrierNew` retired, the body builds the real
+layout and the modelled `wait` rejects it on
+every shape (`type mismatch in builtin
+std::sync::Barrier::wait: expected a barrier
+handle, found ADT value`).
+
+A second, independent defect masks the `spawn`
+shapes: under the MIR sysroot a `JoinHandle` read
+back out of a `Vec` reaches the join model as an
+ADT value and the run stops (`type mismatch in
+JoinHandle::join`), with no barrier in the guest;
+the default configuration serves the same guest
+exactly (five samples each way). The battery
+pins it as a control — even once the guard
+defect is fixed, the multi-party `spawn` shapes
+cannot complete under the MIR sysroot until
+that read-back is fixed too.
+
+What the models serve today is pinned by the
+battery as controls: solo and zero-party waits,
+the leader flag and the scoped rendezvous are
+native-identical in both configurations; the
+wait result's Debug rendering splits (structural
+in the default configuration, the native form
+under the MIR sysroot); the `Barrier` Debug
+rendering splits the other way; the modelled
+wait's drain serves a `spawn` rendezvous in the
+default configuration but not under the MIR
+sysroot (`the other parties never arrived`), and
+a multi-generation `spawn` rendezvous stops on
+that report in both configurations.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,014 passed / 0 failed — the base's 3,002 plus
+the 12 new battery tests, fully green; the
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run. Workspace 962 passed / 1 failed — the
+base's 962 plus the one new verdict unit test is
+963 in total, and the one failure is the
+resident-pages RSS test
+(`sparse_allocation_keeps_resident_pages_low`),
+which failed under the parallel load of two
+lanes' suites sharing this host and passes
+standalone; it is the known load-sensitive
+flake, not a change in this pass.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). This pass touches no
+production code path (a claim-site comment and
+tests only), so the readings are the standing
+baseline under this host's shared load.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 12.30 s | 2.06x |
+| fib_rec | 9.758 s | 16.85 s | 17.93 s | 1.84x |
+| matmul_kernel | 5.350 s | 10.49 s | 10.73 s | 2.01x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.72 s | 2.57x |
+| string_concat_s | 0.267 s | 0.27 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 2.06x this pass, inside the range
+it fluctuates in around the gate on a shared
+host.
