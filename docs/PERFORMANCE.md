@@ -6217,3 +6217,163 @@ vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
 loop_sum reads 1.93x this pass, inside the range
 it fluctuates in around the gate.
+
+## 2026-12-07 — phase 2, pass 54 (word loads over byte-denominated storage; memchr retirement)
+
+This pass fixes the shared load judgements that
+pass 52 measured and left standing, and retires
+the second of census family (b)-10's two claims:
+`Memchr` (both directions) now retires with
+`StrSearcherNew` under `mir_std_str_search_kind`,
+which closes the family. The census's retireable
+backlog goes from 81 kinds to 80.
+
+The defect, as pass 52 pinned it: a word load
+over byte-denominated storage answered the byte
+at the load's position alone, in every
+configuration — `(*(bytes.as_ptr() as *const
+u64)).read_unaligned()` over a `[u8; 8]` yielded
+`0x0000000000000001` where the bytes assemble to
+`0x0807060504030201` (the `from_le_bytes`
+assembly of the same bytes exact). Measured to
+its roots, the one symptom was five shared
+judgements:
+
+- The wrapper's layout: `ptr::read_unaligned`
+  reads through a place typed
+  `core::ptr::Unaligned<T>`, whose converted type
+  is the bare definition name with the generic
+  arguments erased. The program-wide instance
+  resolution names a bare name only when exactly
+  one instantiation exists program-wide, so with
+  `Unaligned<u64>` and `Unaligned<u32>` both
+  recorded the foreign view declined and the
+  ordinary path projected element 0. Conversion
+  now records, per body, the one concrete
+  instantiation of each bare ADT name the body's
+  own locals mention (`Body::adt_instance_names`),
+  and the foreign view consults the executing
+  body's table first. The resolution engages for
+  the reinterpretation wrappers in every
+  configuration and for any other ADT only under
+  the MIR sysroot: in the default configuration
+  the same bodies run over modelled values whose
+  forms are the model's own, and engaging it
+  there composed a drop glue's reads through a
+  layout the value does not have.
+- The span pricing over modelled collections: a
+  span over a `Vec` place was priced by the
+  birth ADT's header layout. The access-span
+  walk now prices an index step over a
+  modelled-collection birth through the stored
+  element array, and a sub-slice step windows
+  the sequence it walks (both under the MIR
+  sysroot, where the real bodies run; the
+  default configuration's modelled consumers
+  keep their own pricing).
+- The denomination record of a shim allocation:
+  an element block created through the allocator
+  shim carried no layout record, so the recorded
+  byte-view price declined and only the
+  value-based price remained. The shim now
+  records the layout it allocates with
+  (`record_alloc_layout` on alloc and realloc).
+- The shaped load's target denomination: a
+  shaped load's index steps denominate in the
+  load shape's own width (the widening pointer
+  cast re-denominates its target), and the
+  width record the load itself leaves poisoned
+  the block as an array of the shape's width.
+  A pure-index target over a byte-priced block
+  is now rewritten to byte offsets before any
+  judgement prices it, with two guards measured
+  against the suite: the rewrite asserts the
+  load's whole span fits the priced byte
+  storage, and over a block only the stored
+  values price as bytes it declines for an
+  element load (a load whose own place type is
+  the scalar the shape denotes). A block a
+  denomination record prices as a byte array is
+  byte storage whatever the load's type says.
+- The composition order over sequence values:
+  the shaped load accepted the single-element
+  typed read before composing the storage's
+  elements, so a word load over a string value
+  answered its first element. For word-width
+  shapes over byte and string sequence bases
+  the composition now runs first (a composition
+  that cannot judge the storage falls through
+  to the typed read, which prices the narrower
+  loads the decode paths make). One further
+  split came out of the same hunt: the
+  value-based byte price of an element block
+  may serve only the composition consumers,
+  never a single-byte read or write verdict —
+  a wider element stored with a small value is
+  indistinguishable from a byte, and pricing a
+  byte write through it put the write outside
+  the storage it belongs to.
+
+The proof is the position matrix and the new
+battery `driver_word_load`, 6 tests: the mixed
+-width repro and the load shapes (widths 4, 8
+and 16, signed and float shapes, over arrays,
+vectors, slices and `Box` storage) exact in
+both configurations; the memchr position
+matrix — haystack lengths 16..=100, a hit at
+every offset, misses, both directions, over
+borrowed and owned haystacks, two-hit find /
+rfind — `bad=0` under the MIR sysroot, the
+body-served scan native-identical; forward
+`char` search in both configurations and the
+backward `char` search under the sysroot,
+whose `memrchr_aligned` body bottoms out in
+the same scan. Two forms stay as they were on
+the base commit, verified identical against a
+pristine build of the base: a plain dereference
+over a fabricated collection buffer (the
+conversion that fabricates the buffer from a
+modelled value leaves no denomination record),
+and a word load through a sub-slice's pointer
+(the sub-slice materialises as its own value,
+whose load the typed read prices). In the
+default configuration the backward `char`
+search still stops on the unconverted
+`memrchr_aligned` call, as it did.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+2,987 passed / 0 failed — the base's 2,981
+(2,964 at pass 50, plus 10 from pass 51 and 7
+from pass 52) plus this pass's 6 battery tests;
+workspace 961 passed / 0 failed — the base's
+961, this pass's retirement-predicate coverage
+being pass 52's unit test with its `memchr`
+assertions flipped to retirement at the rebase
+union; interp 740 passed / 0 failed. On the
+pre-rebase base the same tree counted driver
+2,970 / 0, workspace 960 / 0, interp 739 with
+the guestmem resident-pages test failing under
+the parallel suite load and passing standalone
+(the known load-sensitive flake). The
+stdout-memory guest completed unaided this run;
+the tostring growth guest took its usual long
+course and passed.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5).
+
+| kernel | legacy ea7df229 | pass 52 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.23 s | 2.04x |
+| fib_rec | 9.758 s | 17.04 s | 16.73 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.43 s | 10.42 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.72 s | 0.76 s | 2.72x |
+| string_concat_s | 0.267 s | 0.28 s | 0.27 s | 1.01x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

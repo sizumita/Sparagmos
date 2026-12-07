@@ -584,23 +584,23 @@ mod tests {
         ));
     }
 
-    /// The `str` pattern search machinery's constructor
-    /// retires under a MIR sysroot: the sysroot
-    /// configuration collects `StrSearcher::new`'s body
-    /// from core's own MIR. The family's byte search
-    /// does not retire with it -- served by its body,
-    /// the word-at-a-time scan misreads word loads over
-    /// byte-denominated storage (see
-    /// `mir_std_str_search_kind`) -- and neither does
-    /// the neighbouring `contains` claim, whose body
-    /// takes the SIMD fast path outside this family.
+    /// The `str` pattern search machinery retires under
+    /// a MIR sysroot: the sysroot configuration collects
+    /// `StrSearcher::new`'s body and the `memchr` /
+    /// `memrchr` bodies from core's own MIR, the word
+    /// loads the byte search makes over byte-denominated
+    /// storage being exact under the shared load
+    /// judgements (see `mir_std_str_search_kind`). The
+    /// neighbouring `contains` claim, whose body takes
+    /// the SIMD fast path outside this family, does not
+    /// retire with it.
     #[test]
     fn mir_std_retires_str_pattern_search_machinery() {
         assert!(mir_std_retires_claim(
             "std::str::pattern::StrSearcher::new"
         ));
-        assert!(!mir_std_retires_claim("core::slice::memchr::memchr"));
-        assert!(!mir_std_retires_claim("core::slice::memchr::memrchr"));
+        assert!(mir_std_retires_claim("core::slice::memchr::memchr"));
+        assert!(mir_std_retires_claim("core::slice::memchr::memrchr"));
         assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
     }
 
@@ -921,6 +921,16 @@ mod tests {
         assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
     }
 
+    /// The `str` pattern search machinery retires under
+    /// a MIR sysroot: the sysroot configuration collects
+    /// `StrSearcher::new`'s body and the `memchr` /
+    /// `memrchr` bodies from core's own MIR, the word
+    /// loads those bodies make over byte-denominated
+    /// storage being exact under the shared load
+    /// judgements (see `mir_std_str_search_kind`). The
+    /// neighbouring `contains` claim, whose body takes
+    /// the SIMD fast path outside this family, does not
+ 
     #[test]
     fn mir_std_retires_to_string_with_the_alloc_family() {
         assert!(mir_std_retires_claim(
