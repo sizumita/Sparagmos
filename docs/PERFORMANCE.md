@@ -6733,5 +6733,98 @@ touched by this pass.
 | vec_push_sum_s | 0.279 s | 0.66 s | 0.72 s | 2.58x |
 | string_concat_s | 0.267 s | 0.27 s | 0.29 s | 1.09x |
 
+## 2026-12-08 — phase 2, pass 58 (join handle read-back: the demote fiction's element count)
+
+Issue #1241: under the MIR sysroot, a `JoinHandle`
+read back out of a `Vec` reached the join model as
+an ADT value and the run stopped (`type mismatch
+in JoinHandle::join`), in a guest with no
+`Barrier` anywhere; the default configuration
+served it exactly. The handle's model form -- the
+thread's token word under the one-field wrappers
+of the real layout -- does not encode into a
+memory-resident element block's bytes at that
+layout (the layout's inner record carries fields
+the model value does not), so the first element
+write demotes the block and a handle fiction
+takes its place. The demote seeded the fiction
+from the one patched element, whatever the
+block's element count, and every position past
+the fiction's end was misjudged on both sides:
+the handle-held byte route prices an index past
+a demoted block's fiction as a byte position, and
+the handle value -- its wrappers unwrapping to a
+token word that fits in a byte -- was stored as
+that one byte in the block's memory, the element
+write reporting success; the read of the same
+index priced as past the written region and fell
+back to the block's unwritten bytes, decoding
+the real layout with every leaf uninitialised.
+That decoded shape is what the join model
+rejected.
+
+The fix is the shared demote judgement, in
+`write_resolved_typed`: the fiction of a raw
+element block is padded to the block's element
+count with the uninitialised value -- the
+assembly the read side's whole-value load
+already performs for such a block (see
+`elem_block_elements`) -- so positions past the
+first written element are element positions of
+the fiction, priced as such by the byte route
+and the projected read alike. No handle-shaped
+code changes; any element kind that demotes out
+of a memory-resident block takes the same round
+trip.
+
+Proof, all native-identical under the MIR
+sysroot after the fix (and exact in the default
+configuration throughout): two handles pushed
+into a fresh `Vec` and joined (the minimal
+repro; it stopped on the base), four pushes
+crossing two capacity growths of the demoted
+block, the `with_capacity` control shape (its
+fiction is born at the full count and served
+the round trip before), and handles joined out
+of a fixed array. The Barrier battery's
+read-back control is now exact in both
+configurations and its pin is updated; the arc
+rendezvous shapes are unchanged -- their stop
+is at the rendezvous, upstream of any join --
+and stay pinned. No claim retires in this pass:
+the `Barrier` pair stays claimed, blocked by
+the `wait_while` return-place defect (Issue
+#1240), not by this read-back.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,039 passed / 0 failed -- the base's 3,035 plus
+the 4 new battery tests, fully green; the
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run. Workspace 964 passed / 0 failed -- the
+base's 964, unchanged.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). The bench ran while three
+other lanes' suites shared this host; the
+readings sit above pass 56's across the board
+under that load, and the one path this pass
+changes (a demote-time padding loop over a
+block's element count) is not on these kernels'
+paths.
+
+| kernel | legacy ea7df229 | pass 50 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 14.46 s | 2.42x |
+| fib_rec | 9.758 s | 16.85 s | 18.64 s | 1.91x |
+| matmul_kernel | 5.350 s | 10.49 s | 12.40 s | 2.32x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.33 s | 1.75x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.47 s | 1.72x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.63x |
+| vec_push_sum_s | 0.279 s | 0.66 s | 0.92 s | 3.29x |
+| string_concat_s | 0.267 s | 0.27 s | 0.51 s | 1.92x |
+
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
