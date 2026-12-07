@@ -1131,6 +1131,17 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   the engine, so a body-less call in that
 ///   configuration keeps its missing-body failure
 ///   rather than being answered structurally.
+/// - the unicode property table family: the
+///   `core::unicode::unicode_data` skiplist lookup
+///   claims, whose models replay core's `skip_search`
+///   over the property modules' own table statics.
+///   Their real bodies are the same walk -- each
+///   module's `#[inline(never)]` `lookup_slow`,
+///   bottoming out in the shared const-generic
+///   `skip_search` -- over the same statics, which the
+///   program seeds at real addresses; the sysroot's
+///   always-encode-mir build carries the bodies the
+///   shipped rmeta omits (see `mir_std_unicode_kind`).
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1159,6 +1170,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_fs_kind(kind)
             || mir_std_index_kind(kind)
             || mir_std_fmt_method_kind(kind)
+            || mir_std_unicode_kind(kind)
     )
 }
 
@@ -1861,6 +1873,30 @@ fn mir_std_index_kind(kind: Builtin) -> bool {
 /// runtime name fallback does not re-serve it either.
 fn mir_std_fmt_method_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::FmtMethod(_))
+}
+
+/// The [`Builtin`] kinds of the unicode property table
+/// family (see [`mir_std_retires_claim`]): the
+/// `core::unicode::unicode_data` skiplist lookups, one
+/// kind over the eight generated property modules
+/// (`alphabetic`, `case_ignorable`, `cf`,
+/// `cn_planes_0_3`, `default_ignorable_code_point`,
+/// `grapheme_extend`, `lt`, `n`). The claim is judged
+/// per module only because the model dispatches on the
+/// module; the modules' `lookup_slow` bodies are one
+/// generated shape -- a const-assert block over the
+/// tables, then the shared const-generic `skip_search`
+/// over the module's `SHORT_OFFSET_RUNS` and `OFFSETS`
+/// statics -- and the statics are the program's seeded
+/// statics, read at real addresses under the memory
+/// model, so the collected bodies walk the same tables
+/// the model replays. The neighbouring property
+/// modules are a different arrangement and stay as
+/// they are: `lowercase` / `uppercase` answer through
+/// a bitset lookup and `white_space` through a byte
+/// map, shapes no claim names.
+fn mir_std_unicode_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::UnicodeLookupSlow(_))
 }
 
 /// The [`Builtin`] kinds of the io / process-lifecycle family
