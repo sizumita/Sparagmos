@@ -1142,6 +1142,12 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   program seeds at real addresses; the sysroot's
 ///   always-encode-mir build carries the bodies the
 ///   shipped rmeta omits (see `mir_std_unicode_kind`).
+/// - the io `BufGuard` leaf: `BufWriter::flush_buf`'s
+///   guard method, whose model reads the guard's two
+///   fields and answers the unwritten tail of the buffer
+///   itself. Its real body is the same read over the
+///   guard's real layout, bottoming out in the index
+///   family's retired slice-index bodies.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1171,6 +1177,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_index_kind(kind)
             || mir_std_fmt_method_kind(kind)
             || mir_std_unicode_kind(kind)
+            || mir_std_buf_guard_kind(kind)
     )
 }
 
@@ -1914,6 +1921,20 @@ fn mir_std_io_kind(kind: Builtin) -> bool {
             | Builtin::StdStreamLock
             | Builtin::IoSetOutputCapture
     )
+}
+
+/// The [`Builtin`] kind of the io `BufGuard` leaf (see
+/// [`mir_std_retires_claim`]): `BufWriter::flush_buf`'s
+/// guard method, whose model answers the unwritten tail
+/// of the buffer the in-progress flush is draining by
+/// reading the guard's two fields (the borrowed buffer
+/// and the count written so far) itself. The real body
+/// is the same read over the guard's real layout --
+/// `&buffer[written..]`, a slice index over the buffer
+/// the guard borrows -- bottoming out in the index
+/// family's retired bodies.
+fn mir_std_buf_guard_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::BufGuardRemaining)
 }
 
 /// Whether a `Write` method's `Self` type names one of the
