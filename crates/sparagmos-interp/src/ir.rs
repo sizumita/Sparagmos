@@ -2658,6 +2658,21 @@ pub struct Body {
     /// still at hand. Empty for hand-built bodies.
     pub local_field_layouts:
         Vec<sparagmos_mir::FastMap<Vec<usize>, (u64, u64)>>,
+    /// The recorded instance name of each ADT definition this
+    /// body's own types mention under exactly one concrete
+    /// instantiation, keyed by the bare definition name
+    /// (conversion-computed; see `mir_convert`'s
+    /// `body_adt_instance_names`). The IR types drop an ADT's
+    /// generic arguments, so a bare name can denote several
+    /// recorded instances program-wide; within one body — one
+    /// monomorphic instance, its local types substituted —
+    /// the body's own types name the instance the body's
+    /// places denote. A definition the body mentions under
+    /// two different instantiations gets no entry (ambiguous
+    /// in this body too), and neither does one it never
+    /// mentions; consumers then fall back to the program-wide
+    /// reading. Empty for hand-built bodies.
+    pub adt_instance_names: sparagmos_mir::FastMap<String, String>,
     pub blocks: Vec<BasicBlockData>,
     /// Canonical values of the locals whose declared type is
     /// provably zero-sized, indexed by local (conversion-computed;
@@ -2723,6 +2738,7 @@ impl Body {
             char_locals: Vec::new(),
             field_elem_sizes: Vec::new(),
             local_field_layouts: Vec::new(),
+            adt_instance_names: sparagmos_mir::FastMap::default(),
             blocks,
             zst_locals: Vec::new(),
             zst_fields: Vec::new(),

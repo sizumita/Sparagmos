@@ -794,6 +794,7 @@ impl<'a> Converter<'a> {
                 layouts
             })
             .collect();
+        out.adt_instance_names = self.body_adt_instance_names(body);
         out.char_locals = body
             .local_decls
             .iter()
@@ -1051,6 +1052,114 @@ impl<'a> Converter<'a> {
     /// walk (tuples and non-enum ADTs, through instantiated
     /// field types); the empty path records the root type's
     /// own layout.
+    /// The instance name of every ADT definition this body's
+    /// local types mention under exactly one concrete
+    /// instantiation (see `ir::Body::adt_instance_names`).
+    /// The body is one monomorphic instance, so its declared
+    /// types are substituted: walking them while the generic
+    /// arguments are still at hand records, per bare
+    /// definition name, the rendered instance name those
+    /// types denote. A definition mentioned under two
+    /// different instantiations records nothing, and neither
+    /// does an instantiation whose arguments are not concrete
+    /// (a parameter or inference variable renders no recorded
+    /// instance).
+    fn body_adt_instance_names(
+        &self,
+        body: &mir::Body,
+    ) -> sparagmos_mir::FastMap<String, String> {
+        let mut names: sparagmos_mir::FastMap<String, String> =
+            Default::default();
+        let mut ambiguous: Vec<String> = Vec::new();
+        for decl in &body.local_decls {
+            self.collect_adt_instance_names(&decl.ty, &mut names, &mut ambiguous);
+        }
+        names
+    }
+
+    fn collect_adt_instance_names(
+        &self,
+        ty: &mir::Ty,
+        names: &mut sparagmos_mir::FastMap<String, String>,
+        ambiguous: &mut Vec<String>,
+    ) {
+        match ty {
+            mir::Ty::Adt(def, args) => {
+                if !args.is_empty() && args.iter().all(Self::ty_is_concrete) {
+                    let bare = self.def_display_name(def);
+                    let instance = self.concrete_ty_name(ty);
+                    if instance != bare && !ambiguous.contains(&bare) {
+                        match names.get(&bare) {
+                            None => {
+                                names.insert(bare, instance);
+                            }
+                            Some(prev) if *prev == instance => {}
+                            Some(_) => {
+                                names.remove(&bare);
+                                ambiguous.push(bare);
+                            }
+                        }
+                    }
+                }
+                for arg in args {
+                    self.collect_adt_instance_names(arg, names, ambiguous);
+                }
+            }
+            mir::Ty::Tuple(fields) => {
+                for field in fields {
+                    self.collect_adt_instance_names(field, names, ambiguous);
+                }
+            }
+            mir::Ty::Array(elem, _)
+            | mir::Ty::Slice(elem)
+            | mir::Ty::Pat(elem, _) => {
+                self.collect_adt_instance_names(elem, names, ambiguous);
+            }
+            mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => {
+                self.collect_adt_instance_names(inner, names, ambiguous);
+            }
+            mir::Ty::Alias(_, _, args) | mir::Ty::FnDef(_, args) => {
+                for arg in args {
+                    self.collect_adt_instance_names(arg, names, ambiguous);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a type mentions no parameter, bound variable,
+    /// placeholder or inference variable anywhere: only then
+    /// does its rendered instance name denote one recorded
+    /// instance.
+    fn ty_is_concrete(ty: &mir::Ty) -> bool {
+        match ty {
+            mir::Ty::Param(..)
+            | mir::Ty::Bound(_)
+            | mir::Ty::Placeholder(_)
+            | mir::Ty::Infer(_)
+            | mir::Ty::Error => false,
+            mir::Ty::Adt(_, args)
+            | mir::Ty::Closure(_, args)
+            | mir::Ty::Coroutine(_, args)
+            | mir::Ty::CoroutineWitness(_, args)
+            | mir::Ty::FnDef(_, args)
+            | mir::Ty::Alias(_, _, args) => {
+                args.iter().all(Self::ty_is_concrete)
+            }
+            mir::Ty::Array(elem, _)
+            | mir::Ty::Slice(elem)
+            | mir::Ty::Pat(elem, _)
+            | mir::Ty::RawPtr(elem, _)
+            | mir::Ty::Ref(_, elem, _) => Self::ty_is_concrete(elem),
+            mir::Ty::Tuple(fields) => fields.iter().all(Self::ty_is_concrete),
+            mir::Ty::FnPtr(sig) => {
+                sig.inputs.iter().all(Self::ty_is_concrete)
+                    && Self::ty_is_concrete(&sig.output)
+            }
+            _ => true,
+        }
+    }
+
     fn collect_field_layouts(
         &self,
         ty: &mir::Ty,

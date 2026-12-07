@@ -1020,6 +1020,18 @@ impl<'a> Interpreter<'a> {
         shape: &ScalarShape,
         ty: Option<&Ty>,
     ) -> InterpResult<Value> {
+        // A shaped load over a byte-priced element block
+        // whose target steps denominate in the shape's own
+        // width is judged against the byte-denominated
+        // target (see `byte_denominated_shaped_target`).
+        let rewritten;
+        let target = match self.byte_denominated_shaped_target(target, shape, ty) {
+            Some(r) => {
+                rewritten = r;
+                &rewritten
+            }
+            None => target,
+        };
         // The recording `shaped_store` keeps, on the read
         // side (see there).
         if let Resolved::Alloc { id, projection } = target {
@@ -1052,19 +1064,45 @@ impl<'a> Interpreter<'a> {
                 {
                     return Ok(v);
                 }
-                if let Ok(bits) = self.flatten_scalar(&v, shape) {
-                    return self.construct_scalar(bits, shape);
-                }
-                // A sequence-like value base (a byte string or an
-                // element tuple behind a constant pointer) holds
-                // the vector as its consecutive elements, like a
-                // raw block does.
+                // A byte-denominated value base (a byte
+                // string or a string value behind a constant
+                // pointer) holds a word-width load's value as
+                // its consecutive bytes: the typed read of
+                // such a base answers the one byte at the
+                // position, whose flattening the composition
+                // below must precede -- a word scan's value
+                // is the consecutive bytes, not the byte the
+                // projection names. The composition precedes
+                // only at word width and wider: a sub-word
+                // load over the base is a scalar at a byte
+                // position (a char decode's four bytes), whose
+                // value the typed read already names, and
+                // composing it from the base's elements
+                // misjudges it. A composition that cannot
+                // judge the span (a load wider than the
+                // storage) is no verdict either: the load
+                // falls through to the flattening and the
+                // other paths, as it did before. An element
+                // tuple keeps the order below: its elements
+                // are not denominated in bytes, so the typed
+                // read's flattening precedes the composition
+                // there.
                 let seq_base = matches!(
                     target,
                     Resolved::Value(base, _)
-                        if matches!(base, Value::Bytes(_) | Value::Tuple(_))
+                        if matches!(base, Value::Bytes(_) | Value::Str(_))
                 );
-                if elem_block || seq_base {
+                if seq_base && shape.bits() >= 64 {
+                    if let Ok(bits) =
+                        self.shaped_bits_from_elements(frames, target, shape)
+                    {
+                        return self.construct_scalar(bits, shape);
+                    }
+                }
+                if let Ok(bits) = self.flatten_scalar(&v, shape) {
+                    return self.construct_scalar(bits, shape);
+                }
+                if elem_block {
                     let bits = self.shaped_bits_from_elements(frames, target, shape)?;
                     return self.construct_scalar(bits, shape);
                 }

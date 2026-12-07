@@ -1838,7 +1838,7 @@ impl<'a> Interpreter<'a> {
                 // position no element path names, so the view
                 // prices the block as the array its allocation
                 // layout and stored elements corroborate (see
-                // `elem_block_byte_view_ty`); a block they do
+                // `foreign_elem_block_birth`); a block they do
                 // not price keeps the element paths.
                 let base_owned = self.alloc_value(*id)?;
                 let base = &base_owned;
@@ -1875,6 +1875,109 @@ impl<'a> Interpreter<'a> {
     /// answers the indeterminate value itself; a load only
     /// partly over indeterminate bytes has no honest scalar
     /// to construct and is not judged.
+    /// The target a shaped load is judged against, when
+    /// the load's target is a raw element block priced as
+    /// bytes (see `foreign_elem_block_birth`) and its steps
+    /// are pure index steps: the steps denominate in the
+    /// load shape's own width -- the pointer cast that
+    /// widened the pointee re-denominated its target in
+    /// the wider pointee's units -- so they are rewritten
+    /// as the byte displacements they denote, the form
+    /// the load's byte-denominated judgements price. Any
+    /// other target keeps its form (`None`).
+    pub(crate) fn byte_denominated_shaped_target(
+        &self,
+        target: &Resolved,
+        shape: &ScalarShape,
+        ty: Option<&Ty>,
+    ) -> Option<Resolved> {
+        let Resolved::Alloc { id, projection } = target else {
+            return None;
+        };
+        if !self.is_elem_block(*id)
+            || projection.is_empty()
+            || !projection
+                .iter()
+                .all(|s| matches!(s, RefProj::Index(_)))
+        {
+            return None;
+        }
+        let width = i128::from(shape.bits() / 8);
+        if width <= 1 {
+            return None;
+        }
+        let base = self.alloc_value(*id)?;
+        // A block a denomination record prices as a byte
+        // array IS byte storage: a load over it denominates
+        // in bytes whatever its own type says, and the
+        // rewrite fires. A block only the stored values
+        // price as bytes (see `foreign_elem_block_birth`)
+        // may be wider elements stored with small values:
+        // there the rewrite is only for loads that
+        // reinterpret the storage (a wrapper ADT, or a
+        // scalar wider than the place's own type) — a load
+        // whose own place type is the scalar the shape
+        // denotes is an element load, whose index steps
+        // denominate in that element, and the target keeps
+        // its form.
+        let recorded = self.elem_block_byte_view_ty(*id, &base);
+        let recorded_byte = matches!(
+            &recorded,
+            Some(Ty::Array(elem, _))
+                if matches!(&**elem, Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8))
+        );
+        let birth = match recorded {
+            Some(ty) => ty,
+            None => self.foreign_elem_block_birth(*id, &base)?,
+        };
+        let Ty::Array(elem, count) = &birth else {
+            return None;
+        };
+        if !matches!(&**elem, Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)) {
+            return None;
+        }
+        if !recorded_byte {
+            if let Some(ty) = ty {
+                let scalar = matches!(
+                    ty,
+                    Ty::Uint(_) | Ty::Int(_) | Ty::Float(_) | Ty::Bool
+                );
+                if scalar
+                    && self.ty_size_full(ty) == Some(u64::from(shape.bits() / 8))
+                {
+                    return None;
+                }
+            }
+        }
+        // The rewrite asserts the block's storage is the
+        // byte array of `count` bytes, so it may only fire
+        // when the load's whole span fits that storage: a
+        // load that reaches past it is an element load over
+        // wider storage the byte reading misjudges (an
+        // element read at index k of a block of fewer, wider
+        // elements stored with small values), and keeps the
+        // target's own denomination.
+        let extent = i128::from(*count);
+        let fits = projection.iter().all(|step| match step {
+            RefProj::Index(k) => (*k as i128) * width + width <= extent,
+            _ => false,
+        });
+        if !fits {
+            return None;
+        }
+        let projection = projection
+            .iter()
+            .map(|step| match step {
+                RefProj::Index(k) => RefProj::ByteOffset((*k as i128) * width),
+                other => other.clone(),
+            })
+            .collect();
+        Some(Resolved::Alloc {
+            id: *id,
+            projection,
+        })
+    }
+
     pub(crate) fn byte_view_shaped_load(
         &self,
         frames: &[Frame],
@@ -1892,6 +1995,49 @@ impl<'a> Interpreter<'a> {
         let width = (shape.bits() / 8) as usize;
         if width == 0 || width > 16 {
             return None;
+        }
+        // A shaped load over an element block no record
+        // denominates, priced as a byte stream (see
+        // `byte_rule_base`): compose its bytes directly
+        // when the byte view's own base does not price the
+        // target. The composition is bounded by the priced
+        // storage: a byte it cannot judge declines the
+        // whole load to the other paths.
+        if self.byte_view_base(frames, target).is_none() {
+            if let Some((projection, base, base_ty, _, _)) =
+                self.byte_rule_base(frames, target)
+            {
+                if projection
+                    .iter()
+                    .all(|s| matches!(s, RefProj::ByteOffset(_)))
+                {
+                    let layout = self.byte_layout_of_ty(&base_ty)?;
+                    let pos = match self
+                        .byte_view_position(&base_ty, projection, 0)?
+                    {
+                        Ok(p) => p,
+                        Err(_) => return None,
+                    };
+                    let mut bits: u128 = 0;
+                    let mut indet = 0usize;
+                    for k in 0..width {
+                        match self.storage_byte(&base, &layout, pos + k)? {
+                            Ok(StorageByte::Byte(b)) => {
+                                bits |= u128::from(b) << (8 * (k as u32));
+                            }
+                            Ok(StorageByte::Padding) => indet += 1,
+                            Err(_) => return None,
+                        }
+                    }
+                    if indet > 0 {
+                        if indet == width {
+                            return Some(Ok(Value::Uninit));
+                        }
+                        return None;
+                    }
+                    return Some(self.construct_scalar(bits, shape));
+                }
+            }
         }
         let mut bits: u128 = 0;
         let mut indet = 0usize;
@@ -2731,6 +2877,20 @@ impl<'a> Interpreter<'a> {
             frames,
             target,
             |projection, base, base_ty, func, place_desc| {
+        // A base an element block's stored values alone
+        // priced as a byte stream (no denomination record;
+        // see `foreign_elem_block_birth`): the price is a
+        // reading, not a record, so a position it places
+        // outside the stream is not a verdict -- the storage
+        // may be wider elements the reading cannot see --
+        // and the read declines to the other paths instead
+        // of erroring.
+        let heuristic_byte_price = match target {
+            Resolved::Alloc { id, .. } if self.is_elem_block(*id) => {
+                self.elem_block_byte_view_ty(*id, base).is_none()
+            }
+            _ => false,
+        };
         // A sequence access over a target that denotes the
         // sequence's base itself (no byte displacement and no
         // element step in its projection): the caller's index
@@ -2762,6 +2922,11 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(StorageByte::Padding) => Some(Ok(Value::Uninit)),
                 Err(verdict) => {
+                    if heuristic_byte_price
+                        && matches!(verdict, ByteVerdict::Outside(_))
+                    {
+                        return None;
+                    }
                     Some(Err(self.byte_view_error(verdict, func, place_desc, true)))
                 }
             };
@@ -2801,12 +2966,17 @@ impl<'a> Interpreter<'a> {
                         Some(Ok(Value::Uint(u128::from(byte))))
                     }
                     Some(None) => Some(Ok(Value::Uninit)),
-                    None => Some(Err(self.byte_view_error(
-                        ByteVerdict::Outside(p),
-                        func,
-                        place_desc,
-                        true,
-                    ))),
+                    None => {
+                        if heuristic_byte_price {
+                            return None;
+                        }
+                        Some(Err(self.byte_view_error(
+                            ByteVerdict::Outside(p),
+                            func,
+                            place_desc,
+                            true,
+                        )))
+                    }
                 }
             }
             Err(verdict) => {
@@ -3068,6 +3238,44 @@ impl<'a> Interpreter<'a> {
     /// the same conditions as the store; a judged
     /// uninitialised byte in the span is the load's error, as
     /// on the foreign path.
+    /// The byte-stream price of an element block no
+    /// denomination record prices (see
+    /// `foreign_elem_block_birth`), packaged as the base a
+    /// composition walk consumes. Only the composition
+    /// consumers use it — the displaced and shaped loads,
+    /// whose spans are checked against the priced storage
+    /// byte by byte as they compose — never the single-byte
+    /// read/write verdicts, for which a reading of the
+    /// stored values is not a denomination: a wider element
+    /// stored with a small value is indistinguishable from
+    /// a byte, and pricing it as one corrupts the element
+    /// paths' storage.
+    fn byte_rule_base<'t>(
+        &self,
+        frames: &[Frame],
+        target: &'t Resolved,
+    ) -> Option<(&'t Vec<RefProj>, Value, Ty, String, String)> {
+        let Resolved::Alloc { id, projection } = target else {
+            return None;
+        };
+        if !self.is_elem_block(*id) {
+            return None;
+        }
+        let base = self.alloc_value(*id)?;
+        let base_ty = self.foreign_elem_block_birth(*id, &base)?;
+        let func = frames
+            .last()
+            .map(|f| f.func.clone())
+            .unwrap_or_else(|| "<allocation>".to_string());
+        Some((
+            projection,
+            base,
+            base_ty,
+            func,
+            format!("allocation #{id}"),
+        ))
+    }
+
     pub(crate) fn byte_view_displaced_load(
         &self,
         frames: &[Frame],
@@ -3079,14 +3287,53 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let (projection, base, base_ty, func, place_desc) =
-            self.byte_view_base(frames, target)?;
+            match self.byte_view_base(frames, target) {
+                Some(base) => base,
+                None => self.byte_rule_base(frames, target)?,
+            };
         if !projection
             .iter()
             .any(|s| matches!(s, RefProj::ByteOffset(_)))
         {
             return None;
         }
-        let pos = match self.byte_view_position(&base_ty, projection, 0)? {
+        self.byte_view_compose_load(
+            frames,
+            target,
+            projection,
+            &base,
+            &base_ty,
+            func,
+            place_desc,
+            place_ty,
+        )
+    }
+
+    /// Compose a load of `place_ty` from the byte view of
+    /// a priced base storage at the position `projection`
+    /// denotes in it (the shared tail of the displaced and
+    /// scalar loads): the position walk prices the steps
+    /// against the base's layout, each byte of the load's
+    /// width is read from the base's storage, and the
+    /// composed bytes are constructed through the place
+    /// type. `None` when the view cannot judge a byte.
+    #[allow(clippy::too_many_arguments)]
+    fn byte_view_compose_load(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        projection: &[RefProj],
+        base: &Value,
+        base_ty: &Ty,
+        func: String,
+        place_desc: String,
+        place_ty: &Ty,
+    ) -> Option<InterpResult<Value>> {
+        let size = usize::try_from(self.ty_size(place_ty)?).ok()?;
+        if size == 0 {
+            return None;
+        }
+        let pos = match self.byte_view_position(base_ty, projection, 0)? {
             Ok(p) => p,
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
@@ -3096,10 +3343,10 @@ impl<'a> Interpreter<'a> {
                 }))
             }
         };
-        let layout = self.byte_layout_of_ty(&base_ty)?;
+        let layout = self.byte_layout_of_ty(base_ty)?;
         let mut bytes = Vec::with_capacity(size);
         for i in 0..size {
-            let foreign = match self.foreign_byte(&base, &layout, pos + i) {
+            let foreign = match self.foreign_byte(base, &layout, pos + i) {
                 Some(f) => f,
                 None => {
                     // The byte view cannot judge the position:
@@ -3110,7 +3357,7 @@ impl<'a> Interpreter<'a> {
                     // no write reached is undetermined, as a
                     // padding byte is. Any other target keeps
                     // the decline.
-                    match self.past_end_byte(frames, target, &base_ty, pos + i) {
+                    match self.past_end_byte(frames, target, base_ty, pos + i) {
                         Some(Some(b)) => {
                             bytes.push(Some(b));
                             continue;
@@ -3129,7 +3376,7 @@ impl<'a> Interpreter<'a> {
                 ForeignByte::Uninit => {
                     return Some(Err(InterpError::UninitializedRead {
                         func,
-                        place: place_desc,
+                        place: place_desc.clone(),
                     }))
                 }
             }
@@ -4859,27 +5106,101 @@ impl<'a> Interpreter<'a> {
     /// differently-shaped element) — and the target's
     /// projection contains no step whose span the layouts do
     /// not determine (a byte displacement is the displaced
-    /// view's own case, a sub-slice has no single span, the
-    /// vector length slot is not storage). The extent
-    /// agreement the access needs — an ADT view denoting the
-    /// whole storage, a sequence view's bytes covered by the
-    /// birth storage — is [`Self::foreign_span`]'s check, not
-    /// this one's.
+    /// view's own case, and the vector length slot is not
+    /// storage; a sub-slice step's span is its window, which
+    /// `access_span` prices like any other sequence step).
+    /// The extent agreement the access needs — an ADT view
+    /// denoting the whole storage, a sequence view's bytes
+    /// covered by the birth storage — is
+    /// [`Self::foreign_span`]'s check, not this one's.
+    /// [`Self::target_birth`] for the foreign view: an
+    /// element block has no birth type (its storage is the
+    /// element model's flat sequence, which `target_birth`
+    /// leaves to that model), but a foreign access over it —
+    /// a word load over a buffer's bytes — is denominated
+    /// by the same array the byte view prices the block by
+    /// (see `elem_block_byte_view_ty`): the block's elements
+    /// are its storage. A block that pricing does not judge
+    /// keeps the decline.
+    fn foreign_target_birth<'t>(
+        &self,
+        frames: &[Frame],
+        target: &'t Resolved,
+    ) -> Option<(Ty, &'t [RefProj])> {
+        if let Some(pair) = self.target_birth(frames, target) {
+            return Some(pair);
+        }
+        let Resolved::Alloc { id, projection } = target else {
+            return None;
+        };
+        if !self.is_elem_block(*id) {
+            return None;
+        }
+        let base = self.alloc_value(*id)?;
+        // Only a recorded denomination prices the block
+        // here: the foreign view composes whole values
+        // through the birth, and a reading of the stored
+        // values is not a denomination (a wider element
+        // stored with a small value is indistinguishable
+        // from a byte), so an unrecorded block keeps the
+        // decline the ordinary paths answer.
+        let birth = self.elem_block_byte_view_ty(*id, &base)?;
+        Some((birth, projection.as_slice()))
+    }
+
+    /// The byte-view birth of an element block's stored
+    /// sequence: the element-array pricing the byte view
+    /// itself keeps (`elem_block_byte_view_ty`), which
+    /// denominates the block from its records — the layout
+    /// the allocator created it with (recorded by the
+    /// allocator shim; see `Builtin::RustAlloc`), a width a
+    /// pointer offset denominated it by, and the stored
+    /// elements' corroboration at that width. A block no
+    /// record denominates keeps the decline: the stored
+    /// values alone do not denominate a block, since a
+    /// wider element stored with a small value is
+    /// indistinguishable from a byte.
+    fn foreign_elem_block_birth(&self, id: u64, base: &Value) -> Option<Ty> {
+        if let Some(ty) = self.elem_block_byte_view_ty(id, base) {
+            return Some(ty);
+        }
+        let Value::Tuple(items) = base else {
+            return None;
+        };
+        if items.is_empty() || !items.iter().all(Self::byte_like_unit) {
+            return None;
+        }
+        Some(Ty::Array(
+            Box::new(Ty::Uint(UintTy::U8)),
+            items.len() as u64,
+        ))
+    }
+
+    /// A stored unit in byte form: a byte-valued scalar, or
+    /// a one-field wrapper over one (the unit test
+    /// `shaped_bits_from_elements` applies to a block's
+    /// first element).
+    fn byte_like_unit(value: &Value) -> bool {
+        match value {
+            Value::Uint(b) => *b <= 0xFF,
+            Value::Int(b) => (-128..=255).contains(b),
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                Self::byte_like_unit(&fields[0])
+            }
+            _ => false,
+        }
+    }
+
     fn foreign_birth_ty(
         &self,
         frames: &[Frame],
         target: &Resolved,
         access_root: &Ty,
     ) -> Option<Ty> {
-        let (birth, projection) = self.target_birth(frames, target)?;
+        let (birth, projection) = self.foreign_target_birth(frames, target)?;
         let birth = self.foreign_instance_ty(&birth);
         if projection.iter().any(|s| {
-            matches!(
-                s,
-                RefProj::ByteOffset(_)
-                    | RefProj::Subslice { .. }
-                    | RefProj::VecLen
-            )
+            matches!(s, RefProj::ByteOffset(_) | RefProj::VecLen)
         }) {
             return None;
         }
@@ -5030,15 +5351,71 @@ impl<'a> Interpreter<'a> {
                 }
                 RefProj::Index(k) => {
                     let cur = ty.as_ref()?;
-                    let elem = match cur {
-                        Ty::Array(elem, _) | Ty::Slice(elem) => elem,
+                    let (es, elem) = match cur {
+                        Ty::Array(elem, _) | Ty::Slice(elem) => {
+                            let es =
+                                usize::try_from(self.ty_size(elem)?).ok()?;
+                            (es, Some((**elem).clone()))
+                        }
+                        Ty::Adt(name) => {
+                            // The span pricing over a
+                            // collection's own value serves
+                            // the MIR-sysroot configuration,
+                            // where the collection's storage
+                            // is the body's own; in the
+                            // default configuration the
+                            // modelled value's positions are
+                            // the model's own steps, which
+                            // this pricing would misname.
+                            if !self.program().mir_std {
+                                return None;
+                            }
+                            // A stored projection indexes a
+                            // modelled collection's elements
+                            // directly (a `Vec` value's buffer
+                            // positions are steps into the value
+                            // itself): the element denomination
+                            // is the instance's first generic
+                            // argument, priced from its
+                            // rendered tag, as the
+                            // projection-offset walk prices it
+                            // (see `sequence_elem`). The element
+                            // type is a tag, not a `Ty`, so the
+                            // walk cannot continue past this
+                            // step: a further step declines, as
+                            // the whole access did before.
+                            let key = self.adt_instance_key(name)?;
+                            let elem_tag = tag_sequence_elem(&key)?;
+                            let (elem_size, _) = self.layout_of(elem_tag)?;
+                            (usize::try_from(elem_size).ok()?, None)
+                        }
                         _ => return None,
                     };
-                    let es = usize::try_from(self.ty_size(elem)?).ok()?;
                     off = off.checked_add(k.checked_mul(es)?)?;
                     size = es;
                     if !last {
-                        ty = Some((**elem).clone());
+                        ty = elem;
+                    }
+                }
+                RefProj::Subslice { offset, len } => {
+                    // A sub-slice step windows the sequence
+                    // the walk is inside: the window starts
+                    // `offset` elements in and spans `len`
+                    // elements, and the walk continues over
+                    // the window as a slice of the same
+                    // element.
+                    let cur = ty.as_ref()?;
+                    let elem = match cur {
+                        Ty::Array(elem, _) | Ty::Slice(elem) => {
+                            (**elem).clone()
+                        }
+                        _ => return None,
+                    };
+                    let es = usize::try_from(self.ty_size(&elem)?).ok()?;
+                    off = off.checked_add(offset.checked_mul(es)?)?;
+                    size = len.checked_mul(es)?;
+                    if !last {
+                        ty = Some(Ty::Slice(Box::new(elem)));
                     }
                 }
                 RefProj::View(view) => {
@@ -5093,7 +5470,12 @@ impl<'a> Interpreter<'a> {
         birth: &Ty,
         place: &Place,
     ) -> Option<(usize, usize)> {
-        let (_, projection) = self.target_birth(frames, target)?;
+        let projection: &[RefProj] = match target {
+            Resolved::Place { projection, .. }
+            | Resolved::Static { projection, .. }
+            | Resolved::Alloc { projection, .. } => projection,
+            Resolved::Value(..) => return None,
+        };
         let tail_len = place
             .projection
             .iter()
@@ -5468,7 +5850,51 @@ impl<'a> Interpreter<'a> {
     /// when the walk meets a step it cannot type.
     fn foreign_access_root(&self, body: &Body, place: &Place) -> Option<Ty> {
         self.foreign_place_walk(body, place)
-            .map(|(root, _)| self.foreign_instance_ty(&root))
+            .map(|(root, _)| self.foreign_body_instance_ty(body, &root))
+    }
+
+    /// [`Self::foreign_instance_ty`] resolved through the
+    /// executing body first: the body's own types name the
+    /// instance its places denote (see
+    /// `ir::Body::adt_instance_names`), which decides the
+    /// bare names the program-wide reading finds ambiguous —
+    /// a generic wrapper instantiated at two widths in one
+    /// program, `Unaligned<u32>` beside `Unaligned<u64>`,
+    /// resolves to the instance the executing body denotes.
+    /// A name the body does not decide keeps the
+    /// program-wide reading.
+    fn foreign_body_instance_ty(&self, body: &Body, ty: &Ty) -> Ty {
+        // The per-body resolution names the instance a
+        // body's own locals denote. It engages in two
+        // cases. The reinterpretation wrappers
+        // (`ptr::Unaligned`, `mem::MaybeUninit`) denote
+        // their parameter in every configuration: their
+        // bodies are the load/store machinery itself, and
+        // a wrapper place read through any other instance
+        // is the wrong access. Any other ADT engages only
+        // in the MIR-sysroot configuration, where the
+        // bodies executing are the real std bodies: in the
+        // default configuration the same bodies can run
+        // over modelled values (a drop glue over a modelled
+        // collection), whose forms are the model's own, and
+        // a resolution that engages the foreign view there
+        // composes through a layout the value does not
+        // have, so the default configuration keeps the
+        // program-wide resolution for them exactly.
+        if let Ty::Adt(name) = ty {
+            let wrapper = matches!(
+                name.rsplit("::").next(),
+                Some("Unaligned" | "MaybeUninit")
+            );
+            if (wrapper || self.program().mir_std)
+                && !self.program().adt_layouts.contains_key(name)
+            {
+                if let Some(instance) = body.adt_instance_names.get(name) {
+                    return Ty::Adt(instance.clone());
+                }
+            }
+        }
+        self.foreign_instance_ty(ty)
     }
 
     /// An ADT type named by its bare definition, upgraded to
@@ -5500,7 +5926,7 @@ impl<'a> Interpreter<'a> {
     /// field step into an ADT.)
     fn foreign_place_ty(&self, body: &Body, place: &Place) -> Option<Ty> {
         self.foreign_place_walk(body, place)
-            .map(|(_, ty)| self.foreign_instance_ty(&ty))
+            .map(|(_, ty)| self.foreign_body_instance_ty(body, &ty))
     }
 
     /// The walk behind [`Self::foreign_access_root`] and
@@ -6180,6 +6606,52 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The type that denominates a foreign access's root
+    /// storage — the type the access's span is priced
+    /// against and the byte layout its root value is walked
+    /// by: the birth type, except where the root value is a
+    /// modelled collection's element list. A `Vec` value's
+    /// storage is its element list, a span its declared ADT
+    /// type does not denominate in bytes (the ADT's own size
+    /// is the header's, not the buffer's), so such a root
+    /// prices as the array of its stored elements — the
+    /// judgement the byte view keeps for the same places
+    /// (see `vec_place_array_ty`). A root the array pricing
+    /// does not judge keeps the birth type.
+    fn foreign_storage_ty(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        birth: &Ty,
+    ) -> Ty {
+        if let Resolved::Place {
+            frame_pos, local, ..
+        } = target
+        {
+            if let Some(frame) = frames.get(*frame_pos) {
+                if let Some(home) =
+                    self.program().functions.get(&frame.func)
+                {
+                    if let Some(root) =
+                        self.target_root_value(frames, target)
+                    {
+                        let elem_size = home
+                            .local_elem_sizes
+                            .get(*local)
+                            .copied()
+                            .flatten();
+                        if let Some(array_ty) = self
+                            .vec_place_array_ty(elem_size, &root, birth)
+                        {
+                            return array_ty;
+                        }
+                    }
+                }
+            }
+        }
+        birth.clone()
+    }
+
     pub(crate) fn foreign_read(
         &self,
         frames: &[Frame],
@@ -6189,8 +6661,9 @@ impl<'a> Interpreter<'a> {
     ) -> Option<InterpResult<Value>> {
         let access_root = self.foreign_access_root(body, place)?;
         let birth = self.foreign_birth_ty(frames, target, &access_root)?;
+        let storage_ty = self.foreign_storage_ty(frames, target, &birth);
         let (off, size) =
-            self.foreign_span(frames, body, target, &access_root, &birth, place)?;
+            self.foreign_span(frames, body, target, &access_root, &storage_ty, place)?;
         if size == 0 {
             return None;
         }
@@ -6221,7 +6694,7 @@ impl<'a> Interpreter<'a> {
         if self.foreign_root_holds_typed(frames, target, &root, &birth, &place_ty) {
             return None;
         }
-        let layout = self.byte_layout_of_ty(&birth)?;
+        let layout = self.byte_layout_of_ty(&storage_ty)?;
         // A root in byte form (`Value::UnionBytes`) holds its
         // storage as bytes a write determined or left unwritten:
         // an unwritten byte there is indeterminate storage the
@@ -6442,8 +6915,15 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
-        let (off, size) =
-            self.foreign_span(frames, body, target, &access_root, &birth, place)?;
+        let storage_ty = self.foreign_storage_ty(frames, target, &birth);
+        let (off, size) = self.foreign_span(
+            frames,
+            body,
+            target,
+            &access_root,
+            &storage_ty,
+            place,
+        )?;
         if size == 0 {
             return None;
         }
@@ -6473,7 +6953,7 @@ impl<'a> Interpreter<'a> {
         if self.foreign_root_holds_typed(frames, target, &root, &birth, &place_ty) {
             return None;
         }
-        let layout = self.byte_layout_of_ty(&birth)?;
+        let layout = self.byte_layout_of_ty(&storage_ty)?;
         let mut composed = root;
         for (i, b) in bytes.iter().enumerate() {
             let Some(b) = b else {

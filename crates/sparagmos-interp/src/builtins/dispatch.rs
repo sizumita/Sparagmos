@@ -12195,6 +12195,18 @@ impl<'a> Interpreter<'a> {
                 }) else {
                     return Ok(Value::Ref(RefTarget::Null));
                 };
+                // The shim is the one place that knows the
+                // layout this block was created with: keep it
+                // on record, so the block's denomination
+                // judgements (the byte view's element pricing)
+                // can divide the layout by the stored element
+                // count instead of declining for want of a
+                // record the accesses themselves never leave.
+                if let (Ok(size), Ok(align)) =
+                    (u64::try_from(size), u64::try_from(align))
+                {
+                    self.record_alloc_layout(id, size, align);
+                }
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
@@ -12260,6 +12272,15 @@ impl<'a> Interpreter<'a> {
                 let Some(id) = new_id else {
                     return Ok(Value::Ref(RefTarget::Null));
                 };
+                // As at `__rust_alloc`: the moved block's new
+                // layout is on record for its denomination
+                // judgements.
+                if let (Ok(size), Ok(align)) = (
+                    u64::try_from(new_size),
+                    u64::try_from(realloc_align),
+                ) {
+                    self.record_alloc_layout(id, size, align);
+                }
                 Ok(Value::Ref(RefTarget::Alloc {
                     id,
                     projection: Vec::new(),
