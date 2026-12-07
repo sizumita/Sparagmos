@@ -3198,21 +3198,22 @@ impl<'a> Converter<'a> {
                         // concrete value, exactly as it does for
                         // a `dyn` argument.
                         .or_else(|| {
-                            // Under the MIR sysroot the fmt
-                            // traits execute from std's own
-                            // MIR: a call on a trait object
-                            // dispatches through its vtable
-                            // to the concrete impl body (the
-                            // dispatch branch below), never to
-                            // the structural engine, whose
+                            // Under the MIR sysroot the
+                            // claim is retired (see
+                            // `mir_std_fmt_method_kind`):
+                            // the fmt traits execute from
+                            // the impl bodies conversion
+                            // collected -- std's own MIR,
+                            // dispatched through the
+                            // vtable for a trait object --
+                            // never from the structural
+                            // engine, whose
                             // captured-Formatter model the
                             // real Formatter value cannot
-                            // serve.
-                            if self.mir_std
-                                && raw_generic_args
-                                    .first()
-                                    .is_some_and(|ty| dyn_traits_in(ty).is_some())
-                            {
+                            // serve. A body-less call in
+                            // that configuration keeps its
+                            // missing-body failure instead.
+                            if self.mir_std {
                                 return None;
                             }
                             if raw_generic_args.first().is_some() {

@@ -6377,3 +6377,112 @@ small median of 5).
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-07 — phase 2, pass 55 (fmt trait-method leaf)
+
+This pass retires the one claim of census family
+(b)-12: `Builtin::FmtMethod` — the `core::fmt`
+trait methods themselves (`Display::fmt`,
+`Debug::fmt`, the radix, exponent and pointer
+traits), named by their plain trait path and
+served, when a UFCS call's `Self` instance had no
+converted body, by the structural fmt engine. The
+claim is deliberately absent from `lookup` (the
+registry gates collection, and a collected impl
+body must always win), so the retirement reaches
+it through its own lookup: the new predicate
+`mir_std_fmt_method_kind` joins the
+`mir_std_retires_claim` chain, which now resolves
+the kind through `fmt_trait_method` as well, and
+the external-callee conversion's `fmt_trait_method`
+arm no longer claims a call under the MIR sysroot
+configuration (it previously excepted only `dyn`
+`Self` types). The default configuration is
+unchanged. Census effect on landing: family
+(b)-12 closes, retireable backlog 81 → 80.
+
+The measured basis is a probe matrix of guest
+wrappers forwarding by UFCS to a field's `fmt`,
+across the primitive, string, sequence, aggregate
+and wrapper `Self` types, the radix and exponent
+traits, guest-on-guest forwarding, trait objects,
+the `fmt` fn taken as a value, and method-call
+forwarding as a control: native-identical (exit
+code, stdout, stderr) in both configurations on
+every pinned shape. The withdrawal was also
+measured directly with the `FmtMethod` dispatch
+arm instrumented: in the default configuration
+the engine serves these UFCS calls (3–6 per
+guest); under the MIR sysroot it served none of
+them, on the base commit or with this change —
+conversion already binds the collected impl
+bodies there, so the change is
+behaviour-preserving across the matrix and makes
+the configuration's rule uniform (a body-less
+trait-method call keeps its missing-body failure
+instead of being answered structurally). The new
+battery `driver_fmt_method_retire` (15 tests)
+pins the shapes, including the MIR-only ones
+(the fn-value route, the exponent traits,
+`Duration`'s human Debug rendering, the IPv6
+`Display` body) whose default-configuration
+service is the engine's or a model's, with the
+divergences recorded in the battery's header.
+
+Three neighbouring shapes are measured
+remainders, identical on the base commit and not
+this family's claim (the claim names plain trait
+paths only): a guest type generic over a lifetime
+cannot find its own `fmt` body under the instance
+name the `Argument` route hands out, under the
+MIR sysroot; `Box<dyn Display>`'s forwarding body
+stops on a read of an uninitialized place in that
+configuration; and the `i128` `Display` body
+trips the stdout capture's borrow flag there
+(`RefCell already borrowed` before printing).
+`Pointer::fmt` forwarding prints the receiver's
+real guest address under the MIR sysroot and
+cannot be served by the engine at all in the
+default configuration.
+
+Suites, recounted from the raw `test result`
+lines (`--no-fail-fast`, SPARAGMOS_MIR_SYSROOT
+unset): driver 3,017 passed / 0 failed — the
+base's 3,002 plus the 15 new battery tests, fully
+green; the stdout-memory guest and the tostring
+growth guest both completed unaided on this host
+this run (the latter ~17 minutes of CPU under
+shared load). Workspace 963 passed / 0 failed —
+the base's 962 plus the one new
+retirement-predicate unit test.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). The kernels were timed
+directly because `scripts/bench.py`'s stage
+helper does not compile on current main
+(pre-existing API drift: the helper's
+`InterpConfig` literal and `fn_names` map type
+predate current fields); the table's methodology
+is the end-to-end one stated here. No kernel's
+code path is touched by this pass (the change is
+in the claim registry and one conversion arm);
+the readings were taken with other lanes active
+on the host and sit at the high side of each
+kernel's recent range.
+
+| kernel | legacy ea7df229 | pass 53 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.57 s | 12.32 s | 2.06x |
+| fib_rec | 9.758 s | 16.49 s | 16.65 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.33 s | 10.45 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.67x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.43 s | 1.57x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.67 s | 0.72 s | 2.56x |
+| string_concat_s | 0.267 s | 0.28 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 2.06x this pass, inside the range
+it fluctuates in around the gate.
