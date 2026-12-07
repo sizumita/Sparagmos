@@ -1172,10 +1172,14 @@ pub enum Builtin {
     /// the error is `EINTR`.
     IoIsInterrupted,
     /// `std::io::BufWriter::<W>::flush_buf`'s
-    /// `BufGuard::remaining(&self) -> usize`: the number of
-    /// buffered bytes the in-progress flush has not yet
-    /// written (`buffer.len() - written` over the guard's
-    /// two fields). No MIR body is available for it.
+    /// `BufGuard::remaining(&self) -> &[u8]`: the unwritten
+    /// tail of the buffer the in-progress flush is draining
+    /// (`&buffer[written..]` over the guard's two fields).
+    /// With the sysroot built by `-Zalways-encode-mir` the
+    /// method's body is collected from std's own MIR, and
+    /// the kind retires with the io `BufGuard` leaf family
+    /// (see `mir_std_buf_guard_kind`); the model serves
+    /// every other configuration.
     BufGuardRemaining,
     /// `std::net::ToSocketAddrs::to_socket_addrs`: name
     /// resolution into the modelled address iterator (see

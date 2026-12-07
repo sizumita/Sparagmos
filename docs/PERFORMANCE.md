@@ -6828,3 +6828,102 @@ paths.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-08 — phase 2, pass 59 (io BufGuard leaf)
+
+This pass retires the one claim of census family
+(b)-14: `Builtin::BufGuardRemaining` —
+`std::io::BufWriter::<W>::flush_buf`'s
+`BufGuard::remaining(&self) -> &[u8]`, the
+unwritten tail of the buffer the in-progress
+flush is draining, which the model answered by
+reading the guard's two fields (the borrowed
+buffer and the count written so far) itself. The
+new predicate `mir_std_buf_guard_kind` joins the
+`mir_std_retires_claim` chain at its tail; under
+the MIR sysroot configuration the method's body
+is collected from std's own MIR — `&buffer[written..]`,
+a slice index over the buffer the guard borrows,
+bottoming out in the index family's retired
+bodies — and the guard's own drop glue is
+collected with it, so the tail the guard
+restores into the writer's buffer on the error
+and unwind exits is restored by std's code as
+well. The default configuration is unchanged.
+Census effect on landing: family (b)-14 closes,
+retireable backlog 79 → 78.
+
+The measured basis is a seven-guest battery
+(`driver_buf_guard_retire`), every expectation
+the native run of the same guest (rustc 1.100.0,
+`-O`): a short-writing inner writer (the
+remaining slice re-read after every partial
+write), an inner error mid-flush (the guard
+restores the unwritten tail — `buffer()` reads
+`lo world` back and a second flush drains it), a
+zero-writing inner writer (`WriteZero`, the
+whole buffer kept), repeated flushes at
+capacity 4, a full default capacity drained
+through the guard (the chunk sequence
+1000×8 + 192 + 1 makes the split observable), a
+panic in the inner writer mid-flush (the guard
+restores the tail while the unwind passes
+through it; the caught guest then drains it),
+and the `LineWriter` route into the same
+`flush_buf`. Under the MIR sysroot every shape
+is native-identical in exit code and stdout;
+the panic shape's stderr names the writer's
+message (its thread-id word is the runtime's
+own, so only the message is pinned).
+
+In the default configuration the model keeps
+serving the method, and the shapes split where
+they split on the base commit: the `BufWriter`
+shapes stop at the guard's `Drop` terminator —
+the conversion drop-glue planner has no plan
+for the function-local `BufGuard` type in that
+configuration, a pre-existing planner gap
+outside this family (the `driver_run` write
+battery pins the same stop) — with the stdout
+prefix the served flush loop produced, and the
+`LineWriter` shape stops earlier still, on the
+shim's unconverted `memrchr_aligned` call,
+before any flush is reached. Both stops are
+pinned as the battery's default halves.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,042 passed / 0 failed — the base's 3,035 plus
+the 7 new battery tests, fully green; the
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run. Workspace 965 passed / 0 failed — the
+base's 964 plus the one new
+retirement-predicate unit test.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5). No kernel's code path is
+touched by this pass (the change is a claim
+predicate, its registry documentation and
+tests); the readings were taken while this
+lane's own suites and other lanes shared the
+host and sit at the high side of each kernel's
+recent range.
+
+| kernel | legacy ea7df229 | pass 56 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.30 s | 14.15 s | 2.36x |
+| fib_rec | 9.758 s | 17.93 s | 22.73 s | 2.33x |
+| matmul_kernel | 5.350 s | 10.73 s | 10.60 s | 1.98x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.44 s | 1.63x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.72 s | 0.87 s | 3.12x |
+| string_concat_s | 0.267 s | 0.29 s | 0.31 s | 1.14x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 2.36x this pass under the shared
+load noted above, above the range it fluctuates
+in around the gate on a quieter host.

@@ -536,6 +536,21 @@ mod tests {
         assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
     }
 
+    /// The io `BufGuard` leaf retires under a MIR
+    /// sysroot: `BufWriter::flush_buf`'s guard method is
+    /// served by std's own body in that configuration.
+    /// The enclosing `flush_buf` name itself is claimed
+    /// by no model, so it does not enter the predicate.
+    #[test]
+    fn mir_std_retires_buf_guard_remaining() {
+        assert!(mir_std_retires_claim(
+            "std::io::BufWriter::<W>::flush_buf::BufGuard::remaining"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::io::BufWriter::<W>::flush_buf"
+        ));
+    }
+
     /// The `str` / `OsStr` residual surface retires under
     /// a MIR sysroot: the byte-level `str` reads and
     /// slices, the pattern predicates and trims, and the
