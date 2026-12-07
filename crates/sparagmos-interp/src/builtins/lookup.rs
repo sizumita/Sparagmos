@@ -1102,6 +1102,19 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   open entry -- the `std::sys::fs` layer -- stays
 ///   claimed at the shim boundary in every
 ///   configuration.
+/// - the index family: the `Index` / `IndexMut` method
+///   claims, whose models read the receiver as a
+///   sequence and compute the index-failure reports
+///   themselves through the shared message helpers.
+///   Their real bodies are the impl bodies the compiler
+///   itself selected for each call -- the slice, array,
+///   `Vec`, `String` and `str` impls, a map's key
+///   lookup, a guest's own impl -- running on the
+///   real-address memory model; the failure leaves they
+///   bottom out in are the panic-report family's,
+///   retired above with this family, whose retirement
+///   is what makes the leaves reachable from a body at
+///   all (the models raised the reports in their place).
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1128,6 +1141,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_str_search_kind(kind)
             || mir_std_cmp_kind(kind)
             || mir_std_fs_kind(kind)
+            || mir_std_index_kind(kind)
     )
 }
 
@@ -1487,18 +1501,26 @@ fn mir_std_iter_kind(kind: Builtin) -> bool {
 /// method claim retired (see `mir_std_cmp_kind`), the
 /// collected `unwrap` body calls the leaf, and the
 /// leaf's own body -- a single `panic!` with the
-/// caller's location -- produces the report. Four
-/// family members still stay claimed in every
-/// configuration because a sibling family's model
-/// shadows them the same way: `panic_already_borrowed`
-/// by the `RefCell` borrow model, and the slice /
-/// string index-failure entries (`slice_index_fail`,
-/// `slice_error_fail` and the `RangeError` forwarder)
-/// by the `Index` models, which compute their reports
-/// through the shared message helpers; those leaves
-/// retire when the shadowing families do. The panic
-/// entry points themselves are the shim boundary and
-/// stay claimed (see [`mir_std_retires_claim`]).
+/// caller's location -- produces the report. The
+/// slice / string index-failure entries
+/// (`slice_index_fail`, `slice_error_fail` and the
+/// `RangeError` forwarder) join the family the same
+/// way: while the `Index` method claims stood, the
+/// index models raised the reports themselves through
+/// the shared message helpers and no converted body
+/// ever called the leaves; with the method claims
+/// retired (see `mir_std_index_kind`), the collected
+/// index impl bodies call the leaves, and the leaves'
+/// own bodies -- a branch on the range against the
+/// length, then a `panic!` with the caller's
+/// location -- produce the reports, so std's own
+/// branch order and wording replace the helpers'
+/// copies. One family member still stays claimed in
+/// every configuration: `panic_already_borrowed`,
+/// which the `RefCell` borrow model shadows the same
+/// way. The panic entry points themselves are the
+/// shim boundary and stay claimed (see
+/// [`mir_std_retires_claim`]).
 fn mir_std_panic_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1512,6 +1534,9 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
             | Builtin::PanicOnOrdViolation
             | Builtin::PanicArcOverflow
             | Builtin::LenMismatchFail
+            | Builtin::SliceIndexFail
+            | Builtin::SliceErrorFail
+            | Builtin::RangeErrorReport
     )
 }
 
@@ -1795,6 +1820,24 @@ fn mir_std_cmp_kind(kind: Builtin) -> bool {
             | Builtin::ResultIsErr
             | Builtin::OptionTake
     )
+}
+
+/// The [`Builtin`] kinds of the index family (see
+/// [`mir_std_retires_claim`]): the `Index` / `IndexMut`
+/// method claims. The claim names are the plain trait
+/// item names, so retirement is per method, not per
+/// instance: under a MIR sysroot the reach walk demands
+/// the selected impl body for every instance a
+/// converted body names -- std's sequence and map
+/// impls and a guest's own alike -- and conversion
+/// binds the body in place of the sequence model. The
+/// bodies bottom out in the slice / string
+/// index-failure leaves, retired with the panic-report
+/// family above now that this family's retirement
+/// makes them reachable from a body at all (see
+/// `mir_std_panic_kind`).
+fn mir_std_index_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::IndexIndex | Builtin::IndexMut)
 }
 
 /// The [`Builtin`] kinds of the io / process-lifecycle family

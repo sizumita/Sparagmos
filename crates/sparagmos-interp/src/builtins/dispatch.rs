@@ -6009,11 +6009,31 @@ impl<'a> Interpreter<'a> {
                         Value::FatRef { base, .. } => match *base {
                             Value::Tuple(items) => items,
                             other => {
-                                return Err(InterpError::type_mismatch(
-                                    "From::from to a counted slice",
-                                    "slice value over an element tuple",
-                                    other.kind_name(),
-                                ));
+                                // A window the body-served index
+                                // production formed over its
+                                // source's storage (a raw-parts
+                                // slice over a displaced pointer
+                                // into the source place) resolves
+                                // to a fat reference over that
+                                // storage, not over the materialised
+                                // element tuple the modelled
+                                // production handed over: take the
+                                // elements through the shared
+                                // extraction over the argument
+                                // itself, which reads the same
+                                // sequence through its target. A
+                                // source that is not such a window
+                                // keeps the mismatch report.
+                                match self.slice_elements(frames, &value) {
+                                    Ok((elements, _)) => elements,
+                                    Err(_) => {
+                                        return Err(InterpError::type_mismatch(
+                                            "From::from to a counted slice",
+                                            "slice value over an element tuple",
+                                            other.kind_name(),
+                                        ));
+                                    }
+                                }
                             }
                         },
                         ref other => match value_elements(other) {

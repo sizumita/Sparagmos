@@ -33,39 +33,39 @@
 //! - `core::slice::copy_from_slice_impl::len_mismatch_fail`,
 //!   reached from the collected `copy_from_slice` body.
 //!
-//! Four sibling leaves stay claimed in every
-//! configuration, because a neighbouring family's model
-//! shadows them -- the model raises the report itself
-//! and no converted body calls the leaf, so retiring
-//! the claim would change nothing observable. They
-//! retire when the shadowing family does. The fifth,
-//! `core::option::unwrap_failed`, has since retired
-//! with the `Option::unwrap` method claim itself (the
-//! comparison / leaf family): the collected `unwrap`
-//! body now calls the leaf, whose own body produces
-//! the report the battery below pins (the pin is the
-//! native report either way, so it stands as the
-//! control for both arrangements).
+//! One sibling leaf stays claimed in every
+//! configuration, because a neighbouring family's
+//! model shadows it -- the model raises the report
+//! itself and no converted body calls the leaf, so
+//! retiring the claim would change nothing observable:
 //! - `core::cell::panic_already_borrowed`, shadowed by
 //!   the `RefCell` borrow model, which raises the
 //!   message directly (without the caller's location;
 //!   that gap is the borrow model's own remainder).
-//! - `core::slice::index::slice_index_fail`,
-//!   `core::str::slice_error_fail` and
-//!   `core::slice::index::RangeError::report`, shadowed
-//!   by the `Index` models, which compute the reports
-//!   through the shared message helpers. Measured
-//!   against the native reports, the models differ in
-//!   three places the leaves' bodies would get right:
-//!   a range whose start is out of bounds is reported
-//!   as an end failure, a non-char-boundary string
-//!   range is worded `(bytes 1..3) of string` where
-//!   core writes `(bytes 1..3 of string)`, and the
-//!   reports carry the guest location core's
-//!   `#[track_caller]` chain also produces -- the
-//!   branch and wording differences are the `Index`
-//!   family's remainders, recorded here so the
-//!   shadowing verdict is checkable.
+//!
+//! Two sets of leaves that stood in that shadowed
+//! list have since retired with the families that
+//! shadowed them. `core::option::unwrap_failed`
+//! retired with the `Option::unwrap` method claim
+//! itself (the comparison / leaf family): the
+//! collected `unwrap` body now calls the leaf, whose
+//! own body produces the report the battery below
+//! pins (the pin is the native report either way, so
+//! it stands as the control for both arrangements).
+//! And `core::slice::index::slice_index_fail`,
+//! `core::str::slice_error_fail` and
+//! `core::slice::index::RangeError::report` retired
+//! with the `Index` method claims (the index family):
+//! the collected index impl bodies call the leaves,
+//! whose own bodies produce the native reports. The
+//! `Index` models' shared helpers differed from core
+//! in the range branch order (a range whose start is
+//! out of bounds was reported as an end failure) and
+//! in the char-boundary wording (`(bytes 1..3) of
+//! string` where core writes `(bytes 1..3 of
+//! string)`); `driver_index_retire`'s battery pins
+//! the native reports for the MIR half and the
+//! models' own for the default half.
 //!
 //! Two measured limits ride on other machinery, not on
 //! these leaves:

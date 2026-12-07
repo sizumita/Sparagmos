@@ -239,6 +239,102 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The base of the fat reference an array-to-slice
+    /// unsizing forms over the reference `v`, whose denoted
+    /// array has `len` elements (see [`Self::unsize_to_slice`]).
+    ///
+    /// Under the MIR sysroot configuration the slice over an
+    /// array place carries the place's full-range sub-slice
+    /// step, the target the builtin index model recorded for
+    /// the same production before its retirement (the model's
+    /// `&arr[..]` answer, which the body-served array index
+    /// impl reaches through this unsizing): the consumers
+    /// that price a slice target from its storage position
+    /// (the byte-denominated copy judgements above all) read
+    /// the sub-slice step as the evidence that the position
+    /// is the array's element sequence, while a bare array
+    /// target denominates as the array as a whole, which a
+    /// later re-denomination (a raw pointer cast read back)
+    /// records as a view the position judgements decline,
+    /// stranding the elements in their stored form. The step
+    /// is appended only where the target's denoted type is
+    /// the array of the unsizing's own length; every other
+    /// shape keeps the reference as it stands, and the
+    /// default configuration is unchanged.
+    fn unsize_slice_base(&self, frames: &[Frame], v: Value, len: u64) -> Value {
+        if !self.program.mir_std {
+            return v;
+        }
+        let (root, projection): (Option<Ty>, &[RefProj]) = match &v {
+            Value::Ref(RefTarget::Place {
+                frame,
+                local,
+                projection,
+            }) => {
+                let Ok(frame_pos) = self.frame_pos(frames, *frame) else {
+                    return v;
+                };
+                let Some(frame) = frames.get(frame_pos) else {
+                    return v;
+                };
+                let root = self
+                    .program()
+                    .get(&frame.func)
+                    .and_then(|body| body.local_ty(crate::ir::Local(*local)))
+                    .cloned();
+                (root, projection)
+            }
+            Value::Ref(RefTarget::Static { name, projection }) => {
+                (self.static_ty(name), projection)
+            }
+            Value::Ref(RefTarget::Alloc { id, projection }) => {
+                (self.alloc_ty(*id), projection)
+            }
+            _ => return v,
+        };
+        let Some(denoted) =
+            step_ty_across(Some(self.program()), root, projection)
+        else {
+            return v;
+        };
+        if !matches!(denoted, Ty::Array(_, m) if m == len) {
+            return v;
+        }
+        let step = RefProj::Subslice {
+            offset: 0,
+            len: len as usize,
+        };
+        match v {
+            Value::Ref(RefTarget::Place {
+                frame,
+                local,
+                mut projection,
+            }) => {
+                projection.push(step);
+                Value::Ref(RefTarget::Place {
+                    frame,
+                    local,
+                    projection,
+                })
+            }
+            Value::Ref(RefTarget::Static {
+                name,
+                mut projection,
+            }) => {
+                projection.push(step);
+                Value::Ref(RefTarget::Static { name, projection })
+            }
+            Value::Ref(RefTarget::Alloc {
+                id,
+                mut projection,
+            }) => {
+                projection.push(step);
+                Value::Ref(RefTarget::Alloc { id, projection })
+            }
+            other => other,
+        }
+    }
+
     /// Array-to-slice unsizing of a pointer-shaped value: a
     /// reference to an array becomes a fat reference over it, and
     /// a pointer-carrying ADT value (a `Box`, the `Unique` /
@@ -261,8 +357,9 @@ impl<'a> Interpreter<'a> {
                 // unwritten or only partly materialised (see
                 // `UnsizeMeta::Slice`).
                 if let Some(n) = array_len {
+                    let base = self.unsize_slice_base(frames, v, n);
                     return Ok(Value::FatRef {
-                        base: Box::new(v),
+                        base: Box::new(base),
                         len: n as u128,
                     });
                 }
@@ -275,8 +372,12 @@ impl<'a> Interpreter<'a> {
                         pointee.kind_name(),
                     )
                 })?;
+                let base = match u64::try_from(len) {
+                    Ok(n) => self.unsize_slice_base(frames, v, n),
+                    Err(_) => v,
+                };
                 Ok(Value::FatRef {
-                    base: Box::new(v),
+                    base: Box::new(base),
                     len,
                 })
             }
