@@ -8859,6 +8859,47 @@ impl<'a> Interpreter<'a> {
                 self.alloc_projected_write(
                     &mut base, *id, projection, value, root_ty,
                 )?;
+                // The fiction of a raw element block denominates
+                // the block's elements, so its sequence runs to
+                // the block's element count: a sequence that ends
+                // at the patched element misjudges every position
+                // past its end -- the byte-write route above
+                // prices an index past the fiction as a byte
+                // position of the demoted block (and a wide
+                // element whose value fits in a byte, a handle
+                // over a small token word, is then stored as that
+                // one byte), and the projected read prices it as
+                // past the written region, so the element written
+                // there is lost and its later reads fall back to
+                // the block's unwritten bytes. Pad the sequence
+                // to the count with the uninitialised value, the
+                // assembly the read side's whole-value load
+                // already performs (see `elem_block_elements`).
+                if self.is_elem_block(*id) {
+                    if let Value::Tuple(items) = &mut base {
+                        let extent = self
+                            .alloc_entry(*id)
+                            .map(|info| info.size)
+                            .unwrap_or(0);
+                        let width = self
+                            .alloc_ty(*id)
+                            .and_then(|t| self.ty_size_full(&t))
+                            .or_else(|| {
+                                root_ty.and_then(|t| {
+                                    self.ty_size_full(t)
+                                })
+                            })
+                            .or_else(|| self.elem_block_width(*id));
+                        if let Some(width) = width {
+                            if width > 0 && extent % width == 0 {
+                                let count = (extent / width) as usize;
+                                while items.len() < count {
+                                    items.push(Value::Uninit);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.alloc_handles.borrow_mut().insert(*id, base);
                 // The block lived in memory until this
                 // write: its byte-priced regions stay in

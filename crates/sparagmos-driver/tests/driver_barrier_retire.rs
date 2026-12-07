@@ -72,19 +72,24 @@
 //! handle, found ADT value`). The constructor
 //! retires only together with the rendezvous.
 //!
-//! The `spawn` shapes are masked a second way,
+//! The `spawn` shapes were masked a second way,
 //! independently of this family: under the MIR
 //! sysroot a `JoinHandle` read back out of a
-//! `Vec` reaches the join model as an ADT value
-//! and the run stops (`type mismatch in
+//! `Vec` reached the join model as an ADT value
+//! and the run stopped (`type mismatch in
 //! JoinHandle::join`), with no `Barrier` anywhere
-//! in the guest; the default configuration serves
-//! the same guest exactly (five samples each
-//! way). The battery pins it as a control below:
-//! even once the guard defect is fixed, the
-//! multi-party `spawn` shapes cannot complete
-//! under the MIR sysroot until that read-back is
-//! fixed too.
+//! in the guest. That read-back defect (Issue
+//! #1241) is fixed -- the demote that seeds a
+//! handle fiction for a memory-resident element
+//! block now pads the fiction to the block's
+//! element count, so the elements past the first
+//! written one keep their positions -- and the
+//! battery's control below pins the round trip
+//! as exact in both configurations (the
+//! `driver_join_handle_vec` battery carries the
+//! mechanism's own shapes). The multi-party
+//! `spawn` shapes stay blocked by the guard
+//! defect above, not by the read-back.
 //!
 //! What the models serve today, pinned below as
 //! controls (all measured on the base commit; this
@@ -696,11 +701,11 @@ fn main() {
 fn spawn_vec_join_handle_readback_control() {
     // The control for the second masking defect:
     // no Barrier anywhere -- three spawned threads
-    // joined out of a Vec. The default configuration
-    // is exact; under the MIR sysroot the handles
-    // read back as ADT values and the join model
-    // stops (five samples each way on the base
-    // commit).
+    // joined out of a Vec. Both configurations are
+    // exact since the read-back fix (Issue #1241);
+    // on the base commit the MIR sysroot stopped
+    // here, the handles read back as ADT values
+    // (five samples each way).
     assert_split(
         "spawn-vec-join",
         r#"use std::sync::atomic::{AtomicUsize, Ordering};
@@ -721,6 +726,6 @@ fn main() {
 }
 "#,
         &Expect::Exact(0, "count=3\n", ""),
-        &Expect::Stop("type mismatch in JoinHandle::join"),
+        &Expect::Exact(0, "count=3\n", ""),
     );
 }
