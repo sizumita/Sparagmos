@@ -58,8 +58,8 @@
 //!   configuration and through the bodies under the
 //!   MIR sysroot.
 //!
-//! Two sibling kinds stay claimed in every
-//! configuration, each for a measured reason, and the
+//! One sibling kind stays claimed in every
+//! configuration, for a measured reason, and the
 //! battery pins the shapes the models serve exactly as
 //! controls:
 //!
@@ -74,15 +74,16 @@
 //!   SIMD one, so the claim stays. The control below
 //!   includes the SIMD-triggering shape, exact through
 //!   the model in both configurations.
-//! - `OsStringIntoBoxedOsStr`: the body's
-//!   `Box<OsStr>` construction is an unsized
-//!   `mem::transmute` the conversion does not serve.
-//!   In the default configuration the model's box is
-//!   exact (pinned below); under the MIR sysroot the
-//!   same guest already stops on the base commit at a
-//!   read through a pointer displaced from a value
-//!   boundary when the box's bytes are read back, so
-//!   only the default half is pinned.
+//!
+//! `OsStringIntoBoxedOsStr` has since retired: the
+//! conversion serves the body's `Box<[u8]>`-to-
+//! `Box<OsStr>` rebuild -- the fat-pointer identity
+//! through the pointer-wrapper chain, judged under
+//! the MIR sysroot configuration -- so the real body
+//! runs there, and the method is exact in both
+//! configurations (pinned below; the
+//! `driver_unsized_transmute` battery pins the
+//! guest-level cast's split).
 //!
 //! One neighbouring defect rides on other machinery,
 //! not on this family: under the MIR sysroot (and
@@ -658,14 +659,15 @@ fn as_bytes_mut_control() {
     );
 }
 
-/// The kept `OsStringIntoBoxedOsStr` claim: exact
-/// through the model in the default configuration.
-/// Under the MIR sysroot the same guest already stops
-/// on the base commit (see the module docs), so only
-/// the default half is pinned.
+/// `OsStringIntoBoxedOsStr`, retired: exact through
+/// the model in the default configuration and through
+/// the real body under the MIR sysroot (the displaced
+/// read the base commit stopped on was cured by the
+/// byteview denomination work since; the body's own
+/// transmute is served by the wrapper-chain identity).
 #[test]
-fn os_string_into_boxed_os_str_default() {
-    assert_default(
+fn os_string_into_boxed_os_str() {
+    assert_both(
         "os-boxed",
         r#"use std::ffi::OsString;
 fn main() {
@@ -683,5 +685,6 @@ fn main() {
 "#,
         0,
         "15 [98, 111, 120, 101, 100, 32, 111, 115, 32, 115, 116, 114, 105, 110, 103]\nboxed os string\n0 true\n6 [230, 151, 165, 230, 156, 172]\ndone\n",
+        "",
     );
 }

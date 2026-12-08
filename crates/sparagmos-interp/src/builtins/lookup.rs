@@ -1276,8 +1276,22 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   every configuration, as they stopped at the
 ///   model before.
 ///
-/// Two sibling kinds stay claimed in every
-/// configuration, each for a measured reason:
+/// - `into_boxed_os_str` runs the real rebuild: the
+///   body's `Box<[u8]>`-to-`Box<OsStr>` transmute is a
+///   fat-pointer identity through the pointer-wrapper
+///   chain, which the conversion serves under this
+///   configuration (see `fat_ptr_chain_meta` in the
+///   transmute conversion): both chains bottom out at
+///   a fat pointer with the same length metadata, so
+///   the value carries over and the body's own box
+///   serves every reader. (In the default
+///   configuration the cast stays unserved -- the
+///   models there store form-specific box contents
+///   their readers distinguish -- and the claim's
+///   model serves the method, as before.)
+///
+/// One sibling kind stays claimed in every
+/// configuration, for a measured reason:
 ///
 /// - `StrContains`: the body-served `is_contained_in`
 ///   takes core's `simd_contains` fast path for needles
@@ -1286,11 +1300,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   probes stops on a value the splat leaves in integer
 ///   form (see the family's battery). The remaining
 ///   pattern shapes the body serves exactly are the
-///   ones `starts_with` / `ends_with` retire beside it;
-/// - `OsStringIntoBoxedOsStr`: the body's
-///   `Box<OsStr>` construction is an unsized
-///   `mem::transmute` the conversion does not serve,
-///   so the body cannot be collected at all.
+///   ones `starts_with` / `ends_with` retire beside it.
 fn mir_std_str_surface_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1308,6 +1318,7 @@ fn mir_std_str_surface_kind(kind: Builtin) -> bool {
             | Builtin::ToLowercase
             | Builtin::StrAsBytesMut
             | Builtin::StrMakeAsciiCase(_)
+            | Builtin::OsStringIntoBoxedOsStr
     )
 }
 
@@ -1634,9 +1645,13 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
 /// folds an index step followed by a byte displacement
 /// over a byte-denominated base into the position the
 /// pair denotes (see `compose_projection`); a
-/// `file_name` / `file_stem` / `extension` read over
-/// the same base still stops at a displaced read over
-/// the allocation's own storage form. The boxed
+/// `file_name` read over the same base serves since
+/// the unsized-transmute work (the transmute
+/// conversion's wrapper-chain identity carries the
+/// fat pointer through the extraction body's cast
+/// unchanged), while a `file_stem` / `extension` read
+/// over the same base still stops at a displaced read
+/// over the allocation's own storage form. The boxed
 /// conversion itself (`PathBufIntoBoxedPath`) serves
 /// from its body: its recorded stop was the following
 /// `parent` read the composition now prices.
@@ -1836,8 +1851,22 @@ fn mir_std_time_kind(kind: Builtin) -> bool {
 /// boundary proper is phase 3 (Issue #1164) and is not
 /// part of this family.
 ///
-/// Two family members stay claimed in every
-/// configuration, each blocked outside the family:
+/// `into_boxed_c_str` runs the real rebuild: the
+/// body's `Box<[u8]>`-to-`Box<CStr>` transmute is a
+/// fat-pointer identity through the pointer-wrapper
+/// chain, which the conversion serves under this
+/// configuration (see `fat_ptr_chain_meta` in the
+/// transmute conversion): both chains bottom out at
+/// a fat pointer with the same length metadata, so
+/// the value carries over and the body's own box
+/// serves every reader. (In the default configuration
+/// the cast stays unserved -- the models there store
+/// form-specific box contents their readers
+/// distinguish -- and the claim's model serves the
+/// method, as before.)
+///
+/// One family member stays claimed in every
+/// configuration, blocked outside the family:
 ///
 /// - `CString::new`'s specialization entry
 ///   (`CStringSpecNewImpl`): measured with the claim
@@ -1858,16 +1887,6 @@ fn mir_std_time_kind(kind: Builtin) -> bool {
 ///   (with the family's pinned trailing-NUL
 ///   remainder). The entry retires when the `Debug`
 ///   bodies read the body-built buffer form.
-/// - `CString::into_boxed_c_str`
-///   (`CStringIntoBoxedCStr`): the body's box rebuild
-///   is a `Box<[u8]>`-to-`Box<CStr>` transmute, and
-///   the conversion stops on that cast in every
-///   configuration (`unsupported rvalue: Cast
-///   Transmute` -- the unsized-transmute remainder a
-///   guest-level `mem::transmute` between the same
-///   box types hits identically on the unmodified
-///   tree). The entry retires when the conversion
-///   serves that cast.
 fn mir_std_cstr_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1878,6 +1897,7 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
             | Builtin::CStringFromVecUnchecked
             | Builtin::CStringFromRaw
             | Builtin::CStringIntoString
+            | Builtin::CStringIntoBoxedCStr
     )
 }
 

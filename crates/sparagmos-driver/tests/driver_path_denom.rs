@@ -25,10 +25,16 @@
 //! extraction entries: the conversion and a following
 //! `parent` serve from the bodies (the projection
 //! composition folds the backward scan's index step and
-//! byte displacement over the byte-denominated base),
-//! while a `file_name` read over the boxed buffer still
-//! stops at a displaced read over the allocation's own
-//! storage form.
+//! byte displacement over the byte-denominated base).
+//! A `file_name` read over the boxed buffer serves
+//! since the unsized-transmute work (the transmute
+//! conversion's wrapper-chain identity carries the fat
+//! pointer through the extraction body's cast
+//! unchanged, where the shape arms' reinterpretation
+//! left the backward parsing reading through a
+//! displaced pointer); the `file_stem` / `extension`
+//! reads over the same base still stop at that
+//! displaced read.
 //!
 //! The MIR sysroot is a host artifact, not a repo one: the
 //! tests locate it through `SPARAGMOS_MIR_SYSROOT`, falling
@@ -364,18 +370,45 @@ fn main() {
 "#;
 
 /// Under the sysroot a `file_name` read over the boxed
-/// (allocation-backed) buffer still stops: the backward
-/// parsing prices its positions over the allocation's own
-/// storage form, which neither the byte view nor the
-/// projection composition denominates (see
-/// `mir_std_path_kind`). Over value-form bases the same
-/// entry serves (the extraction guest above).
+/// (allocation-backed) buffer serves since the
+/// unsized-transmute work: the wrapper-chain identity
+/// in the transmute conversion carries the fat pointer
+/// through the extraction body's cast unchanged, where
+/// the shape arms' reinterpretation left the backward
+/// parsing reading through a pointer displaced from a
+/// value boundary. Over value-form bases the same
+/// entry served already (the extraction guest above).
 #[test]
-fn boxed_file_name_stops_at_displaced_read_std_mir() {
-    assert_mir_stops(
+fn boxed_file_name_run_std_mir() {
+    assert_mir_output(
         "boxed-name-mir",
         BOXED_NAME_GUEST,
-        "name=Some(\"",
+        "name=Some(\"r.tar.gz\")\n",
+    );
+}
+
+const BOXED_STEM_GUEST: &str = r#"
+use std::path::PathBuf;
+
+fn main() {
+    let boxed = PathBuf::from("/p/q/r.tar.gz").into_boxed_path();
+    println!("stem={:?}", boxed.file_stem());
+}
+"#;
+
+/// The `file_stem` read over the same boxed base still
+/// stops at the displaced read: its backward parsing
+/// prices its positions over the allocation's own
+/// storage form, which neither the byte view nor the
+/// projection composition denominates (see
+/// `mir_std_path_kind`). The `extension` read shares
+/// the path.
+#[test]
+fn boxed_file_stem_stops_at_displaced_read_std_mir() {
+    assert_mir_stops(
+        "boxed-stem-mir",
+        BOXED_STEM_GUEST,
+        "",
         "read through a pointer displaced",
     );
 }

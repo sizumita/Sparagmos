@@ -553,12 +553,13 @@ mod tests {
 
     /// The `str` / `OsStr` residual surface retires under
     /// a MIR sysroot: the byte-level `str` reads and
-    /// slices, the pattern predicates and trims, and the
-    /// `OsStr` ASCII leaves. The siblings whose bodies
-    /// stop on machinery outside the family -- the SIMD
-    /// search fast path, the mutable byte view's cast,
-    /// the case tables' packed branch, the boxed `OsStr`
-    /// transmute -- do not retire.
+    /// slices, the pattern predicates and trims, the
+    /// `OsStr` ASCII leaves, and the boxed `OsStr`
+    /// rebuild (the transmute conversion's wrapper-chain
+    /// identity serves the body's cast under this
+    /// configuration). The sibling whose body stops on
+    /// machinery outside the family -- the SIMD search
+    /// fast path -- does not retire.
     #[test]
     fn mir_std_retires_str_osstr_residual_surface() {
         assert!(mir_std_retires_claim("core::str::<impl str>::len"));
@@ -597,7 +598,7 @@ mod tests {
         assert!(mir_std_retires_claim(
             "std::ffi::OsStr::make_ascii_uppercase"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::ffi::OsString::into_boxed_os_str"
         ));
     }
@@ -875,13 +876,14 @@ mod tests {
     /// sysroot: the `CStr` constructors and conversions
     /// under both their `std` and `core` spellings, the
     /// lossy conversion under its `alloc` impl spelling,
-    /// and the `CString` conversion surface. Two members
-    /// do not retire: `CString::new`'s specialization
+    /// and the `CString` conversion surface, including
+    /// `into_boxed_c_str` (the transmute conversion's
+    /// wrapper-chain identity serves its body's box
+    /// rebuild under this configuration). One member
+    /// does not retire: `CString::new`'s specialization
     /// entry (its default body routes through the
     /// `From::from` model, which has no reference-source
-    /// arm) and `into_boxed_c_str` (its body's box
-    /// transmute is a cast the conversion stops on in
-    /// every configuration). The leaves those bodies
+    /// arm). The leaves those bodies
     /// bottom out in -- the runtime `strlen` the
     /// `from_raw` body calls and the neighbouring
     /// `OsStr` surface -- are different claims and do
@@ -912,7 +914,7 @@ mod tests {
         ));
         assert!(mir_std_retires_claim("std::ffi::CString::from_raw"));
         assert!(mir_std_retires_claim("std::ffi::CString::into_string"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::ffi::CString::into_boxed_c_str"
         ));
         assert!(!mir_std_retires_claim(
