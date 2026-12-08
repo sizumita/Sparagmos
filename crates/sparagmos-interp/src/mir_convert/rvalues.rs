@@ -401,6 +401,23 @@ impl<'a> Converter<'a> {
                                 Some(idx) => ir::Rvalue::Materialize(v, idx),
                                 None => ir::Rvalue::DataPtr(v),
                             }
+                        } else if ctx.as_ref().is_some_and(|src| {
+                            self.cast_str_to_byte_slice(src, target)
+                        }) {
+                            // A cast from the `str` view of a
+                            // byte storage to the mutable
+                            // byte-slice view of the same
+                            // storage (`*mut str` to
+                            // `*mut [u8]`, the cast
+                            // `str::as_bytes_mut`'s body
+                            // performs): the byte view is the
+                            // writable one, so the cast
+                            // re-denominates the denoted
+                            // storage into the byte-element
+                            // form the writes through the
+                            // result land in (see
+                            // `ir::Rvalue::StrToBytes`).
+                            ir::Rvalue::StrToBytes(v)
                         } else if let Some(idx) = self.mat_plan_index(target) {
                             ir::Rvalue::Materialize(v, idx)
                         } else {

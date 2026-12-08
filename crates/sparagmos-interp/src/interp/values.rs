@@ -2074,8 +2074,25 @@ impl<'a> Interpreter<'a> {
                     Ok(Value::Unit)
                 }
             }
-            Value::Enum { fields, .. } => {
+            Value::Enum { variant, fields } => {
                 if matches!(dest_ty, Some(Ty::Uint(_))) {
+                    // The byte-element form of a byte
+                    // sequence's storage (the form a string's
+                    // storage takes under its byte view, see
+                    // `ir::Rvalue::StrToBytes`): every field
+                    // is one byte element, so the metadata is
+                    // the element count, exactly as a tuple
+                    // value's is above. A struct value's fields
+                    // are not all byte-valued (its pointer and
+                    // bookkeeping fields come first), so the
+                    // length search below still owns it.
+                    if *variant == 0
+                        && fields
+                            .iter()
+                            .all(|f| matches!(f, Value::Uint(n) if *n <= 0xFF))
+                    {
+                        return Ok(Value::Uint(fields.len() as u128));
+                    }
                     // The length lives in whichever field
                     // carries it: the last field first (a slice
                     // struct's buffer), then the rest — a

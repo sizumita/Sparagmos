@@ -513,6 +513,42 @@ impl<'a> Converter<'a> {
         }
     }
 
+    /// Whether a pointer cast from `source` to `target`
+    /// crosses from the `str` view of a byte storage to
+    /// the mutable byte-slice view of the same storage
+    /// (`*mut str` to `*mut [u8]`): both sides fat
+    /// pointers, the source pointee the string, the
+    /// target pointee the byte slice under a mutable
+    /// pointer. The byte view is the writable one, so
+    /// the cast is where the storage takes the
+    /// byte-element form (see `ir::Rvalue::StrToBytes`);
+    /// the reverse crossing and the shared-pointer
+    /// crossings keep the identity, the string readers
+    /// coercing the byte forms back to text and the byte
+    /// readers reading the string form directly.
+    pub(super) fn cast_str_to_byte_slice(&self, source: &mir::Ty, target: &mir::Ty) -> bool {
+        fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
+            match ty {
+                mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                _ => None,
+            }
+        }
+        let (Some(src), Some(tgt)) = (pointee(source), pointee(target)) else {
+            return false;
+        };
+        if !matches!(src, mir::Ty::Str) {
+            return false;
+        }
+        if !matches!(tgt, mir::Ty::Slice(elem) if matches!(**elem, mir::Ty::Uint(mir::UintTy::U8))) {
+            return false;
+        }
+        matches!(
+            target,
+            mir::Ty::RawPtr(_, mir::Mutability::Mut)
+                | mir::Ty::Ref(_, _, mir::Mutability::Mut)
+        )
+    }
+
     /// The wrapper-entry depth a pointer cast from `source` to
     /// `target` denotes when the source pointee is a sequence
     /// whose element type peels (see [`Self::wrapper_peel`])

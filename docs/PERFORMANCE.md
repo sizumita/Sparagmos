@@ -7570,6 +7570,95 @@ Workspace 967 passed / 0 failed, the base's 967
 unchanged. The long stdout-memory and
 tostring-growth guests completed unaided under
 the shared load.
+## 2026-12-08 — phase 2, pass 69 (the mutable byte view's cast: (b)-4 StrAsBytesMut / StrMakeAsciiCase retire)
+
+This pass retires census family (b)-4's two
+remaining byte-view claims, `StrAsBytesMut` and
+`StrMakeAsciiCase(_)`: both join the retirement
+chain in `mir_std_str_surface_kind`. The census
+retireable backlog goes 70 → 68 and the (b)-4
+remainder goes 4 → 2 (`StrContains` and
+`OsStringIntoBoxedOsStr` stay, each for its own
+measured mechanism — the `Simd` splat value form
+and the unsized `mem::transmute` conversion
+stop). The default configuration is unchanged:
+the models serve both kinds there.
+
+The blocker was one step both bodies share:
+`str::as_bytes_mut` forms its result through a
+`*mut str as *mut [u8]` pointer cast, and the
+ASCII case pair is the byte view's own index
+loop over that result. The cast's conversion
+passed the operand through unchanged, so the
+byte view still denoted the abstract string
+form and an index write through it was refused
+("expected array value, found string"); the
+read side was already served, an index read
+over a string answering the byte at the index.
+
+The conversion now answers a mutable
+fat-pointer cast from a `str` pointee to a
+`[u8]` pointee with the new
+`Rvalue::StrToBytes`: its evaluation
+re-denominates the denoted storage in place
+into the byte-element form — the same rewrite
+the modelled `str::as_bytes_mut` performs on
+the receiver's cell before handing the view
+out, and the form the string readers coerce
+back to text. The rewrite fires when the
+storage holds a string, in the abstract form
+or in a body-built `String` value's real
+aggregate form (whose text the string readers
+take from its buffer); any other storage keeps
+the operand unchanged, so the cast introduces
+no failure of its own. Two neighbouring shared
+judgements the bodies rely on once the view
+exists are fixed with it: `PtrMetadata` over a
+reference denoting the byte-element form now
+answers the element count (the aggregate field
+search found no length field among byte
+elements, and the case loop's bound was a unit
+in a `usize` place), and a fat borrow of a
+place holding a `String` in its real aggregate
+form takes the wrapped vector's live length
+rather than the wrapper's field count (1).
+
+Measured across the guest matrix (native /
+default / MIR): the byte view's index and
+`iter_mut` writes, its length in every string
+shape (empty, one byte, 40 bytes, body-built
+and `from_utf8` strings, `Box<str>`, substring
+views), the case pair over `String` /
+`Box<str>` / `&mut str` receivers with
+non-ASCII bytes preserved, and a guest's own
+`*mut str as *mut [u8]` cast. Two shapes are
+pinned on the MIR half only: receivers from
+`String::as_mut_str` stop in the default
+configuration at that model's write through a
+constant-aggregate target, identical on the
+base commit (verified against a pristine
+build), and the substring view's default half
+stops earlier at the range-`IndexMut`
+runtime-support gate, also pre-existing. A
+`mem::transmute` between the same pointer
+types keeps the pass-through behaviour in both
+configurations, as on the base commit: the
+re-denomination belongs to the pointer cast.
+
+The battery `driver_str_cast` (9 tests) pins
+the retired surface; `driver_str_residual`'s
+two controls for these kinds are
+re-documented as retirement proofs and stay
+exact in both configurations. The builtins
+pin tests assert the two retirements.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,116 passed / 0 failed — the base's 3,107
+plus the 9 new battery tests, reconciling
+exactly. Workspace 967 passed / 0 failed —
+the base's 967 (the pin changes are assertions
+inside an existing test).
 
 End-to-end driver runs (`sparagmos-driver run`,
 release, gpu-3070; large kernels median of 3,
@@ -7594,3 +7683,24 @@ under the parallel load.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+release driver under this host's shared load.
+The change is a conversion-time cast
+recognition plus two metadata judgements, and
+the readings sit in the standing ranges.
+
+| kernel | legacy ea7df229 | pass 67 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.85 s | 12.37 s | 2.07x |
+| fib_rec | 9.758 s | 17.66 s | 16.49 s | 1.69x |
+| matmul_kernel | 5.350 s | 11.03 s | 10.45 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.63x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.58x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.78 s | 2.78x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.08x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 2.07x this pass, inside the
+range it fluctuates in around the gate on a
+shared host.

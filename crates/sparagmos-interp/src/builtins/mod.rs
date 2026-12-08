@@ -573,11 +573,14 @@ mod tests {
         assert!(mir_std_retires_claim(
             "core::str::<impl str>::trim_matches"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "core::str::<impl str>::as_bytes_mut"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "core::str::<impl str>::make_ascii_uppercase"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::str::<impl str>::make_ascii_lowercase"
         ));
         assert!(mir_std_retires_claim(
             "core::str::<impl str>::to_uppercase"
