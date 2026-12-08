@@ -1161,6 +1161,18 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   modelled rendezvous consumes the handle value
 ///   the modelled constructor produces, so neither
 ///   kind retires alone.
+/// - the `Deref` / conversion leaf family: the
+///   `Deref::deref`, `AsRef::as_ref` and `AsMut::as_mut`
+///   method claims, whose models answer with a view of
+///   the receiver the runtime computed itself. Their
+///   real bodies are the impl bodies the compiler
+///   selected for each call, and across the measured
+///   matrix they agree with the models exactly. The
+///   cluster's remaining claims (`Clone::clone`,
+///   `DerefMut::deref_mut`, `ToOwned::to_owned`) stay
+///   claimed in every configuration, each for a
+///   measured reason (see
+///   `mir_std_deref_convert_kind`).
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1192,6 +1204,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_unicode_kind(kind)
             || mir_std_buf_guard_kind(kind)
             || mir_std_barrier_kind(kind)
+            || mir_std_deref_convert_kind(kind)
     )
 }
 
@@ -1851,6 +1864,52 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// body bottoms out in `core::result::unwrap_failed`,
 /// retired with the same family, so its error is
 /// formatted by the real `fmt` machinery.
+/// The [`Builtin`] kinds of the `Deref` / conversion
+/// leaf family (see [`mir_std_retires_claim`]): the
+/// `Deref::deref`, `AsRef::as_ref` and `AsMut::as_mut`
+/// method claims. The claims are keyed by the trait
+/// item name, so retirement is per method, not per
+/// instance: under a MIR sysroot the reach walk demands
+/// the selected impl body for every instance a converted
+/// body names -- std's impls and a guest's own alike --
+/// and conversion binds the body in place of the view
+/// the model computed. Across the measured matrix
+/// (explicit calls, function-item values, the string /
+/// vector / boxed / handle / guard receivers) the
+/// bodies agree with the models exactly.
+///
+/// Three sibling claims of the same census cluster
+/// stay claimed in every configuration, each for a
+/// reason measured on the current main:
+///
+/// - `CloneClone`: a body-served `Box<String>` clone
+///   comes back with the box's length and capacity
+///   read as the string's (a one-byte clone of a
+///   five-byte string), a derived clone reached
+///   through a composed place stops, and the nested
+///   collection clones still stop on the shared
+///   raw-pointer aggregate-write judgement;
+/// - `DerefMut`: the body-served
+///   `<String as DerefMut>::deref_mut` result serves a
+///   direct byte write exactly, but a downstream std
+///   body consuming it (`str::make_ascii_uppercase`)
+///   leaves the guest panicking in the std runtime's
+///   own cleanup (`RefCell already borrowed`), in both
+///   the direct-call and the function-item shapes;
+/// - `ToOwned`: the body-served `CStr::to_owned`
+///   stops in the `CString` production with an
+///   assignment type mismatch (`expected Uint(Usize),
+///   found unit`) where the model completes the
+///   conversion; the remaining measured shapes (str,
+///   slices, paths, `Cow`, function items, `format!`
+///   guests) agree under both servings.
+fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::Deref | Builtin::AsRef | Builtin::AsMut
+    )
+}
+
 fn mir_std_cmp_kind(kind: Builtin) -> bool {
     matches!(
         kind,

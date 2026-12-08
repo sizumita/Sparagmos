@@ -924,9 +924,10 @@ mod tests {
     /// comparison trait methods under their trait-item
     /// names, and the `Option` / `Result` inherent
     /// leaves under their impl-path spellings. The
-    /// neighbouring core value leaves outside the
-    /// tranche (the `Clone` / `Deref` / `Index` claims)
-    /// do not retire with it.
+    /// neighbouring `Clone` claim does not retire with
+    /// it (the `Deref` claim retired later, with
+    /// tranche 3; see
+    /// `mir_std_retires_deref_convert_family`).
     #[test]
     fn mir_std_retires_cmp_and_option_result_leaves() {
         assert!(mir_std_retires_claim("core::cmp::PartialEq::eq"));
@@ -956,7 +957,6 @@ mod tests {
         ));
         assert!(mir_std_retires_claim("core::option::Option<T>::take"));
         assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
-        assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
     }
 
     /// The index family's claims retire under a MIR
@@ -967,14 +967,46 @@ mod tests {
     /// configuration already). The failure leaves the
     /// collected index impl bodies call retire with the
     /// panic family (asserted in
-    /// `mir_std_retires_panic_report_leaves_with_body_served_callers`);
-    /// the neighbouring `Deref` claim, whose places the
-    /// models still price, does not retire.
+    /// `mir_std_retires_panic_report_leaves_with_body_served_callers`).
     #[test]
     fn mir_std_retires_index_family() {
         assert!(mir_std_retires_claim("std::ops::Index::index"));
         assert!(mir_std_retires_claim("std::ops::IndexMut::index_mut"));
-        assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
+    }
+
+    /// The `Deref` / conversion leaf family (tranche 3
+    /// of the (b)-2 census) retires under a MIR
+    /// sysroot: the `Deref::deref`, `AsRef::as_ref` and
+    /// `AsMut::as_mut` claims under both their `core::`
+    /// and `std::` spellings. The cluster's remaining
+    /// claims stay claimed in every configuration, each
+    /// for the reason measured on the tranche's base
+    /// (see `mir_std_deref_convert_kind`): `Clone::clone`
+    /// (the body-served boxed clone reads the box's
+    /// length and capacity as the string's),
+    /// `DerefMut::deref_mut` (a downstream std body
+    /// consuming the body-served `String` result panics
+    /// in the runtime cleanup), and `ToOwned::to_owned`
+    /// (the body-served `CStr` production stops on an
+    /// assignment mismatch).
+    #[test]
+    fn mir_std_retires_deref_convert_family() {
+        assert!(mir_std_retires_claim("core::ops::Deref::deref"));
+        assert!(mir_std_retires_claim("std::ops::Deref::deref"));
+        assert!(mir_std_retires_claim("core::convert::AsRef::as_ref"));
+        assert!(mir_std_retires_claim("std::convert::AsRef::as_ref"));
+        assert!(mir_std_retires_claim("core::convert::AsMut::as_mut"));
+        assert!(mir_std_retires_claim("std::convert::AsMut::as_mut"));
+        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(!mir_std_retires_claim(
+            "core::ops::DerefMut::deref_mut"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::ops::DerefMut::deref_mut"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::borrow::ToOwned::to_owned"
+        ));
     }
 
     /// The `str` pattern search machinery retires under
@@ -1009,7 +1041,9 @@ mod tests {
         assert!(mir_std_retires_claim("std::fmt::UpperExp::fmt"));
         assert!(mir_std_retires_claim("std::fmt::Pointer::fmt"));
         assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
-        assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
+        assert!(!mir_std_retires_claim(
+            "core::ops::DerefMut::deref_mut"
+        ));
     }
 
     /// The barrier pair (census family (b)-11)

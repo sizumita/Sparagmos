@@ -7405,3 +7405,121 @@ reads higher this pass under the shared load of
 the lanes running beside the bench). loop_sum
 reads 2.01x, at the edge of the range it
 fluctuates in around the gate on a shared host.
+
+## 2026-12-08 — phase 2, pass 67 (Clone / Deref / AsRef cluster: (b)-2 tranche 3)
+
+This pass re-measures census family (b)-2's
+`Clone` / `Deref` / `AsRef` cluster — the six
+claims `CloneClone`, `Deref`, `DerefMut`, `AsRef`,
+`AsMut` and `ToOwned` — on the current main, and
+retires the three whose bodies are measurably
+exact under the MIR sysroot: `Deref`, `AsRef` and
+`AsMut` join the retirement chain via the new
+predicate `mir_std_deref_convert_kind` in
+`builtins/lookup.rs`. The census retireable
+backlog goes 75 → 72 and the (b)-2 remainder goes
+29 → 26. No production judgement changes in this
+pass — the interpreter's only production change
+is the retirement predicate; the models stay for
+every other configuration, and the default
+configuration is unchanged.
+
+The retired three were measured across a
+39-guest matrix (native / default / MIR):
+explicit calls, function items demanded as
+values, the string / vector / boxed / handle /
+guard / guest receivers. The MIR halves are
+behaviour-identical to the model-served base in
+every sample. That the retirement binds at all
+is itself measured, by the sibling experiment:
+with `DerefMut` retired alongside, the `String`
+deref_mut shapes broke (below) — the same
+predicate mechanism, engaged on the same claim
+surface.
+
+The other three claims stay, each for a blocker
+measured on this base:
+
+- `CloneClone`: serving the bodies corrupts the
+  boxed clone — the `clone_box_string` guest
+  returns length 1, capacity 1 and the single
+  byte `98` for a five-byte string, the box's
+  length and capacity read as the string's — a
+  derived clone reached through a composed place
+  stops, and the nested-collection clones stay
+  stopped. Serving the bodies does cure the
+  `RefCell` clone's MIR-side stop; the battery
+  records that as the shape that would improve,
+  pinned at its current stop.
+- `DerefMut`: the body-served
+  `<String as DerefMut>::deref_mut` result serves
+  a direct byte write exactly, but a downstream
+  std body consuming it
+  (`str::make_ascii_uppercase`) panics in the std
+  runtime's own cleanup (`RefCell already
+  borrowed`), in both the direct-call and the
+  function-item shapes.
+- `ToOwned`: the body-served `CStr::to_owned`
+  stops in the `CString` production with an
+  assignment type mismatch (`expected
+  Uint(Usize), found unit`) where the model
+  completes the conversion; every other measured
+  shape — str, slices, paths, `Cow`, function
+  items, `format!` guests — agrees under both
+  servings.
+
+The battery `driver_cmp_t3_retire` (26 tests)
+pins the retired surface exact in both
+configurations, the kept claims' model-served
+surface exact, and the pre-existing stops as
+they stand: the tuple clone's assignment
+mismatch in both configurations, the `HashMap`
+clone's freed-allocation read, the nested-`Vec`
+and `RefCell` clones' MIR stops, the guard and
+guest field-write stops, the `String` deref
+guest's cleanup panic, and the `CStr` `Debug`
+rendering's NUL remainder on the `ToOwned`
+surface. The builtins pin tests assert the three
+retirements and the three keeps; the two older
+pin tests that asserted `Deref` stays are
+updated to `DerefMut`.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,086 passed / 1 failed — the base's 3,061 plus
+the 26 new battery tests, reconciling exactly.
+The one failure is the tostring growth guest,
+whose MIR half did not finish: measured
+directly, this tree's driver and the same driver
+with only the retirement predicate neutralised
+both time out on the guest at 280 s with no
+output, so the non-completion is the base's own
+on this host (a parallel lane's suite passed the
+guest earlier the same day), not an effect of
+this pass. Workspace 967 passed / 0 failed — the
+base's 966 plus the one new builtins pin test.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load.
+The change is a conversion-time predicate, not
+on any execution path, and the readings sit in
+the standing ranges.
+
+| kernel | legacy ea7df229 | pass 62 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.85 s | 11.85 s | 1.98x |
+| fib_rec | 9.758 s | 16.49 s | 17.66 s | 1.81x |
+| matmul_kernel | 5.350 s | 10.24 s | 11.03 s | 2.06x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.62x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.53x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.31 s | 1.55x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.78 s | 2.81x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.07x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+matmul_kernel reads 2.06x this pass, inside the
+range it fluctuates in around the gate on a
+shared host.
