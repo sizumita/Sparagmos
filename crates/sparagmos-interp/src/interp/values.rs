@@ -1082,6 +1082,23 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(out)
             }
+            // A text value through a byte-array shape: the
+            // string form and the byte form denote the same
+            // storage, so the text form flattens through
+            // its bytes exactly as the byte form above does
+            // (a `b".."` guard in std's path parsing
+            // flattens the file name -- held as text -- through
+            // the `[u8; 2]` shape of the literal it is
+            // compared against).
+            (ScalarShape::Array(elem, n), Value::Str(text))
+                if elem.bits() == 8 && text.len() as u64 == *n =>
+            {
+                let mut out = 0u128;
+                for (i, byte) in text.bytes().enumerate() {
+                    out |= u128::from(byte) << (8 * i);
+                }
+                Ok(out)
+            }
             // A pointer payload stored bare (the model keeps a
             // wrapper's payload pointer as the value itself in
             // some slots — the same convention `project_value`
