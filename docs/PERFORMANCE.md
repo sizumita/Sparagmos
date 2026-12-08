@@ -7704,3 +7704,133 @@ standing performance debt, unchanged in kind.
 loop_sum reads 2.07x this pass, inside the
 range it fluctuates in around the gate on a
 shared host.
+
+## 2026-12-09 — phase 2, pass 70 (path extraction: the byte view prices an array read at an indexed position; (b)-3 remainder)
+
+This pass re-measures census family (b)-3's
+extraction entries on the current main and
+retires the six claims whose bodies are exact
+under the MIR sysroot: `PathParent`,
+`PathFileName`, `PathFileStem`, `PathExtension`
+and `PathPart` (both claim routes) join
+`mir_std_path_kind`, and `PathBufIntoBoxedPath`
+with them. The census retireable backlog goes
+70 → 64 and the (b)-3 remainder goes 14 → 8.
+Three shared read judgements change; the
+default configuration's suites are unchanged
+(below).
+
+The bodies' `split_file_at_dot` guard compares
+the file name's last two bytes against `b".."` —
+at the sysroot's optimisation level a
+reinterpret of a `[u8; 2]` place to one word.
+The place is a deref of a byte pointer displaced
+into the path's bytes, and two denominations
+mispriced it:
+
+- At a displaced position the read target is the
+  string value at an index step, and the ordinary
+  projection priced the array-typed place as the
+  one byte at the position. `read_place`'s array
+  branch now composes through the new
+  `byte_view_indexed_array_load`: over a
+  byte-denominated value base (`Str` / `Bytes`)
+  the position steps denominate in the base's
+  bytes, so the array is the consecutive elements
+  from that byte, constructed through the place's
+  type. The same composition serves byte-array
+  shaped loads over such bases when the typed
+  read's flattening declines.
+- At position zero (a two-byte file name filling
+  its string) the operand is the text value itself
+  through the array shape, which `flatten_scalar`
+  declined for the text form; it now packs a
+  string whose length equals the array's through
+  a byte-array shape, as it already packed the
+  byte form.
+
+A `parent` read over a boxed path reaches the
+same family from the other side: `Components`'
+backward parsing reads the byte before a position
+through an index step followed by a byte
+displacement over the byte-denominated base, a
+pair the walk collapsed to the byte cell before
+the displacement could be priced.
+`compose_projection` now folds that pair into
+the position it denotes, as it already folds
+index runs — which is also what the boxed
+conversion's recorded stop (the following
+`parent` read) needed, so `PathBufIntoBoxedPath`
+retires with the extraction entries.
+
+The kept claims, each with its blocker measured
+on this base:
+
+- `PathBufPop`: the body serves the first pop
+  over a literal-built buffer and stops at the
+  second on a displaced read over the truncated
+  buffer's aggregate form; the modelled pop
+  stops at the same point, refusing the
+  body-built buffer's ADT form. Neither
+  arrangement extends the other.
+- `PathBufSetExtension` / `PathWithExtension`:
+  the bodies stop on the same backward-parsing
+  family over the `PathBuf` buffer's own storage
+  (the buffer is not a byte-denominated value
+  base, so neither new composition prices their
+  reads).
+- `PathBufPush` / `PathBufSetFileName` /
+  `PathJoin` / `PathBufNew` and
+  `SysPathAbsolute`: unchanged — the interlocked
+  push set (see `mir_std_path_kind`).
+
+One composition stays stopped and is pinned as
+such: `file_name` / `file_stem` / `extension`
+over a boxed (allocation-backed) buffer stop at
+a displaced read over the allocation's own
+storage form, where the models serve them
+today; over value-form bases the same entries
+are exact from their bodies.
+
+The battery `driver_path_denom` (9 tests) pins
+the retired surface exact in both
+configurations, the kept claims' model-served
+surface exact, and the two stops as they stand:
+the pop sequence's second pop and the boxed
+`file_name`. The builtins pin test asserts the
+six retirements and the mutation keeps.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,116 passed / 0 failed — the base's 3,107 plus
+the 9 new battery tests, reconciling exactly.
+Workspace 964 passed / 3 failed — the base's
+967 in total; the three failures are the
+`jit_exec` float tests, which the pristine base
+fails identically in this environment
+(verified by re-running them with this pass's
+changes stashed), so they are the base's own,
+not an effect of this pass.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load.
+The changes are read judgements on displaced /
+array-typed positions, not on the kernels' hot
+paths, and the readings sit in the standing
+ranges.
+
+| kernel | legacy ea7df229 | pass 67 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.85 s | 11.73 s | 1.96x |
+| fib_rec | 9.758 s | 17.66 s | 16.75 s | 1.72x |
+| matmul_kernel | 5.350 s | 11.03 s | 10.10 s | 1.89x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.63x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.76 s | 2.71x |
+| string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.07x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

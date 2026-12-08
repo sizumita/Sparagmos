@@ -9766,9 +9766,13 @@ fn truncate_to_declared_array(
         // An aggregate (array) read through a byte-displaced
         // target (the load side of the displaced store above):
         // the byte view composes the value from the base
-        // storage's bytes at the displaced position. A target
-        // the byte view cannot judge falls through to the
-        // ordinary path.
+        // storage's bytes at the displaced position. The same
+        // composition owns an array read at an indexed
+        // position over a byte-denominated value base, whose
+        // position steps denominate in the base's bytes (see
+        // `byte_view_indexed_array_load`). A target the byte
+        // view cannot judge falls through to the ordinary
+        // path.
         if let Some(ty) = &place_ty {
             if matches!(ty, Ty::Array(..)) {
                 let projection = match &target {
@@ -9786,6 +9790,11 @@ fn truncate_to_declared_array(
                     {
                         return view;
                     }
+                }
+                if let Some(view) =
+                    self.byte_view_indexed_array_load(&target, ty)
+                {
+                    return view;
                 }
             }
         }

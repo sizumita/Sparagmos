@@ -3362,6 +3362,54 @@ impl<'a> Interpreter<'a> {
         )
     }
 
+    /// An array-typed read at an indexed position over a
+    /// byte-denominated value base (a string or byte string
+    /// held as a value): the position steps denominate in
+    /// the base's bytes -- an index step over a byte
+    /// sequence is the position a byte pointer displaced
+    /// into the storage denotes, and byte displacements
+    /// sum with it -- so the array the place's type names
+    /// is the consecutive elements starting at that byte,
+    /// not the one byte the ordinary projection answers
+    /// there (the byte at the position is the answer for a
+    /// byte-typed place, and the projection cannot tell
+    /// the two apart; the place's declared type can, see
+    /// `read_place`). `None` when the target is not of
+    /// this form, when a step is not a byte position, or
+    /// when the span the array denotes leaves the base's
+    /// storage.
+    pub(crate) fn byte_view_indexed_array_load(
+        &self,
+        target: &Resolved,
+        place_ty: &Ty,
+    ) -> Option<InterpResult<Value>> {
+        let Resolved::Value(base, projection) = target else {
+            return None;
+        };
+        let bytes: &[u8] = match base {
+            Value::Str(text) => text.as_bytes(),
+            Value::Bytes(b) => b,
+            _ => return None,
+        };
+        let mut pos: i128 = 0;
+        for step in projection {
+            match step {
+                RefProj::ByteOffset(d) => pos += d,
+                RefProj::Index(k) => pos += *k as i128,
+                _ => return None,
+            }
+        }
+        let size = usize::try_from(self.ty_size(place_ty)?).ok()?;
+        if size == 0 {
+            return None;
+        }
+        let start = usize::try_from(pos).ok()?;
+        let span = bytes.get(start..start + size)?;
+        let span: Vec<Option<u8>> =
+            span.iter().map(|b| Some(*b)).collect();
+        self.construct_from_bytes(place_ty, &span).map(Ok)
+    }
+
     /// Compose a load of `place_ty` from the byte view of
     /// a priced base storage at the position `projection`
     /// denotes in it (the shared tail of the displaced and

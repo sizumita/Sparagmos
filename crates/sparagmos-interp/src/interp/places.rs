@@ -4167,12 +4167,18 @@ pub(crate) fn subslice_value(value: &Value, offset: usize, len: usize) -> Option
 }
 
 /// Whether a projection contains an index step immediately
-/// followed by a step that indexes further (another index, or
-/// a sub-slice): the only shape [`compose_projection`] rewrites.
+/// followed by a step that indexes further (another index, a
+/// sub-slice, or a byte displacement over a byte-denominated
+/// base): the only shapes [`compose_projection`] rewrites.
 pub(crate) fn projection_needs_composition(projection: &[RefProj]) -> bool {
     projection.windows(2).any(|w| {
         matches!(w[0], RefProj::Index(_))
-            && matches!(w[1], RefProj::Index(_) | RefProj::Subslice { .. })
+            && matches!(
+                w[1],
+                RefProj::Index(_)
+                    | RefProj::Subslice { .. }
+                    | RefProj::ByteOffset(_)
+            )
     })
 }
 
@@ -4217,12 +4223,22 @@ fn element_nests_index(element: &Value) -> bool {
 /// following steps address the sequence's elements from that
 /// position, so the run composes into a single index (or, with
 /// a trailing sub-slice step, a sub-slice) from the sequence's
-/// start. When the element is itself a sequence value the
-/// steps nest as written (a row of a matrix, one string of a
-/// table) - the same judgment `seq_element_target` makes for
-/// sequence reads through an element pointer. Steps the walk
-/// cannot evaluate pass through unchanged; the caller's own
-/// application then reproduces their result or error.
+/// start. A byte displacement directly after the run folds
+/// the same way when the base is byte-denominated (a string
+/// or byte string, whose elements are one byte wide): the
+/// displacement denominates in the base's bytes, so it sums
+/// into the run's position -- the pair is the position a byte
+/// pointer offset from an element of the base denotes (a
+/// backward scan's read of the byte before a position forms
+/// exactly it), and left as written the index step collapses
+/// the walk to the byte cell, a value the displacement can
+/// no longer be priced against. When the element is itself a
+/// sequence value the steps nest as written (a row of a
+/// matrix, one string of a table) - the same judgment
+/// `seq_element_target` makes for sequence reads through an
+/// element pointer. Steps the walk cannot evaluate pass
+/// through unchanged; the caller's own application then
+/// reproduces their result or error.
 pub(crate) fn compose_projection(
     value: &Value,
     projection: &[RefProj],
@@ -4240,6 +4256,25 @@ pub(crate) fn compose_projection(
             while let Some(RefProj::Index(b)) = projection.get(j) {
                 total += b;
                 j += 1;
+            }
+            // A byte displacement over a byte-denominated
+            // base folds into the run's position (see the
+            // doc above); a displacement that would take
+            // the position before the base's start does not
+            // fold, and the steps pass through as written.
+            if matches!(cur, Value::Str(_) | Value::Bytes(_)) {
+                if let Some(RefProj::ByteOffset(d)) = projection.get(j) {
+                    if let Ok(t) = usize::try_from(total as i128 + *d) {
+                        total = t;
+                        j += 1;
+                        while let Some(RefProj::Index(b)) =
+                            projection.get(j)
+                        {
+                            total += b;
+                            j += 1;
+                        }
+                    }
+                }
             }
             let subslice = match projection.get(j) {
                 Some(RefProj::Subslice { offset, len }) => Some((*offset, *len)),

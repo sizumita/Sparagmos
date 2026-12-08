@@ -1612,30 +1612,56 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
 /// the absoluteness query and the metadata queries (which
 /// bottom out in the `std::sys::fs` layer that stays
 /// claimed, as designed), the `components` constructor,
-/// the `Path` -> `PathBuf` conversion. The filesystem
+/// the `Path` -> `PathBuf` conversion, and the extraction
+/// entries (`parent`, `file_name`, `file_stem`,
+/// `extension`, in both claim routes). The filesystem
 /// entry points proper (the `std::fs` operations) are
 /// the fs entry family's (see `mir_std_fs_kind`); the
 /// `std::sys::fs` layer both families bottom out in is
 /// not part of either and stays claimed.
 ///
-/// Fourteen kinds of the census family stay claimed even
+/// The extraction entries serve from their collected
+/// bodies: their `split_file_at_dot` guard reinterprets
+/// the file name's last two bytes as one word, a read
+/// the denomination fixes serve -- an array-typed read
+/// at an indexed position over a byte-denominated value
+/// base composes the consecutive elements the place's
+/// type names (see `byte_view_indexed_array_load`), and
+/// `flatten_scalar` packs a text value through a
+/// byte-array shape as it packs the byte form. A
+/// `parent` read over an allocation-backed base (a
+/// boxed path) serves since the projection composition
+/// folds an index step followed by a byte displacement
+/// over a byte-denominated base into the position the
+/// pair denotes (see `compose_projection`); a
+/// `file_name` / `file_stem` / `extension` read over
+/// the same base still stops at a displaced read over
+/// the allocation's own storage form. The boxed
+/// conversion itself (`PathBufIntoBoxedPath`) serves
+/// from its body: its recorded stop was the following
+/// `parent` read the composition now prices.
+///
+/// Eight kinds of the census family stay claimed even
 /// under the sysroot, because their collected bodies stop
 /// on shapes the modelled entries serve today (measured
 /// against the pre-retirement configuration, in both
 /// directions):
 ///
-/// * The extraction entries (`PathParent`, `PathFileName`,
-///   `PathFileStem`, `PathExtension`, `PathPart`) and
-///   `PathBufPop` stop over a memory-backed path (a
-///   `PathBuf`'s buffer, a boxed path): their bodies read
-///   a byte subrange of the path's storage through a
-///   pointer displaced from a value boundary, which the
-///   byte view declines. `PathFileStem` / `PathExtension`
-///   additionally stop on two-byte file names in any
-///   composition: `split_file_at_dot`'s `b".."` guard
-///   flattens a text value through a byte-array shape,
-///   which `flatten_scalar` does not serve for the text
-///   form.
+/// * `PathBufPop`, `PathBufSetExtension` and
+///   `PathWithExtension` reach `Components`' backward
+///   parsing over the `PathBuf` buffer's own storage,
+///   whose bodies read the byte before a position
+///   through a pointer displaced from a value boundary
+///   over the buffer's aggregate form -- a position
+///   neither the byte view nor the projection
+///   composition prices (the composition folds the
+///   pair over a byte-denominated value base; the
+///   buffer is not one). (The first `pop` over a
+///   literal-built buffer is served by the body; the
+///   second stops there. The modelled `pop` stops at
+///   the same point over a body-built buffer, whose
+///   ADT form it refuses, so neither arrangement
+///   extends the other and the claim stands.)
 /// * `PathBufPush`, `PathBufSetFileName` (the same `_push`
 ///   seam), `PathJoin` and `PathBufNew` form one
 ///   interlocked set: `_push`'s inlined
@@ -1646,10 +1672,6 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
 ///   neither arrangement serves the composition, and the
 ///   modelled set (which serves every composition the
 ///   default configuration serves) stands.
-/// * `PathBufSetExtension` and `PathWithExtension` stop
-///   on the displaced-pointer byte read above (the stem
-///   read), and `PathBufIntoBoxedPath` on the same read
-///   in a following `parent`.
 /// * `SysPathAbsolute`'s body composes the modelled
 ///   `PathBuf::push` over the body-built buffer
 ///   `env::current_dir` returns, which the modelled push
@@ -1664,6 +1686,12 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
             | Builtin::PathIsDir
             | Builtin::PathComponents
             | Builtin::PathToPathBuf
+            | Builtin::PathParent
+            | Builtin::PathFileName
+            | Builtin::PathFileStem
+            | Builtin::PathExtension
+            | Builtin::PathPart(..)
+            | Builtin::PathBufIntoBoxedPath
     )
 }
 

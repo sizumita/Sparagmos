@@ -1102,6 +1102,31 @@ impl<'a> Interpreter<'a> {
                 if let Ok(bits) = self.flatten_scalar(&v, shape) {
                     return self.construct_scalar(bits, shape);
                 }
+                // A byte-array load over a byte-denominated
+                // value base whose typed read priced the
+                // position in another denomination -- the
+                // base's text whole, or the one byte at a
+                // displaced position: the value above is not
+                // the array the shape denotes (it does not
+                // flatten as one, or the flattening would
+                // have judged it), so the array is composed
+                // from the consecutive bytes at the position,
+                // as the word-width composition above composes
+                // a word over the same bases. A composition
+                // that cannot judge the span is no verdict:
+                // the load falls through to the paths below,
+                // as it did before.
+                if seq_base && shape.bits() <= 128 {
+                    if let ScalarShape::Array(elem, _) = shape {
+                        if elem.bits() == 8 {
+                            if let Ok(bits) = self
+                                .shaped_bits_from_elements(frames, target, shape)
+                            {
+                                return self.construct_scalar(bits, shape);
+                            }
+                        }
+                    }
+                }
                 if elem_block {
                     let bits = self.shaped_bits_from_elements(frames, target, shape)?;
                     return self.construct_scalar(bits, shape);
