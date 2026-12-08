@@ -8881,21 +8881,53 @@ impl<'a> Interpreter<'a> {
                             .alloc_entry(*id)
                             .map(|info| info.size)
                             .unwrap_or(0);
-                        let width = self
+                        // The padding claims the fiction as the
+                        // block's element store for the whole
+                        // extent -- every position an element
+                        // position, the unwritten ones
+                        // uninitialised elements -- and the
+                        // claim stands only where a type
+                        // denominates the block's elements: the
+                        // type on record for the block, or the
+                        // demoting write's own type, with the
+                        // fiction's items that type's values
+                        // (the read side's own validation of a
+                        // held tuple, in `elem_block_elements`).
+                        // The element width an access recorded
+                        // (`elem_block_width`) names how that
+                        // access priced the block, not what its
+                        // elements are: a block its other
+                        // accesses denominate in bytes -- a
+                        // header word ahead of a payload the
+                        // byte routes serve out of guest memory,
+                        // a thin box's allocation above all --
+                        // keeps the positions past the fiction's
+                        // end for the read side's memory
+                        // fallback, and padding there would
+                        // confiscate them for a store that does
+                        // not hold them.
+                        let elem_ty = self
                             .alloc_ty(*id)
-                            .and_then(|t| self.ty_size_full(&t))
-                            .or_else(|| {
-                                root_ty.and_then(|t| {
-                                    self.ty_size_full(t)
-                                })
-                            })
-                            .or_else(|| self.elem_block_width(*id));
-                        if let Some(width) = width {
-                            if width > 0 && extent % width == 0 {
-                                let count = (extent / width) as usize;
-                                while items.len() < count {
-                                    items.push(Value::Uninit);
+                            .or_else(|| root_ty.cloned());
+                        let count = elem_ty.as_ref().and_then(
+                            |elem_ty| {
+                                let width =
+                                    self.ty_size_full(elem_ty)?;
+                                if width == 0 || extent % width != 0 {
+                                    return None;
                                 }
+                                let fits = items.iter().all(|item| {
+                                    *item == Value::Uninit
+                                        || value_fits_ty(item, elem_ty)
+                                });
+                                fits.then_some(
+                                    (extent / width) as usize,
+                                )
+                            },
+                        );
+                        if let Some(count) = count {
+                            while items.len() < count {
+                                items.push(Value::Uninit);
                             }
                         }
                     }
