@@ -7935,3 +7935,106 @@ kernels' hot paths.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-09 — phase 2, pass 73 (the SIMD string search: (b)-4 StrContains retires)
+
+This pass retires census family (b)-4's
+`StrContains` claim: under the MIR sysroot,
+`str::contains` with a `&str` pattern is served by
+std's own body -- core's `Pattern::is_contained_in`,
+including the `simd_contains` fast path for
+needles of 2..=32 bytes. The census retireable
+backlog goes 60 → 59 and the (b)-4 remainder goes
+1 → 0. No execution judgement changes in this
+pass: the retirement is the predicate line in
+`mir_std_str_surface_kind`, the builtins pin
+tests that recorded the claim as kept, and the
+family's batteries.
+
+The census kept the claim for a measured reason:
+constructing the `Simd` probes stopped on a value
+the splat left in integer form. That stop no
+longer reproduces on current main, and this pass
+records the re-measurement rather than a fix. The
+fast path loads its 16-byte blocks with unaligned
+word loads over the haystack's byte-denominated
+storage -- the same loads the shared load
+judgements price by the storage's own bytes (the
+word-load composition the str-search family
+landed, see `mir_std_str_search_kind`) -- and the
+probe values `Block::splat` produces are consumed
+exactly by the lane equality, the mask `bitand`
+and the bitmask reduction over them. Measured
+against the native compiler in all three
+configurations (native, default, MIR sysroot):
+needles of every length 2..=32, present and
+absent, over literal, body-built (`push_str` /
+`format!`), sub-sliced and boxed haystacks and
+needles; the unrolled main loop, the single-block
+loop and the tail-aligned final block; the
+degenerate probe shapes (an all-equal-byte
+haystack, a needle whose second probe byte must
+be searched for); multi-byte needles inside the
+SIMD byte-length range; haystacks too short for a
+block, where the body answers through its naive
+window scan; and the boundary lengths 32 (the
+widest fast-path needle) and 33 (the searcher
+takes over). The converted program for these
+guests carries `simd_contains`, `simd_splat`,
+`simd_eq` and `simd_bitmask` from std's own MIR,
+so the body -- not the model -- is what the MIR
+half of the battery measures. The non-`&str`
+pattern shapes through the same inherent method
+(`char`, closures, function items, `&[char]`) are
+demanded beside it and stay exact, as do the
+empty and one-byte needles the body answers
+before the fast path.
+
+The kept claim, with its blocker unchanged:
+
+- `OsStringIntoBoxedOsStr`: the body's
+  `Box<OsStr>` construction is an unsized
+  `mem::transmute` the conversion does not serve,
+  so the body cannot be collected at all.
+
+The battery `driver_simd_splat` (6 tests) pins
+the retired surface exact in both configurations;
+the residual battery's `contains` shapes, written
+as controls for the kept claim, now pin the same
+surface as body-served under the MIR sysroot, and
+the builtins pin tests assert the retirement
+(their negative examples move to the boxed
+`OsStr` claim, which stays).
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,139 passed / 0 failed -- the base's 3,133 plus
+the 6 new battery tests, reconciling exactly.
+Workspace 966 passed / 1 failed -- the base's
+967 in total; the one failure is the guestmem
+resident-pages test, the load-sensitive RSS check
+that passes standalone (verified by re-running it
+alone on this tree), so it is the environment's,
+not an effect of this pass. The long stdout-memory
+and tostring-growth guests completed unaided.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load.
+This pass changes no execution judgement, and
+the readings sit in the standing ranges.
+
+| kernel | legacy ea7df229 | pass 70 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.73 s | 12.38 s | 2.07x |
+| fib_rec | 9.758 s | 16.75 s | 16.65 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.10 s | 10.45 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.28 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

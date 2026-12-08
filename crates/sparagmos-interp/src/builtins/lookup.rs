@@ -1223,6 +1223,24 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   comparisons over the two strings for every pattern
 ///   shape (`&str`, `char`, `&[char]`, closures and
 ///   function items alike);
+/// - `contains` runs `Pattern::is_contained_in`,
+///   including core's `simd_contains` fast path for
+///   needles of 2..=32 bytes: the stop the remaining-
+///   claims census recorded for it -- constructing the
+///   `Simd` probes over a value the splat left in
+///   integer form -- no longer reproduces, because the
+///   fast path's block loads are the same unaligned
+///   loads over byte-denominated storage the shared
+///   load judgements price exactly (see
+///   `mir_std_str_search_kind`), and the splat's probe
+///   values are consumed exactly by the lane
+///   comparisons and bitmask reductions over them.
+///   Measured exact against the native compiler for
+///   every needle length 2..=32, present and absent,
+///   over literal, body-built and sub-sliced haystacks
+///   and needles, including the tail-aligned final
+///   block, the degenerate all-equal-byte probe shapes
+///   and multi-byte needles (see the family's battery);
 /// - `trim` and its sides run the whitespace trim over
 ///   the real `char::is_whitespace` tables, and the
 ///   `trim_matches` family runs the pattern searcher's
@@ -1289,18 +1307,6 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   models there store form-specific box contents
 ///   their readers distinguish -- and the claim's
 ///   model serves the method, as before.)
-///
-/// One sibling kind stays claimed in every
-/// configuration, for a measured reason:
-///
-/// - `StrContains`: the body-served `is_contained_in`
-///   takes core's `simd_contains` fast path for needles
-///   of 2..=32 bytes against a haystack long enough to
-///   fill a vector block, and constructing the `Simd`
-///   probes stops on a value the splat leaves in integer
-///   form (see the family's battery). The remaining
-///   pattern shapes the body serves exactly are the
-///   ones `starts_with` / `ends_with` retire beside it.
 fn mir_std_str_surface_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1319,6 +1325,7 @@ fn mir_std_str_surface_kind(kind: Builtin) -> bool {
             | Builtin::StrAsBytesMut
             | Builtin::StrMakeAsciiCase(_)
             | Builtin::OsStringIntoBoxedOsStr
+            | Builtin::StrContains
     )
 }
 

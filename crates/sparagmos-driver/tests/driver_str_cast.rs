@@ -69,14 +69,15 @@
 //! identical on the base commit and belongs to that
 //! model's target shape, not to this family.
 //!
-//! The family's remaining sibling stays claimed in
-//! every configuration and is pinned in the
-//! residual battery (`driver_str_residual`):
-//! `StrContains` (the `Simd` splat value form).
-//! `OsStringIntoBoxedOsStr` has since retired with
-//! the unsized-transmute family (the conversion
-//! serves the wrapper-chain identity under the MIR
-//! sysroot; `driver_unsized_transmute`).
+//! The family's former siblings have both since
+//! retired: `StrContains` with the pattern-surface
+//! retirement (the `simd_contains` fast path runs
+//! through the body under the MIR sysroot;
+//! `driver_simd_splat`), and
+//! `OsStringIntoBoxedOsStr` with the
+//! unsized-transmute family (the conversion serves
+//! the wrapper-chain identity under the MIR sysroot;
+//! `driver_unsized_transmute`).
 //!
 //! Every expectation below is the native compiler's
 //! own output for the same guest (exit code, stdout,

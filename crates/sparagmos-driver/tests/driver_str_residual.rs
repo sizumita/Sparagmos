@@ -20,6 +20,20 @@
 //!   including the non-ASCII whitespace points.
 //! - `StrTrimMatches` (all three sides): the pattern
 //!   trim over the searcher's own stepping.
+//! - `StrContains`: `Pattern::is_contained_in`,
+//!   including core's `simd_contains` fast path for
+//!   needles of 2..=32 bytes. The stop the census
+//!   recorded for it (the `Simd` probes' splat leaving
+//!   the value in integer form) no longer reproduces:
+//!   the fast path's block loads are the unaligned
+//!   loads over byte-denominated storage the shared
+//!   load judgements price exactly, and the splat's
+//!   probe values are consumed exactly by the lane
+//!   comparisons. The full needle-length and haystack
+//!   matrix is pinned in the SIMD battery
+//!   (`driver_simd_splat`); the shapes below are exact
+//!   through the model in the default configuration
+//!   and through the body under the MIR sysroot.
 //! - `FromUtf8`: the second claim on
 //!   `std::str::from_utf8`. The registry chain resolves
 //!   the name to the retired `StrFromUtf8`, so this kind
@@ -58,32 +72,34 @@
 //!   configuration and through the bodies under the
 //!   MIR sysroot.
 //!
-//! One sibling kind stays claimed in every
-//! configuration, for a measured reason, and the
-//! battery pins the shapes the models serve exactly as
-//! controls:
+//! Both sibling kinds that stayed claimed when this
+//! battery was written have since retired, and the
+//! battery pins their shapes as exact through the
+//! models in the default configuration and through
+//! the bodies under the MIR sysroot:
 //!
-//! - `StrContains`: core's `is_contained_in` takes the
-//!   `simd_contains` fast path for needles of 2..=32
-//!   bytes against a haystack long enough to fill a
-//!   vector block, and constructing the `Simd` probes
-//!   stops (the splat leaves the value in integer
-//!   form). Every other pattern shape is served exactly
-//!   by the body -- the prefix / suffix predicates
-//!   beside it retire -- but the common case is the
-//!   SIMD one, so the claim stays. The control below
-//!   includes the SIMD-triggering shape, exact through
-//!   the model in both configurations.
+//! - `StrContains`: core's `is_contained_in` takes
+//!   the `simd_contains` fast path for needles of
+//!   2..=32 bytes against a haystack long enough to
+//!   fill a vector block. The stop the census
+//!   recorded for it -- constructing the `Simd`
+//!   probes over a value the splat left in integer
+//!   form -- no longer reproduces: the fast path's
+//!   block loads are the shared unaligned word loads
+//!   over byte-denominated storage, priced exactly
+//!   (see the SIMD battery, `driver_simd_splat`).
+//!   The controls below include the SIMD-triggering
+//!   shape.
 //!
-//! `OsStringIntoBoxedOsStr` has since retired: the
-//! conversion serves the body's `Box<[u8]>`-to-
-//! `Box<OsStr>` rebuild -- the fat-pointer identity
-//! through the pointer-wrapper chain, judged under
-//! the MIR sysroot configuration -- so the real body
-//! runs there, and the method is exact in both
-//! configurations (pinned below; the
-//! `driver_unsized_transmute` battery pins the
-//! guest-level cast's split).
+//! - `OsStringIntoBoxedOsStr`: the conversion serves
+//!   the body's `Box<[u8]>`-to-`Box<OsStr>` rebuild
+//!   -- the fat-pointer identity through the
+//!   pointer-wrapper chain, judged under the MIR
+//!   sysroot configuration -- so the real body runs
+//!   there, and the method is exact in both
+//!   configurations (pinned below; the
+//!   `driver_unsized_transmute` battery pins the
+//!   guest-level cast's split).
 //!
 //! One neighbouring defect rides on other machinery,
 //! not on this family: under the MIR sysroot (and
@@ -481,9 +497,10 @@ fn main() {
     );
 }
 
-/// Control for the kept `StrContains` claim: every
-/// pattern shape, including the SIMD-triggering one,
-/// exact through the model in both configurations.
+/// The retired `StrContains`: every pattern shape,
+/// including the SIMD-triggering one, exact through
+/// the model in the default configuration and through
+/// the body under the MIR sysroot.
 #[test]
 fn contains_control() {
     assert_both(
@@ -508,10 +525,11 @@ fn contains_control() {
     );
 }
 
-/// Control for the kept `StrContains` claim: the
-/// multi-byte needles the searcher machinery steps
-/// over (and the `find` positions beside them), exact
-/// through the model in both configurations.
+/// The retired `StrContains`: the multi-byte needles
+/// the searcher machinery steps over (and the `find`
+/// positions beside them), exact through the model in
+/// the default configuration and through the body
+/// under the MIR sysroot.
 #[test]
 fn contains_multi_byte_control() {
     assert_both(
@@ -538,11 +556,13 @@ fn contains_multi_byte_control() {
     );
 }
 
-/// Control for the kept `StrContains` claim: needles
-/// of every length 1..=8 against a haystack long
-/// enough to fill a vector block -- the shape core's
+/// The retired `StrContains`: needles of every
+/// length 1..=8 against a haystack long enough to
+/// fill a vector block -- the shape core's
 /// `simd_contains` fast path owns -- exact through
-/// the model in both configurations.
+/// the model in the default configuration and through
+/// the body under the MIR sysroot. The exhaustive
+/// needle-length matrix is in the SIMD battery.
 #[test]
 fn contains_simd_shape_control() {
     assert_both(
