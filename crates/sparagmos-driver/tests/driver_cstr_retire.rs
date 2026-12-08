@@ -894,26 +894,28 @@ fn main() {
     );
 }
 
-/// Why `CString::new`'s specialization entry stays
-/// claimed: its default body converts the input with
-/// the `From::from` model, which has no arm for a
-/// reference source. The bare conversion stops in
-/// both configurations; `CString::new(&[u8; N])`
-/// reaches exactly this stop under the MIR sysroot
-/// while the claim serves it. (`&[u8; N]` inputs
-/// staying served is pinned by `cstring_new_shapes`,
-/// whose byte-array literal case runs in both
-/// configurations.)
+/// The reference-source conversion the specialization
+/// entry's default body routes through: the `From::from`
+/// model once had no arm for a reference source, so the
+/// bare conversion stopped in both configurations. The
+/// model now composes the slice readers for a reference
+/// source (the `driver_from_ref` battery), and the bare
+/// conversion runs in both configurations.
+/// (`CString::new(&[u8; N])` inputs staying served is
+/// pinned by `cstring_new_shapes`, whose byte-array
+/// literal case runs in both configurations.)
 #[test]
-fn cstring_new_array_ref_blocker() {
-    assert_stop_both(
-        "newblocker",
+fn cstring_new_array_ref_conversion() {
+    assert_both(
+        "newrefconv",
         r#"fn main() {
     let v = Vec::from(&[97u8, 0, 98]);
     println!("{:?}", v);
 }
 "#,
-        "type mismatch in From::from to Vec: expected array value, found bytes",
+        0,
+        "[97, 0, 98]\n",
+        "",
     );
 }
 
