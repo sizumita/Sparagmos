@@ -3137,6 +3137,78 @@ impl<'a> Interpreter<'a> {
     /// (undefined behaviour in the guest), is returned
     /// unchanged, keeping the behaviour such a value has
     /// today at the string consumers that meet it.
+    /// The byte-view re-denomination a fat-pointer cast
+    /// from a `str` pointee to a byte-slice pointee
+    /// performs (see [`Rvalue::StrToBytes`]): when the
+    /// storage the pointer denotes holds a string --
+    /// in the abstract form, or in a body-built
+    /// `String` value's real aggregate form, whose
+    /// text the string readers take from the buffer
+    /// it carries -- rewrite
+    /// that storage in place to the byte-element form:
+    /// the shape the modelled `str::as_bytes_mut`
+    /// writes into the receiver's cell before handing
+    /// the same view out, and the shape the string
+    /// readers coerce back to text, so later reads
+    /// through the string view of the same storage are
+    /// undisturbed. A denoted value no string reader
+    /// can take the text of, and a pointer whose
+    /// storage cannot be resolved to a writable cell,
+    /// keeps the value unchanged: the cast introduces
+    /// no failure of its own.
+    fn str_view_as_bytes(&self, frames: &mut Vec<Frame>, value: &Value) -> Value {
+        if !matches!(value, Value::FatRef { .. }) {
+            return value.clone();
+        }
+        let Ok(target) = self.deref_value(frames, value) else {
+            return value.clone();
+        };
+        let Ok(stored) = self.read_resolved(frames, &target) else {
+            return value.clone();
+        };
+        // The text the storage holds: the abstract form as
+        // it stands, and a body-built `String` value's real
+        // aggregate form through the same coercion the
+        // string readers apply (its buffer carries the
+        // text). A storage in any other form is not a
+        // string storage this view re-denominates: the
+        // cast carries the operand over unchanged, as it
+        // does for any other pointee.
+        let text = match &stored {
+            Value::Str(text) => text.clone(),
+            // A `String` value in its real aggregate form
+            // (the one-field wrapper around the real-form
+            // vector): the string readers take its text
+            // from the buffer it carries. Other aggregate
+            // forms in allocation storage (a byte tuple
+            // above all) are already byte-denominated and
+            // keep the operand as it stands.
+            Value::Enum { fields, .. }
+                if fields.len() == 1
+                    && crate::builtins::vec_real_aggregate_parts(&fields[0])
+                        .is_some() =>
+            {
+                match self.string_text_of_stored(frames, &stored) {
+                    Ok(Some(text)) => text,
+                    _ => return value.clone(),
+                }
+            }
+            _ => return value.clone(),
+        };
+        let bytes = Value::Enum {
+            variant: 0,
+            fields: text
+                .into_bytes()
+                .into_iter()
+                .map(|b| Value::Uint(b as u128))
+                .collect(),
+        };
+        if self.write_resolved(frames, &target, bytes).is_err() {
+            return value.clone();
+        }
+        value.clone()
+    }
+
     fn bytes_as_str(&self, frames: &[Frame], value: &Value) -> Value {
         if let Value::Str(_) = value {
             return value.clone();
@@ -3532,6 +3604,10 @@ impl<'a> Interpreter<'a> {
             Rvalue::BytesToStr(operand) => {
                 let value = self.eval_operand(frames, body, operand)?;
                 Ok(self.bytes_as_str(frames, &value))
+            }
+            Rvalue::StrToBytes(operand) => {
+                let value = self.eval_operand(frames, body, operand)?;
+                Ok(self.str_view_as_bytes(frames, &value))
             }
             Rvalue::IntToPtr(operand) => {
                 let value = self.eval_operand(frames, body, operand)?;
@@ -4177,8 +4253,26 @@ impl<'a> Interpreter<'a> {
                                         // carries beside the buffer
                                         // (see
                                         // `vec_real_aggregate_parts`).
+                                        // A string in that form
+                                        // wraps the vector in a
+                                        // one-field aggregate, whose
+                                        // field count (1) is no
+                                        // length either: the
+                                        // wrapped vector's live
+                                        // length is the slice's.
                                         crate::builtins::vec_real_aggregate_parts(&v)
                                             .map(|(_, len)| len as u128)
+                                        .or_else(|| match &*v {
+                                            Value::Enum {
+                                                fields, ..
+                                            } if fields.len() == 1 => {
+                                                crate::builtins::vec_real_aggregate_parts(
+                                                    &fields[0],
+                                                )
+                                                .map(|(_, len)| len as u128)
+                                            }
+                                            _ => None,
+                                        })
                                         .or_else(|| v.len())
                                     })
                             })

@@ -1148,6 +1148,35 @@ pub enum Rvalue {
     /// unchanged there, and the cast introduces no failure of
     /// its own.
     BytesToStr(Operand),
+    /// A fat-pointer cast that lands on a byte-slice
+    /// pointee from a `str` pointee (`*mut str` ->
+    /// `*mut [u8]`, the cast `str::as_bytes_mut`'s body
+    /// performs): the two views denote the same bytes,
+    /// but the string form is a value form of its own --
+    /// a byte write through the byte view meets the
+    /// string value at the index step and is refused,
+    /// where the modelled `as_bytes_mut` serves the same
+    /// write because the model re-denominates the
+    /// receiver's storage into the byte-element form
+    /// before handing the view out. The cast performs
+    /// the same re-denomination (see
+    /// `Interp::str_view_as_bytes`): when the storage
+    /// the operand denotes holds a string -- the
+    /// abstract form, or a body-built `String` value's
+    /// real aggregate form -- that storage is
+    /// rewritten in place to the
+    /// byte-element shape -- the shape the string
+    /// readers coerce back to text, so the string view
+    /// of the same storage is undisturbed -- and the
+    /// fat pointer itself carries over unchanged. A
+    /// denoted value in any other form (byte storage in
+    /// guest memory, the byte-element form itself, a
+    /// value with no writable cell behind the pointer)
+    /// keeps the operand unchanged: the cast introduces
+    /// no failure of its own, exactly as
+    /// [`Rvalue::BytesToStr`] judges the reverse
+    /// crossing for the shapes it re-denominates.
+    StrToBytes(Operand),
     /// An integer-to-pointer `Transmute` cast: the mirror image of
     /// [`Rvalue::PtrToInt`]. The integer is an address in the
     /// model's synthetic address space, so the result is an

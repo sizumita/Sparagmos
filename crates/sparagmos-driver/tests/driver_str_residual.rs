@@ -36,6 +36,17 @@
 //! - `OsStrToAsciiLowercase` / `OsStrMakeAsciiCase`:
 //!   the ASCII leaves over the OS string's
 //!   byte-denominated form.
+//! - `StrAsBytesMut` / `StrMakeAsciiCase`: the
+//!   mutable byte view and the in-place ASCII case
+//!   pair over it. The bodies form the view through
+//!   a `*mut str as *mut [u8]` pointer cast, whose
+//!   conversion re-denominates the string's storage
+//!   into the byte-element form the bodies' index
+//!   writes land in (see the byte-view battery,
+//!   `driver_str_cast`). The controls below are
+//!   exact through the models in the default
+//!   configuration and through the bodies under the
+//!   MIR sysroot.
 //! - `ToUppercase` / `ToLowercase`: the real
 //!   conversion tables, including the packed
 //!   multi-character branch (U+FB00, U+1FB3 and their
@@ -47,7 +58,7 @@
 //!   configuration and through the bodies under the
 //!   MIR sysroot.
 //!
-//! Four sibling kinds stay claimed in every
+//! Two sibling kinds stay claimed in every
 //! configuration, each for a measured reason, and the
 //! battery pins the shapes the models serve exactly as
 //! controls:
@@ -63,14 +74,6 @@
 //!   SIMD one, so the claim stays. The control below
 //!   includes the SIMD-triggering shape, exact through
 //!   the model in both configurations.
-//! - `StrAsBytesMut` / `StrMakeAsciiCase`: the
-//!   `*mut str as *mut [u8]` cast passes the reference
-//!   value through unchanged, so the byte-slice
-//!   reference still denotes the abstract string form
-//!   and an index write through it is refused
-//!   ("expected array value, found string"). The
-//!   control below is exact through the models in both
-//!   configurations.
 //! - `OsStringIntoBoxedOsStr`: the body's
 //!   `Box<OsStr>` construction is an unsized
 //!   `mem::transmute` the conversion does not serve.
@@ -595,9 +598,10 @@ fn case_mapping_control() {
     );
 }
 
-/// Control for the kept `StrMakeAsciiCase` claim:
-/// the in-place ASCII conversions, exact through the
-/// model in both configurations.
+/// The retired `StrMakeAsciiCase`: the in-place
+/// ASCII conversions, exact through the model in
+/// the default configuration and through the bodies
+/// under the MIR sysroot.
 #[test]
 fn make_ascii_case_control() {
     assert_both(
@@ -624,9 +628,10 @@ fn make_ascii_case_control() {
     );
 }
 
-/// Control for the kept `StrAsBytesMut` claim: the
-/// mutable byte view's writes, exact through the
-/// model in both configurations.
+/// The retired `StrAsBytesMut`: the mutable byte
+/// view's writes, exact through the model in the
+/// default configuration and through the body under
+/// the MIR sysroot.
 #[test]
 fn as_bytes_mut_control() {
     assert_both(

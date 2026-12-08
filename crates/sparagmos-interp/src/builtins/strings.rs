@@ -503,7 +503,7 @@ impl<'a> Interpreter<'a> {
     /// region stores), and the plain aggregate byte shapes.
     /// Any other shape returns `None` and leaves the caller's
     /// ordinary judgement to stand.
-    pub(super) fn string_text_of_stored(
+    pub(crate) fn string_text_of_stored(
         &self,
         frames: &[Frame],
         stored: &Value,

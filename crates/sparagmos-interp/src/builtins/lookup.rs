@@ -1242,6 +1242,19 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 /// - the `OsStr` leaves (`to_ascii_lowercase`, the
 ///   in-place ASCII case pair) run over the OS string's
 ///   byte-denominated form;
+/// - `as_bytes_mut` and the in-place ASCII case pair
+///   (whose bodies are the byte view's own index writes
+///   and case loop over `as_bytes_mut`'s result) run
+///   over the byte-element form the mutable byte view's
+///   cast re-denominates the string's storage into (see
+///   `ir::Rvalue::StrToBytes`): the `*mut str` to
+///   `*mut [u8]` cast inside the bodies is a pointer
+///   cast, and the conversion now answers it with that
+///   re-denomination, exactly as the modelled
+///   `StrAsBytesMut` rewrites the receiver's cell
+///   before handing the same view out -- so the bodies'
+///   index writes land in the element form and the
+///   string readers coerce it back to text undisturbed;
 /// - `to_uppercase` / `to_lowercase` run the real
 ///   conversion tables, including the packed
 ///   multi-character branch (U+FB00, U+1FB3 and their
@@ -1263,7 +1276,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   every configuration, as they stopped at the
 ///   model before.
 ///
-/// Four sibling kinds stay claimed in every
+/// Two sibling kinds stay claimed in every
 /// configuration, each for a measured reason:
 ///
 /// - `StrContains`: the body-served `is_contained_in`
@@ -1274,14 +1287,6 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   form (see the family's battery). The remaining
 ///   pattern shapes the body serves exactly are the
 ///   ones `starts_with` / `ends_with` retire beside it;
-/// - `StrAsBytesMut` and `StrMakeAsciiCase` (whose body
-///   is the byte view's own case loop over
-///   `as_bytes_mut`'s result): the `*mut str as
-///   *mut [u8]` cast passes the reference value through
-///   unchanged, so the byte-slice reference still
-///   denotes the abstract string form and an index
-///   write through it is refused; the read side is
-///   served by `StrAsBytes` above;
 /// - `OsStringIntoBoxedOsStr`: the body's
 ///   `Box<OsStr>` construction is an unsized
 ///   `mem::transmute` the conversion does not serve,
@@ -1301,6 +1306,8 @@ fn mir_std_str_surface_kind(kind: Builtin) -> bool {
             | Builtin::OsStrMakeAsciiCase(_)
             | Builtin::ToUppercase
             | Builtin::ToLowercase
+            | Builtin::StrAsBytesMut
+            | Builtin::StrMakeAsciiCase(_)
     )
 }
 
