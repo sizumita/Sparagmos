@@ -6927,3 +6927,123 @@ standing performance debt, unchanged in kind.
 loop_sum reads 2.36x this pass under the shared
 load noted above, above the range it fluctuates
 in around the gate on a quieter host.
+## 2026-12-08 — phase 2, pass 60 (wait_while guard round trip: frame-basing fix)
+
+This pass fixes the shared defect that stopped
+the body-served `Condvar::wait_while` guard round
+trip under the MIR sysroot (Issue #1240) — the
+blocker census family (b)-11's retirement waited
+on. No kind retires in this pass and the census
+is unchanged: family (b)-11 still waits, now on
+the `JoinHandle` read-back stop (Issue #1241)
+alone.
+
+The defect, measured on the base commit: a
+hand-rolled rendezvous over the public
+`Condvar::wait_while` — three parties, two
+generations, no `Barrier` anywhere — stopped in
+every sample with `read of uninitialized place`
+at the place receiving `wait_while`'s by-value
+return; a two-party two-generation shape stopped
+in most samples, the victim place moving between
+the guest's own wait function and the futex
+wait's return place. The plain `Condvar::wait`
+loop was exact throughout. Frame-registration
+traces on the failing shapes show the mechanism:
+threads run cooperatively on one shared frame
+stack, and a frame's stack base is derived by
+descending from the nearest registered caller in
+that stack. The scan did not stop at the current
+thread's segment boundary, so a spawned thread
+driven while its spawner's frames were resident
+was based in the spawner's stack region,
+interleaved with the spawner's live frames; each
+later descent of either thread could then be
+based over the other's live slot area, and the
+fresh frame's `mark_uninit` destroyed the
+resident frame's initialisation state — the
+suspended waiter's locals read back as
+uninitialised when it resumed. Compounding it,
+the scheduler's suspend path parked a blocked
+thread without restoring the segment base its
+activation had installed (the yield and finish
+paths restore it), so the thread that resumed
+next based its frames as if its own stack began
+above its live frames.
+
+The fix is the two shared judgements, on the
+main path only: `register_frame_base`'s caller
+scan is restricted to the current thread's
+segment (a frame with no registered caller in
+its segment is based at its own thread's region
+top), and `run_thread`'s suspend path restores
+the segment base, symmetric with the other two
+paths. No `wait_while`-specific handling exists
+anywhere in the change.
+
+Proof, on the fixed build against native
+controls: the three-party two-generation
+rendezvous is native-identical in every sample
+(`leaders=2`; it stopped in every sample on the
+base), as are the two-party two-generation shape
+(`leaders=2`; most samples stopped on the base),
+the three-party one-generation shape
+(`leaders=1`), and the plain-wait control. The
+new battery `driver_condvar_wait_while` (4 tests)
+pins the shapes in both configurations; the
+barrier battery's `wait_while` pin is updated to
+the fixed behaviour. The barrier shapes were
+also re-measured with both (b)-11 kinds
+experimentally retired (the retirement itself is
+not in this pass): the four-party
+single-generation rendezvous with individually
+held handles, the three-party two-generation
+rendezvous, and two barriers alternated between
+two threads are native-identical in every sample
+(four each — the first stopped in every sample
+on the base, the third in half of them), and the
+four-party shape joining its handles out of a
+`Vec` now stops in every sample at the
+`JoinHandle` read-back alone.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,039 passed / 0 failed — the base's 3,035 plus
+the 4 new battery tests, fully green; the
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run. Workspace 963 passed / 1 failed — 964 in
+total, the base's 964 with no new tests, and
+the one failure is the resident-pages RSS test
+(`sparse_allocation_keeps_resident_pages_low`),
+which failed under the parallel load of three
+lanes' work sharing this host and passes
+standalone; it is the known load-sensitive
+flake, not a change in this pass.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load.
+The production change is a scan bound in frame
+registration and a one-line state restore in
+the scheduler; neither is on a per-step hot
+path, and the readings sit in the standing
+ranges.
+
+| kernel | legacy ea7df229 | pass 56 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.30 s | 12.75 s | 2.13x |
+| fib_rec | 9.758 s | 17.93 s | 18.27 s | 1.87x |
+| matmul_kernel | 5.350 s | 10.73 s | 9.81 s | 1.83x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.72 s | 0.76 s | 2.72x |
+| string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 2.13x this pass, inside the range
+it fluctuates in around the gate on a shared
+host.

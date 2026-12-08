@@ -2014,7 +2014,23 @@ impl<'a> Interpreter<'a> {
         if let Some((_, base)) = self.frame_info.borrow().get(&id) {
             return *base;
         }
-        let caller_base = frames.iter().rev().find_map(|f| {
+        // The caller is the nearest registered frame of the
+        // *current thread's* segment (see `thread_stack_base`):
+        // frames below the segment belong to other threads --
+        // the spawner whose stack this thread's activation sits
+        // on, or a thread this one is driving -- and their
+        // bases are in those threads' stack regions. Descending
+        // from one of them would base this thread's frames in
+        // the other thread's region, interleaved with its live
+        // frames; a later descent of either thread can then be
+        // based over the other's live slot area, and the fresh
+        // frame's `mark_uninit` below destroys that frame's
+        // initialisation state (its locals read back as
+        // uninitialised when it resumes). With no registered
+        // frame in the segment, the frame is based at the
+        // current thread's own region top instead.
+        let segment = self.thread_stack_base.get().min(frames.len());
+        let caller_base = frames[segment..].iter().rev().find_map(|f| {
             self.frame_info
                 .borrow()
                 .get(&f.id)
