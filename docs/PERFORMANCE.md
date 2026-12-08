@@ -7834,3 +7834,104 @@ ranges.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-09 — phase 2, pass 72 (unsized transmute: the fat-pointer identity through the pointer-wrapper chain; (b)-4 / (b)-8 remainders)
+
+The `Box` rebuilds inside `CString::into_boxed_c_str`
+and `OsString::into_boxed_os_str` -- an `into_raw` /
+cast / `from_raw` round trip the sysroot's MIR
+collapses to `mem::transmute` casts between the
+slice box and the DST-wrapper box, and between the
+bare slice pointer and the one-field `Unique` layer
+-- stopped the conversion in every configuration.
+The conversion now judges the identity for any pair
+of sides that denote a fat pointer with the same
+metadata kind, where a side denotes one if it is a
+bare fat pointer or a pointer-wrapper chain (every
+layer a struct with exactly one non-fill field)
+bottoming out at one: the wrapper layering adds no
+representation of its own, the metadata half travels
+with the value, and the pointee type lives in the
+destination's declared type. The shape arms misread
+the pair before because a pointer to a DST-wrapper
+struct flattens as a thin pointer while the slice
+side's chain bottoms out at a fat one.
+
+The identity is judged only under the MIR sysroot
+configuration. In the default configuration the
+tier-2 models store form-specific box contents (a
+`Bytes` value for an `OsStr` box, an element tuple
+for a slice box) their readers distinguish -- a byte
+reader over the element tuple prices each element at
+its slot width -- so serving the cast there would
+turn the clean stop into a silently wrong read
+(measured with the gate briefly off: the bytes
+[98, 99] read back as [98, 0] through the transmuted
+`Box<OsStr>`). The default configuration keeps the
+stop exactly as on the base commit, and the claims'
+models keep serving the two methods there.
+
+Both kinds retire: `CStringIntoBoxedCStr` joins the
+C string family and `OsStringIntoBoxedOsStr` the
+str surface family, each native-exact from its real
+body across the constructor sources and readers the
+batteries pin. Census effect: family (b)-4's
+remainder falls to one kind (`StrContains`) and
+(b)-8's to one (`CStringSpecNewImpl`); the
+retireable backlog falls from 62 to 60. One
+neighbouring pin lifts with the same mechanism: a
+`file_name` read over a boxed (allocation-backed)
+path serves under the sysroot now -- the identity
+carries the fat pointer through the extraction
+body's cast unchanged, where the shape arms'
+reinterpretation left the backward parsing reading
+through a displaced pointer -- while the
+`file_stem` / `extension` reads over the same base
+still stop at that displaced read, pinned as they
+stand. The proof battery is
+`driver_unsized_transmute` (6 tests: the three
+guest-level transmute splits, a `Box<str>` control,
+and both methods' body shapes in both
+configurations); the C string and residual
+batteries' pins are updated to the split and the
+both-configurations form respectively, and the
+builtins pin test asserts the two retirements.
+
+Suites, recounted from the raw `test result` lines
+with SPARAGMOS_MIR_SYSROOT unset: driver 3,140
+passed / 0 failed -- the base's 3,133 plus the 6
+new battery tests and the path battery's added stem
+pin, reconciling exactly (the full run's single
+failure was the path battery's superseded
+`file_name` stop pin; the file runs 10/10 with the
+pin updated). Workspace 964 passed / 3 failed --
+the base's 967 in total; the three failures are
+the `jit_exec` float tests the pristine base fails
+identically in this environment, and the two
+builtins retirement pins this pass flips were
+updated and verified by the interp crate's re-run
+(746 passed / 0 failed).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load (two
+sibling lanes' suites were running; the large
+kernels' readings sit above their standing ranges
+by that load, the small kernels' within them). The
+change is a conversion-time judgement, not on the
+kernels' hot paths.
+
+| kernel | legacy ea7df229 | pass 70 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.73 s | 14.57 s | 2.43x |
+| fib_rec | 9.758 s | 16.75 s | 20.01 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.10 s | 10.57 s | 1.98x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.69x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.43 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.80 s | 2.86x |
+| string_concat_s | 0.267 s | 0.28 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

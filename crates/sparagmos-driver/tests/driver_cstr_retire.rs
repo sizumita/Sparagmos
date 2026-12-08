@@ -34,7 +34,7 @@
 //! - The deref reader (`c_string_deref`) accepts the
 //!   layered wrapper form: the wrapper chain's bottom
 //!   is the fat reference over the buffer. Every reader
-//!   behind it (the `Deref` model, the kept
+//!   behind it (the `Deref` model, the
 //!   `into_boxed_c_str` model, `as_c_str`) serves a
 //!   body-built value from then on.
 //! - `CString` comparisons (`PartialEq` / `PartialCmp`
@@ -48,8 +48,8 @@
 //!   different values (and the ordering comparison
 //!   stopped on the pair).
 //!
-//! Two family members stay claimed in every
-//! configuration, each blocked outside the family:
+//! One family member stays claimed in every
+//! configuration, blocked outside the family:
 //!
 //! - `CString::new`'s specialization entry: the
 //!   specialized bodies (for `&str` and `&[u8]`) and
@@ -69,13 +69,16 @@
 //!   cannot walk (below), so an unwrapped
 //!   `CString::new` failure would degrade under this
 //!   configuration as well.
-//! - `CString::into_boxed_c_str`: the body's box
-//!   rebuild is a `Box<[u8]>`-to-`Box<CStr>` transmute,
-//!   and the conversion stops on that cast in every
-//!   configuration (the battery pins the stop on a
-//!   guest-level transmute between the same box
-//!   types). The entry retires when the conversion
-//!   serves that cast.
+//!
+//! `CString::into_boxed_c_str` has since retired:
+//! the conversion serves the body's box rebuild --
+//! the fat-pointer identity through the
+//! pointer-wrapper chain, judged under this
+//! configuration -- so the real body runs (the
+//! `driver_unsized_transmute` battery pins the
+//! guest-level cast's split: the default
+//! configuration keeps the stop, the MIR sysroot
+//! runs it exact).
 //!
 //! Measured limits that ride on other machinery:
 //!
@@ -700,11 +703,10 @@ fn main() {
     );
 }
 
-/// The deref reader and the kept `into_boxed_c_str`
-/// model over a body-built value: under the MIR
-/// sysroot the unchecked constructor's body builds
-/// the real aggregate form, and every reader behind
-/// the deref serves it.
+/// The deref reader over a body-built value: under
+/// the MIR sysroot the unchecked constructor's body
+/// builds the real aggregate form, and every reader
+/// behind the deref serves it.
 #[test]
 fn body_built_consumers() {
     assert_both(
@@ -919,24 +921,55 @@ fn cstring_new_array_ref_conversion() {
     );
 }
 
-/// Why `into_boxed_c_str` stays claimed: its body's
-/// box rebuild is a transmute between the byte-slice
-/// box and the `CStr` box, and the conversion stops
-/// on that cast in every configuration.
+/// The guest-level cast the `into_boxed_c_str`
+/// body's rebuild collapses to: a transmute between
+/// the byte-slice box and the `CStr` box. The
+/// conversion serves it under the MIR sysroot (the
+/// fat-pointer identity through the pointer-wrapper
+/// chain), where the retired body runs it; the
+/// default configuration keeps the stop, exactly as
+/// on the base commit -- its models store
+/// form-specific box contents their readers
+/// distinguish, so the cross-form identity is not
+/// judged there. Both halves pinned.
 #[test]
-fn into_boxed_c_str_transmute_blocker() {
-    assert_stop_both(
-        "boxedblocker",
-        r#"use std::ffi::CStr;
+fn into_boxed_c_str_transmute_split() {
+    let src = r#"use std::ffi::CStr;
 
 fn main() {
     let boxed: Box<[u8]> = vec![98, 0].into_boxed_slice();
     let cstr_box: Box<CStr> = unsafe { std::mem::transmute(boxed) };
     println!("{:?}", cstr_box.to_bytes_with_nul());
 }
-"#,
-        "unsupported rvalue: Cast Transmute",
+"#;
+    let dir = temp_dir("boxedblocker");
+    let guest = fixture(&dir, "guest.rs", src);
+    let out = run_driver(&guest, &[], &[]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "guest boxedblocker/default exited wrong: {}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("unsupported rvalue: Cast Transmute"),
+        "guest boxedblocker/default stopped wrong: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let Some(sysroot) = mir_sysroot() else {
+        return;
+    };
+    let out = run_driver(
+        &guest,
+        &["--mir-sysroot", sysroot.to_str().unwrap()],
+        &[],
+    );
+    assert_run("boxedblocker/mir", &out, 0, "[98, 0]\n", "");
 }
 
 /// Controls for the `Result::unwrap` renderings over

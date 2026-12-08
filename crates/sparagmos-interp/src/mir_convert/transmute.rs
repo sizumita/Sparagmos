@@ -453,6 +453,16 @@ impl<'a> Converter<'a> {
     ///   (an ADT whose last field is the slice / `str` /
     ///   `dyn` tail the metadata describes): the fat value
     ///   itself under the other declared type;
+    /// * fat pointer <-> fat pointer through a
+    ///   pointer-wrapper chain (a `Box` and its kin), under
+    ///   the MIR sysroot configuration only: both chains
+    ///   bottom out at a fat pointer with the same metadata
+    ///   kind, so the value itself carries over under the
+    ///   destination's wrapper layering -- the
+    ///   `Box<[u8]>` -> `Box<CStr>` rebuild shape. The
+    ///   default configuration's models store form-specific
+    ///   box contents their readers distinguish, so the
+    ///   identity is not judged there;
     /// * (thin pointer, length) tuple <-> fat reference to
     ///   a DST-wrapper struct: the tuple's two recorded
     ///   words are the fat pointer's two words;
@@ -929,6 +939,56 @@ let inner = match (&src, target) {
                         ptr_pointee(t),
                         Some(mir::Ty::Adt(..))
                     )) =>
+            {
+                ir::Rvalue::Use(v.clone())
+            }
+            // Fat pointer <-> fat pointer with
+            // pointer-wrapper chains mixed in (an owning
+            // pointer's `Box` / `Unique` / `NonNull`
+            // layering, or any one-payload struct chain
+            // bottoming out at a raw pointer): each side
+            // is a bare fat pointer or such a chain, and
+            // both sides bottom out at a fat pointer whose
+            // metadata kind agrees, so -- exactly as for
+            // the bare fat pair above -- the value itself
+            // carries over: the wrapper layers add no
+            // representation of their own in this model
+            // (the wrapper-chain convention reads through
+            // them), the metadata half travels with the
+            // value, and the pointee type lives in the
+            // destination's declared type. These are the
+            // `Box<[u8]>` -> `Box<CStr>` rebuild the C
+            // string conversion performs (and its
+            // `Box<OsStr>` / `Box<Path>` siblings) and the
+            // bare slice pointer -> `Unique<CStr>` step
+            // the `into_raw` / `from_raw` pair collapses
+            // to inside it: the bottom pointer's pointee
+            // on one side is a plain slice or `str` and on
+            // the other a DST-wrapper struct over the same
+            // tail, pairs the bare-pointer arms cannot see
+            // because at least one side is not a bare
+            // pointer type, and the shape arms misread
+            // because a pointer to a DST-wrapper struct
+            // flattens as a thin pointer.
+            //
+            // The identity is judged only under the MIR
+            // sysroot configuration, where the bodies build
+            // the boxes themselves and every reader reads
+            // the one memory form. In the default
+            // configuration the tier-2 models store
+            // form-specific box contents (a `Bytes` value
+            // for an `OsStr` box, an element tuple for a
+            // slice box) and their readers distinguish
+            // those forms -- a byte reader over the element
+            // tuple prices each element at its slot width
+            // -- so the cross-form identity is not
+            // available there and the cast stays
+            // unsupported, exactly as before.
+            (Some(s), t)
+                if self.mir_std
+                    && self.fat_ptr_chain_meta(s).is_some()
+                    && self.fat_ptr_chain_meta(s)
+                        == self.fat_ptr_chain_meta(t) =>
             {
                 ir::Rvalue::Use(v.clone())
             }
@@ -2480,6 +2540,46 @@ let inner = match (&src, target) {
             }
             _ => None,
         }
+    }
+
+    /// The fat metadata a pointer-carrying type carries:
+    /// for a bare raw pointer / reference, the metadata of
+    /// its pointee's unsized tail (see
+    /// [`Self::fat_tail_meta`]); for an ADT, the metadata
+    /// at the bottom of its pointer chain (see
+    /// [`Self::chain_field`]) -- the owning pointers
+    /// (`Box`, and any one-payload struct chain over a raw
+    /// pointer) carry their pointee's fat pointer through
+    /// the wrapper layers unchanged. `None` when the type
+    /// carries no fat pointer (a thin pointer chain, a
+    /// chain with more than one payload field, or no chain
+    /// at all). The walk is over a finite chain of wrapper
+    /// types; the depth cap only guards against a
+    /// (nonsensical) self-nesting wrapper type.
+    pub(super) fn fat_ptr_chain_meta(
+        &self,
+        ty: &mir::Ty,
+    ) -> Option<ir::FatMeta> {
+        fn walk(
+            this: &Converter<'_>,
+            ty: &mir::Ty,
+            depth: u32,
+        ) -> Option<ir::FatMeta> {
+            if depth > 32 {
+                return None;
+            }
+            match ty {
+                mir::Ty::RawPtr(..) | mir::Ty::Ref(..) => {
+                    this.fat_tail_meta(ty)
+                }
+                mir::Ty::Adt(def, args) => {
+                    let (_, field_ty) = this.chain_field(def, args)?;
+                    walk(this, &field_ty, depth + 1)
+                }
+                _ => None,
+            }
+        }
+        walk(self, ty, 0)
     }
 
     /// Whether the type is a one-variant ADT with exactly
