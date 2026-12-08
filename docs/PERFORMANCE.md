@@ -7308,3 +7308,100 @@ standing performance debt, unchanged in kind.
 loop_sum reads 2.05x this pass, inside the range
 it fluctuates in around the gate on a shared
 host.
+
+## 2026-12-08 — phase 2, pass 66 (owned IntoIter forms: (b)-1 tranche 2)
+
+This pass enrols the owned `array::IntoIter` under
+the MIR sysroot, the second tranche of census
+family (b)-1 (the first, pass 42's tranche, enrolled
+the borrowed source iterators and left the owned
+forms stepping on the modelled state machine). The
+constructor claim retires in that configuration for
+an array `Self`: the conversion prefers the
+collected `IntoIterator::into_iter` body, the demand
+walk collects it (a new `array_container_ty` arm in
+the `into_iter` judgement), and the type joins the
+enrolment tags on both sides (`enrolled_source_
+iterator_tag` / `enrolled_source_iter_ty`), so the
+steps, `size_hint`, the exact length, the consumers,
+the views (`as_slice` / `as_mut_slice`) and `Clone`
+run their real bodies over the real field layout --
+the element array of `MaybeUninit` slots plus the
+alive range. On the base, the modelled machine
+stepped that real-layout state and the surface
+stopped: `len` and the consumers misread the state's
+nested field pair, and `as_slice` stopped on an
+assignment the modelled range type does not admit.
+
+The drop glue gets a shape-dispatching plan
+(`DropPlan::ArrayIntoIter`, the pattern of
+`VecIntoIter`): the owned state's plan run against
+the real layout read the state's first field -- the
+nested [alive range, element array] pair -- as one
+element, dropped a bogus value derived from the
+range's start, and dropped none of the elements the
+iterator still held. The new plan judges the state
+at run time; the real layout drops exactly the
+slots inside the alive range. The plan change is
+the pass's one ungated change, and its modelled
+branch reproduces the owned plan exactly, so the
+default configuration is unchanged.
+
+`vec::IntoIter` does not enrol, on a measured
+blocker: its constructor encodes a zero-sized
+element's remaining count in the end pointer's own
+address bits, and the collected step bodies judge
+that pair through the denominated pointer form, so
+a body-served `Vec<()>` iterator reads as empty
+where the modelled machine reads the bits directly
+and answers natively. Enrolment is per element
+type and zero-sizedness is not decidable from the
+type spelling, so the sized shapes cannot enrol
+without regressing the zero-sized ones; the
+denomination is the shared address model's, not
+this family's. The `IntoIter` kind stays claimed
+(it serves every `Self` type), so the census count
+does not move: within (b)-1 the array route retires,
+the vec route stays modelled with the blocker
+recorded, and `BoxedArrayIntoIter` stays modelled
+on its pre-existing both-configurations stop.
+`{:?}` of an `array::IntoIter` also stays: the
+demand walk does not collect its `Debug::fmt` body
+under the sysroot (the `vec::IntoIter` instance is
+collected), a gap in the fmt family's demand
+machinery. The battery `driver_iter_t2_retire`
+(11 tests) pins the retired surface as
+native-identical under the sysroot and each kept
+range with its measured blocker, per configuration.
+
+Suites: driver 3,072 passed / 0 failed,
+workspace 966 passed / 0 failed (SPARAGMOS_MIR_SYSROOT unset,
+--no-fail-fast; the driver total reconciles as the
+3,061 base plus the battery's 11, the workspace
+total is the base's 966 with no new tests).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load. The
+changes are conversion-time judgements and a
+drop-plan dispatch, not on any hot execution path,
+and the readings sit in the standing ranges.
+
+| kernel | legacy ea7df229 | pass 62 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.85 s | 12.03 s | 2.01x |
+| fib_rec | 9.758 s | 16.49 s | 16.88 s | 1.73x |
+| matmul_kernel | 5.350 s | 10.24 s | 10.18 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.36 s | 1.81x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.82 s | 2.92x |
+| string_concat_s | 0.267 s | 0.29 s | 0.31 s | 1.18x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind (it
+reads higher this pass under the shared load of
+the lanes running beside the bench). loop_sum
+reads 2.01x, at the edge of the range it
+fluctuates in around the gate on a shared host.

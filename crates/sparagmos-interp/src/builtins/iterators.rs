@@ -7970,8 +7970,10 @@ pub fn str_lossy_body_served_iterator_tag(self_ty: &str) -> bool {
 /// `Windows` view over the same storage), the string
 /// iterators (`str::Chars`, whose one field is a byte
 /// `slice::Iter`, and `str::Bytes`, the `Copied` adapter
-/// over one), and the empty iterator. Their constructors'
-/// claims are retired in that configuration, so the state
+/// over one), the empty iterator, and the owned array
+/// iterator (`array::IntoIter`, whose state is the element
+/// array plus the alive range). Their constructors' claims are
+/// retired in that configuration, so the state
 /// is the real field layout the collected constructor body
 /// builds over the source storage -- a front element
 /// pointer and the past-the-end pointer (or, for a
@@ -7984,12 +7986,20 @@ pub fn str_lossy_body_served_iterator_tag(self_ty: &str) -> bool {
 /// reference-wrapped tag names the blanket `&mut I` / `&I`
 /// impl, whose step is the pointee's, so the prefix is
 /// stripped before judging, as for the B-tree tags.
+/// `vec::IntoIter` is deliberately absent: for a zero-sized
+/// element, its constructor encodes the remaining count in
+/// the end pointer's address bits, and the collected step
+/// bodies judge that pair through the denominated pointer
+/// form, while the modelled machine reads the bits directly
+/// (see `vec_into_iter_real_remaining`).
 pub fn enrolled_source_iterator_tag(self_ty: &str) -> bool {
     let bare = self_ty
         .strip_prefix("&mut ")
         .or_else(|| self_ty.strip_prefix('&'))
         .unwrap_or(self_ty);
-    bare.starts_with("std::slice::Iter<")
+    bare.starts_with("std::array::IntoIter<")
+        || bare.starts_with("core::array::IntoIter<")
+        || bare.starts_with("std::slice::Iter<")
         || bare.starts_with("core::slice::Iter<")
         || bare.starts_with("std::slice::IterMut<")
         || bare.starts_with("core::slice::IterMut<")
@@ -9513,6 +9523,86 @@ pub(crate) fn vec_into_iter_remaining_elems(
         let at_ref = iter_ptr_value(&at)?;
         let target = interp.deref_value(frames, &at_ref).ok()?;
         elems.push(interp.read_resolved(frames, &target).ok()?);
+    }
+    Some(elems)
+}
+
+/// The elements a real-layout `array::IntoIter` state still
+/// holds: the slots of its element array inside its alive
+/// range, unwrapped from their `MaybeUninit` wrappers, in
+/// order. The state's drop glue drops exactly these (see
+/// `DropPlan::ArrayIntoIter`). The state value a converted
+/// constructor body builds nests the [alive range, element
+/// array] pair under single-field wrappers; the descent
+/// unwraps those, then judges the pair by shape -- the
+/// range is the two-integer field, the array the tuple
+/// field -- so the field order the layout chose does not
+/// matter. `None` when the state is not of that shape (the
+/// modelled [items, next index] state included). A slot is
+/// unwrapped only when its one field is itself an aggregate:
+/// a bare element of a one-field aggregate type over a
+/// scalar keeps its own form, whose glue is judged by the
+/// element plan itself.
+pub(crate) fn array_into_iter_alive_elems(state: &Value) -> Option<Vec<Value>> {
+    let mut cur = state;
+    loop {
+        match cur {
+            Value::Enum { fields, .. } if fields.len() == 1 => cur = &fields[0],
+            Value::Tuple(items) if items.len() == 1 => cur = &items[0],
+            _ => break,
+        }
+    }
+    let fields: &[Value] = match cur {
+        Value::Enum { fields, .. } => fields,
+        Value::Tuple(items) => items,
+        _ => return None,
+    };
+    if fields.len() != 2 {
+        return None;
+    }
+    let uint_of = |v: &Value| -> Option<u128> {
+        match v {
+            Value::Uint(n) => Some(*n),
+            Value::Int(n) => Some(*n as u128),
+            _ => None,
+        }
+    };
+    let range_of = |v: &Value| -> Option<(u128, u128)> {
+        let pair: &[Value] = match v {
+            Value::Enum { fields, .. } => fields,
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        if pair.len() != 2 {
+            return None;
+        }
+        Some((uint_of(&pair[0])?, uint_of(&pair[1])?))
+    };
+    let (range, slots) = match (&fields[0], &fields[1]) {
+        (r, Value::Tuple(items)) => (range_of(r)?, items),
+        (Value::Tuple(items), r) => (range_of(r)?, items),
+        _ => return None,
+    };
+    let start = usize::try_from(range.0).ok()?;
+    let end = usize::try_from(range.1).ok()?;
+    if start > end || end > slots.len() {
+        return None;
+    }
+    let mut elems = Vec::new();
+    for slot in &slots[start..end] {
+        if matches!(slot, Value::Uninit) {
+            continue;
+        }
+        let elem = match slot {
+            Value::Enum { fields, .. }
+                if fields.len() == 1
+                    && matches!(fields[0], Value::Enum { .. } | Value::Tuple(_)) =>
+            {
+                &fields[0]
+            }
+            other => other,
+        };
+        elems.push(elem.clone());
     }
     Some(elems)
 }

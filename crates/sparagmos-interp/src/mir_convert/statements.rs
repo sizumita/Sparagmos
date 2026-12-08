@@ -1003,7 +1003,8 @@ impl<'a> Converter<'a> {
                 return ((crate::builtins::hash_collection_tag(&tag)
                     || crate::builtins::collection_container_tag(&tag))
                     || (self.mir_std
-                        && (tag.starts_with("std::vec::Vec<")
+                        && (tag.starts_with("[")
+                            || tag.starts_with("std::vec::Vec<")
                             || tag.starts_with("alloc::vec::Vec<")
                             || tag.starts_with("&std::vec::Vec<")
                             || tag.starts_with("&alloc::vec::Vec<")

@@ -2376,7 +2376,8 @@ fn first_dtor_call(plan: &crate::ir::DropPlan) -> Option<&str> {
         DropPlan::At { plan, .. }
         | DropPlan::AlignedTemp { plan }
         | DropPlan::Each { elem: plan }
-        | DropPlan::OptionIntoIter { elem: plan } => first_dtor_call(plan),
+        | DropPlan::OptionIntoIter { elem: plan }
+        | DropPlan::ArrayIntoIter { elem: plan } => first_dtor_call(plan),
         _ => None,
     }
 }
