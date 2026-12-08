@@ -36,8 +36,18 @@
 //! - `OsStrToAsciiLowercase` / `OsStrMakeAsciiCase`:
 //!   the ASCII leaves over the OS string's
 //!   byte-denominated form.
+//! - `ToUppercase` / `ToLowercase`: the real
+//!   conversion tables, including the packed
+//!   multi-character branch (U+FB00, U+1FB3 and their
+//!   kin) whose `[u16; 3]` mapping rides `array::map`
+//!   (see the array-map battery for that machinery and
+//!   for the packed shapes). The control below is the
+//!   special-case battery outside the packed branch,
+//!   exact through the models in the default
+//!   configuration and through the bodies under the
+//!   MIR sysroot.
 //!
-//! Six sibling kinds stay claimed in every
+//! Four sibling kinds stay claimed in every
 //! configuration, each for a measured reason, and the
 //! battery pins the shapes the models serve exactly as
 //! controls:
@@ -61,21 +71,6 @@
 //!   ("expected array value, found string"). The
 //!   control below is exact through the models in both
 //!   configurations.
-//! - `ToUppercase` / `ToLowercase`: the bodies run
-//!   until a character whose case mapping lives in the
-//!   conversion tables' packed multi-character branch
-//!   (U+FB00, U+1FB3 and their kin), which maps a
-//!   `[u16; 3]` through `array::map` -- and the
-//!   `array::map` machinery assigns an aggregate where
-//!   a `u16` element belongs. That defect is
-//!   pre-existing in every configuration and has no
-//!   `str` involvement (a six-line guest over a local
-//!   `[u16; 3]` stops the same way on the base commit);
-//!   the kinds also claim the `char` spellings, whose
-//!   iterator values belong to the modelled iterator
-//!   state machine's enrolment. The control below is
-//!   the full special-case battery, exact through the
-//!   models in both configurations.
 //! - `OsStringIntoBoxedOsStr`: the body's
 //!   `Box<OsStr>` construction is an unsized
 //!   `mem::transmute` the conversion does not serve.
@@ -566,14 +561,14 @@ fn contains_simd_shape_control() {
     );
 }
 
-/// Control for the kept `ToUppercase` / `ToLowercase`
-/// claims: the special-case battery (final sigma,
-/// ligatures that stay in the fast tables, the
-/// dotted I, the ǆ/Ǆ pair), exact through the models
-/// in both configurations. The packed-table
-/// multi-character mappings (U+FB00, U+1FB3) are the
-/// measured stop named in the module docs and are
-/// deliberately not in this guest.
+/// Control for the retired `ToUppercase` /
+/// `ToLowercase` claims: the special-case battery
+/// (final sigma, ligatures that stay in the fast
+/// tables, the dotted I, the ǆ/Ǆ pair), exact through
+/// the models in the default configuration and
+/// through the bodies under the MIR sysroot. The
+/// packed-table multi-character mappings (U+FB00,
+/// U+1FB3) are pinned in the array-map battery.
 #[test]
 fn case_mapping_control() {
     assert_both(

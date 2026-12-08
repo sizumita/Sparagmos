@@ -1228,9 +1228,29 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   re-activating the model;
 /// - the `OsStr` leaves (`to_ascii_lowercase`, the
 ///   in-place ASCII case pair) run over the OS string's
-///   byte-denominated form.
+///   byte-denominated form;
+/// - `to_uppercase` / `to_lowercase` run the real
+///   conversion tables, including the packed
+///   multi-character branch (U+FB00, U+1FB3 and their
+///   kin), whose `[u16; 3]` mapping rides `array::map`:
+///   that machinery's element hand-off reads the
+///   wrapper local whole through the byte view, which
+///   prices a place by the instance its own recorded
+///   size denotes when the bare ADT name alone decides
+///   none (see `byte_view_place_base_ty`), so the
+///   branch's per-element reads compose exactly. The
+///   kinds also claim the `char` spellings: the model
+///   never served those (a `char` argument is not
+///   string data, and the claim refuses it in every
+///   configuration), and under this configuration the
+///   constructor body builds the real iterator state,
+///   whose stepping belongs to the modelled iterator
+///   state machine's enrolment, not to this family --
+///   the shapes that step it stop at that gate in
+///   every configuration, as they stopped at the
+///   model before.
 ///
-/// Six sibling kinds stay claimed in every
+/// Four sibling kinds stay claimed in every
 /// configuration, each for a measured reason:
 ///
 /// - `StrContains`: the body-served `is_contained_in`
@@ -1249,19 +1269,6 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
 ///   denotes the abstract string form and an index
 ///   write through it is refused; the read side is
 ///   served by `StrAsBytes` above;
-/// - `ToUppercase` / `ToLowercase`: the bodies run
-///   until a character whose case mapping lives in the
-///   conversion tables' packed multi-character branch,
-///   which maps a `[u16; 3]` through `array::map` --
-///   and the `array::map` machinery (the `Drain` /
-///   `try_from_fn` element hand-off) assigns an
-///   aggregate where a `u16` element belongs, in every
-///   configuration (a pre-existing defect with no `str`
-///   involvement; the battery pins the shapes that do
-///   run). The kinds also claim the `char` spellings,
-///   whose iterator values belong to the modelled
-///   iterator state machine's enrolment, not to this
-///   family;
 /// - `OsStringIntoBoxedOsStr`: the body's
 ///   `Box<OsStr>` construction is an unsized
 ///   `mem::transmute` the conversion does not serve,
@@ -1279,6 +1286,8 @@ fn mir_std_str_surface_kind(kind: Builtin) -> bool {
             | Builtin::FromUtf8
             | Builtin::OsStrToAsciiLowercase
             | Builtin::OsStrMakeAsciiCase(_)
+            | Builtin::ToUppercase
+            | Builtin::ToLowercase
     )
 }
 

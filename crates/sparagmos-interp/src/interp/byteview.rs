@@ -1751,6 +1751,58 @@ impl<'a> Interpreter<'a> {
         )
     }
 
+    /// The byte-view base type of a place whose declared
+    /// type is a bare ADT name the program-wide instance
+    /// resolution cannot decide: the definition has several
+    /// recorded instances in the program, so the name alone
+    /// names no layout and every byte walk over the place
+    /// declines. (A `ManuallyDrop<[u16; 3]>` local beside a
+    /// `ManuallyDrop<u16>` elsewhere in the program: the
+    /// shaped load through the element pointer `Drain::new`
+    /// casts out of the wrapper then reads the wrapper whole,
+    /// and the element place's assignment rejects the
+    /// aggregate.) Two witnesses decide the instance the
+    /// local denotes, in order: the owning body's own
+    /// instance table, which records the one instantiation
+    /// the body's declarations mention (see
+    /// `Body::adt_instance_names`); and the local's recorded
+    /// size, the same evidence an allocation's recorded root
+    /// offers (see `adt_instance_for_size`) -- the one
+    /// recorded instance spanning exactly the local's size.
+    /// A name the program-wide resolution already decides, a
+    /// name the field-layout table keys as it stands, and a
+    /// pair of witnesses that decide nothing all keep the
+    /// declared type, as do `Vec` locals: their positions
+    /// are denominated in the buffer and identity domains,
+    /// not in the value's own layout (see
+    /// `compute_slot_layout`).
+    fn byte_view_place_base_ty(&self, body: &Body, local: usize, ty: Ty) -> Ty {
+        let Ty::Adt(name) = &ty else {
+            return ty;
+        };
+        if name.as_str() == "std::vec::Vec" || name.as_str() == "alloc::vec::Vec" {
+            return ty;
+        }
+        if self.adt_instance_key(name).is_some()
+            || self.program().adt_field_layouts.contains_key(name)
+        {
+            return ty;
+        }
+        if let Some(instance) = body.adt_instance_names.get(name) {
+            return Ty::Adt(instance.clone());
+        }
+        let size = body.local_sizes.get(local).copied().flatten().or_else(|| {
+            body.local_field_layouts
+                .get(local)
+                .and_then(|m| m.get(&Vec::new()))
+                .map(|&(size, _)| size)
+        });
+        match size.and_then(|size| self.adt_instance_for_size(name, size)) {
+            Some(key) => Ty::Adt(key),
+            None => ty,
+        }
+    }
+
     /// [`Self::byte_view_base`] with the base value borrowed
     /// from its store for the duration of the walk `f`
     /// performs, instead of cloned out of it. The byte view's
@@ -1803,6 +1855,7 @@ impl<'a> Interpreter<'a> {
                 } else {
                     declared_ty
                 };
+                let base_ty = self.byte_view_place_base_ty(body, *local, base_ty);
                 f(
                     projection,
                     &base,
