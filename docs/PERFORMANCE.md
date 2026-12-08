@@ -7218,3 +7218,93 @@ standing performance debt, unchanged in kind.
 loop_sum reads 1.98x this pass, inside the range
 it fluctuates in around the gate on a shared
 host.
+
+## 2026-12-08 — phase 2, pass 65 (array::map element hand-off: the byte view prices a place by its instance; (b)-4 case conversions retire)
+
+The `array::map` element hand-off is exact in
+every configuration. `try_map` holds the array in
+a `ManuallyDrop<[T; N]>` local, `Drain::new` casts
+an element pointer out of it, and the closure call
+reads the element back as a shaped load over the
+wrapper place; the byte view priced that place by
+its declared type, which names the wrapper
+definition alone, and when the program records two
+instantiations of the one definition (the
+`ManuallyDrop<[u16; 3]>` beside the
+`ManuallyDrop<u16>` the element read's own
+machinery mentions) the bare name decides no
+layout, every byte walk over the place declined,
+and the element place's assignment rejected the
+whole wrapper aggregate (`type mismatch in
+assignment: expected Uint(U16), found ADT value`).
+The byte view's place base now decides the
+instance the local denotes from two witnesses, in
+order — the owning body's own instance table, and
+the local's recorded size (the evidence an
+allocation's recorded root already offers) — only
+where the program-wide resolution decides nothing,
+so every walk that composed before keeps its
+denomination. Both witnesses are needed: a
+`ManuallyDrop<[u16; 8]>` and a
+`ManuallyDrop<[i32; 4]>` in one program span the
+same sixteen bytes, and the size alone cannot
+decide between them.
+
+With the hand-off exact, census family (b)-4's
+`ToUppercase` / `ToLowercase` retire into
+`mir_std_str_surface_kind`: the bodies run the
+real conversion tables, including the packed
+multi-character branch (U+FB00, U+1FB3 and their
+kin) whose `[u16; 3]` mapping is an `array::map`
+over the packed units. The kinds also claim the
+`char` spellings, which the model never served (a
+`char` argument is not string data; the claim
+refuses it in every configuration, on the base
+commit as here): under the MIR sysroot the
+constructor body builds the real iterator state,
+whole-value consumers (`count`) read it exactly,
+and stepping it stops at the modelled iterator
+state machine's runtime-support gate — the
+iterator enrolment family's surface. The family's
+remainder falls from six kinds to four, and the
+retireable backlog from 75 to 73. The new battery
+`driver_array_map` (9 tests) pins the map shapes,
+the packed mappings, and both halves of the
+`char` surface; `driver_str_residual`'s case
+control now runs through the bodies under the MIR
+sysroot.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,070 passed / 0 failed — the base's 3,061 plus
+the nine new battery tests, fully green; the
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run, under two sibling lanes' load. Workspace
+966 passed / 0 failed — the base's 966 with no
+new tests.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load.
+The change sits on the byte view's decline path
+and a conversion-time predicate, and the readings
+sit in the standing ranges.
+
+| kernel | legacy ea7df229 | pass 62 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.85 s | 12.29 s | 2.05x |
+| fib_rec | 9.758 s | 16.49 s | 16.91 s | 1.73x |
+| matmul_kernel | 5.350 s | 10.24 s | 10.31 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.30 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.75 s | 2.69x |
+| string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 2.05x this pass, inside the range
+it fluctuates in around the gate on a shared
+host.
