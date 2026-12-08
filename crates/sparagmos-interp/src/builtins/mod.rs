@@ -527,13 +527,16 @@ mod tests {
     /// MIR sysroot under both spellings, so the conversion
     /// the sysroot configuration executes is std's own body
     /// for the method spelling (as it always was) and for
-    /// the module spelling alike; a neighbouring `str`
-    /// claim outside every family does not retire.
+    /// the module spelling alike; the neighbouring
+    /// `to_string_lossy` claim is a deliberate pin that
+    /// stays claimed in every configuration.
     #[test]
     fn mir_std_retires_from_utf8_under_both_spellings() {
         assert!(mir_std_retires_claim("core::str::from_utf8"));
         assert!(mir_std_retires_claim("core::str::<impl str>::from_utf8"));
-        assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsStr::to_string_lossy"
+        ));
     }
 
     /// The io `BufGuard` leaf retires under a MIR
@@ -557,9 +560,7 @@ mod tests {
     /// `OsStr` ASCII leaves, and the boxed `OsStr`
     /// rebuild (the transmute conversion's wrapper-chain
     /// identity serves the body's cast under this
-    /// configuration). The sibling whose body stops on
-    /// machinery outside the family -- the SIMD search
-    /// fast path -- does not retire.
+    /// configuration).
     #[test]
     fn mir_std_retires_str_osstr_residual_surface() {
         assert!(mir_std_retires_claim("core::str::<impl str>::len"));
@@ -568,7 +569,7 @@ mod tests {
         assert!(mir_std_retires_claim("core::str::<impl str>::trim"));
         assert!(mir_std_retires_claim("core::str::<impl str>::trim_start"));
         assert!(mir_std_retires_claim("core::str::<impl str>::trim_end"));
-        assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
+        assert!(mir_std_retires_claim("core::str::<impl str>::contains"));
         assert!(mir_std_retires_claim("core::str::<impl str>::starts_with"));
         assert!(mir_std_retires_claim("core::str::<impl str>::ends_with"));
         assert!(mir_std_retires_claim(
@@ -610,9 +611,9 @@ mod tests {
     /// loads the byte search makes over byte-denominated
     /// storage being exact under the shared load
     /// judgements (see `mir_std_str_search_kind`). The
-    /// neighbouring `contains` claim, whose body takes
-    /// the SIMD fast path outside this family, does not
-    /// retire with it.
+    /// neighbouring `to_string_lossy` claim is a
+    /// deliberate pin that stays claimed in every
+    /// configuration, and does not retire with it.
     #[test]
     fn mir_std_retires_str_pattern_search_machinery() {
         assert!(mir_std_retires_claim(
@@ -620,7 +621,9 @@ mod tests {
         ));
         assert!(mir_std_retires_claim("core::slice::memchr::memchr"));
         assert!(mir_std_retires_claim("core::slice::memchr::memrchr"));
-        assert!(!mir_std_retires_claim("core::str::<impl str>::contains"));
+        assert!(!mir_std_retires_claim(
+            "std::ffi::OsStr::to_string_lossy"
+        ));
     }
 
     /// The unicode property tables' skiplist lookups
