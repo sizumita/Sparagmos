@@ -1270,24 +1270,17 @@ pub(crate) fn sync_lookup(canonical: &str) -> Option<Builtin> {
         // semantics instead.
         "std::thread::spawn" | "std::thread::spawn_unchecked" => Builtin::ThreadSpawn,
         "std::thread::add_spawn_hook" => Builtin::SpawnHookAdd,
-        // The barrier pair stays claimed in every
-        // configuration (phase 2, Issue #1163, census
-        // family (b)-11): served by their bodies, the
-        // rendezvous stops on a shared defect of the
-        // body-served `Condvar::wait_while` path --
-        // the place receiving the guard's by-value
-        // return reads uninitialized after a futex
-        // suspension, in `Barrier::wait` and in a
-        // Barrier-free `wait_while` guest alike --
-        // and the pair cannot split, because the
-        // modelled `wait` consumes the handle value
-        // this modelled `new` produces. The multi-party
-        // `spawn` shapes are masked a second way as
-        // well: a `JoinHandle` read back from a `Vec`
-        // reaches the join model as an ADT value under
-        // the MIR sysroot, with no barrier in the
-        // guest. The measured record is pinned in the
-        // driver's `driver_barrier_retire` battery.
+        // The barrier pair (phase 2, Issue #1163,
+        // census family (b)-11) retires under a MIR
+        // sysroot (see `mir_std_barrier_kind` in
+        // `lookup`): the claims stay in the registry
+        // because every other configuration still
+        // serves these calls with the models. The
+        // pair retires together, because the modelled
+        // `wait` consumes the handle value this
+        // modelled `new` produces. The measured
+        // record is pinned in the driver's
+        // `driver_barrier_retire` battery.
         "std::sync::Barrier::new" => Builtin::BarrierNew,
         "std::sync::Barrier::wait" => Builtin::BarrierWait,
         // The futex-backed sys locks (std's `sys::sync`

@@ -7138,3 +7138,83 @@ gate) is not on these kernels' paths.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-08 — phase 2, pass 62 (Barrier pair retires: (b)-11)
+
+This pass retires census family (b)-11, the
+`Barrier` pair (`BarrierNew` and `BarrierWait`),
+under the MIR sysroot: the new predicate
+`mir_std_barrier_kind` joins the retirement
+chain in `builtins/lookup.rs`, and under that
+configuration the constructor's and the
+rendezvous' real bodies are collected from std's
+own MIR and run the generation protocol over the
+barrier's real layout, bottoming out in the kept
+futex wait / wake claims and the contended
+sys-lock paths. The census retireable backlog
+goes 77 → 75 and family (b)-11 closes. The pair
+retires together, as it had to: the modelled
+`wait` consumes the handle value the modelled
+`new` produces, so neither kind could retire
+alone. No production judgement changes in this
+pass — the interpreter's only change is the
+retirement predicate; the models stay for every
+other configuration.
+
+The retirement was measured blocked on two
+shared defects, both now landed. The condvar
+guard round trip (Issue #1240, fixed in pass 60)
+stopped the body-served rendezvous after a futex
+suspension; the `JoinHandle` read-back (Issue
+#1241, fixed in pass 58) masked the multi-party
+`spawn` shapes a second way. With both fixes in,
+the shapes the barrier battery pins are
+native-identical under the MIR sysroot in every
+sample: the solo and zero-party barriers, the
+scoped rendezvous, the spawned rendezvous
+(single, four-party with the handles joined out
+of a `Vec`, and two-party over three
+generations), and two barriers alternated
+between two threads. The battery
+`driver_barrier_retire` (13 tests) is updated to
+the retired behaviour: the spawned shapes'
+MIR-side pins flip from the modelled stop to
+exact, the multi-generation and alternating
+shapes keep the modelled drain's stop as their
+default-configuration pin alone, and the Debug
+rendering splits are unchanged. The builtins pin
+test now asserts the pair retires.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,055 passed / 0 failed — the base's 3,054 plus
+the one new battery test, fully green; the
+stdout-memory guest and the tostring growth
+guest both completed unaided on this host this
+run. Workspace 966 passed / 0 failed — the
+base's 966 with no new tests.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver under this host's shared load.
+The change is a conversion-time predicate, not
+on any execution path, and the readings sit in
+the standing ranges.
+
+| kernel | legacy ea7df229 | pass 60 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.75 s | 11.85 s | 1.98x |
+| fib_rec | 9.758 s | 18.27 s | 16.49 s | 1.69x |
+| matmul_kernel | 5.350 s | 9.81 s | 10.24 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.30 s | 1.49x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.76 s | 2.72x |
+| string_concat_s | 0.267 s | 0.28 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum reads 1.98x this pass, inside the range
+it fluctuates in around the gate on a shared
+host.

@@ -1,121 +1,83 @@
 //! The `Barrier` surface under the MIR sysroot
 //! (phase 2, Issue #1163): the claims the
 //! remaining-claims census counted as family (b)-11,
-//! `BarrierNew` and `BarrierWait`. Both kinds stay
-//! claimed in every configuration, for the measured
-//! reasons recorded below; the battery pins the
-//! shapes the models serve exactly, the shapes they
-//! stop on, and the read-back stop that still
-//! blocks the retirement, in a Barrier-free form.
+//! `BarrierNew` and `BarrierWait`. Both kinds retire
+//! under that configuration: the bodies are collected
+//! from std's own MIR and run the generation protocol
+//! over the barrier's real layout, bottoming out in
+//! the kept futex wait / wake claims and the
+//! contended sys-lock paths. The claims stay in the
+//! registry because every other configuration still
+//! serves these calls with the models, and the
+//! battery pins both configurations: the body-served
+//! shapes native-identical under the MIR sysroot,
+//! and the modelled behaviour the default
+//! configuration keeps.
 //!
-//! The census expected the pair's bodies to run over
-//! the sync machinery, and the bottoming-out leaves
-//! are indeed the kept ones (the futex wait / wake
-//! claims and the contended sys-lock paths). Served
-//! by their bodies, construction and the shallow
-//! rendezvous shapes are exact: a one-party barrier
-//! reused across generations, the zero-party
-//! barrier, a two-party rendezvous, a scoped
-//! rendezvous of one generation, and a scoped
-//! two-party rendezvous over two generations all
-//! ran native-identically in every sample taken,
-//! Debug rendering included.
-//! The rendezvous itself does not survive the
-//! deeper `spawn` shapes. Measured with both kinds
-//! experimentally retired: the four-party
-//! single-generation rendezvous whose handles are
-//! held individually, the three-party two-generation
-//! rendezvous, and two barriers alternated between
-//! two threads are native-identical in every sample
-//! (four each); the same four-party shape joining
-//! its handles out of a `Vec` stops in every sample
-//! at the independent `JoinHandle` read-back stop
-//! recorded below. A retirement has to be
-//! native-identical on every run, not on most runs,
-//! and the `Vec`-join shapes are part of this
-//! family's surface, so the pair stays claimed.
+//! The pair retires together. The modelled `wait`
+//! consumes the handle value the modelled `new`
+//! produces (a barrier-table entry), so retiring
+//! the constructor alone leaves the rendezvous
+//! rejecting the real layout the body builds, and
+//! retiring the rendezvous alone leaves it reading
+//! a handle the body-served constructor never
+//! seeds. Neither kind retires without the other.
 //!
-//! One of the two stops that used to bound those
-//! shapes is not the barrier family's and no longer
-//! stops anything: the condvar wait's guard round
-//! trip itself. It reproduced with no `Barrier`
-//! anywhere in the guest, on the public `Mutex` /
-//! `Condvar` surface alone -- a hand-rolled
-//! rendezvous over `Condvar::wait_while`, the
-//! public twin of the path `Barrier::wait`'s body
-//! is built on, stopped under the MIR sysroot with
-//! `read of uninitialized place` at the place
-//! receiving `wait_while`'s by-value return after a
-//! futex suspension, while the same guest's plain
-//! `Condvar::wait` loop was exact. That was a
-//! frame-basing defect (Issue #1240): a spawned
+//! Two shared defects bounded the rendezvous shapes
+//! while the pair was measured for retirement; both
+//! are fixed, and the battery pins each in a
+//! Barrier-free form below. The condvar guard round
+//! trip (Issue #1240): a hand-rolled rendezvous over
+//! the public `Condvar::wait_while` -- the public
+//! twin of the path `Barrier::wait`'s body is built
+//! on -- stopped under the MIR sysroot with `read of
+//! uninitialized place` at the place receiving
+//! `wait_while`'s by-value return after a futex
+//! suspension; the root was frame basing (a spawned
 //! thread's frames could be based inside its
-//! spawner's live stack region, and the suspend
-//! path left the segment base stale for the thread
-//! that resumed next; both judgements are fixed,
-//! and the battery in `driver_condvar_wait_while`
-//! pins the rendezvous shapes. The battery below
-//! pins the `wait_while` guest native-identical
-//! under the MIR sysroot (its default-configuration
-//! stop is unchanged), and the plain-wait guest as
-//! the control.
-//!
-//! The pair also cannot split. Retiring
-//! `BarrierNew` alone was measured: the body builds
-//! the real layout (the nonpoison `Mutex` over the
-//! state record, the futex `Condvar`, the party
-//! count), which carries no barrier-table entry,
-//! and the modelled `wait` rejects it on every
-//! shape (`type mismatch in builtin
-//! std::sync::Barrier::wait: expected a barrier
-//! handle, found ADT value`). The constructor
-//! retires only together with the rendezvous.
-//!
-//! The `spawn` shapes were masked a second way,
-//! independently of this family: under the MIR
-//! sysroot a `JoinHandle` read back out of a
-//! `Vec` reached the join model as an ADT value
-//! and the run stopped (`type mismatch in
-//! JoinHandle::join`), with no `Barrier` anywhere
-//! in the guest. That read-back defect (Issue
-//! #1241) is fixed -- the demote that seeds a
-//! handle fiction for a memory-resident element
-//! block now pads the fiction to the block's
-//! element count, so the elements past the first
-//! written one keep their positions -- and the
-//! battery's control below pins the round trip
-//! as exact in both configurations (the
+//! spawner's live stack region, and the suspend path
+//! left the segment base stale for the thread that
+//! resumed next), and the `driver_condvar_wait_while`
+//! battery pins the shape family. The `JoinHandle`
+//! read-back (Issue #1241): a handle read back out
+//! of a `Vec` reached the join model as an ADT value
+//! and the run stopped, with no barrier in the
+//! guest; the demote that seeds a handle fiction for
+//! a memory-resident element block now pads the
+//! fiction to the block's element count, and the
 //! `driver_join_handle_vec` battery carries the
-//! mechanism's own shapes). The multi-party
-//! `spawn` shapes stay blocked by the guard
-//! defect above, not by the read-back.
+//! mechanism's own shapes.
 //!
-//! What the models serve today, pinned below as
-//! controls (all measured on the base commit; the
-//! guard-round-trip fix recorded above moves none
-//! of them):
+//! With both fixes in, every measured shape is
+//! native-identical under the MIR sysroot: the solo
+//! and zero-party barriers, the scoped rendezvous,
+//! the spawned rendezvous (single, four-party, and
+//! multi-generation), two barriers alternated
+//! between two threads, and the `Vec`-handle
+//! shapes.
 //!
-//! - Solo and zero-party waits, the leader flag,
-//!   and the scoped rendezvous are native-identical
-//!   in both configurations.
-//! - The wait result's Debug rendering splits: the
-//!   default configuration renders the modelled
-//!   value structurally (`BarrierWaitResult(true)`),
-//!   the MIR configuration runs the collected Debug
-//!   body over it and prints the native form. The
-//!   `Barrier` Debug rendering splits the other
-//!   way: the default configuration stops on the
-//!   handle value's shape, the MIR configuration
+//! What still splits by configuration is the
+//! models' own surface in the default configuration,
+//! pinned below as controls:
+//!
+//! - The wait result's Debug rendering: the default
+//!   configuration renders the modelled value
+//!   structurally (`BarrierWaitResult(true)`), the
+//!   MIR configuration runs the collected Debug body
+//!   over the body-built value and prints the native
+//!   form. The `Barrier` Debug rendering splits the
+//!   other way: the default configuration stops on
+//!   the handle value's shape, the MIR configuration
 //!   prints `Barrier { .. }` (the body reads no
 //!   field).
-//! - The modelled wait's own drain serves a
-//!   `spawn` rendezvous in the default
-//!   configuration, but under the MIR sysroot the
-//!   spawned parties are not brought to the barrier
-//!   and the same guests stop there (`the other
-//!   parties never arrived`); a multi-generation
-//!   `spawn` rendezvous stops on that report in
-//!   both configurations.
+//! - The modelled wait's own drain cannot carry a
+//!   multi-generation `spawn` rendezvous, nor two
+//!   barriers alternated between the same parties,
+//!   in the default configuration (the parties
+//!   released from one generation arrive at the
+//!   next while the remaining party is still
+//!   unwinding the earlier wait); the body-served
+//!   rendezvous under the MIR sysroot is exact.
 //!
 //! Every expectation below is the native compiler's
 //! own output for the same guest (exit code,
@@ -313,13 +275,6 @@ fn assert_split(
     assert_expect(&format!("{tag}/mir"), &out, mir);
 }
 
-/// A guest the conversion stops in both
-/// configurations: exit code 2, empty stdout, and a
-/// stderr whose first line names `needle`.
-fn assert_stop_both(tag: &str, src: &str, needle: &'static str) {
-    assert_split(tag, src, &Expect::Stop(needle), &Expect::Stop(needle));
-}
-
 #[test]
 fn solo_barrier_reuse_across_generations() {
     assert_both(
@@ -458,14 +413,12 @@ fn main() {
 }
 
 #[test]
-fn arc_single_rendezvous_default_only() {
-    // The modelled wait's drain serves this
-    // rendezvous in the default configuration; under
-    // the MIR sysroot the spawned party is not
-    // brought to the barrier and the model reports
-    // the parties never arrived (measured on the
-    // base commit in both configurations).
-    assert_split(
+fn arc_single_rendezvous() {
+    // A spawned two-party rendezvous: the modelled
+    // wait serves it in the default configuration,
+    // and the body-served rendezvous under the MIR
+    // sysroot is exact.
+    assert_both(
         "arc-single",
         r#"use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -486,14 +439,21 @@ fn main() {
     println!("leaders={}", leaders.load(Ordering::SeqCst));
 }
 "#,
-        &Expect::Exact(0, "leaders=1\n", ""),
-        &Expect::Stop("the other parties never arrived"),
+        0,
+        "leaders=1\n",
+        "",
     );
 }
 
 #[test]
-fn arc_four_party_single_generation_default_only() {
-    assert_split(
+fn arc_four_party_single_generation() {
+    // Four parties rendezvous once, their handles
+    // joined out of a `Vec`: the modelled wait
+    // serves it in the default configuration, and
+    // the body-served rendezvous under the MIR
+    // sysroot is exact (the handles read back out
+    // of the `Vec` are the Issue #1241 fix).
+    assert_both(
         "arc-four-party",
         r#"use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -519,20 +479,67 @@ fn main() {
     println!("leaders={}", leaders.load(Ordering::SeqCst));
 }
 "#,
-        &Expect::Exact(0, "leaders=1\n", ""),
-        &Expect::Stop("the other parties never arrived"),
+        0,
+        "leaders=1\n",
+        "",
     );
 }
 
 #[test]
-fn arc_multi_generation_rendezvous_stops() {
-    // The modelled drain cannot carry a
-    // multi-generation spawn rendezvous: the parties
+fn two_barriers_alternating() {
+    // Two barriers alternated between the same two
+    // parties, two rounds: the modelled drain
+    // cannot carry the shape in the default
+    // configuration; the body-served rendezvous
+    // under the MIR sysroot is exact.
+    assert_split(
+        "two-barriers-alternating",
+        r#"use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+fn main() {
+    let b1 = Arc::new(Barrier::new(2));
+    let b2 = Arc::new(Barrier::new(2));
+    let leaders = Arc::new(AtomicUsize::new(0));
+    let c1 = b1.clone();
+    let c2 = b2.clone();
+    let l2 = leaders.clone();
+    let h = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if c1.wait().is_leader() {
+                l2.fetch_add(1, Ordering::SeqCst);
+            }
+            if c2.wait().is_leader() {
+                l2.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    for _ in 0..2 {
+        if b1.wait().is_leader() {
+            leaders.fetch_add(1, Ordering::SeqCst);
+        }
+        if b2.wait().is_leader() {
+            leaders.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    h.join().unwrap();
+    println!("leaders={}", leaders.load(Ordering::SeqCst));
+}
+"#,
+        &Expect::Stop("the other parties never arrived"),
+        &Expect::Exact(0, "leaders=4\n", ""),
+    );
+}
+
+#[test]
+fn arc_multi_generation_rendezvous() {
+    // A two-party rendezvous over three
+    // generations. The modelled drain cannot carry
+    // it in the default configuration: the parties
     // released from one generation arrive at the
     // next while the remaining party is still
-    // unwinding the earlier wait, in both
-    // configurations.
-    assert_stop_both(
+    // unwinding the earlier wait. The body-served
+    // rendezvous under the MIR sysroot is exact.
+    assert_split(
         "arc-multi-gen",
         r#"use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -557,7 +564,8 @@ fn main() {
     println!("leaders={}", leaders.load(Ordering::SeqCst));
 }
 "#,
-        "the other parties never arrived",
+        &Expect::Stop("the other parties never arrived"),
+        &Expect::Exact(0, "leaders=3\n", ""),
     );
 }
 
@@ -574,9 +582,7 @@ fn condvar_wait_while_rendezvous() {
     // frame-basing defect behind the stop here
     // (Issue #1240) is fixed, and
     // `driver_condvar_wait_while` pins the shape
-    // family. The barrier pair's retirement now
-    // waits on the `JoinHandle` read-back stop
-    // pinned below alone.
+    // family.
     assert_split(
         "condvar-wait-while",
         r#"use std::sync::atomic::{AtomicUsize, Ordering};

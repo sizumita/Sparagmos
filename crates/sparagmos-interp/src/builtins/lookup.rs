@@ -1148,6 +1148,19 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   itself. Its real body is the same read over the
 ///   guard's real layout, bottoming out in the index
 ///   family's retired slice-index bodies.
+/// - the `Barrier` pair: the constructor and the
+///   rendezvous, whose models keep a barrier table
+///   keyed by a handle value the constructor seeds.
+///   Their real bodies build the barrier's layout
+///   over the nonpoison `Mutex` and the futex
+///   `Condvar` and run the generation protocol over
+///   it, bottoming out in the futex wait / wake
+///   claims and the contended sys-lock paths, which
+///   stay claimed at the shim boundary in every
+///   configuration. The pair retires together: the
+///   modelled rendezvous consumes the handle value
+///   the modelled constructor produces, so neither
+///   kind retires alone.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1178,6 +1191,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_fmt_method_kind(kind)
             || mir_std_unicode_kind(kind)
             || mir_std_buf_guard_kind(kind)
+            || mir_std_barrier_kind(kind)
     )
 }
 
@@ -1935,6 +1949,23 @@ fn mir_std_io_kind(kind: Builtin) -> bool {
 /// family's retired bodies.
 fn mir_std_buf_guard_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::BufGuardRemaining)
+}
+
+/// The [`Builtin`] kinds of the `Barrier` pair (see
+/// [`mir_std_retires_claim`]): the constructor and the
+/// rendezvous, whose models keep a barrier table keyed
+/// by a handle value the constructor seeds. Their real
+/// bodies build the barrier's layout over the
+/// nonpoison `Mutex` and the futex `Condvar` and run
+/// the generation protocol over it, bottoming out in
+/// the futex wait / wake claims and the contended
+/// sys-lock paths, which stay claimed in every
+/// configuration. The pair retires together: the
+/// modelled rendezvous consumes the handle value the
+/// modelled constructor produces, so neither kind
+/// retires alone.
+fn mir_std_barrier_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::BarrierNew | Builtin::BarrierWait)
 }
 
 /// Whether a `Write` method's `Self` type names one of the

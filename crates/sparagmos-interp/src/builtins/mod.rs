@@ -1012,20 +1012,17 @@ mod tests {
         assert!(!mir_std_retires_claim("core::ops::Deref::deref"));
     }
 
-    /// The barrier pair (census family (b)-11) does
-    /// not retire: served by their bodies, the
-    /// rendezvous stops on the shared body-served
-    /// `Condvar::wait_while` defect (the place
-    /// receiving the guard's by-value return reads
-    /// uninitialized after a futex suspension), and
-    /// the pair cannot split -- the modelled `wait`
-    /// rejects the real layout the body-served `new`
-    /// builds. The measured record is pinned in the
-    /// driver's `driver_barrier_retire` battery.
+    /// The barrier pair (census family (b)-11)
+    /// retires together under a MIR sysroot: the
+    /// constructor's real body builds the layout the
+    /// rendezvous' real body runs over, so neither
+    /// kind retires alone. The measured record is
+    /// pinned in the driver's `driver_barrier_retire`
+    /// battery.
     #[test]
-    fn mir_std_keeps_barrier_pair_claimed() {
-        assert!(!mir_std_retires_claim("std::sync::Barrier::new"));
-        assert!(!mir_std_retires_claim("std::sync::Barrier::wait"));
+    fn mir_std_retires_barrier_pair() {
+        assert!(mir_std_retires_claim("std::sync::Barrier::new"));
+        assert!(mir_std_retires_claim("std::sync::Barrier::wait"));
     }
 
     #[test]
