@@ -837,42 +837,177 @@ pub(super) fn read_dir_value(items: Vec<Value>) -> Value {
     }
 }
 
-/// A `std::fs::DirEntry` value: the public one-field wrapper
-/// around the pair of the entry's full path (as a `PathBuf`)
-/// and its file name (as an `OsString`) — the two facts the
-/// entry's modelled methods read.
-pub(super) fn dir_entry_value(entry: &std::fs::DirEntry) -> InterpResult<Value> {
-    let file_name = entry.file_name();
-    let name_bytes =
-        crate::platform::os_str_bytes(&file_name).ok_or_else(|| {
-            unsupported(
-                "DirEntry::file_name: the host file name has no byte form on this platform",
-            )
-        })?;
-    Ok(Value::Enum {
-        variant: 0,
-        fields: vec![Value::Tuple(vec![
-            pathbuf_value(&host_path_bytes(&entry.path())?),
-            os_string_value(&name_bytes),
-        ])],
-    })
-}
+impl<'a> Interpreter<'a> {
+    /// A `std::fs::DirEntry` value in std's real layout:
+    /// the public one-field wrapper around the sys entry,
+    /// whose fields are the shared directory handle
+    /// (`Arc<InnerReadDir>`: the directory stream and the
+    /// root path), the minimal dirent (the inode and the
+    /// type byte) and the owned entry name (a `CString`).
+    /// The entry's real bodies read exactly these fields:
+    /// the path accessor dereferences the handle to the
+    /// root and joins the name onto it, the file-name
+    /// accessor copies the name's bytes out of the
+    /// `CString`, and the metadata accessor stats the
+    /// name against the stream's descriptor. The stream
+    /// word itself is null: the snapshot's iteration
+    /// state lives in the modelled `ReadDir` value, not
+    /// behind the pointer, and the only body that reads
+    /// the word passes it to the libc `dirfd` leaf, which
+    /// no claim serves.
+    pub(super) fn dir_entry_value(
+        &self,
+        root: &[u8],
+        entry: &std::fs::DirEntry,
+    ) -> InterpResult<Value> {
+        let file_name = entry.file_name();
+        let name_bytes =
+            crate::platform::os_str_bytes(&file_name).ok_or_else(|| {
+                unsupported(
+                    "DirEntry::file_name: the host file name has no byte form on this platform",
+                )
+            })?;
+        // The dirent facts the host entry reports: its
+        // inode (on Unix) and the type byte the entry's
+        // own `file_type` body maps onto a mode. The host
+        // API exposes the type only as the
+        // file/dir/symlink trichotomy (plus the rest), so
+        // the byte is the `DT_REG` / `DT_DIR` / `DT_LNK`
+        // of the entry's kind, or `DT_UNKNOWN` for
+        // anything else -- over which the body itself
+        // falls back to the entry's metadata.
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::DirEntryExt;
+            entry.ino()
+        };
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        let host_type = entry.file_type().ok();
+        let d_type: u128 = match host_type {
+            Some(ft) if ft.is_symlink() => 10, // DT_LNK
+            Some(ft) if ft.is_dir() => 4,      // DT_DIR
+            Some(ft) if ft.is_file() => 8,     // DT_REG
+            _ => 0,                            // DT_UNKNOWN
+        };
+        let inner_read_dir = Value::Enum {
+            variant: 0,
+            fields: vec![
+                // `DirStream`: the one-field wrapper
+                // around the raw stream word.
+                Value::Enum {
+                    variant: 0,
+                    fields: vec![Value::Uint(0)],
+                },
+                pathbuf_value(root),
+            ],
+        };
+        let sys_entry = Value::Enum {
+            variant: 0,
+            fields: vec![
+                self.rc_new_handle(inner_read_dir),
+                Value::Enum {
+                    variant: 0,
+                    fields: vec![Value::Uint(ino as u128), Value::Uint(d_type)],
+                },
+                self.c_string_value(name_bytes.to_vec()),
+            ],
+        };
+        Ok(Value::Enum {
+            variant: 0,
+            fields: vec![sys_entry],
+        })
+    }
 
-/// The (full path, file name) values of a modelled `DirEntry`.
-pub(super) fn dir_entry_parts(value: &Value) -> Option<(Value, Value)> {
-    let Value::Enum { fields, .. } = value else {
-        return None;
-    };
-    let [inner] = fields.as_slice() else {
-        return None;
-    };
-    let Value::Tuple(pair) = inner else {
-        return None;
-    };
-    let [path, name] = pair.as_slice() else {
-        return None;
-    };
-    Some((path.clone(), name.clone()))
+    /// The (full path, file name) values of a `DirEntry`
+    /// in std's real layout (see
+    /// [`Interpreter::dir_entry_value`]): the full path
+    /// is the root path held in the shared directory
+    /// handle with the entry name pushed onto it -- the
+    /// composition the entry's own `path` accessor
+    /// performs -- and the file name is the owned name's
+    /// bytes as an `OsString`. The entry's modelled
+    /// methods read the two facts from here.
+    pub(super) fn dir_entry_parts(&self, value: &Value) -> Option<(Value, Value)> {
+        let Value::Enum { fields, .. } = value else {
+            return None;
+        };
+        let [sys] = fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum {
+            fields: sys_fields, ..
+        } = sys
+        else {
+            return None;
+        };
+        let [dir, _dirent, name] = sys_fields.as_slice() else {
+            return None;
+        };
+        // The root path: the handle's pointee is the
+        // `InnerReadDir` aggregate, whose second field is
+        // the root `PathBuf`.
+        let arc_id = crate::interp::rc_handle_id(dir)?;
+        let arc_inner = self.alloc_base(arc_id).ok()?;
+        let Value::Enum {
+            fields: arc_fields, ..
+        } = &arc_inner
+        else {
+            return None;
+        };
+        let [_strong, _weak, inner_read_dir] = arc_fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum {
+            fields: dir_fields, ..
+        } = inner_read_dir
+        else {
+            return None;
+        };
+        let [_stream, root] = dir_fields.as_slice() else {
+            return None;
+        };
+        let root_bytes = path_buf_bytes(root)?;
+        // The entry name: the `CString`'s boxed byte
+        // slice, minus the terminator the box carries.
+        let Value::Enum {
+            fields: name_fields, ..
+        } = name
+        else {
+            return None;
+        };
+        let [boxed] = name_fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum {
+            fields: box_fields, ..
+        } = boxed
+        else {
+            return None;
+        };
+        let [ptr] = box_fields.as_slice() else {
+            return None;
+        };
+        let Value::Ref(RefTarget::Alloc { id: box_id, .. }) = ptr else {
+            return None;
+        };
+        let boxed_bytes = self.alloc_base(*box_id).ok()?;
+        let Value::Tuple(elems) = &boxed_bytes else {
+            return None;
+        };
+        let mut name_bytes = Vec::with_capacity(elems.len());
+        for elem in elems {
+            match elem {
+                Value::Uint(b) => name_bytes.push(*b as u8),
+                _ => return None,
+            }
+        }
+        if name_bytes.last() == Some(&0) {
+            name_bytes.pop();
+        }
+        let full_path = pathbuf_value(&path_push_bytes(&root_bytes, &name_bytes));
+        Some((full_path, os_string_value(&name_bytes)))
+    }
 }
 
 /// A host path from raw path bytes (guest paths are byte

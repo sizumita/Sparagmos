@@ -846,9 +846,14 @@ mod tests {
     /// retire: the open body bottoms out in the libc
     /// `open64` leaf and the create body in the libc
     /// `mkdir`, neither of which any claim serves. The
-    /// `DirEntry` accessors do not retire either: their
-    /// bodies read std's real entry layout, which the
-    /// modelled `ReadDir` snapshot does not build. The
+    /// Of the `DirEntry` accessors, the file-name entry
+    /// retires: the modelled `ReadDir` snapshot builds
+    /// std's real entry layout, and its body copies the
+    /// name's bytes out of the entry's `CString`. The
+    /// path and metadata entries do not retire: the
+    /// path body stops copying the entry's `Arc` field
+    /// out of the aggregate, and the metadata body
+    /// bottoms out in the libc `dirfd` leaf. The
     /// `std::sys::fs` layer under all of them is the
     /// shim boundary and stays claimed.
     #[test]
@@ -865,7 +870,7 @@ mod tests {
             "std::fs::DirBuilder::_create"
         ));
         assert!(!mir_std_retires_claim("std::fs::DirEntry::path"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::fs::DirEntry::file_name"
         ));
         assert!(!mir_std_retires_claim(

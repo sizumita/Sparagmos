@@ -1096,8 +1096,9 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   entry. The remaining members of the census family
 ///   stay claimed (see `mir_std_fs_kind`): the open and
 ///   create entries bottom out in libc leaves no claim
-///   serves, and the `DirEntry` accessors read a layout
-///   the modelled directory snapshot does not build.
+///   serves, and of the `DirEntry` accessors only the
+///   file-name entry's body runs over the real entry
+///   layout the directory snapshot now builds.
 ///   What the retired bodies bottom out in beyond the
 ///   open entry -- the `std::sys::fs` layer -- stays
 ///   claimed at the shim boundary in every
@@ -1745,24 +1746,31 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
 ///   entry takes.) `FsDirCreate` stops at the same
 ///   layer: the sys builder's create calls the libc
 ///   `mkdir`, likewise unclaimed.
-/// * The `DirEntry` accessors (`DirEntryPath`,
-///   `DirEntryFileName`, `DirEntryMetadata`) read
-///   std's real entry layout -- the sys entry's
-///   dirent name bytes and the `Arc` root path the
-///   path accessor clones and pushes onto -- while
-///   the modelled `ReadDir` snapshot builds each
-///   entry as the (full path, file name) pair the
-///   modelled accessors read. Over that value the
-///   bodies stop: an `ArcInner` assignment mismatch
-///   (path, metadata) and a read of an uninitialised
-///   place (file name). Retiring them waits on the
-///   snapshot producer building the real layout.
+/// * The `DirEntry` accessors read std's real entry
+///   layout, which the modelled `ReadDir` snapshot
+///   now builds (see `dir_entry_value`): the shared
+///   `Arc<InnerReadDir>` handle, the minimal dirent
+///   and the owned `CString` name. Over that value
+///   the file-name body runs -- it copies the name's
+///   bytes out of the `CString` -- so `DirEntryFileName`
+///   retires above. The other two bodies still stop,
+///   each past the layout read: the path body copies
+///   the entry's `Arc` field out of the aggregate,
+///   and that copy reads back as the bare address
+///   word instead of the handle aggregate (a handle
+///   allocation nested in a shim-built aggregate;
+///   an `Arc` field a guest body builds itself
+///   copies fine), and the metadata body stats the
+///   name through the libc `dirfd` leaf, which no
+///   claim serves -- the same unclaimed-libc-leaf
+///   stop as the open and create entries above.
 fn mir_std_fs_kind(kind: Builtin) -> bool {
     matches!(
         kind,
             | Builtin::FsReadInner
             | Builtin::FsReadToStringInner
             | Builtin::FsWriteInner
+            | Builtin::DirEntryFileName
     )
 }
 

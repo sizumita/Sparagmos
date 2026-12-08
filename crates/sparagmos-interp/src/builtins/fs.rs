@@ -84,7 +84,7 @@ impl<'a> Interpreter<'a> {
                         let mut items = Vec::new();
                         for entry in entries {
                             items.push(match entry {
-                                Ok(ent) => io_result_ok(dir_entry_value(&ent)?),
+                                Ok(ent) => io_result_ok(self.dir_entry_value(&host_path_bytes(&first)?, &ent)?),
                                 Err(e) => io_result_err(host_io_error(&e)),
                             });
                         }

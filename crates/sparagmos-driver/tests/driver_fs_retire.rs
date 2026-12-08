@@ -10,9 +10,10 @@
 //! the sysroot (see `mir_std_fs_kind`): the open
 //! entry's body bottoms out in the libc `open64` leaf
 //! and the create entry's in the libc `mkdir`, neither
-//! of which any claim serves, and the `DirEntry`
-//! accessors read std's real entry layout, which the
-//! modelled `ReadDir` snapshot does not build. The
+//! of which any claim serves, and of the `DirEntry`
+//! accessors only the file-name entry's body runs
+//! over the real entry layout the modelled `ReadDir`
+//! snapshot now builds (see `driver_dir_entry`). The
 //! guests below exercise the two arrangements side by
 //! side and assert they agree, except at the two
 //! measured divergences the pins below record:
