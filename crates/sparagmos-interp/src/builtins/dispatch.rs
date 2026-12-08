@@ -4829,7 +4829,31 @@ impl<'a> Interpreter<'a> {
             }
             Builtin::CStringSpecNewImpl => {
                 arity(1)?;
-                let bytes = self.arg_bytes(frames, &vals[0])?;
+                // A `Cow<'_, [u8]>` input reaches the entry
+                // still wrapped (the default body performs
+                // the `Into<Vec<u8>>` conversion inside):
+                // the borrowed variant's field is the byte
+                // slice, the owned variant's field is the
+                // byte vector, and `arg_bytes` reads the
+                // elements out of either shape. Any other
+                // input stands as it is.
+                let input = if matches!(
+                    generic_args.first().map(String::as_str),
+                    Some(tag) if tag.starts_with("std::borrow::Cow<")
+                        || tag.starts_with("alloc::borrow::Cow<")
+                ) {
+                    match self.resolve_value(frames, &vals[0]) {
+                        Ok(Value::Enum { mut fields, .. })
+                            if fields.len() == 1 =>
+                        {
+                            fields.pop().expect("len checked")
+                        }
+                        _ => vals[0].clone(),
+                    }
+                } else {
+                    vals[0].clone()
+                };
+                let bytes = self.arg_bytes(frames, &input)?;
                 Ok(match bytes.iter().position(|b| *b == 0) {
                     Some(i) => err_result(Value::Enum {
                         variant: 0,
@@ -5103,11 +5127,51 @@ impl<'a> Interpreter<'a> {
                 } else {
                     source
                 };
+                // A `Cow<'_, [T]>` source of a vector
+                // conversion: the owned variant's field is the
+                // vector itself (the conversion is
+                // `into_owned`), and the borrowed variant's
+                // field is the slice reference the vector arm
+                // below snapshots, so unwrap the Cow to its
+                // held field before the arms dispatch on the
+                // value. Any other Cow source keeps its shape
+                // and falls through to the arms below.
+                let cow_vec;
+                if (source.starts_with("std::borrow::Cow<")
+                    || source.starts_with("alloc::borrow::Cow<"))
+                    && target.starts_with("std::vec::Vec<")
+                    && matches!(
+                        last_generic_param(source).as_deref(),
+                        Some(pointee) if is_slice_tag(pointee)
+                    )
+                {
+                    match self.resolve_value(frames, &value) {
+                        Ok(Value::Enum {
+                            variant: 1,
+                            mut fields,
+                        }) if fields.len() == 1 => {
+                            cow_vec =
+                                Some(fields.pop().expect("len checked"));
+                        }
+                        Ok(Value::Enum {
+                            variant: 0,
+                            mut fields,
+                        }) if fields.len() == 1 => {
+                            value = fields.pop().expect("len checked");
+                            cow_vec = None;
+                        }
+                        _ => cow_vec = None,
+                    }
+                } else {
+                    cow_vec = None;
+                }
                 // The reflexive impl (`impl<T> From<T> for T`) is
                 // the identity by definition; collected code names
                 // it whenever a generic conversion is instantiated
                 // at equal types.
-                if target == source && !target.is_empty() {
+                if let Some(owned) = cow_vec {
+                    Ok(owned)
+                } else if target == source && !target.is_empty() {
                     Ok(value)
                 } else if legacy_new_range_conversion(source, target) {
                     // core's `From` impls between the legacy
@@ -5154,6 +5218,35 @@ impl<'a> Interpreter<'a> {
                             "From::from to OsString",
                             "boxed OS string value",
                             value.kind_name(),
+                        )),
+                    }
+                } else if target == "std::string::String"
+                    && (source.starts_with("std::borrow::Cow<")
+                        || source.starts_with("alloc::borrow::Cow<"))
+                    && last_generic_param(source).as_deref() == Some("str")
+                {
+                    // `String: From<Cow<'_, str>>` is
+                    // `into_owned`: the borrowed variant's
+                    // field is the `&str`, the owned
+                    // variant's field is the `String` itself,
+                    // and the string readers read the text
+                    // out of either shape (as in the
+                    // `OsString` Cow arm below).
+                    let cow = self.resolve_value(frames, &value)?;
+                    match cow {
+                        Value::Enum { mut fields, .. }
+                            if fields.len() == 1 =>
+                        {
+                            let held =
+                                fields.pop().expect("len checked");
+                            let text =
+                                self.resolve_string(frames, &held)?;
+                            Ok(Value::Str(text))
+                        }
+                        other => Err(InterpError::type_mismatch(
+                            "From::from to String",
+                            "cow aggregate",
+                            other.kind_name(),
                         )),
                     }
                 } else if target == "std::string::String"
@@ -5361,11 +5454,58 @@ impl<'a> Interpreter<'a> {
                 } else if target.starts_with("std::vec::Vec<") {
                     // `Vec::from([T; N])`: the array's elements become
                     // the vector's.
+                    // `Vec::from(&[T])` / `Vec::from(&[T; N])` (and
+                    // the `Into` spellings): the conversion is
+                    // `slice::to_vec` by definition -- a clone of
+                    // the borrowed sequence's elements -- so a
+                    // reference source (the slice reference itself,
+                    // or the byte form a byte-array reference
+                    // arrives in) is read through the same element
+                    // snapshot the `to_vec` model takes.
                     match value {
                         Value::Tuple(items) => Ok(Value::Enum {
                             variant: 0,
                             fields: items,
                         }),
+                        ref other
+                            if source.starts_with('&')
+                                || matches!(
+                                    other,
+                                    Value::Bytes(_) | Value::FatRef { .. }
+                                ) =>
+                        {
+                            let elem_ty =
+                                generic_first_arg(target, "std::vec::Vec<");
+                            let (elems, len) =
+                                self.slice_elements(frames, &value)?;
+                            // A byte-denominated copy out of the
+                            // sequence, as in `slice::to_vec` (see
+                            // `byte_copy_elements`).
+                            let elems = if matches!(
+                                elem_ty,
+                                Some("u8") | Some("i8")
+                            ) {
+                                self.byte_copy_elements(
+                                    frames, &value, elems,
+                                )
+                            } else {
+                                elems
+                            };
+                            let elements = self.clone_source_elements(
+                                frames, &value, elems, len, elem_ty,
+                            );
+                            let fields = self
+                                .clone_boxed_slice_elements(
+                                    &mut *frames,
+                                    &elements,
+                                    elem_ty,
+                                    elem_glue,
+                                )?;
+                            Ok(Value::Enum {
+                                variant: 0,
+                                fields,
+                            })
+                        }
                         ref other => Err(InterpError::type_mismatch(
                             "From::from to Vec",
                             "array value",

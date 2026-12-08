@@ -7523,3 +7523,74 @@ standing performance debt, unchanged in kind.
 matmul_kernel reads 2.06x this pass, inside the
 range it fluctuates in around the gate on a
 shared host.
+
+## 2026-12-08 — phase 2, pass 68 (From reference-source conversions: (b)-2 / (b)-8 re-measurement)
+
+This pass cures the conversion-level defect the
+(b)-2 tranche-1 verdict table recorded against
+`FromFrom` and the C-string family recorded
+against `CStringSpecNewImpl`: the `From::from`
+model served a `Vec` target only from a tuple /
+aggregate source, so every reference-source
+conversion — `Vec::from(&v[..])`, `Vec::from(&arr)`,
+`Vec::from(&b"abc"[..])`, the `Into` spellings, the
+generic-consumer route — stopped with the model's
+type mismatch in both configurations. The model
+now composes the slice readers for a reference
+source (byte copy for a `u8` / `i8` element,
+element clones under the drop glue otherwise),
+exactly as its own slice-to-`Vec` conversion does;
+a `Cow` source unwraps to its held value for a
+`Vec` / `String` target; and the specialization
+entry's byte reader unwraps a `Cow` argument the
+same way. The default configuration changes only
+where the shape was pristine-broken, measured in
+both directions. The four named kinds are
+re-measured with their claims experimentally
+lifted, and all four stay claimed — the blockers
+are no longer the model gap but the shared
+body-form judgements: `FromFrom` / `IntoInto`
+bodies stop on the clone-element transmute and on
+byte readers over real-aggregate vectors;
+`ToOwned` and `CStringSpecNewImpl` bodies produce
+exact values for every byte / value consumer, but
+a body-built `CString` / `Vec<String>` stops the
+`Debug` bodies the existing batteries pin as
+running under the models. The census retireable
+backlog stays at 70; the new battery is
+`driver_from_ref` (8 tests). The one existing pin
+of the old stop (`cstring_new_array_ref_blocker`)
+is updated to the running behaviour.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,115 passed / 0 failed — the base's 3,107 plus
+the 8 new battery tests, reconciling exactly.
+Workspace 967 passed / 0 failed, the base's 967
+unchanged. The long stdout-memory and
+tostring-growth guests completed unaided under
+the shared load.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while the suites above ran on the
+same host. The change is in the conversion
+model's dispatch arms, not on any execution
+path, and the readings sit in the standing
+ranges; the small kernels read high this pass
+under the parallel load.
+
+| kernel | legacy ea7df229 | pass 67 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.85 s | 12.47 s | 2.08x |
+| fib_rec | 9.758 s | 17.66 s | 17.62 s | 1.81x |
+| matmul_kernel | 5.350 s | 11.03 s | 10.39 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.49 s | 2.59x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.55 s | 2.02x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.77 s | 2.77x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

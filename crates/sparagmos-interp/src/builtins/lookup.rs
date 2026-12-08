@@ -1805,24 +1805,24 @@ fn mir_std_time_kind(kind: Builtin) -> bool {
 /// configuration, each blocked outside the family:
 ///
 /// - `CString::new`'s specialization entry
-///   (`CStringSpecNewImpl`): the specialized bodies
-///   (for `&str` and `&[u8]`) and the `Vec<u8>` /
-///   `String` inputs run native-identical from std's
-///   own MIR, but the default specialization's body
-///   routes every other input through its
-///   `Into<Vec<u8>>` conversion, which the conversion
-///   serves with the `From::from` model -- and that
-///   model has no arm for a reference source, so
-///   `CString::new(&[u8; N])` stops with the model's
-///   type mismatch where the claim's model serves it.
-///   The missing arms are the `From` / `Into` family's
-///   remainder (the same gap as `Vec::from(&v[..])`);
-///   the entry retires when that family does. The
-///   body-built `NulError`'s stored form is also one
-///   the `Result::unwrap` model's structural renderer
-///   cannot walk (it renders the model's own form), so
-///   an unwrapped `CString::new` failure would degrade
-///   under this configuration as well.
+///   (`CStringSpecNewImpl`): measured with the claim
+///   experimentally lifted, the specialized bodies
+///   (for `&str` and `&[u8]`) and the default body --
+///   whose `Into<Vec<u8>>` conversion the `From::from`
+///   model now serves for reference sources as well --
+///   run native-identical for every byte consumer
+///   (`to_bytes`, `into_string`, equality, the
+///   `NulError` path and its rendering), but a
+///   body-built `CString` stops the `CStr` / `CString`
+///   `Debug` bodies with an assignment type mismatch
+///   (a `usize` place receives a unit value): the
+///   buffer the specialized body builds through
+///   `Vec::with_capacity` + `extend` carries a form
+///   the formatting walk misreads, where the same
+///   bodies over the claim's model-built form print
+///   (with the family's pinned trailing-NUL
+///   remainder). The entry retires when the `Debug`
+///   bodies read the body-built buffer form.
 /// - `CString::into_boxed_c_str`
 ///   (`CStringIntoBoxedCStr`): the body's box rebuild
 ///   is a `Box<[u8]>`-to-`Box<CStr>` transmute, and
@@ -1896,13 +1896,18 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   leaves the guest panicking in the std runtime's
 ///   own cleanup (`RefCell already borrowed`), in both
 ///   the direct-call and the function-item shapes;
-/// - `ToOwned`: the body-served `CStr::to_owned`
-///   stops in the `CString` production with an
-///   assignment type mismatch (`expected Uint(Usize),
-///   found unit`) where the model completes the
-///   conversion; the remaining measured shapes (str,
-///   slices, paths, `Cow`, function items, `format!`
-///   guests) agree under both servings.
+/// - `ToOwned`: the body-served production itself is
+///   exact (str, slices of clone elements, paths,
+///   `Cow`, `CStr`, function items, `format!` guests
+///   all agree under both servings when the products
+///   are consumed by value), but the `Debug` bodies
+///   stop over the body-built products: a body-built
+///   `CString` hits an assignment type mismatch
+///   (`expected Uint(Usize), found unit`) in the
+///   `CStr` formatting walk, and a body-built
+///   `Vec<String>` a transmute type mismatch, where
+///   the model's forms print. The claim stays until
+///   the formatting bodies read the body-built forms.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,
