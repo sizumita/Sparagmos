@@ -1874,6 +1874,7 @@ fn consumer_instance_needs_body(
                 || str_iter_ty(ty)
                 || foreign_adt_ty(ty)
                 || (mir_std && vec_container_ty(ty))
+                || (mir_std && array_container_ty(ty))
                 || (mir_std && vec_ref_container_ty(ty))
                 || (mir_std && btree_ref_container_ty(ty))
                 || (mir_std && str_lossy_iter_ty(ty))
@@ -2675,7 +2676,8 @@ fn str_lossy_body_served_iter_ty(ty: &Ty) -> bool {
 
 /// Whether this type is an enrolled source iterator (the
 /// `slice::Iter` / `IterMut` pair and the `Windows` view,
-/// `str::Chars` / `str::Bytes`, and `iter::Empty`), judged
+/// `str::Chars` / `str::Bytes`, `iter::Empty`, and the
+/// owned by-value iterator `array::IntoIter`), judged
 /// by the ADT definition name, as in
 /// `btree_borrowed_iter_ty`. A reference is peeled before
 /// judging (the `&mut I` / `&I` blanket impls name the
@@ -2699,7 +2701,9 @@ fn enrolled_source_iter_ty(ty: &Ty) -> bool {
     };
     matches!(
         def.name().as_str(),
-        "std::slice::Iter"
+        "std::array::IntoIter"
+            | "core::array::IntoIter"
+            | "std::slice::Iter"
             | "core::slice::Iter"
             | "std::slice::IterMut"
             | "core::slice::IterMut"
@@ -2942,6 +2946,19 @@ fn peekable_ty(ty: &Ty) -> bool {
             _ => return false,
         }
     }
+}
+
+/// Whether this `IntoIterator` `Self` type is a by-value
+/// array: the owned `array::IntoIter` construction, whose
+/// real body builds the iterator's real field layout (the
+/// element array plus the alive range) under a MIR
+/// sysroot, as the `Vec` by-value instance does for
+/// `vec::IntoIter` (see `enrolled_source_iter_ty`).
+fn array_container_ty(ty: &Ty) -> bool {
+    matches!(
+        guarded_ty_kind(ty),
+        Some(TyKind::RigidTy(RigidTy::Array(..)))
+    )
 }
 
 /// Whether `ty` is a `Vec` (references not peeled): the

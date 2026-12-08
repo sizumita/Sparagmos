@@ -1089,6 +1089,61 @@ impl<'a> Interpreter<'a> {
                             .push(std::mem::replace(&mut active, nested));
                         continue 'sessions;
                     }
+                    P::ArrayIntoIter { elem } => {
+                        // Judge the state's own shape (see
+                        // `DropPlan::ArrayIntoIter`): the
+                        // modelled owned state holds its
+                        // elements in the tuple at field 0, its
+                        // yielded slots holding `Uninit`, which
+                        // the element plan skips; the real
+                        // layout holds them in the element
+                        // array inside the alive range, read
+                        // out at this point and dropped in a
+                        // nested session over the read
+                        // elements, as the real-form
+                        // `VecIntoIter` arm above runs its plan
+                        // over the read buffer elements.
+                        let Some(value) =
+                            self.read_at(frames, &active.root, &path)?
+                        else {
+                            continue;
+                        };
+                        if let Value::Enum { fields, .. } = &value {
+                            if fields.len() == 2 {
+                                if let Value::Tuple(items) = &fields[0] {
+                                    for i in (0..items.len()).rev() {
+                                        let mut sub = path.clone();
+                                        sub.push(RefProj::Field(0));
+                                        sub.push(RefProj::Index(i));
+                                        active.work.push((sub, (*elem).clone()));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        let Some(elems) =
+                            crate::builtins::array_into_iter_alive_elems(&value)
+                        else {
+                            return Err(InterpError::type_mismatch(
+                                "drop glue",
+                                "an array IntoIter state",
+                                value.kind_name(),
+                            ));
+                        };
+                        let nested = GlueSession {
+                            owns_root_alloc: false,
+                            root: RefTarget::value(Value::Tuple(elems)),
+                            work: vec![(
+                                Vec::new(),
+                                P::Each { elem: elem.clone() },
+                            )],
+                            adts: active.adts.clone(),
+                            completion: GlueCompletion::Resume,
+                        };
+                        suspended
+                            .push(std::mem::replace(&mut active, nested));
+                        continue 'sessions;
+                    }
                     P::Elided { value, plan } => {
                         match self.read_at(frames, &active.root, &path)? {
                             Some(_) => {

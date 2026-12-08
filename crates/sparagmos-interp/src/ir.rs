@@ -1658,6 +1658,25 @@ pub enum DropPlan {
     /// dropped its first, already-yielded element a second
     /// time and none of the elements it still held.)
     VecIntoIter { elem: Box<DropPlan> },
+    /// The glue of an `array::IntoIter` state, dispatched on
+    /// the state's shape at run time (the pattern of
+    /// [`DropPlan::VecIntoIter`]): a state the `IntoIterator`
+    /// builtin built is the modelled owned state
+    /// (`Enum { fields: [Tuple(elements), Uint(cursor)] }`,
+    /// see `owned_iter_state`), whose unyielded elements are
+    /// the tuple's (yielded slots hold `Uninit`, which every
+    /// plan skips); a state a converted body built is the
+    /// real layout -- the element array of `MaybeUninit`
+    /// slots plus the alive range -- whose unyielded elements
+    /// are the slots inside the alive range, read out of the
+    /// state when the glue runs. (Planning the real layout
+    /// with the owned state's `Each` plan ran the element
+    /// glue against the state's first field as a whole: the
+    /// nested [range, array] pair read as one element, and a
+    /// partially consumed iterator dropped a bogus value
+    /// derived from the range's start and none of the
+    /// elements it still held.)
+    ArrayIntoIter { elem: Box<DropPlan> },
     /// The glue of one sequence element (an array / slice / `Vec`
     /// element) whose type has a single value, `value`. The store
     /// of a zero-sized element is elided in MIR, so a live element

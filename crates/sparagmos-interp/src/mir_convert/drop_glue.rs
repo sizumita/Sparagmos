@@ -49,6 +49,20 @@ fn vec_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
     }
 }
 
+/// The drop plan of an `array::IntoIter` state: the element
+/// glue, dispatched on the state's shape at run time (see
+/// [`ir::DropPlan::ArrayIntoIter`]) -- the modelled owned
+/// state the builtin builds and the real layout a converted
+/// body builds hold the unyielded elements in different
+/// places, and only the value shows which one a given state
+/// takes.
+fn array_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
+    match elem {
+        ir::DropPlan::Trivial => ir::DropPlan::Trivial,
+        e => ir::DropPlan::ArrayIntoIter { elem: Box::new(e) },
+    }
+}
+
 fn option_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
     match elem {
         ir::DropPlan::Trivial => ir::DropPlan::Trivial,
@@ -923,14 +937,21 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                 return Some(collapse_fields(vec![bound], true));
             }
             "std::ops::RangeFull" => return Some(P::Trivial),
-            "std::array::IntoIter" | "core::array::IntoIter"
-            | "std::boxed::BoxedArrayIntoIter" => {
+            "std::array::IntoIter" | "core::array::IntoIter" => {
+                // The state's shape is judged at run time (see
+                // `array_into_iter_plan`): the modelled owned
+                // state and the real layout a converted
+                // constructor body builds hold the unyielded
+                // elements in different places.
+                let elem = self.plan(args.first()?)?;
+                return Some(array_into_iter_plan(elem));
+            }
+            "std::boxed::BoxedArrayIntoIter" => {
                 // The modelled state holds the buffer's elements
                 // in a tuple with yielded slots marked `Uninit`,
                 // so the elements' glue is exact (see
-                // `owned_iter_plan`). (`BoxedArrayIntoIter`'s
-                // modelled state is the same [items, next index]
-                // pair its `into_iter` builds.)
+                // `owned_iter_plan`): the state is the same
+                // [items, next index] pair its `into_iter` builds.
                 let elem = self.plan(args.first()?)?;
                 return Some(owned_iter_plan(elem));
             }
