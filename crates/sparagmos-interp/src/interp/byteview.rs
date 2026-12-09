@@ -538,7 +538,7 @@ impl<'a> Interpreter<'a> {
     /// but not its size. A downcast keeps the size of the
     /// position it selects a variant of; a view step resets it,
     /// the view's own type being the evidence there.
-    fn projection_storage_offset(
+    pub(crate) fn projection_storage_offset(
         &self,
         base_ty: &Ty,
         prefix: &[RefProj],

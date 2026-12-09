@@ -6,12 +6,16 @@
 //! landed after the tranche-3 measurement (the
 //! fat-pointer transmute chain, the header-priced
 //! element reading, the one-field wrapper
-//! transparency). The claim stays claimed in every
-//! configuration, for the two measured blockers
-//! below; the battery pins the model-served surface
-//! both configurations share today, which is the
-//! surface the tranche-3 battery first recorded and
-//! this re-measurement confirms.
+//! transparency) and, in the latest re-measurement,
+//! the demote-seed judgement of
+//! `driver_clone_singleinst.rs`, which cured the
+//! `clone_to_uninit` blocker below. The claim stays
+//! claimed in every configuration, for the two
+//! measured blockers that remain; the battery pins
+//! the model-served surface both configurations
+//! share today, which is the surface the tranche-3
+//! battery first recorded and these re-measurements
+//! confirm.
 //!
 //! What the lifted measurement showed: most of the
 //! matrix is exact body-served now -- primitives,
@@ -29,30 +33,50 @@
 //!   composition (`new_uninit` plus
 //!   `CopySpec::clone_one` writing the pointee's
 //!   clone through a raw pointer into the uninit
-//!   box) -- corrupts buffer-bearing pointees: a
-//!   boxed `String` of five bytes comes back with
+//!   box) -- corrupted buffer-bearing pointees: a
+//!   boxed `String` of five bytes came back with
 //!   length 1, capacity 1 and the single first byte,
-//!   a boxed `Vec<u8>` of four elements comes back
+//!   a boxed `Vec<u8>` of four elements came back
 //!   with length 2 and capacity 2, and a struct
-//!   pointee's `String` field reads back
-//!   uninitialised. The corruption is
+//!   pointee's `String` field read back
+//!   uninitialised. The corruption was
 //!   program-composition dependent: the identical
 //!   guest plus one more distinct `Vec<T>` clone
 //!   demand (any element type, boxed or plain)
-//!   comes out exact, elements included, and the
-//!   clone bodies' own reads are exact (under the
+//!   came out exact, elements included, and the
+//!   clone bodies' own reads were exact (under the
 //!   debugger the slice `to_vec` receives has the
-//!   right length) -- the defect sits in the generic
-//!   resolution of the clone chain when the program
-//!   demands a single `Vec` clone instance, not in
-//!   the clone bodies' semantics.
-//! - Consumption of a body-cloned `Vec<String>`:
-//!   the `Debug` list walk stops on a transmute
-//!   (expected a value of the source shape, found
-//!   ADT value) and iteration over the product
-//!   panics in the print machinery (`RefCell already
-//!   borrowed`) -- the body-built-product
-//!   consumption family.
+//!   right length). The root was the demote seed of
+//!   a projected write, not the clone bodies'
+//!   semantics: the fiction a projected write into
+//!   a value-less block patches was seeded by a
+//!   lenient load at the write's own root type (the
+//!   type at the projection's end) whenever the
+//!   bare ADT name resolved to a single sized
+//!   instance, and the write navigated the
+//!   pointee-shaped hole by the block's slot
+//!   projection, storing a self-referential `Vec`.
+//!   The seed judgement is cured (see
+//!   `driver_clone_singleinst.rs`); with it, clone
+//!   production is body-exact across this battery's
+//!   matrix.
+//! - Production and consumption of a body-served
+//!   `Vec<String>` clone (the slice `to_vec`
+//!   production): iteration over the product sums
+//!   4 where the native sum is 5 (an element reads
+//!   back with the wrong length), the `Debug` list
+//!   walk stops on a transmute (expected a value of
+//!   the source shape, found ADT value), and a
+//!   later print panics in the print machinery
+//!   (`RefCell already borrowed`). The un-cloned
+//!   source is exact in every consumption.
+//! - The hashbrown table clones (`HashMap` /
+//!   `HashSet`): with the bodies served, consumption
+//!   of the product reads uninitialised buckets,
+//!   where the modelled clone completes the guest's
+//!   output and stops only in the exit cleanup (the
+//!   pin below). The table clone's bucket copy is
+//!   the bulk-copy destination family's ground.
 //!
 //! The stops the model-served configuration itself
 //! shows -- the tuple clone's assignment mismatch
@@ -319,9 +343,10 @@ fn clone_boxed_display() {
 /// clone effect). The MIR half is native-exact as
 /// the model serves it; with the bodies served
 /// instead, the same guest returned length 1,
-/// capacity 1 and the single byte `98` -- the
-/// `clone_to_uninit` blocker recorded in the
-/// header.
+/// capacity 1 and the single byte `98` on the base
+/// -- the `clone_to_uninit` blocker recorded in
+/// the header, cured since by the demote-seed
+/// judgement (see `driver_clone_singleinst.rs`).
 #[test]
 fn clone_box_string() {
     let src = r#"fn main() {
@@ -659,7 +684,7 @@ fn clone_nested_vec_mir_stop() {
 /// freed-allocation read with the claim modelled.
 /// Serving the body cures this shape (it is part of
 /// why the claim was re-measured), but the claim
-/// stays for the `clone_to_uninit` and consumption
+/// stays for the `to_vec` production and hashbrown
 /// blockers in the header.
 #[test]
 fn clone_refcell_mir_stop() {

@@ -8803,6 +8803,33 @@ impl<'a> Interpreter<'a> {
                         // from the uninitialised hole itself.
                         let seed_ty = root_ty
                             .cloned()
+                            .filter(|t| {
+                                // The write's root type denominates
+                                // the position the projection ENDS at
+                                // (the pointee past the pointer's own
+                                // baked-in steps), not the block's
+                                // root: it may seed the block's
+                                // fiction only when the projection
+                                // walks the type's own declared
+                                // structure, so the value the
+                                // projected write navigates is the
+                                // root value the projection
+                                // addresses. A projection the type
+                                // cannot walk -- an index step over
+                                // an ADT, the slot step of the
+                                // block's storage form, which the
+                                // pointee type does not carry --
+                                // leaves the seed to the block's own
+                                // record or the uninitialised hole
+                                // the projected write grows along
+                                // the projection.
+                                projection.is_empty()
+                                    || self
+                                        .projection_storage_offset(
+                                            t, projection,
+                                        )
+                                        .is_some()
+                            })
                             .or_else(|| self.alloc_ty(*id));
                         let extent = self
                             .alloc_entry(*id)

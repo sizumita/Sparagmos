@@ -8513,6 +8513,125 @@ vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
 
 
+## 2026-12-10 — phase 2, pass 84 (the demote seed: a projected write's root type must walk its own projection; CloneClone blocker A cured, the kind stays for two further blockers)
+
+This pass roots and cures the `CloneClone`
+blocker A of pass 82 — the `clone_to_uninit`
+corruption — and re-measures the kind's whole
+surface with the claim experimentally lifted.
+The runtime change is one shared judgement: in
+`write_resolved_typed`'s demote path, the fiction
+a projected write into a value-less block patches
+was seeded by a lenient load at the write's own
+root type — the type at the projection's END (the
+pointee past the pointer's baked-in slot and
+wrapper steps), not the block's root — whenever
+the bare ADT name resolved to a single sized
+instance. The write then navigated the
+pointee-shaped hole by the block's slot
+projection and stored a self-referential `Vec`
+(buffer = the box block itself; length and
+capacity 2 for a `Vec`, 1 for a `String`). The
+write's root type now seeds the fiction only
+when the projection walks the type's own
+declared structure (the storage-offset walk in
+`byteview.rs`, now `pub(crate)`); otherwise the
+seed is the block's own record or the
+uninitialised hole the projected write grows
+along the projection — the behaviour the
+ambiguous-instance programs already had.
+
+A/B on the base (claim lifted in both): the
+boxed `String` reads back length 1, capacity 1,
+bytes `[98]` with the judgement reverted and is
+native-identical with it; the boxed `Vec<u8>`
+reads back 2 / 2 reverted, 4 / 4 with it; the
+struct pointee's guest panics reverted and is
+exact with it. Clone production is then
+body-exact across the measured matrix —
+primitives, plain `String` / `Vec` clones,
+derived clones, function items, generic
+consumers, `clone_from`, the `Cow` / `Rc` /
+`Arc` receivers, nested collection production,
+boxed scalar / buffer / struct pointees — and
+body service cures the `RefCell` clone's
+MIR-side stop the model shows. The kind stays
+claimed for two further blockers the lifted
+measurement found, both A/B-attributed to the
+lift and independent of the seed judgement:
+(b) the body-served `Vec<String>` clone's
+product (the slice `to_vec` production) reads
+an element back with the wrong length —
+iteration sums 4 of 5 — its `Debug` walk stops
+on a transmute, and a later print panics in the
+print machinery, while the un-cloned source is
+native-exact in every consumption; (c) the
+hashbrown table clones (`HashMap` / `HashSet`)
+read uninitialised buckets on consumption,
+where the modelled clone completes the guest's
+output and stops only in the exit cleanup — the
+bulk-copy destination family's ground. Census
+effect: none — the (b) backlog stays at 43
+kinds; the kind retires when the (b) and (c)
+families land. The record on
+`mir_std_deref_convert_kind` is rewritten to
+this measurement, and `driver_clone_retire.rs`'s
+header follows it (pins unchanged).
+
+The default configuration is unchanged for the
+clone surface. One same-shape remainder is
+pinned as it stands in the new battery: a
+raw-pointer write through a helper into a fresh
+box reads back length 1, capacity 1 through the
+modelled box's held form in the default
+configuration, pristine-identical with and
+without this judgement (its seed comes through
+a different branch), while the direct
+`ptr::read` of the same storage is exact in
+both configurations.
+
+The battery `driver_clone_singleinst` (5 tests)
+pins the write shape itself (plain and generic
+helpers, a single-`Vec`-instance guest), the
+two-way readback, the boxed `Vec<u8>` and boxed
+struct-pointee clones, and the shipped surface
+of the `Vec<String>` clone consumption.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,219 passed
+/ 0 failed — the base's 3,214 plus the new
+battery's 5; workspace 967 passed / 0 failed —
+the base's 967 in total. (Both suites shared
+the host with another lane's suites for most of
+the window; the recorded slow shapes — the
+bounded-stdout guest and the `to_string` growth
+guest — completed unaided.)
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured while another
+lane's suites shared the host: the readings sit
+in the previous passes' ranges under that load.
+The change adds one storage-offset walk to the
+demote path's seed decision, which no kernel
+exercises.
+
+| kernel | legacy ea7df229 | pass 79 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 12.11 s | 2.02x |
+| fib_rec | 9.758 s | 16.79 s | 16.42 s | 1.68x |
+| matmul_kernel | 5.350 s | 10.24 s | 10.24 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+
+
 ## 2026-12-09 — phase 2, pass 82 (CloneClone re-measured: the claim stays; (b)-2 remainder)
 
 This pass re-measures the `Clone::clone` claim on

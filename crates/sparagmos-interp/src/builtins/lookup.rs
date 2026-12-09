@@ -2013,7 +2013,10 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// leaf family (see [`mir_std_retires_claim`]): the
 /// `Deref::deref`, `DerefMut::deref_mut`,
 /// `AsRef::as_ref` and `AsMut::as_mut` method claims,
-/// and the `ToOwned::to_owned` conversion claim. The
+/// the `ToOwned::to_owned` conversion claim, and the
+/// `Clone::clone` claim (which stays claimed in
+/// every configuration; see the record at the end
+/// of this comment). The
 /// claims are keyed by the trait item name, so
 /// retirement is per method, not per instance: under
 /// a MIR sysroot the reach walk demands the selected
@@ -2081,47 +2084,92 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// panic ending, both identical with the claims
 /// modelled, so neither is a claim effect.)
 ///
-/// One sibling claim of the same census cluster
-/// stays claimed in every configuration, for a
-/// reason measured on the current main:
-///
-/// - `CloneClone`: re-measured on the current main
-///   with the claim experimentally lifted. Most of
-///   the matrix is exact body-served now --
-///   primitives, plain `String` / `Vec` clones,
-///   derived clones through plain references,
-///   function items, generic consumers, `clone_from`,
-///   the `Cow` / `Rc` / `Arc` receivers, nested
-///   collection production -- and body service cures
-///   the `RefCell` clone's MIR-side stop the model
-///   shows. Two measured blockers keep the claim:
-///   (a) the `Box` clone body (the `clone_to_uninit`
+/// - `CloneClone` stays claimed in every
+///   configuration, but its lane-78 blockers are
+///   re-measured: the first is cured, the second is
+///   a neighbouring family's remainder, and a third
+///   was found on the surface the first two hid.
+///   (a) The `Box` clone body (the `clone_to_uninit`
 ///   composition: `new_uninit` plus
 ///   `CopySpec::clone_one` writing the pointee's
 ///   clone through a raw pointer into the uninit
-///   box) corrupts buffer-bearing pointees -- a
-///   boxed `String` of five bytes comes back with
-///   length 1, capacity 1 and the single first byte,
-///   a boxed `Vec<u8>` of four elements comes back
-///   with length 2 and capacity 2 -- and a struct
-///   pointee's `String` field reads back
-///   uninitialised. The corruption is
-///   program-composition dependent: the identical
-///   guest plus one more distinct `Vec<T>` clone
-///   demand (any element type, boxed or plain)
-///   comes out exact, elements included, and the
-///   clone bodies' own reads are exact (the slice
-///   `to_vec` receives has the right length), so
-///   the defect sits in the generic resolution of
-///   the clone chain when the program demands a
-///   single `Vec` clone instance, not in the clone
-///   bodies' semantics. (b) Consumption of a
-///   body-cloned `Vec<String>`: the `Debug` list
-///   walk stops on a transmute (expected a value of
-///   the source shape, found ADT value) and
-///   iteration over the product panics in the print
-///   machinery (`RefCell already borrowed`), the
-///   body-built-product consumption family. The
+///   box) corrupted buffer-bearing pointees -- a
+///   boxed `String` of five bytes came back with
+///   length 1, capacity 1 and the single first
+///   byte, a boxed `Vec<u8>` of four elements came
+///   back with length 2 and capacity 2, and a
+///   struct pointee's `String` field read back
+///   uninitialised -- program-composition
+///   dependently: one more distinct `Vec<T>` clone
+///   demand anywhere in the guest made the
+///   identical program exact. The root was the
+///   demote seed of a projected write (see
+///   `write_resolved_typed`): when the block held
+///   no whole value, the fiction the write patches
+///   was seeded by a lenient load at the write's
+///   own root type -- the type at the projection's
+///   END (the pointee past the pointer's baked-in
+///   slot and wrapper steps), not the block's root
+///   -- and that load only materialised when the
+///   bare ADT name resolved to a single sized
+///   instance, which is exactly the composition
+///   dependence observed. The projected write then
+///   navigated the pointee-shaped hole by the
+///   block's slot projection and stored a
+///   self-referential `Vec` (buffer = the box block
+///   itself, length and capacity 2 for a `Vec`, 1
+///   for a `String`). The write's root type now
+///   seeds the fiction only when the projection
+///   walks the type's own declared structure (the
+///   storage-offset walk); otherwise the seed is
+///   the block's own record or the uninitialised
+///   hole the projected write grows along the
+///   projection. A/B on the base with the claim
+///   experimentally lifted: the three shapes above
+///   corrupt or panic with the judgement reverted
+///   and are native-identical with it, and clone
+///   production is then body-exact across the
+///   measured matrix -- primitives, plain `String`
+///   / `Vec` clones, derived clones, function
+///   items, generic consumers, `clone_from`, the
+///   `Cow` / `Rc` / `Arc` receivers, nested
+///   collection production, boxed scalar / buffer /
+///   struct pointees -- and body service cures the
+///   `RefCell` clone's MIR-side stop the model
+///   shows. (b) The body-served clone of a
+///   `Vec<String>` (the slice `to_vec` production):
+///   iteration over the product sums 4 where the
+///   native sum is 5 -- an element reads back with
+///   the wrong length -- the `Debug` list walk over
+///   it stops on a transmute (expected a value of
+///   the source shape, found ADT value), and a
+///   later print panics in the print machinery
+///   (`RefCell already borrowed`). The un-cloned
+///   source vector is native-exact in every
+///   consumption measured (`Debug`, iteration,
+///   indexing, `concat`), for push-built and
+///   `vec!`-built sources alike, and A/B attributes
+///   the product's state to the claim lift,
+///   independent of the seed judgement in (a): the
+///   element production of the slice clone into its
+///   fresh buffer, a raw-pointer element write
+///   family of its own. (c) The hashbrown table
+///   clones (`HashMap` / `HashSet` instances): with
+///   the bodies served, consumption of the product
+///   reads uninitialised buckets (in
+///   `PartialEq::eq` under `contains`, in the
+///   set's `IntoIter::next`), where the modelled
+///   clone completes the guest's own output and
+///   stops only in the exit cleanup; A/B attributes
+///   the change to the claim lift, independent of
+///   the seed judgement in (a) -- the table clone's
+///   bucket copy is the bulk-copy destination
+///   family's ground, the same family that keeps
+///   the `From` / `Into` claims below. The kind
+///   retires when (b) and (c)'s families land;
+///   (a)'s cure
+///   is already the shared judgement other raw
+///   pointer writes into fresh boxes rely on. The
 ///   tuple clone's assignment stop is identical
 ///   under both services and both configurations,
 ///   so it is not a claim effect.
