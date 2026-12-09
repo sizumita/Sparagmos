@@ -2062,15 +2062,46 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// stays claimed in every configuration, for a
 /// reason measured on the current main:
 ///
-/// - `CloneClone`: a body-served `Box<String>` clone
-///   comes back with the box's length and capacity
-///   read as the string's (a one-byte clone of a
-///   five-byte string), a derived clone reached
-///   through a composed place stops, and the nested
-///   collection clones still stop (their stop now
-///   surfaces at the assignment of a cloned element
-///   back into the built aggregate, a raw word where
-///   the element's `NonNull` field belongs).
+/// - `CloneClone`: re-measured on the current main
+///   with the claim experimentally lifted. Most of
+///   the matrix is exact body-served now --
+///   primitives, plain `String` / `Vec` clones,
+///   derived clones through plain references,
+///   function items, generic consumers, `clone_from`,
+///   the `Cow` / `Rc` / `Arc` receivers, nested
+///   collection production -- and body service cures
+///   the `RefCell` clone's MIR-side stop the model
+///   shows. Two measured blockers keep the claim:
+///   (a) the `Box` clone body (the `clone_to_uninit`
+///   composition: `new_uninit` plus
+///   `CopySpec::clone_one` writing the pointee's
+///   clone through a raw pointer into the uninit
+///   box) corrupts buffer-bearing pointees -- a
+///   boxed `String` of five bytes comes back with
+///   length 1, capacity 1 and the single first byte,
+///   a boxed `Vec<u8>` of four elements comes back
+///   with length 2 and capacity 2 -- and a struct
+///   pointee's `String` field reads back
+///   uninitialised. The corruption is
+///   program-composition dependent: the identical
+///   guest plus one more distinct `Vec<T>` clone
+///   demand (any element type, boxed or plain)
+///   comes out exact, elements included, and the
+///   clone bodies' own reads are exact (the slice
+///   `to_vec` receives has the right length), so
+///   the defect sits in the generic resolution of
+///   the clone chain when the program demands a
+///   single `Vec` clone instance, not in the clone
+///   bodies' semantics. (b) Consumption of a
+///   body-cloned `Vec<String>`: the `Debug` list
+///   walk stops on a transmute (expected a value of
+///   the source shape, found ADT value) and
+///   iteration over the product panics in the print
+///   machinery (`RefCell already borrowed`), the
+///   body-built-product consumption family. The
+///   tuple clone's assignment stop is identical
+///   under both services and both configurations,
+///   so it is not a claim effect.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,
