@@ -8860,3 +8860,109 @@ small median of 5), the host was quiet for most of the window; the numbers sit i
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-10 — phase 2, pass 85 (range and operator leaves re-measured: RangeInclusiveNew and RangeContains retire; IntBitOp and SaturatingArith reclassify to the intrinsic boundary; (b)-2 remainder)
+
+This pass re-measures the four (b)-2 range /
+operator leaves on the current main, with each
+claim experimentally lifted so std's own bodies
+serve the calls. Two retire, two reclassify.
+
+- `RangeInclusiveNew` retires. The real
+  `RangeInclusive::new` bodies are collected per
+  instance (i32, char, u8, f64, `&str` dumps
+  verified) and every guest shape — construction,
+  iteration, `is_empty`, mixed
+  `RangeInclusive` / `Range` programs — is
+  native-identical under the MIR sysroot with the
+  claim lifted.
+- `RangeContains` retires. The `contains` bodies
+  of all six range types are collected, and the
+  inherent, UFCS `RangeBounds::contains`, generic
+  guest-function, closure and function-value
+  shapes are all native-identical. The f16 / f128
+  bounds also collect and convert, so the
+  registry note's generic-form concern does not
+  reproduce on the current main (dump-verified);
+  the `runtime_name_fallback` refusal a retired
+  claim meets loses no service.
+- `IntBitOp` stays claimed and reclassifies from
+  (b)-2 to (c), the intrinsic boundary. The kind
+  claims only compiler-intrinsic names (ctpop,
+  ctlz, cttz, bitreverse, bswap and the nonzero
+  pair, resolved in `primitives_lookup`);
+  intrinsics have no MIR body, and service runs
+  through the intrinsic pipeline (the driver's
+  InstanceKind::Intrinsic arm into
+  `intrinsic_lookup`) in every configuration. The
+  public wrappers (`count_ones`, `leading_zeros`
+  and kin) were never claimed and already execute
+  from collected bodies. Adding the kind to the
+  retirement predicate is a measured no-op:
+  identical outputs and identical collection
+  records with the predicate on and off.
+- `SaturatingArith` stays claimed and reclassifies
+  with it: the kind claims only the
+  `saturating_add` / `saturating_sub` intrinsic
+  names, while the inherent method bodies
+  (including mul and pow, built on checked
+  arithmetic) are collected in both
+  configurations.
+
+The retirement is one new predicate,
+`mir_std_range_kind` (`RangeInclusiveNew` and
+`RangeContains`), wired into
+`mir_std_retires_claim`; the intrinsic leaves are
+deliberately absent from it, recorded on the
+predicate's doc. The census moves 43 → 41 by the
+retirement, and 41 → 39 when the reclassification
+is transcribed ((b)-2 remainder 24 → 20, (c)
+249 → 251); the correction is recorded on #1163.
+
+One remainder rides along, pristine-identical on
+the base: printing an i128 under the MIR sysroot
+stops with `RefCell already borrowed` after the
+prior lines print exactly — the fmt-sink /
+stdout-capture borrow-flag denomination family
+recorded at pass 59, not this family; the
+saturating value itself is exact. The battery
+pins the remainder at that shape.
+
+The battery `driver_rangeops_retire` (8 tests)
+pins the retired range surface, the body-served
+bit-intrinsic wrappers and saturating methods in
+both configurations, the f16 / f128 contains
+shapes, and the i128 remainder.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,222 passed
+/ 0 failed — the base's 3,214 plus the new
+battery's 8; workspace 968 in total — the base's
+967 plus the new registry pin test (967 passed;
+the guestmem resident-pages test failed once
+under host load and passes standalone, the
+recorded flake).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while sibling lanes shared the
+host for part of the window: the readings sit in
+the previous pass's ranges under that load. This
+pass changes no execution path, so no kernel
+movement is expected or claimed.
+
+| kernel | legacy ea7df229 | pass 82 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.29 s | 12.43 s | 2.08x |
+| fib_rec | 9.758 s | 16.97 s | 16.94 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.53 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.43 s | 1.57x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.32 s | 1.61x |
+| vec_push_sum_s | 0.279 s | 0.82 s | 0.84 s | 3.02x |
+| string_concat_s | 0.267 s | 0.30 s | 0.33 s | 1.22x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

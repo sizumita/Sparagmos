@@ -1214,6 +1214,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_buf_guard_kind(kind)
             || mir_std_barrier_kind(kind)
             || mir_std_deref_convert_kind(kind)
+            || mir_std_range_kind(kind)
     )
 }
 
@@ -2132,6 +2133,54 @@ fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
             | Builtin::AsRef
             | Builtin::AsMut
             | Builtin::ToOwned
+    )
+}
+
+/// The [`Builtin`] kinds of the range leaf family
+/// (see [`mir_std_retires_claim`]): the
+/// `RangeInclusive::new` constructor claim and the
+/// range `contains` claim over the six `std::ops`
+/// range types. Both are plain value leaves over the
+/// range aggregate: the constructor's body builds the
+/// `[start, end, exhausted]` aggregate the layout
+/// already names, and the `contains` bodies are the
+/// bound comparisons of each type's own
+/// `RangeBounds` impl, bottoming out in the retired
+/// comparison leaves (see `mir_std_cmp_kind`). Under
+/// a MIR sysroot the reach walk demands the selected
+/// instance body for every bound type a converted
+/// body names -- the integer, `char`, float and
+/// reference bounds measured for this family, and the
+/// `f16` / `f128` bounds, whose instances the claim
+/// registration expected to arrive only in generic
+/// form: on the current main their bodies collect
+/// and convert like any other instance, so no
+/// generic-form service is lost by the retirement
+/// (the runtime name fallback's refusal to re-serve
+/// a retired claim is the family's guarantee, not a
+/// gap).
+///
+/// The operator leaves measured alongside this
+/// family are deliberately NOT in it: `IntBitOp` and
+/// `SaturatingArith` claim only compiler-intrinsic
+/// names (`ctpop`, `ctlz`, `saturating_add`, ...),
+/// and an intrinsic has no MIR body to demand -- the
+/// service runs through the intrinsic pipeline
+/// (the driver's `note_intrinsic` classification and
+/// [`intrinsic_lookup`]) in every configuration, and
+/// the public wrappers (`count_ones`,
+/// `saturating_add` the methods, ...) were never
+/// claimed and already execute from their collected
+/// bodies. Adding those kinds here is a measured
+/// no-op (identical guest outputs and identical
+/// collection records with the predicate on and
+/// off), so they stay claimed as part of the
+/// intrinsic shim boundary, not as body-retireable
+/// leaves.
+fn mir_std_range_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::RangeInclusiveNew | Builtin::RangeContains(_)
     )
 }
 
