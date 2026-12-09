@@ -23,12 +23,11 @@ from pathlib import Path
 WORKFLOW = (Path(__file__).parent.parent / ".github" / "workflows"
             / "official-measure.yml")
 
-# The partition tool's class table and default class list: the
-# workflow's per-class host jobs must cover exactly the classes the
-# prepare job partitions into (beyond the Linux residual class,
-# which the build/measure jobs judge), or a partitioned class
-# would have no jobs and its records would never reach the
-# aggregate.
+# The partition step's class list: the workflow's per-class host
+# jobs must cover exactly the classes the prepare job partitions
+# into (beyond the Linux residual class, which the build/measure
+# jobs judge), or a partitioned class would have no jobs and its
+# records would never reach the aggregate.
 _spec = importlib.util.spec_from_file_location(
     "ci_subset_tools", Path(__file__).parent / "ci-subset-tools.py")
 tools = importlib.util.module_from_spec(_spec)
@@ -85,9 +84,24 @@ def cache_steps(block):
     return steps
 
 
+def partition_classes():
+    """The classes the prepare job partitions the survey into:
+    the list its partition step pins with --classes, or the
+    partition tool's default list when the step names none (the
+    tool's own default for the same option). A class the step
+    leaves out has no host jobs by design: the partition sends
+    the records only that class's hosts would admit to the
+    residual class instead, so they still reach the aggregate
+    (recorded out of environment there) and the survey is still
+    covered exactly once."""
+    m = re.search(r"--classes ([a-z0-9_,-]+)", workflow_text())
+    if m:
+        return m.group(1).split(",")
+    return list(tools.DEFAULT_PARTITION_CLASSES)
+
+
 def host_classes():
-    return [c for c in tools.DEFAULT_PARTITION_CLASSES
-            if c != "linux-x86_64"]
+    return [c for c in partition_classes() if c != "linux-x86_64"]
 
 
 def toolchain_descriptor(cls):
@@ -105,7 +119,7 @@ class SurveyCacheKeyTest(unittest.TestCase):
         keys = re.findall(r"key:\s*(rust-survey-\S+)", workflow_text())
         self.assertEqual(len(set(keys)), 1, keys)
         # The restore/save split gives the jobs that populate
-        # the cache (prepare, the five measure-host-<class>
+        # the cache (prepare, the three measure-host-<class>
         # jobs) a restore step and a save step each, on top of
         # the restore-only jobs (measure, measure-jit, metric3),
         # so the key's occurrence count is no longer the pin.
@@ -147,10 +161,10 @@ class DriverArtifactTest(unittest.TestCase):
         # every judging job runs its class's artifact; no job
         # builds its own driver or points at a debug build.
         text = workflow_text()
-        self.assertEqual(text.count("cargo build"), 6)
+        self.assertEqual(text.count("cargo build"), 4)
         self.assertIn("cargo build --profile measure", text)
         self.assertNotIn("target/debug/sparagmos-driver", text)
-        self.assertEqual(text.count('--driver-bin "$DRIVER_BIN"'), 8)
+        self.assertEqual(text.count('--driver-bin "$DRIVER_BIN"'), 6)
 
     def test_measure_profile_keeps_dev_checks(self):
         cargo = (WORKFLOW.parent.parent.parent / "crates"
@@ -244,6 +258,19 @@ class HostMatrixTest(unittest.TestCase):
                 f"needs.measure-host-{cls}.result == 'success'",
                 aggregate)
 
+    def test_no_darwin_classes_or_jobs(self):
+        # The darwin classes are not judged (user directive,
+        # 2026-12-09: macOS runner time is not budgeted). The
+        # partition step's class list leaves them out, so their
+        # records fall to the residual class, and no darwin host
+        # jobs exist. (apple-darwin triples in the target
+        # catalogue are compile targets, not host classes.)
+        self.assertFalse(any("darwin" in c
+                             for c in partition_classes()))
+        for jid in job_blocks():
+            self.assertNotIn("darwin", jid)
+        self.assertNotIn("macos", workflow_text())
+
 
 FLIP_DIFF_WORKFLOW = (Path(__file__).parent.parent / ".github" / "workflows"
                       / "flip-diff.yml")
@@ -277,8 +304,8 @@ class TargetCatalogueTest(unittest.TestCase):
         # "not attempted (compile-flags)" for triples rustup
         # does distribute.
         official = target_lists(workflow_text())
-        # measure, measure-jit and the five measure-host classes.
-        self.assertEqual(len(official), 7, [len(x) for x in official])
+        # measure, measure-jit and the three measure-host classes.
+        self.assertEqual(len(official), 5, [len(x) for x in official])
         for triples in official:
             self.assertEqual(triples, official[0])
         self.assertEqual(len(official[0]), 119, official[0])
