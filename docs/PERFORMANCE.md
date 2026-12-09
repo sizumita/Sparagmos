@@ -8608,3 +8608,120 @@ expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-09 — phase 2, pass 81 (displaced reads over with-capacity buffers: the position-zero address, the byte-view indexed array load, the window offset; (b)-3 PathWithExtension and (b)-8 CStringSpecNewImpl retire)
+
+This pass re-measures the with-capacity buffer
+family — `Path::with_extension` and `CString::new`'s
+specialization entry, the last claimed kinds of
+census families (b)-3 and (b)-8 — over the buffer
+form both constructions share: an allocation made
+with capacity and filled by a bulk copy
+(`extend_from_slice_unchecked` for the path body,
+the specialization's own buffer build for the
+C string).
+
+Three shared judgements cure the family's stops:
+
+- the stem end's address: the buffer's stored data
+  pointer spells its target through the
+  position-zero wrapper chain (an element-0 step and
+  the field-0 entries), which the element-block
+  translation leaves structural, so the address walk
+  declined to the generic walks and the pointer fell
+  back to the constant region — a different address
+  space from the same block's displaced positions,
+  so `_set_extension`'s truncate length read as the
+  buffer's whole length and the new extension
+  appended instead of replacing. A target whose
+  translated projection is wholly position-zero
+  steps prices at the block's own base address (the
+  `Alloc` arm of `target_address`);
+- the `== b".."` guard's two-byte load: an
+  array-typed place over a byte-denominated element
+  block composes the consecutive bytes at the
+  position its steps denote — index steps and byte
+  displacements summing, one-field wrapper steps
+  transparent — from the block's stored value
+  through its byte-array birth's layout, or, for a
+  block whose storage never took a value form (the
+  bulk-copied buffer itself), from guest memory
+  under the recorded width-1 denomination and the
+  allocator's recorded layout
+  (`byte_view_indexed_array_load`). The ordinary
+  projection answered the one byte at the position,
+  and the guard's transmute met a scalar where the
+  array shape belongs;
+- the same guard's comparison route: a sequence
+  element read over a sub-slice target composes the
+  window's own offset into the element step
+  (`(offset + index) * stride`, the window arm of
+  `seq_element_target`), as the trailing-index
+  composition advances from the position its step
+  denotes; the bare index read the buffer's head
+  bytes where the window's bytes belong, and the
+  guard silently misjudged over any buffer-backed
+  slice.
+
+Both claims retire on those judgements:
+`PathWithExtension` joins `mir_std_path_kind` and
+`CStringSpecNewImpl` joins `mir_std_cstr_kind`.
+The census retireable backlog goes 46 → 44, and
+families (b)-3 and (b)-8 both close. The C string
+composition the (b)-8 record kept — the
+specialization-built value composed with the
+retired `into_boxed_c_str`, its byte-slice
+iteration and displaced index reads — runs
+native-identical through the same compositions,
+and the `Debug` bodies over the body-built
+production render exact.
+
+The battery `driver_withcap_buffer` (10 tests)
+pins the retired surface exact in both
+configurations. The `driver_cstr_retire` (21) and
+`driver_bodyform_retire` (14) batteries' `Debug`
+pins flip from the model-built terminator rendering
+to the native rendering; `driver_path_mutation_retire`
+(12) and `driver_from_ref` (8) carry updated docs,
+counts unchanged. The builtins pin tests assert
+both retirements (the path pin now names the
+registered `_with_extension` claim, whose public
+spelling resolved to no kind and pinned nothing).
+Both-directions check on the base commit: every
+battery guest was already exact in the default
+configuration there, and the judgements move only
+the MIR-configuration shapes — measured native /
+pristine-default / pristine-MIR / current-MIR for
+each guest.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,192 passed
+/ 0 failed — the base's 3,182 plus the new
+battery's 10; workspace 967 passed / 0 failed —
+the base's 967 in total (the interp library
+binary's 159/0 re-run standalone after its pin
+correction; the full run's remaining binaries
+account for the other 808).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver on a quiet host: the kernels sit
+in their recent ranges. The changes are read
+judgements over buffer storage, which no kernel
+exercises beyond the byte reads they already made.
+
+| kernel | legacy ea7df229 | pass 79 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 11.53 s | 1.93x |
+| fib_rec | 9.758 s | 16.79 s | 16.79 s | 1.72x |
+| matmul_kernel | 5.350 s | 10.24 s | 9.96 s | 1.86x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.30 s | 1.61x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.40 s | 1.48x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.76 s | 2.72x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.07x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

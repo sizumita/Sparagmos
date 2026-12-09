@@ -16,12 +16,19 @@
 //! storage; and an element block's address prices
 //! through the same translation, so `_set_extension`'s
 //! truncate length -- pointer address arithmetic --
-//! lands on the stem end. `with_extension` stays
-//! claimed (its body builds its buffer through
-//! `with_capacity` and an unchecked extend, a form the
-//! stem scan's two-byte load and the stem end's address
-//! still stop over), so its guest is served by the model
-//! under both arrangements and asserts they agree.
+//! lands on the stem end. `with_extension` has
+//! since retired as well (the
+//! `driver_withcap_buffer` battery): over the
+//! buffer form its body builds -- a `with_capacity`
+//! allocation filled by an unchecked extend's bulk
+//! copy -- the stem scan's two-byte load composes
+//! through the byte view's indexed array load over
+//! byte-denominated element blocks, and the stem
+//! end's address prices at the block's base through
+//! the position-zero wrapper chain, so its guest
+//! below is body-served under the MIR sysroot and
+//! model-served in the default configuration, and
+//! asserts they agree.
 //!
 //! The MIR sysroot is a host artifact, not a repo one: the
 //! tests locate it through `SPARAGMOS_MIR_SYSROOT`, falling
@@ -319,12 +326,12 @@ const WITH_EXT_EXPECTED: &str = r#"1:a/b.rs
 3:dir/name.tar.gz
 "#;
 #[test]
-fn with_extension_stays_modelled_run_std_mir() {
-    assert_mir_output("with_extension_stays_modelled", WITH_EXT_GUEST, WITH_EXT_EXPECTED);
+fn with_extension_run_std_mir() {
+    assert_mir_output("with_extension", WITH_EXT_GUEST, WITH_EXT_EXPECTED);
 }
 
 #[test]
-fn with_extension_stays_modelled_default_config() {
-    assert_default_output("with_extension_stays_modelled-default", WITH_EXT_GUEST, WITH_EXT_EXPECTED);
+fn with_extension_default_config() {
+    assert_default_output("with_extension-default", WITH_EXT_GUEST, WITH_EXT_EXPECTED);
 }
 

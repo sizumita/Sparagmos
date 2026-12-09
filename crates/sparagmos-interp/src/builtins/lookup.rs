@@ -1719,27 +1719,52 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
 ///   position onto the trailing displacement (see the
 ///   `Alloc` arm of `target_address`).
 ///
-/// One kind of the census family stays claimed even
-/// under the sysroot:
+/// `PathWithExtension` serves from its body since
+/// three further judgements landed over the buffer
+/// form `_with_extension` builds (a `with_capacity`
+/// allocation filled by `extend_from_slice_unchecked`'s
+/// bulk copy), which close the census family:
 ///
-/// * `PathWithExtension`: `_with_extension` builds
-///   its buffer through `PathBuf::with_capacity` and
-///   `extend_from_slice_unchecked`, and over that
-///   buffer form two stops remain, both in the
-///   with-capacity buffer's own form rather than in
-///   the denominations above: `rsplit_file_at_dot`'s
-///   `== b".."` guard loads the file name's first two
-///   bytes as one word (a `[u8; 2]` to `u16`
-///   transmute), and over the bulk-copied buffer that
-///   load collapses to the first byte; and
-///   `set_extension` over a with-capacity-built
-///   buffer misprices the stem end's address (a
-///   with-capacity buffer pushed to `a/b.txt` then
-///   set to extension `rs` yields `a/b.txt.rs`). The
-///   second is also `PathBufSetExtension`'s remainder
-///   for that one construction route: over buffers
-///   built from a slice or through `to_path_buf` it
-///   serves, as measured in both configurations.
+/// * The stem end's address: the buffer's stored data
+///   pointer spells its target through the
+///   position-zero wrapper chain (an element-0 step
+///   and the field-0 entries of the pointee's wrapper
+///   chain), a spelling the element-block translation
+///   leaves structural, so the address walk declined
+///   to the generic walks, which cannot price field
+///   steps over a byte element, and the pointer fell
+///   back to the constant region -- a different address
+///   space from the block's displaced positions, so
+///   `_set_extension`'s truncate length read as the
+///   buffer's whole length and the new extension
+///   appended instead of replacing. A target whose
+///   translated projection is wholly position-zero
+///   steps prices at the block's own base address
+///   (see the `Alloc` arm of `target_address`).
+/// * The `== b".."` guard's two-byte load over the
+///   file name the operation sliced out of the buffer:
+///   an array-typed place over a byte-denominated
+///   element block composes the consecutive bytes at
+///   the position its steps denote -- index steps and
+///   byte displacements summing, one-field wrapper
+///   steps transparent -- from the block's stored
+///   value, or, for a block whose storage never took
+///   a value form (the bulk-copied buffer itself),
+///   from guest memory under the recorded width-1
+///   denomination and the allocator's recorded layout
+///   (see `byte_view_indexed_array_load`). The
+///   ordinary projection answered the one byte at the
+///   position, and the guard's transmute met a scalar
+///   where the array shape belongs.
+/// * The same guard's comparison route: a sequence
+///   element read over a sub-slice target composes
+///   the window's own offset into the element step,
+///   as the trailing-index composition composes its
+///   start (see the window arm of
+///   `seq_element_target`); composing the bare index
+///   read the buffer's head bytes where the window's
+///   bytes belong, and the guard silently misjudged
+///   over any buffer-backed slice.
 ///
 fn mir_std_path_kind(kind: Builtin) -> bool {
     matches!(
@@ -1764,6 +1789,7 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
             | Builtin::PathJoin
             | Builtin::PathBufNew
             | Builtin::SysPathAbsolute
+            | Builtin::PathWithExtension
     )
 }
 
@@ -1924,35 +1950,29 @@ fn mir_std_time_kind(kind: Builtin) -> bool {
 /// distinguish -- and the claim's model serves the
 /// method, as before.)
 ///
-/// One family member stays claimed in every
-/// configuration, blocked outside the family:
-///
-/// - `CString::new`'s specialization entry
-///   (`CStringSpecNewImpl`): the specialized bodies
-///   (for `&str` and `&[u8]`) and the default body --
-///   whose `Into<Vec<u8>>` conversion the `From::from`
-///   model now serves for reference sources as well --
-///   run native-identical for every measured direct
-///   consumer (`to_bytes`, `into_string`, equality,
-///   the `NulError` path and its rendering, and the
-///   `CStr` / `CString` `Debug` bodies: their one
-///   stop was the formatting walk's first length,
-///   where `ByteStr::from_bytes`' cast `*const [u8]`
-///   to `*const ByteStr` was priced a thin cast
-///   because the pointer-cast conversion's
-///   byte-string-DST judgement did not name
-///   `ByteStr`; with it named beside `CStr` /
-///   `OsStr` / `Path`, the cast keeps the fat value
-///   whole). The composition with the family's own
-///   retired `into_boxed_c_str` still stops, though:
-///   over the specialization-built buffer, the boxed
-///   value's byte-slice iteration reads through a
-///   pointer displaced one byte from a value
-///   boundary -- the body-built buffer stays in
-///   value form, and displaced reads over a
-///   value-form base are the Path family's recorded
-///   remainder, not this family's. The entry retires
-///   when those reads price.
+/// `CString::new`'s specialization entry
+/// (`CStringSpecNewImpl`) serves from its bodies
+/// (the specialized bodies for `&str` and `&[u8]`,
+/// and the default body -- whose `Into<Vec<u8>>`
+/// conversion the `From::from` model serves for
+/// reference sources as well): every measured direct
+/// consumer runs native-identical (`to_bytes`,
+/// `into_string`, equality, the `NulError` path and
+/// its rendering, and the `CStr` / `CString` `Debug`
+/// bodies, whose one stop was the formatting walk's
+/// first length, cured by the pointer-cast
+/// conversion's byte-string-DST judgement naming
+/// `ByteStr` beside `CStr` / `OsStr` / `Path`). The
+/// composition with the family's own retired
+/// `into_boxed_c_str` -- recorded as stopping over a
+/// byte displaced from a value boundary in the
+/// specialization-built buffer -- no longer
+/// reproduces: the displaced reads it named price
+/// through the byte view's compositions over
+/// byte-denominated element blocks (see
+/// `byte_view_indexed_array_load`), and the boxed
+/// value's byte-slice iteration and displaced index
+/// reads serve over the body-built buffer.
 fn mir_std_cstr_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1964,6 +1984,7 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
             | Builtin::CStringFromRaw
             | Builtin::CStringIntoString
             | Builtin::CStringIntoBoxedCStr
+            | Builtin::CStringSpecNewImpl
 
     )
 }
