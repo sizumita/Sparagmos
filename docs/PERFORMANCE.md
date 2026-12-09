@@ -8400,3 +8400,114 @@ show no movement from it.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-09 — phase 2, pass 79 (body-built products: the header prices the element index; (b)-2 ToOwned / DerefMut retire)
+
+This pass re-measures the body-built-product
+consumption family — the `From::from` / `Into::into`
+/ `ToOwned::to_owned` conversions and
+`CString::new`'s specialization entry, whose
+blockers lane 69's re-measurement moved here
+wholesale. The products the real conversion bodies
+build carry their elements in the real aggregate
+form (a `Vec` is the layered `RawVec` aggregate a
+converted body builds), and a consumer's fat
+pointer into an element's bytes — the byte slice
+behind a `String` element, above all — is formed
+as a place inside the header aggregate with an
+element index appended, which the value walk
+priced as field access over the header and landed
+on the header's own inner aggregate.
+
+Three shared judgements cure the family's stops:
+
+- the shaped scalar load and the slice element
+  read now price such a trailing element index
+  through the buffer the header's pointer field
+  names (`header_buffer_ptr` in the projection
+  code: the canonical real-form vector judgement,
+  reached through transparent one-field wrappers,
+  or the `RawVec` header itself);
+- the slice element read of a bare collection
+  value sees through the collection's one-field
+  wrapper to its vector;
+- the pointer-cast conversion's byte-string-DST
+  judgement now names `ByteStr` beside `CStr` /
+  `OsStr` / `Path`, so `ByteStr::from_bytes`' cast
+  keeps the fat value whole.
+
+Two claims retire on those judgements:
+`ToOwned::to_owned` and `DerefMut::deref_mut`
+join `mir_std_deref_convert_kind`. The census
+retireable backlog goes 48 → 46, and the
+(b)-2 remainder goes 26 → 24.
+
+The kept claims, each measured on the current
+main with the claims experimentally lifted:
+
+- `From::from` / `Into::into`: the conversion
+  bodies now run native-identical across the
+  measured matrix (slice / string / `Cow` / array
+  / heap sources), but the slice conversions for
+  the reference-counted targets — `Rc<[u8]>` and
+  `Arc<[u8]>` built from a byte slice, the boxed
+  enum-cast battery's surface — produce the real
+  aggregate, and the kept `Rc` / `Arc` handle
+  model answers it `expected a reference-counted
+  handle, found ADT value`. The bodies retire
+  when the handle model reads the real form (the
+  handle-inside-an-aggregate judgement the
+  `DirEntry::path` remainder also records).
+- `CStringSpecNewImpl`: the specialized bodies
+  run native-identical for every measured direct
+  consumer, the `Debug` bodies included (their
+  one stop was the `ByteStr` cast above), but the
+  composition with the family's retired
+  `into_boxed_c_str` still stops over the
+  specialization-built buffer: the boxed value's
+  byte-slice iteration reads through a pointer
+  displaced one byte from a value boundary — the
+  body-built buffer stays in value form, and
+  displaced reads over a value-form base are the
+  Path family's recorded remainder.
+
+The battery `driver_bodyform_retire` (14 tests)
+pins the retired surface exact in both
+configurations, the kept claims' model-served
+surface exact, and the `From` shape the model
+itself has no arm for (`String::from(&String)`)
+stopping in both. The `driver_cmp_t3_retire`,
+`driver_cstr_retire` and `driver_from_ref`
+batteries carry the updated pins (26 / 21 / 8
+tests, counts unchanged).
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,164 passed
+/ 0 failed — the base's 3,150 plus the new
+battery's 14; workspace 967 passed / 0 failed —
+the base's 967 in total.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while this lane's own full suites
+shared the host: the large kernels read above
+their quiet-host ranges under that load, the
+small kernels sit in them. The changes are
+consumption judgements over body-built values,
+which no kernel exercises.
+
+| kernel | legacy ea7df229 | pass 74 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 25.93 s | 12.27 s | 2.05x |
+| fib_rec | 9.758 s | 32.79 s | 16.79 s | 1.72x |
+| matmul_kernel | 5.350 s | 10.52 s | 10.24 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

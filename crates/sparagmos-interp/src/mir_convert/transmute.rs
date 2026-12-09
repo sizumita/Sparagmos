@@ -221,6 +221,8 @@ impl<'a> Converter<'a> {
                         | "std::ffi::OsStr"
                         | "std::sys::os_str::bytes::Slice"
                         | "std::path::Path"
+                        | "core::bstr::ByteStr"
+                        | "std::bstr::ByteStr"
                 )
             ),
             _ => false,

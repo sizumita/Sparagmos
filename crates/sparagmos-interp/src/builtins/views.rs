@@ -239,6 +239,47 @@ impl<'a> Interpreter<'a> {
         frames: &[Frame],
         value: &Value,
     ) -> InterpResult<(Vec<Value>, u128)> {
+        // A fat pointer whose base denotes an element of a
+        // body-built collection's buffer header -- the base
+        // target ends in an element index over the header's
+        // own place -- denotes the header's buffer from
+        // that element on; the header's pointer field names
+        // the buffer the elements live in. The gate is the
+        // buffer header's own shape (the `RawVec` aggregate
+        // or its inner triple): a whole vector value at the
+        // prefix is the ordinary element reading's business,
+        // not this re-denomination's.
+        if let Value::FatRef { base, len } = value {
+            if let Value::Ref(_) = &**base {
+                if let Ok(resolved) =
+                    self.deref_value(frames, base)
+                {
+                    if let Some((prefix, idx)) =
+                        crate::interp::split_trailing_index(
+                            &resolved,
+                        )
+                    {
+                        if let Ok(header) =
+                            self.read_resolved(frames, &prefix)
+                        {
+                            if let Some(ptr) = crate::interp::
+                                header_rawvec_buffer_ptr(&header)
+                            {
+                                let view = Value::FatRef {
+                                    base: Box::new(ptr),
+                                    len: len
+                                        .saturating_add(
+                                            idx as u128,
+                                        ),
+                                };
+                                return self
+                                    .slice_elements(frames, &view);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (elems, len) = self.slice_elements_ref(frames, value)?;
         // An owned copy of a sparse sequence's elements would
         // materialise its uninitialised tail: past the
@@ -1164,7 +1205,47 @@ impl<'a> Interpreter<'a> {
                     })
                 {
                     Some(elems) => elems,
-                    None => elements_of(resolved)?,
+                    None => {
+                        // A bare collection wrapper around
+                        // the vector (a `String` around its
+                        // `Vec`): the elements are the
+                        // wrapped vector's, reached by
+                        // unwrapping transparent one-field
+                        // layers until one of them is the
+                        // vector itself.
+                        let mut cur: &Value = &resolved;
+                        let mut found = None;
+                        loop {
+                            match cur {
+                                Value::Enum { fields, .. }
+                                    if fields.len() == 1 =>
+                                {
+                                    cur = &fields[0];
+                                }
+                                Value::Tuple(items)
+                                    if items.len() == 1 =>
+                                {
+                                    cur = &items[0];
+                                }
+                                _ => break,
+                            }
+                            if let Some(elems) = self
+                                .real_form_vec_elems(frames, cur)
+                                .or_else(|| {
+                                    self.snapshot_buffer_vec_elems(
+                                        frames, cur,
+                                    )
+                                })
+                            {
+                                found = Some(elems);
+                                break;
+                            }
+                        }
+                        match found {
+                            Some(elems) => elems,
+                            None => elements_of(resolved)?,
+                        }
+                    }
                 };
                 let len = elems.len() as u128;
                 let elems = match self.seq_snapshot_key(frames, value) {
