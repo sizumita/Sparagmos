@@ -9085,3 +9085,128 @@ movement is expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+## 2026-12-10 — phase 2, pass 83 (bulk-copy destination denomination: the one-slot write's whole-value presumption, the byte-image snapshot, the whole-value move; FromFrom / IntoInto stay claimed; (b)-2 remainder)
+
+This pass closes the two measured blockers in
+the counted handles' `From` / `Into` conversion
+bodies — both in the bulk copy that fills the
+handle inner's value field — with three shared
+judgements in `exec_copy_nonoverlapping`, and
+re-measures the claims on them. `FromFrom` /
+`IntoInto` stay claimed in every configuration:
+the construction surface is exact body-served
+now, but the lift exposes the body-built-product
+consumption family (below). The pass's product
+is the three copy judgements, the updated
+blocker record on `mir_std_deref_convert_kind`,
+and the new proof battery
+(`crates/sparagmos-driver/tests/driver_bulkcopy_convert.rs`,
+5 tests).
+
+The judgements:
+
+- The byte path's one-slot tree write presumed a
+  whole-value destination. `Rc::from(Vec<T>)`'s
+  copy destination is the inner's slice field,
+  whose pointer the projection spells with the
+  field's first element; the write stored the
+  whole source sequence AS that element, so the
+  field's length priced as one and its element
+  reads met the sequence where the element type
+  belongs. A destination projection ending in an
+  element step (an index, a subslice, a byte
+  displacement, the vector length) now routes
+  the copy to the element path, whose sequence
+  writes denominate the base by its elements.
+- Sized `Rc::from(Box<T>)` stopped in
+  `from_box_in` on a read of an uninitialised
+  place: the byte copy's source base is the
+  pointee whole, denominated in its own wider
+  element (a `u32` box under a `u8` copy), and
+  the value carries no width, so neither the
+  packed-form evidence nor the single-element
+  judgement could price it past one element of
+  the copy's type — the snapshot read the
+  following elements out of the source position's
+  own denomination and ran off its end. When the
+  byte path denominated the copy exactly (a
+  memory block's image, a tree's serialisation)
+  but no branch there consumed it, the element
+  snapshot now denominates from that byte image
+  for a bare-scalar source base.
+- A snapshot of one whole value followed by
+  uninitialised units, at a destination holding
+  no live content in a whole-value position, is
+  a whole-value move, stored as it stands: the
+  pointer-bearing products (a boxed `String`
+  byte-copied into the inner's value field),
+  whose first unit reads as the value itself and
+  whose remaining byte positions read as
+  uninitialised because the position holds
+  nothing else.
+
+With the claims experimentally lifted on these
+judgements, the construction surface — vector,
+box, slice, `str`, `String` and array sources
+for `Rc` / `Arc`, the `Into` twins, clone counts
+and drop glue — runs native-identical under the
+bodies, verified guest by guest against the
+native compiler in both configurations of the
+lifted tree. What keeps the claims is the next
+family over: seventeen compositions pinned in
+the neighbouring batteries (`driver_rc_str_deref`,
+`driver_bodyform_retire`,
+`driver_boxed_enum_cast`, `driver_cmp_t3_retire`,
+`driver_tostring`) stop on body-built
+`Rc<str>` / `Arc<str>` products — the
+downgrade / upgrade walk's read through a
+pointer displaced -16 bytes from a value
+boundary, `to_string`, comparisons, `get_mut`,
+struct-field storage, the boxed enum cast
+surface — identically with the claims lifted on
+the base before this pass (verified by running
+the same batteries on the base with only the
+claim lift applied), so none of it is an effect
+of the copy judgements. The `Display`
+consumption of an `Rc<str>` built from a `&str`
+source panics in the print machinery under the
+lift as well (`RefCell already borrowed`, the
+`fmt` family's stdout-capture borrow flag),
+while the same product's length, bytes and
+chars are exact. Census effect: none — the (b)
+backlog stays at 43 kinds.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,219 passed
+/ 0 failed — the base's 3,214 plus the new
+battery's 5; workspace 967 in total — the full
+run read 966 passed / 1 failed, the one failure
+being the load-sensitive guest-memory
+resident-pages test, which passes standalone on
+the same build.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while this lane's suites and the
+neighbouring lanes shared the host: the readings
+sit in the previous passes' ranges under that
+load (loop_sum reads high against its range;
+the copy judgements sit on byte-copy paths the
+kernels do not exercise, and no kernel movement
+is attributed to them).
+
+| kernel | legacy ea7df229 | pass 79 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 13.55 s | 2.27x |
+| fib_rec | 9.758 s | 16.79 s | 17.43 s | 1.79x |
+| matmul_kernel | 5.350 s | 10.24 s | 10.71 s | 2.00x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.67x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.81 s | 2.90x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.10x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

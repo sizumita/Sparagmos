@@ -2053,21 +2053,72 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// with the `Clone` claim below.)
 ///
 /// The `From::from` / `Into::into` claims stay
-/// claimed in every configuration, for a reason
-/// measured on the current main: with those
-/// judgements in place the conversion bodies run
-/// native-identical across the measured matrix
-/// (slice / string / `Cow` / array / heap sources),
-/// but the slice conversions for the
-/// reference-counted targets — `Rc<[u8]>` and
-/// `Arc<[u8]>` built from a byte slice, the boxed
-/// enum-cast battery's surface — produce the real
-/// aggregate, and the kept `Rc` / `Arc` handle
-/// model answers it `expected a reference-counted
-/// handle, found ADT value`. The bodies retire
-/// when the handle model reads the real form (the
-/// handle-inside-an-aggregate judgement the
-/// `DirEntry::path` remainder also records).
+/// claimed in every configuration. The two
+/// measured blockers in the counted handles' own
+/// conversion bodies -- both in the bulk copy
+/// that fills the handle inner's value field --
+/// are closed in `exec_copy_nonoverlapping`:
+///
+/// - `Rc::from(Vec<T>)` / `Arc::from(Vec<T>)`: the
+///   copy's source is the vector's element sequence
+///   and its destination the inner's slice field,
+///   whose pointer the projection spells with the
+///   field's first element; the byte path's
+///   one-slot tree write stored the whole sequence
+///   AS that element, so the field's length priced
+///   as one and its element reads met the sequence
+///   where the element type belongs. The one-slot
+///   write now presumes a whole-value position: a
+///   destination projection ending in an element
+///   step (an index, a subslice, a byte
+///   displacement, the vector length) routes the
+///   copy to the element path, whose sequence
+///   writes denominate the base by its elements.
+/// - Sized `Rc::from(Box<T>)` / `Arc::from(Box<T>)`
+///   (`from_box_in`, a byte copy of the pointee
+///   into the inner's fresh value field): the
+///   source base is the pointee whole, denominated
+///   in its own wider element, and the value
+///   carries no width, so neither the packed-form
+///   evidence nor the single-element judgement
+///   could price it past one element of the copy's
+///   type -- the snapshot read the following
+///   elements out of the source position's own
+///   denomination and ran off its end. Two
+///   snapshot judgements close it: when the byte
+///   path denominated the copy exactly but no
+///   branch there consumed it, the element
+///   snapshot denominates from that byte image for
+///   a bare-scalar source base; and a snapshot of
+///   one whole value followed by uninitialised
+///   units, at a destination holding no live
+///   content in a whole-value position, is a
+///   whole-value move, stored as it stands (the
+///   pointer-bearing products: a boxed `String`).
+///
+/// With the claims experimentally lifted on those
+/// judgements, the construction surface (vector,
+/// box, slice, `str`, `String` and array sources
+/// for `Rc` / `Arc`, the `Into` twins, clone
+/// counts and drop glue) runs native-identical.
+/// The kinds stay claimed because the lift exposes
+/// the next family over: the consumption of
+/// body-built counted-handle products. Seventeen
+/// compositions pinned in the neighbouring
+/// batteries (`driver_rc_str_deref`,
+/// `driver_bodyform_retire`,
+/// `driver_boxed_enum_cast`, `driver_cmp_t3_retire`,
+/// `driver_tostring`) stop on body-built
+/// `Rc<str>` / `Arc<str>` products -- the
+/// downgrade / upgrade walk's read through a
+/// pointer displaced -16 bytes from a value
+/// boundary, `to_string`, comparisons, `get_mut`,
+/// struct-field storage, the boxed enum cast
+/// surface -- identically with the claims lifted
+/// on the base before this family's work, so none
+/// of it is an effect of the copy judgements
+/// above. The bodies retire when that consumption
+/// family closes (see `driver_bulkcopy_convert.rs`).
 ///
 /// `DerefMut` retires with the family: its recorded
 /// blocker -- a downstream std body consuming the
