@@ -1212,6 +1212,13 @@ impl<'a> Interpreter<'a> {
                         Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)
                     ),
                 };
+                // The exact byte image the byte-granular path
+                // below computes for this copy, kept when no
+                // branch there consumes the copy: the element
+                // path's snapshot denominates from it when the
+                // source base is a bare scalar (see the
+                // snapshot below).
+                let mut byte_image: Option<Vec<u8>> = None;
                 if n > 1 && byte_granular {
                     // A memory-resident raw block source gives
                     // up its bytes directly (see
@@ -1467,9 +1474,57 @@ impl<'a> Interpreter<'a> {
                                 {
                                     return done;
                                 }
-                                self.write_resolved(frames, &dst_target, tree)?;
-                                return Ok(());
+                                // The one-slot write presumes the
+                                // target denotes the whole value's
+                                // own position. A target whose
+                                // projection ends in a step into a
+                                // sequence or a byte displacement
+                                // denotes an element position
+                                // instead -- the base of the slice
+                                // field a counted handle's bulk
+                                // copy fills, whose pointer the
+                                // projection spells with the
+                                // field's first element -- and the
+                                // tree is the whole source
+                                // sequence, not that element:
+                                // storing it as the element wraps
+                                // the sequence in a one-element
+                                // sequence of its own, so the
+                                // field's length prices as one and
+                                // its element reads meet the
+                                // sequence where the element type
+                                // belongs. Such a copy belongs to
+                                // the element path below, whose
+                                // sequence writes denominate the
+                                // base target by its elements.
+                                let dst_projection = match &dst_target {
+                                    Resolved::Place { projection, .. }
+                                    | Resolved::Static {
+                                        projection, ..
+                                    }
+                                    | Resolved::Alloc { projection, .. }
+                                    | Resolved::Value(_, projection) => {
+                                        projection.as_slice()
+                                    }
+                                };
+                                if !matches!(
+                                    dst_projection.last(),
+                                    Some(
+                                        RefProj::Index(_)
+                                            | RefProj::Subslice { .. }
+                                            | RefProj::ByteOffset(_)
+                                            | RefProj::VecLen
+                                    )
+                                ) {
+                                    self.write_resolved(
+                                        frames,
+                                        &dst_target,
+                                        tree,
+                                    )?;
+                                    return Ok(());
+                                }
                             }
+                            byte_image = Some(bytes);
                         }
                     }
                 }
@@ -1565,8 +1620,69 @@ impl<'a> Interpreter<'a> {
                 // destination; an element the source denotes
                 // directly is stored as it stands.
                 let mut first_peeled = true;
+                // A bare-scalar source base under a multi-byte
+                // copy: the scalar is the packed storage of the
+                // copy's first elements (a counted handle's
+                // byte copy out of a boxed scalar reads the
+                // pointee whole, denominated in its own wider
+                // element), but the value carries no width, so
+                // neither the packed-form evidence above nor
+                // the single-element judgement below can price
+                // it as more than one element of the copy's
+                // type -- the snapshot would read the following
+                // elements out of the source position's own
+                // denomination and run off its end. The byte
+                // path already denominated this copy exactly
+                // (a memory block's image, a tree's
+                // serialisation): denominate the elements from
+                // that image instead.
+                let image_elems = match (&byte_image, elem) {
+                    (Some(image), Some(ty))
+                        if matches!(
+                            src_base,
+                            Value::Uint(_)
+                                | Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Bool(_)
+                        ) =>
+                    {
+                        self.ty_size(ty).and_then(|size| {
+                            let es = usize::try_from(size).ok()?;
+                            if es == 0 || image.len() != n.checked_mul(es)? {
+                                return None;
+                            }
+                            let mut out = Vec::with_capacity(n);
+                            for i in 0..n {
+                                out.push(scalar_elem_from_bytes(
+                                    ty,
+                                    &image[i * es..(i + 1) * es],
+                                )?);
+                            }
+                            Some(out)
+                        })
+                    }
+                    (Some(image), None)
+                        if matches!(
+                            src_base,
+                            Value::Uint(_)
+                                | Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Bool(_)
+                        ) && image.len() == n =>
+                    {
+                        Some(
+                            image
+                                .iter()
+                                .map(|b| Value::Uint(u128::from(*b)))
+                                .collect(),
+                        )
+                    }
+                    _ => None,
+                };
                 let elems: Vec<Value> = if let Some(packed) = packed_elems {
                     packed
+                } else if let Some(image_elems) = image_elems {
+                    image_elems
                 } else if src_single {
                     let mut elems = Vec::with_capacity(n);
                     if mu_elem {
@@ -1714,6 +1830,53 @@ impl<'a> Interpreter<'a> {
                         n == 1 && !dst_aggregate
                     }
                 };
+                // A byte-granular copy whose snapshot is one
+                // whole value followed by uninitialised units:
+                // the source position holds exactly one value,
+                // denominated in a wider form than the copy's
+                // bytes (a counted handle's `from_box_in`
+                // byte-copying a boxed string into the handle's
+                // value field), so the first unit read is the
+                // value itself and every byte past it reads as
+                // uninitialised -- there are no further elements
+                // at the position. Writing the snapshot as
+                // elements would store the value at element
+                // zero and uninitialised bytes over the rest of
+                // the destination slot, a form no reader
+                // denominates as the value. When the
+                // destination is itself a whole-value position
+                // holding no live content, the copy is a
+                // whole-value move: store the value as it
+                // stands. A live buffer's element position is
+                // excluded by the projection test (its trailing
+                // step names an element), and a snapshot whose
+                // first unit is a leaf or a peeled part of the
+                // base by the equality test.
+                if byte_granular
+                    && n > 1
+                    && !matches!(
+                        dst_projection.last(),
+                        Some(
+                            RefProj::Index(_)
+                                | RefProj::Subslice { .. }
+                                | RefProj::ByteOffset(_)
+                                | RefProj::VecLen
+                        )
+                    )
+                    && match &dst_current {
+                        None => true,
+                        Some(cur) => value_all_uninit(cur),
+                    }
+                    && elems.len() == n
+                    && elems.first() == Some(&src_base)
+                    && !is_leaf_scalar(&src_base)
+                    && elems[1..]
+                        .iter()
+                        .all(|e| matches!(e, Value::Uninit))
+                {
+                    self.write_resolved(frames, &dst_target, src_base.clone())?;
+                    return Ok(());
+                }
                 // The element writes below denominate by the
                 // destination block's recorded type (see
                 // `alloc_element_write`): a copy that knows
