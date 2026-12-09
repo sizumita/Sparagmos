@@ -8725,3 +8725,138 @@ exercises beyond the byte reads they already made.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+## 2026-12-09 — phase 2, pass 80 (the handle inside an aggregate: the real-layout root, the pointer-wrapper store and the content-licensed handle identity; (b)-9 closes)
+
+This pass re-measures the handle-inside-an-aggregate
+family: the last (b)-9 kind, `DirEntryPath`, and the
+(b)-2 pair `FromFrom` / `IntoInto`, whose recorded
+blocker was the same judgement — a reference-counted
+handle held inside an aggregate a shim or a body
+built, in a form the handle judgements would not
+read.
+
+Three measured defects, three shared judgements:
+
+- The `DirEntry` snapshot stored the shared handle's
+  root path as the element-list fiction (a `Vec`
+  whose fields are the bytes). The `path` body's
+  field walk prices the first byte as the buffer
+  pointer word and assigns it into a `NonNull` place
+  — the failure value tracked the root's first byte
+  exactly ('l' of "listing", 'z' of "zzzdir"). The
+  producer now builds the root in the real aggregate
+  form (`pathbuf_real_value`: a byte block under a
+  `[RawVec, len]` vector, the shape
+  `collected_bytes_value` builds for a byte stream),
+  and `dir_entry_parts` reads both forms, so the
+  modelled entry methods keep their answers.
+- A bare pointer crossing raw storage into a
+  `NonNull` / `Unique` place kept its bare form: the
+  allocator shim returns the allocation's fat
+  pointer into a `NonNull<[u8]>` place, and a
+  body-built `Rc<[u8]>` whose field 0 is that place's
+  copy held the bare pointer where the handle model
+  requires the wrapper's one-field aggregate (and a
+  thin reading of it loses the slice length the fat
+  pointer carries). `normalize_for_ty` now wraps the
+  pointer at that store — the two std wrappers by
+  name, one variant, one field, no recorded
+  non-pointer field type (the field table records
+  the generic field as the type parameter, i.e.
+  nothing, so a recorded pointer confirms the shape
+  and only a recorded non-pointer disqualifies it).
+  The wrap is the exact inverse of the
+  wrapper-unwrap for scalar targets, and the fat
+  form keeps its length beside the wrapped pointer:
+  wrapping alone restores the metadata, measured —
+  a body-built `Rc<[u8]>` reads its length back
+  exactly.
+- The consumption judgements read only the thin,
+  zero-step pointer form. A handle over an unsized
+  pointee carries the fat form, and a converted
+  `Rc<str>`'s handle carries its pointer in a walked
+  form — a descent into the inner's value field and
+  a byte step back to its head. `rc_handle_id` now
+  accepts the fat form under the same zero-step rule
+  (the length is the pointee's metadata, not the
+  handle's identity), `rc_inner_loc` licenses the
+  walked form by the allocation's own contents (the
+  inner aggregate the prefix walk finds there), and
+  Deref, DerefMut, Clone and the drop glue read the
+  identity through the combined `rc_denoted_id`;
+  their count acts re-judge the contents themselves,
+  so a shape-licensed value keeps their verdicts.
+
+One claim retires: `DirEntryPath` joins
+`mir_std_fs_kind`, and the (b)-9 family closes.
+The census retireable backlog goes 44 → 43.
+
+`FromFrom` / `IntoInto` stay claimed. With their
+claims experimentally lifted, the reference-source
+conversions run native-identical under the bodies
+on the judgements above — `Rc` / `Arc` from byte
+slices, from `&str`, from `String`, from a boxed
+slice, the `Into` twins, `Rc::new` and clone counts
+— but the kind's surface is not body-safe yet:
+
+- `Rc::from(Vec<T>)` (and the `Arc` twin): the
+  body's bulk copy into the `RcInner` value field
+  stores the source sequence as a single element
+  (the value field holds a tuple of one tuple), so
+  the length prices as the wrapper's arity and the
+  element reads stop at a transmute flattening.
+  The copy's destination pricing is the bulk-copy
+  denomination family, not this one.
+- Sized `Rc::from(Box<T>)` / `Arc::from(Box<T>)`
+  stop in `from_box_in` on a read of an
+  uninitialised place, a separate defect.
+
+Two compositions of the kept claim are divergent
+under the MIR sysroot today, identically on the
+base before this pass (verified against a pristine
+build): the model's production consumed by the
+retired bodies — the `Vec` source reads its length
+as 2 and stops at the first element read, and the
+boxed-slice source stops in its `Debug` consumption
+at the same read. The slice and `str` sources
+compose exactly. The battery pins both remainders
+at exactly those shapes.
+
+The battery `driver_nested_handle` (9 tests) pins
+the retired entry surface (path, name, stem,
+extension, metadata over flat, accessor and
+subdirectory guests), the `NonNull` wrapper shapes,
+the kept claims' model-served conversion surface,
+and the two MIR remainders above, exact in both
+configurations. (The battery reads entry types
+through `metadata()`: `DirEntry::file_type` has no
+converted body in either configuration, a standing
+gap outside this family.)
+
+Suites, recounted from the raw `test result` lines
+with `--no-fail-fast` and SPARAGMOS_MIR_SYSROOT
+unset: driver 3,191 passed / 0 failed — the base's
+3,182 plus the new battery's 9; workspace 967
+passed / 0 failed — the base's 967 in total (the
+fs-entry claim pin updated to the retirement; the
+guestmem resident-pages test failed once under the
+host load of three suites running in parallel and
+passes standalone, the recorded flake).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), the host was quiet for most of the window; the numbers sit in line with pass 79's.
+
+| kernel | legacy ea7df229 | pass 79 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 11.93 s | 1.99× |
+| fib_rec | 9.758 s | 16.79 s | 16.22 s | 1.66× |
+| matmul_kernel | 5.350 s | 10.24 s | 10.32 s | 1.93× |
+| loop_sum_s | 0.189 s | 0.31 s | 11.93 s_s | 11.93 s_s_x |
+| fib_rec_s | 0.272 s | 0.42 s | 16.22 s_s | 16.22 s_s_x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 10.32 s_s | 10.32 s_s_x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.75 s | 2.69× |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09× |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

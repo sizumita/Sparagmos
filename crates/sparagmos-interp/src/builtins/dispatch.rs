@@ -6830,7 +6830,7 @@ impl<'a> Interpreter<'a> {
                     if let Value::DynRef { .. } = pointee {
                         return Ok(pointee);
                     }
-                    match rc_handle_id(&pointee) {
+                    match self.rc_denoted_id(&pointee) {
                         Some(id) => Ok(Value::Ref(RefTarget::Alloc {
                             id,
                             projection: self
@@ -10778,7 +10778,7 @@ impl<'a> Interpreter<'a> {
                     if let Value::DynRef { .. } = pointee {
                         return Ok(pointee);
                     }
-                    match rc_handle_id(&pointee) {
+                    match self.rc_denoted_id(&pointee) {
                         Some(id) => Ok(Value::Ref(RefTarget::Alloc {
                             id,
                             projection: self

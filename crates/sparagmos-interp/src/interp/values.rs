@@ -456,6 +456,39 @@ fn adt_integer_newtype_field(program: &Program, name: &str) -> Option<Ty> {
     }
 }
 
+/// Whether the ADT `name` is one of std's transparent
+/// pointer wrappers, `NonNull` or `Unique`: exactly one
+/// variant with exactly one field, and the field not
+/// recorded as a non-pointer type. The wrappers are
+/// generic over their pointee, so the field table
+/// records the field's type as the type parameter --
+/// nothing at all; a recorded pointer type confirms
+/// the shape, and only a recorded non-pointer type
+/// disqualifies it.
+fn adt_is_pointer_wrapper(program: &Program, name: &str) -> bool {
+    if !matches!(
+        name,
+        "core::ptr::NonNull"
+            | "std::ptr::NonNull"
+            | "core::ptr::Unique"
+            | "std::ptr::Unique"
+            | "alloc::ptr::Unique"
+    ) {
+        return false;
+    }
+    let Some(variants) = super::project::adt_field_tys_of(program, name) else {
+        return false;
+    };
+    if variants.len() != 1 {
+        return false;
+    }
+    let fields = &variants[0];
+    if fields.len() != 1 {
+        return false;
+    }
+    !matches!(&fields[0], Some(t) if !matches!(t, Ty::Ref(_)))
+}
+
 impl<'a> Interpreter<'a> {
     /// Validate / wrap a value being stored into a typed direct local.
     pub(crate) fn normalize_for_ty(
@@ -709,6 +742,40 @@ impl<'a> Interpreter<'a> {
                         fields: vec![field],
                     });
                 }
+            }
+        }
+        // A bare pointer stored into a one-field pointer
+        // wrapper place (`NonNull`, `Unique`): the
+        // wrapper's own value form is the one-field
+        // aggregate, and the bare pointer is what a value
+        // crossing raw storage hands back -- the allocator
+        // shim returns the allocation's fat pointer into a
+        // `NonNull<[u8]>` place, and a body-built
+        // `Rc<[u8]>` whose field 0 is that place's copy
+        // then holds the bare pointer where the handle
+        // model requires the wrapped form (and has lost
+        // the slice length the fat pointer carries, the
+        // thin reading of it being all a later field walk
+        // can price). The store wraps the pointer in the
+        // wrapper's single-variant, single-field
+        // aggregate, the same shape the integer-newtype
+        // wrap above takes and the exact inverse of the
+        // wrapper-unwrap for scalar targets. The guard is
+        // exact -- the wrapper is one of the two std
+        // pointer wrappers, with one variant and one
+        // field (see `adt_is_pointer_wrapper`), and the
+        // value is not already in aggregate form -- so
+        // no other ADT store changes its verdict.
+        if let Some(Ty::Adt(name)) = ty {
+            if matches!(
+                value,
+                Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. }
+            ) && adt_is_pointer_wrapper(self.program, name)
+            {
+                return Ok(Value::Enum {
+                    variant: 0,
+                    fields: vec![value],
+                });
             }
         }
         // A pointer value stored into an integer place: the

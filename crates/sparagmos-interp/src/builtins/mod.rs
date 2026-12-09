@@ -857,18 +857,19 @@ mod tests {
 
     /// The fs entry family retires under a MIR
     /// sysroot: the whole-file inners, the open and
-    /// create entries and the `DirEntry` file-name and
-    /// metadata accessors. Their bodies compose the
-    /// `File` surface over the `OpenOptions` entry and
-    /// bottom out in the libc leaves the shim layer
-    /// serves as host calls (`open64`, `mkdir`, `dirfd`,
-    /// the stat leaves, the `statx` syscall). Of the
-    /// `DirEntry` accessors only the path entry does
-    /// not retire: its body stops copying the entry's
-    /// `Arc` field out of the aggregate the modelled
-    /// `ReadDir` snapshot builds. The `std::sys::fs`
-    /// layer under all of them is the shim boundary
-    /// and stays claimed.
+    /// create entries and the `DirEntry` accessors --
+    /// the file name, the metadata and the path. Their
+    /// bodies compose the `File` surface over the
+    /// `OpenOptions` entry and bottom out in the libc
+    /// leaves the shim layer serves as host calls
+    /// (`open64`, `mkdir`, `dirfd`, the stat leaves,
+    /// the `statx` syscall). The path entry's body
+    /// walks the shared handle's root path, which the
+    /// snapshot now builds in the real aggregate form
+    /// the walk prices (the handle-in-aggregate
+    /// family's work). The `std::sys::fs` layer under
+    /// all of them is the shim boundary and stays
+    /// claimed.
     #[test]
     fn mir_std_retires_fs_entry_family() {
         assert!(mir_std_retires_claim("std::fs::read::inner"));
@@ -882,7 +883,7 @@ mod tests {
         assert!(mir_std_retires_claim(
             "std::fs::DirBuilder::_create"
         ));
-        assert!(!mir_std_retires_claim("std::fs::DirEntry::path"));
+        assert!(mir_std_retires_claim("std::fs::DirEntry::path"));
         assert!(mir_std_retires_claim(
             "std::fs::DirEntry::file_name"
         ));
