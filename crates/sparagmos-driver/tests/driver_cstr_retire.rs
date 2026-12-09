@@ -48,27 +48,25 @@
 //!   different values (and the ordering comparison
 //!   stopped on the pair).
 //!
-//! One family member stays claimed in every
-//! configuration, blocked outside the family:
-//!
-//! - `CString::new`'s specialization entry: the
-//!   specialized bodies (for `&str` and `&[u8]`) and
-//!   the `Vec<u8>` / `String` inputs run
-//!   native-identical from std's own MIR, and the
-//!   default specialization's body routes every other
-//!   input through its `Into<Vec<u8>>` conversion,
-//!   which the `From::from` model now serves for
-//!   reference sources as well (the `driver_from_ref`
-//!   battery). What keeps the entry claimed is the
-//!   composition with `into_boxed_c_str` below: over
-//!   the specialization-built buffer, the boxed
-//!   value's byte-slice iteration reads through a
-//!   pointer displaced one byte from a value boundary
-//!   (the body-built buffer stays in value form, and
-//!   displaced reads over a value-form base are the
-//!   Path family's recorded remainder). With the
-//!   claim kept, the model-built buffer composes
-//!   exact, as `into_boxed_c_str_bytes` pins.
+//! `CString::new`'s specialization entry has since
+//! retired as well: the specialized bodies (for
+//! `&str` and `&[u8]`) and the `Vec<u8>` / `String`
+//! inputs run native-identical from std's own MIR,
+//! and the default specialization's body routes
+//! every other input through its `Into<Vec<u8>>`
+//! conversion, which the `From::from` model serves
+//! for reference sources as well (the
+//! `driver_from_ref` battery). The composition with
+//! `into_boxed_c_str` below -- recorded as stopping
+//! over the specialization-built buffer, on a byte
+//! displaced from a value boundary -- no longer
+//! reproduces: the displaced reads it named price
+//! through the byte view's compositions over
+//! byte-denominated element blocks (the
+//! `driver_withcap_buffer` battery pins the
+//! composition shapes), so the entry serves from
+//! its bodies and the family's claims under the MIR
+//! sysroot are exhausted.
 //!
 //! `CString::into_boxed_c_str` has since retired:
 //! the conversion serves the body's box rebuild --
@@ -85,18 +83,17 @@
 //! - Under the MIR sysroot, the body-served `Debug`
 //!   for `CStr` / `CString` walks the stored fat
 //!   slice's full length, so the terminator shows in
-//!   the rendering (`"byte\0"` where native writes
-//!   `"byte"`) for a model-built value; the
-//!   body-served production renders exact (its one
-//!   stop was the formatting walk's first length,
-//!   through `ByteStr::from_bytes`' cast, which the
-//!   pointer-cast conversion now keeps fat for
-//!   `ByteStr` as for `CStr` -- the
-//!   `driver_bodyform_retire` battery records the
-//!   split). The default configuration's structural
-//!   rendering is exact. The battery pins both halves
-//!   as they stand; the shape is unchanged by this
-//!   family (it is identical with the claims kept).
+//!   the rendering for a model-built value; a
+//!   body-built production renders exact. While the
+//!   specialization entry stayed claimed, its
+//!   model-built values showed the terminator, and
+//!   `cstr_debug_forms` pinned the split; with the
+//!   entry retired the production is body-built and
+//!   both configurations render exact. A `CStr`
+//!   borrowed straight from a constant still shows
+//!   the terminator (the measured remainder below,
+//!   pinned in the `driver_bodyform_retire`
+//!   battery).
 //! - In the default configuration, a guest that
 //!   Display-formats one of the family's error values
 //!   stops: the error types' `Display` impls live in
@@ -861,12 +858,12 @@ fn main() {
     );
 }
 
-/// `Debug` for the family: exact in the default
-/// configuration; under the MIR sysroot the
-/// body-served rendering walks the stored slice's
-/// full length and shows the terminator. Both halves
-/// pinned as they stand (the module docs record the
-/// limit; it is identical with the claims kept).
+/// `Debug` for the family: exact in both
+/// configurations. Under the MIR sysroot the values
+/// are body-built since the specialization entry
+/// retired, and the body-served rendering is exact;
+/// while the entry stayed claimed, the model-built
+/// values showed the terminator here.
 #[test]
 fn cstr_debug_forms() {
     let src = r#"use std::ffi::CString;
@@ -898,7 +895,7 @@ fn main() {
         "dbgforms/mir",
         &out,
         0,
-        "dbg \"hi\\0\"\ndbg2 \"byte\\0\"\n",
+        "dbg \"hi\"\ndbg2 \"byte\"\n",
         "",
     );
 }

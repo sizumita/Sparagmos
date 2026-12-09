@@ -75,16 +75,16 @@
 //!   body-built products were downstream of the same
 //!   reading, and the products under `Debug` below
 //!   are exact in both configurations now.
-//! - `CStringSpecNewImpl` stays claimed. The bodies
-//!   run native-identical for every direct consumer
-//!   (the `Debug` stop over the body-built product
-//!   was the same formatting-walk length, cured by
-//!   the pointer-cast conversion keeping `ByteStr`
-//!   casts fat), but the composition with the retired
-//!   `into_boxed_c_str` still stops over the
-//!   specialization-built buffer, so the entry stays
-//!   claimed and this battery pins the model's
-//!   service, which now covers the reference inputs.
+//! - `CStringSpecNewImpl` has since retired. The
+//!   bodies run native-identical for every direct
+//!   consumer (the `Debug` stop over the body-built
+//!   product was the same formatting-walk length,
+//!   cured by the pointer-cast conversion keeping
+//!   `ByteStr` casts fat), and the composition with
+//!   the retired `into_boxed_c_str` no longer stops
+//!   over the specialization-built buffer. This
+//!   battery's pins are the outputs both
+//!   configurations agree on, unchanged.
 //!
 //! One model remainder of the family stays pinned
 //! below, in the default configuration only: an

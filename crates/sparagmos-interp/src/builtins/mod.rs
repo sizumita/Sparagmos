@@ -840,13 +840,15 @@ mod tests {
         assert!(mir_std_retires_claim(
             "std::sys::path::unix::absolute"
         ));
-        // `with_extension` stays claimed: its body builds
-        // its buffer through `with_capacity` and an
-        // unchecked extend, and over that buffer form the
-        // stem scan's two-byte load and the stem end's
-        // address still stop (see `mir_std_path_kind`).
-        assert!(!mir_std_retires_claim(
-            "std::path::Path::with_extension"
+        // `with_extension` retires with the with-capacity
+        // buffer judgements in `mir_std_path_kind`: over
+        // the buffer its body builds through
+        // `with_capacity` and an unchecked extend, the
+        // stem scan's two-byte load composes through the
+        // byte view and the stem end's address prices at
+        // the block's base.
+        assert!(mir_std_retires_claim(
+            "std::path::Path::_with_extension"
         ));
         assert!(!mir_std_retires_claim(
             "std::ffi::OsStr::to_string_lossy"
@@ -898,12 +900,14 @@ mod tests {
     /// and the `CString` conversion surface, including
     /// `into_boxed_c_str` (the transmute conversion's
     /// wrapper-chain identity serves its body's box
-    /// rebuild under this configuration). One member
-    /// does not retire: `CString::new`'s specialization
-    /// entry (its default body routes through the
-    /// `From::from` model, which has no reference-source
-    /// arm). The leaves those bodies
-    /// bottom out in -- the runtime `strlen` the
+    /// rebuild under this configuration) and
+    /// `CString::new`'s specialization entry (its
+    /// default body routes through the `From::from`
+    /// model, whose reference-source arm the conversion
+    /// family serves, and the composition with
+    /// `into_boxed_c_str` prices over the
+    /// specialization-built buffer). The leaves those
+    /// bodies bottom out in -- the runtime `strlen` the
     /// `from_raw` body calls and the neighbouring
     /// `OsStr` surface -- are different claims and do
     /// not retire either.
@@ -922,7 +926,7 @@ mod tests {
         assert!(mir_std_retires_claim(
             "alloc::ffi::c_str::<impl std::ffi::CStr>::to_string_lossy"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::ffi::CString::new::SpecNewImpl::spec_new_impl"
         ));
         assert!(mir_std_retires_claim(

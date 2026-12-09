@@ -3363,8 +3363,9 @@ impl<'a> Interpreter<'a> {
     }
 
     /// An array-typed read at an indexed position over a
-    /// byte-denominated value base (a string or byte string
-    /// held as a value): the position steps denominate in
+    /// byte-denominated base (a string or byte string
+    /// held as a value, or an element block a byte-array
+    /// birth denominates): the position steps denominate in
     /// the base's bytes -- an index step over a byte
     /// sequence is the position a byte pointer displaced
     /// into the storage denotes, and byte displacements
@@ -3383,19 +3384,31 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         place_ty: &Ty,
     ) -> Option<InterpResult<Value>> {
-        let Resolved::Value(base, projection) = target else {
-            return None;
-        };
-        let bytes: &[u8] = match base {
-            Value::Str(text) => text.as_bytes(),
-            Value::Bytes(b) => b,
+        let projection: &[RefProj] = match target {
+            Resolved::Value(_, projection) => projection,
+            Resolved::Alloc { projection, .. } => projection,
             _ => return None,
         };
+        // The position the steps denote in the base's bytes:
+        // byte displacements and index steps sum, and
+        // one-field wrapper steps are transparent wherever
+        // they appear in the chain -- the spelling a pointer
+        // into the storage carries when it was formed
+        // through the wrappers around the sequence (an
+        // `OsStr` slice's target descends through the
+        // wrapper chain, is displaced, and is wrapped again,
+        // interleaving the field steps with the position
+        // steps) -- the wrapper's only field starting where
+        // the wrapped value starts. The base is a flat byte
+        // sequence, so its steps carry no other field
+        // descent for the reading to price; any other step
+        // declines.
         let mut pos: i128 = 0;
         for step in projection {
             match step {
                 RefProj::ByteOffset(d) => pos += d,
                 RefProj::Index(k) => pos += *k as i128,
+                RefProj::Field(0) => {}
                 _ => return None,
             }
         }
@@ -3404,9 +3417,101 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let start = usize::try_from(pos).ok()?;
-        let span = bytes.get(start..start + size)?;
-        let span: Vec<Option<u8>> =
-            span.iter().map(|b| Some(*b)).collect();
+        let span: Vec<Option<u8>> = match target {
+            Resolved::Value(base, _) => {
+                let bytes: &[u8] = match base {
+                    Value::Str(text) => text.as_bytes(),
+                    Value::Bytes(b) => b,
+                    _ => return None,
+                };
+                bytes
+                    .get(start..start + size)?
+                    .iter()
+                    .map(|b| Some(*b))
+                    .collect()
+            }
+            // The same judgement over an element block a
+            // byte-array birth denominates (see
+            // `foreign_elem_block_birth`): the block's storage
+            // is the byte sequence, so an index step over it
+            // is the byte position a pointer displaced into
+            // the allocation denotes, exactly as over a value
+            // base -- a bulk-copied buffer's bytes live in
+            // such a block, and a word-width array load over
+            // the file name a path operation sliced out of it
+            // (the `[u8; 2]` load of the `== b".." guards)
+            // met only the ordinary projection there, which
+            // answers the one byte at the position. The span
+            // is read through the birth's own layout, so a
+            // position the layout does not judge, or a byte
+            // that is not a definite byte of the storage,
+            // declines the load to the ordinary path; bytes
+            // outside the span are never judged, so the
+            // unwritten tail of a `with_capacity` buffer's
+            // slack is no obstacle.
+            Resolved::Alloc { id, .. } if self.is_elem_block(*id) => {
+                let Some(base) = self.alloc_value(*id) else {
+                    // The block's storage never took a value
+                    // form: its bytes live in guest memory (a
+                    // bulk copy filled a raw allocation -- the
+                    // `with_capacity` buffer an
+                    // `extend_from_slice_unchecked` built).
+                    // The denomination is the recorded one:
+                    // an access denominated the block's
+                    // elements as single bytes, and the
+                    // allocator's recorded layout bounds the
+                    // span. The bytes are the guest store's
+                    // own, read at the block's address; an
+                    // unwritten byte of the span composes as
+                    // the indeterminate byte it is.
+                    if self.elem_block_width(*id) != Some(1) {
+                        return None;
+                    }
+                    let (extent, _) = self.alloc_layout(*id)?;
+                    if start.checked_add(size)?
+                        > usize::try_from(extent).ok()?
+                    {
+                        return None;
+                    }
+                    let addr = self.alloc_address(*id)?;
+                    let bytes = match self.memory.borrow().read_bytes_maybe(
+                        addr + start as u64,
+                        size as u64,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(_) => return None,
+                    };
+                    return self
+                        .construct_from_bytes(place_ty, &bytes)
+                        .map(Ok);
+                };
+                let birth = self.foreign_elem_block_birth(*id, &base)?;
+                let Ty::Array(elem, count) = &birth else {
+                    return None;
+                };
+                if !matches!(
+                    &**elem,
+                    Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)
+                ) {
+                    return None;
+                }
+                if start.checked_add(size)? > usize::try_from(*count).ok()? {
+                    return None;
+                }
+                let layout = self.byte_layout_of_ty(&birth)?;
+                let mut span = Vec::new();
+                for at in start..start + size {
+                    match self.storage_byte(&base, &layout, at) {
+                        Some(Ok(StorageByte::Byte(b))) => {
+                            span.push(Some(b))
+                        }
+                        _ => return None,
+                    }
+                }
+                span
+            }
+            _ => return None,
+        };
         self.construct_from_bytes(place_ty, &span).map(Ok)
     }
 
@@ -4617,8 +4722,18 @@ impl<'a> Interpreter<'a> {
             // The stride judgement runs over the head, the
             // sequence the window windows into, as for the
             // trailing index composition below; a zero stride
-            // declines the same way.
-            if let Some((RefProj::Subslice { .. }, head)) =
+            // declines the same way. The composed step is the
+            // window's own start advanced by the access's
+            // index -- (offset + index) elements into the
+            // head, in the head's slots -- exactly as the
+            // trailing index composition below advances from
+            // the position its step denotes: composing the
+            // bare index alone would read the window's
+            // elements from the head's first slot, the
+            // misread a byte range over a sub-slice of a
+            // buffer made (a `compare_bytes` over a path's
+            // file name read the buffer's head bytes).
+            if let Some((RefProj::Subslice { offset, .. }, head)) =
                 projection[..at].split_last()
             {
                 let stride =
@@ -4627,7 +4742,9 @@ impl<'a> Interpreter<'a> {
                     return Ok(None);
                 }
                 let mut composed = head.to_vec();
-                composed.push(RefProj::Index(index * stride));
+                composed.push(RefProj::Index(
+                    offset.saturating_add(index) * stride,
+                ));
                 composed.extend_from_slice(&projection[at..]);
                 let projection = composed;
                 return Ok(Some(match target {

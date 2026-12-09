@@ -58,27 +58,26 @@
 //! stops in both, pinned in
 //! `from_string_reference`.
 //!
-//! One member of the original family stays claimed:
-//!
-//! - `CString::new`'s specialization entry
-//!   (`CStringSpecNewImpl`): the specialized bodies
-//!   run native-identical for every direct consumer
-//!   (the `CString` `Debug` shapes below included,
-//!   when the bodies serve the production -- their
-//!   one stop was the formatting walk's first
-//!   length, where `ByteStr::from_bytes`' cast
-//!   `*const [u8]` to `*const ByteStr` was priced a
-//!   thin cast because the pointer-cast conversion's
-//!   byte-string-DST judgement did not name
-//!   `ByteStr`; it now names it beside `CStr` /
-//!   `OsStr` / `Path`, and the cast keeps the fat
-//!   value whole). The composition with the retired
-//!   `into_boxed_c_str` still stops over the
-//!   specialization-built buffer (displaced
-//!   byte-slice reads over a value-form base, the
-//!   Path family's remainder), so the entry stays
-//!   claimed and the `driver_cstr_retire` battery
-//!   pins the model-built composition.
+//! `CString::new`'s specialization entry
+//! (`CStringSpecNewImpl`) has since retired: the
+//! specialized bodies run native-identical for every
+//! direct consumer (the `CString` `Debug` shapes
+//! below included -- their one stop was the
+//! formatting walk's first length, where
+//! `ByteStr::from_bytes`' cast `*const [u8]` to
+//! `*const ByteStr` was priced a thin cast because
+//! the pointer-cast conversion's byte-string-DST
+//! judgement did not name `ByteStr`; it now names it
+//! beside `CStr` / `OsStr` / `Path`, and the cast
+//! keeps the fat value whole), and the composition
+//! with the retired `into_boxed_c_str` -- recorded
+//! as stopping over the specialization-built buffer
+//! -- no longer reproduces, its displaced reads
+//! pricing through the byte view's compositions
+//! over byte-denominated element blocks (the
+//! `driver_withcap_buffer` battery pins them). The
+//! `Debug` shapes below now render exact in both
+//! configurations.
 //!
 //! Measured remainders on this family's surface:
 //!
@@ -478,14 +477,13 @@ fn to_owned_array_receiver() {
     assert_run("toowned-array/mir", &out, 0, "[\"x\", \"yy\"]\n", "");
 }
 
-/// The `CString` consumers over the (model-served,
-/// claim-kept) production: the byte consumers are
-/// exact in both configurations; the `Debug` bodies
-/// render the model-built value with its terminator
-/// under the MIR sysroot -- the C-string family's
-/// pinned remainder for model-built values (the
-/// body-served production renders exact, as the
-/// header records).
+/// The `CString` consumers over the body-served
+/// production (the specialization entry retired):
+/// the byte consumers and the `Debug` bodies are
+/// exact in both configurations. While the entry
+/// stayed claimed, the MIR half pinned the
+/// model-built value's terminator-showing rendering
+/// here.
 #[test]
 fn cstring_debug_consumption() {
     let src = r#"use std::ffi::CString;
@@ -515,7 +513,7 @@ fn main() {
         "cstring-debug/mir",
         &out,
         0,
-        "\"xy\\0\"\n2 xy\n\"ab\\0\"\ndone\n",
+        "\"xy\"\n2 xy\n\"ab\"\ndone\n",
         "",
     );
 }

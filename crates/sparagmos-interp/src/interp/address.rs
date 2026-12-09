@@ -3744,6 +3744,23 @@ impl<'a> Interpreter<'a> {
                 // A projection the translation leaves
                 // structural (field steps into an element)
                 // declines here and keeps the generic walks.
+                // One structural form is still a position
+                // this branch owns: a projection whose
+                // every step denotes position zero -- an
+                // element-0 step, the field-0 entries of
+                // the pointee's wrapper chain -- is the
+                // block's base itself, the pointer a
+                // buffer's stored data pointer carries.
+                // The generic walks denominate a field
+                // step from the element type alone, and a
+                // byte element has no fields, so the bare
+                // base declined whole and its callers fell
+                // back to interning the pointer value --
+                // an address in a different space from the
+                // same block's displaced positions, which
+                // is what a stem-end-minus-start
+                // subtraction in `set_extension` reads as
+                // the buffer's full length (or worse).
                 if self.is_elem_block(*id) {
                     let block_root = root_ty.clone().or_else(|| {
                         self.elem_block_width(*id).and_then(|width| {
@@ -3761,6 +3778,19 @@ impl<'a> Interpreter<'a> {
                     if let Some(block_root) = block_root {
                         let translated =
                             self.elem_block_projection(*id, projection);
+                        if !translated.is_empty()
+                            && translated.iter().all(|step| {
+                                matches!(
+                                    step,
+                                    RefProj::Index(0) | RefProj::Field(0)
+                                )
+                            })
+                        {
+                            return displaced(
+                                self.alloc_address(*id)?,
+                                0,
+                            );
+                        }
                         if let Some(offset) = self.projection_offset(
                             Some(&block_root),
                             &translated,
