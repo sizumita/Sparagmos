@@ -838,11 +838,108 @@ pub(super) fn read_dir_value(items: Vec<Value>) -> Value {
 }
 
 impl<'a> Interpreter<'a> {
+    /// A `PathBuf` value in std's real aggregate form
+    /// over a fresh allocation holding the path bytes:
+    /// the `[RawVec, len]` vector form
+    /// `collected_bytes_value` builds for a byte stream,
+    /// under the `Buf` and `OsString` one-field
+    /// wrappers. The converted `DirEntry::path` body
+    /// walks the entry's root through the vector's own
+    /// fields (the buffer pointer word out of the
+    /// `RawVec`, the length beside it), so the root a
+    /// snapshot entry carries must be this form: the
+    /// element-list form `pathbuf_value` builds has no
+    /// pointer word at all, and the field walk prices
+    /// its first byte as one.
+    pub(super) fn pathbuf_real_value(&self, bytes: &[u8]) -> Value {
+        let len = bytes.len();
+        let id = self.alloc_insert(Value::Bytes(bytes.to_vec()));
+        self.mark_elem_block(id);
+        self.record_alloc_layout(id, len as u64, 1);
+        let ptr = Value::Ref(RefTarget::Alloc {
+            id,
+            projection: Vec::new(),
+        });
+        let vec = Value::Enum {
+            variant: 0,
+            fields: vec![raw_vec_value(ptr, len), Value::Uint(len as u128)],
+        };
+        let buf = Value::Enum {
+            variant: 0,
+            fields: vec![vec],
+        };
+        let os_string = Value::Enum {
+            variant: 0,
+            fields: vec![buf],
+        };
+        Value::Enum {
+            variant: 0,
+            fields: vec![os_string],
+        }
+    }
+
+    /// The bytes of a `PathBuf` value in its real
+    /// aggregate form (see
+    /// [`Interpreter::pathbuf_real_value`]): the buffer
+    /// pointer and length out of the vector's `RawVec`,
+    /// then the block's contents up to the length. The
+    /// block the producer stored is the byte block
+    /// itself; an element-tuple block reads element by
+    /// element, as the boxed entry name does in
+    /// `dir_entry_parts`. Any other shape returns
+    /// `None` and leaves the caller's ordinary
+    /// judgement to stand.
+    pub(super) fn path_buf_bytes_real(&self, value: &Value) -> Option<Vec<u8>> {
+        let Value::Enum { fields, .. } = value else {
+            return None;
+        };
+        let [os_string] = fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum { fields, .. } = os_string else {
+            return None;
+        };
+        let [buf] = fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum { fields, .. } = buf else {
+            return None;
+        };
+        let [vec] = fields.as_slice() else {
+            return None;
+        };
+        let (ptr, len) = vec_real_aggregate_buffer(vec)?;
+        let Value::Ref(RefTarget::Alloc { id, projection }) = &ptr else {
+            return None;
+        };
+        if !projection.is_empty() {
+            return None;
+        }
+        match self.alloc_base(*id).ok()? {
+            Value::Bytes(bytes) => {
+                Some(bytes.iter().take(len).copied().collect())
+            }
+            Value::Tuple(elems) => {
+                let mut out = Vec::with_capacity(len);
+                for elem in elems.iter().take(len) {
+                    match elem {
+                        Value::Uint(b) => out.push(*b as u8),
+                        _ => return None,
+                    }
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     /// A `std::fs::DirEntry` value in std's real layout:
     /// the public one-field wrapper around the sys entry,
     /// whose fields are the shared directory handle
     /// (`Arc<InnerReadDir>`: the directory stream and the
-    /// root path), the minimal dirent (the inode and the
+    /// root path, the root in its real aggregate form --
+    /// see `pathbuf_real_value`), the minimal dirent (the
+    /// inode and the
     /// type byte) and the owned entry name (a `CString`).
     /// The entry's real bodies read exactly these fields:
     /// the path accessor dereferences the handle to the
@@ -904,7 +1001,7 @@ impl<'a> Interpreter<'a> {
                     variant: 0,
                     fields: vec![Value::Uint(dir_id as u128)],
                 },
-                pathbuf_value(root),
+                self.pathbuf_real_value(root),
             ],
         };
         let sys_entry = Value::Enum {
@@ -972,7 +1069,10 @@ impl<'a> Interpreter<'a> {
         let [_stream, root] = dir_fields.as_slice() else {
             return None;
         };
-        let root_bytes = path_buf_bytes(root)?;
+        let root_bytes = match path_buf_bytes(root) {
+            Some(bytes) => bytes,
+            None => self.path_buf_bytes_real(root)?,
+        };
         // The entry name: the `CString`'s boxed byte
         // slice, minus the terminator the box carries.
         let Value::Enum {

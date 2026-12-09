@@ -1340,7 +1340,8 @@ impl<'a> Interpreter<'a> {
                         if is_scalar_value(&handle) {
                             continue;
                         }
-                        let id = match rc_handle_id(&handle)
+                        let id = match self
+                            .rc_denoted_id(&handle)
                             .or_else(|| raw_waker_alloc_id(&handle))
                         {
                             Some(id) => id,
@@ -1774,7 +1775,7 @@ impl<'a> Interpreter<'a> {
                                 // lives in a static fake allocation
                                 // that is never freed, so releasing
                                 // it is unobservable - a no-op.
-                                let Some(id) = rc_handle_id(&handle) else {
+                                let Some(id) = self.rc_denoted_id(&handle) else {
                                     continue;
                                 };
                                 id

@@ -410,13 +410,13 @@ impl<'a> Interpreter<'a> {
                 if self_ty.starts_with("std::rc::Rc<")
                     || self_ty.starts_with("std::sync::Arc<")
                 {
-                    if let Some(id) = rc_handle_id(&value) {
+                    if let Some(id) = self.rc_denoted_id(&value) {
                         self.rc_inc_strong(id)?;
                     }
                 } else if self_ty.starts_with("std::rc::Weak<")
                     || self_ty.starts_with("std::sync::Weak<")
                 {
-                    if let Some(id) = rc_handle_id(&value) {
+                    if let Some(id) = self.rc_denoted_id(&value) {
                         self.rc_inc_weak(id)?;
                     }
                 }
@@ -591,7 +591,7 @@ impl<'a> Interpreter<'a> {
                 || ty.starts_with("std::sync::Arc<")
                 || ty.starts_with("alloc::sync::Arc<")
             {
-                if let Some(id) = rc_handle_id(value) {
+                if let Some(id) = self.rc_denoted_id(value) {
                     self.rc_inc_strong(id)?;
                     return Ok(value.clone());
                 }
@@ -600,7 +600,7 @@ impl<'a> Interpreter<'a> {
                 || ty.starts_with("std::sync::Weak<")
                 || ty.starts_with("alloc::sync::Weak<")
             {
-                if let Some(id) = rc_handle_id(value) {
+                if let Some(id) = self.rc_denoted_id(value) {
                     self.rc_inc_weak(id)?;
                     return Ok(value.clone());
                 }

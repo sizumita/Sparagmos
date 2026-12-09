@@ -1841,6 +1841,7 @@ fn mir_std_fs_kind(kind: Builtin) -> bool {
             | Builtin::FsOpen
             | Builtin::FsDirCreate
             | Builtin::DirEntryMetadata
+            | Builtin::DirEntryPath
     )
 }
 

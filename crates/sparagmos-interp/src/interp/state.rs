@@ -513,6 +513,60 @@ pub(crate) fn rc_handle_id(value: &Value) -> Option<u64> {
         {
             Some(*id)
         }
+        // The fat form of the same pointer: a handle over an
+        // unsized pointee (`Rc<[T]>`, `Rc<str>`) carries the
+        // pointee's length beside the pointer, and a body
+        // that built the handle through the raw allocation
+        // path stores the pointer in its fat form. The
+        // length is the pointee's metadata, not part of the
+        // handle's identity: the allocation the base denotes
+        // is the handle's, under the same zero-step rule.
+        Value::FatRef { base, .. } => match &**base {
+            Value::Ref(RefTarget::Alloc { id, projection })
+                if projection.iter().all(|s| matches!(
+                    s,
+                    RefProj::Index(0) | RefProj::Field(0) | RefProj::ByteOffset(0)
+                )) =>
+            {
+                Some(*id)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The allocation a handle-shaped value's pointer
+/// names, with no judgement on the pointer's walk: the
+/// handle aggregate's first field is the one-field
+/// wrapper around the pointer, and the pointer (thin,
+/// or fat for an unsized pointee) names an allocation.
+/// The walk the raw allocation path left in the
+/// pointer -- a descent into the inner's value field
+/// and a byte step back to its head, the form a
+/// converted `Rc<str>`'s handle carries -- is not
+/// judged here; the store's contents are the evidence
+/// the callers of this extraction check next (see
+/// `rc_inner_loc`). `None` for any other shape.
+pub(crate) fn rc_pointer_alloc_id(value: &Value) -> Option<u64> {
+    let mut value = value;
+    while let Value::DynRef { base, .. } = value {
+        value = base;
+    }
+    let fields = match value {
+        Value::Enum { fields, .. } if !fields.is_empty() => fields,
+        _ => return None,
+    };
+    let inner = match &fields[0] {
+        Value::Enum { fields, .. } if fields.len() == 1 => fields,
+        _ => return None,
+    };
+    match &inner[0] {
+        Value::Ref(RefTarget::Alloc { id, .. }) => Some(*id),
+        Value::FatRef { base, .. } => match &**base {
+            Value::Ref(RefTarget::Alloc { id, .. }) => Some(*id),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1460,9 +1514,28 @@ impl<'a> Interpreter<'a> {
     /// the raw allocation path holds its inner behind the
     /// block's slot / wrapper steps (see `rc_inner_prefix`).
     pub(crate) fn rc_inner_loc(&self, value: &Value) -> Option<(u64, Vec<RefProj>)> {
-        let id = rc_handle_id(value)?;
+        // The shape judgement first; a handle whose
+        // pointer the raw allocation path left in a
+        // walked form (see `rc_pointer_alloc_id`) is
+        // licensed by the contents alone -- the inner
+        // aggregate the prefix walk finds in the
+        // allocation the pointer names.
+        let id = rc_handle_id(value).or_else(|| rc_pointer_alloc_id(value))?;
         let inner = self.alloc_value(id)?;
         rc_inner_prefix(&inner).map(|prefix| (id, prefix))
+    }
+
+    /// The reference-counted allocation a value
+    /// denotes, by either licence the model keeps: the
+    /// shape judgement (`rc_handle_id`), or the
+    /// store's contents for a handle whose pointer
+    /// stands in a walked form (`rc_inner_loc`). The
+    /// identity the count machinery (clone, drop, the
+    /// count readers) acts on; those acts re-judge the
+    /// contents themselves, so a value licensed here
+    /// by shape alone keeps their verdicts.
+    pub(crate) fn rc_denoted_id(&self, value: &Value) -> Option<u64> {
+        rc_handle_id(value).or_else(|| self.rc_inner_loc(value).map(|(id, _)| id))
     }
 
     /// The projection naming the pointee (the inner
