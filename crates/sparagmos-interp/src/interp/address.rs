@@ -3726,6 +3726,53 @@ impl<'a> Interpreter<'a> {
                     }
                     _ => root_ty,
                 };
+                // An element block's positions price in the
+                // block's own denomination -- the translation
+                // the read and write paths apply (see
+                // `elem_block_projection`), walked from the
+                // block's element sequence: the recorded type
+                // where one is on record, else a sequence of
+                // the recorded element width. The generic
+                // walks below denominate an element step from
+                // the leaf type alone, and a type-erased
+                // (unit) leaf denominates nothing, so a
+                // position formed as an element step plus a
+                // byte displacement -- the end of a path's
+                // file stem, whose address `set_extension`
+                // subtracts from the buffer's start --
+                // collapses onto the displacement alone.
+                // A projection the translation leaves
+                // structural (field steps into an element)
+                // declines here and keeps the generic walks.
+                if self.is_elem_block(*id) {
+                    let block_root = root_ty.clone().or_else(|| {
+                        self.elem_block_width(*id).and_then(|width| {
+                            let elem = match width {
+                                1 => Ty::Uint(UintTy::U8),
+                                2 => Ty::Uint(UintTy::U16),
+                                4 => Ty::Uint(UintTy::U32),
+                                8 => Ty::Uint(UintTy::U64),
+                                16 => Ty::Uint(UintTy::U128),
+                                _ => return None,
+                            };
+                            Some(Ty::Slice(Box::new(elem)))
+                        })
+                    });
+                    if let Some(block_root) = block_root {
+                        let translated =
+                            self.elem_block_projection(*id, projection);
+                        if let Some(offset) = self.projection_offset(
+                            Some(&block_root),
+                            &translated,
+                            leaf_ty,
+                        ) {
+                            return displaced(
+                                self.alloc_address(*id)?,
+                                offset,
+                            );
+                        }
+                    }
+                }
                 let offset = self
                     .projection_offset(root_ty.as_ref(), projection, leaf_ty)
                     .or_else(|| {

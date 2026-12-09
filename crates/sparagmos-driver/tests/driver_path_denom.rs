@@ -15,13 +15,12 @@
 //! name at the end of a longer path), string-backed and
 //! push-grown buffers.
 //!
-//! The mutation entries stay claimed even under the
-//! sysroot (see `mir_std_path_kind`), so the guests also
-//! pin the standing arrangement's edges: `set_extension`
+//! The mutation entries retired later (see
+//! `mir_std_path_kind`), so the guests also pin the
+//! compositions that retirement carries: `set_extension`
 //! and `with_extension` agree in both configurations,
-//! and a `pop` sequence stops at the second pop over a
-//! body-built buffer (the modelled pop refuses its ADT
-//! form). The boxed conversion is retired alongside the
+//! and a `pop` sequence runs to the root over a
+//! body-built buffer. The boxed conversion is retired alongside the
 //! extraction entries: the conversion and a following
 //! `parent` serve from the bodies (the projection
 //! composition folds the backward scan's index step and
@@ -32,9 +31,14 @@
 //! pointer through the extraction body's cast
 //! unchanged, where the shape arms' reinterpretation
 //! left the backward parsing reading through a
-//! displaced pointer); the `file_stem` / `extension`
-//! reads over the same base still stop at that
-//! displaced read.
+//! displaced pointer); the `file_stem` read over the
+//! same base serves since the element-block projection
+//! translation prices its displaced scan reads. The
+//! `extension` read serves in isolation too, but in
+//! the name / stem / extension sequence over one boxed
+//! value it still stops, in the slice-elements read
+//! over the form the earlier reads leave behind --
+//! the boxed-base remainder of the extraction family.
 //!
 //! The MIR sysroot is a host artifact, not a repo one: the
 //! tests locate it through `SPARAGMOS_MIR_SYSROOT`, falling
@@ -318,20 +322,15 @@ fn pop_sequence_default_config() {
     assert_default_output("pop-default", POP_GUEST, POP_EXPECTED);
 }
 
-/// Under the sysroot the first pop is served (the buffer's
-/// byte form), and the second stops: the modelled pop the
-/// claim falls back to refuses the body-built buffer's ADT
-/// form, and the collected body stops at the same point in
-/// the backward-parsing read (see `mir_std_path_kind`).
+/// Under the sysroot the whole pop sequence serves from
+/// the collected body: each pop's backward scan reads
+/// the truncated buffer's own storage through pointers
+/// displaced from its element positions, which the
+/// element-block projection translation folds into the
+/// positions they denote (see `mir_std_path_kind`).
 #[test]
-fn pop_sequence_stops_at_second_pop_std_mir() {
-    assert_mir_stops(
-        "pop-mir",
-        POP_GUEST,
-        "pop1=true now=\"/foo/bar\"\n",
-        "type mismatch in PathBuf::pop: expected path buffer \
-         holding byte data, found ADT value",
-    );
+fn pop_sequence_run_std_mir() {
+    assert_mir_output("pop-mir", POP_GUEST, POP_EXPECTED);
 }
 
 const BOXED_GUEST: &str = r#"
@@ -396,19 +395,46 @@ fn main() {
 }
 "#;
 
-/// The `file_stem` read over the same boxed base still
-/// stops at the displaced read: its backward parsing
-/// prices its positions over the allocation's own
-/// storage form, which neither the byte view nor the
-/// projection composition denominates (see
-/// `mir_std_path_kind`). The `extension` read shares
-/// the path.
+/// The `file_stem` read over the same boxed base serves
+/// since the element-block projection translation: its
+/// backward parsing reads through pointers displaced in
+/// bytes from element positions of the boxed buffer's
+/// element block, and the translation folds those
+/// displacements into the positions they denote (see
+/// `mir_std_path_kind`).
 #[test]
-fn boxed_file_stem_stops_at_displaced_read_std_mir() {
-    assert_mir_stops(
+fn boxed_file_stem_run_std_mir() {
+    assert_mir_output(
         "boxed-stem-mir",
         BOXED_STEM_GUEST,
-        "",
-        "read through a pointer displaced",
+        "stem=Some(\"r.tar\")\n",
+    );
+}
+
+const BOXED_SEQ_GUEST: &str = r#"
+use std::path::{Path, PathBuf};
+
+fn main() {
+    let b: Box<Path> = PathBuf::from(std::hint::black_box("a/b.txt")).into_boxed_path();
+    println!("name:{:?}", b.file_name().map(|s| s.to_string_lossy().into_owned()));
+    println!("stem:{:?}", b.file_stem().map(|s| s.to_string_lossy().into_owned()));
+    println!("ext:{:?}", b.extension().map(|s| s.to_string_lossy().into_owned()));
+}
+"#;
+
+/// The `extension` read over a boxed base serves in
+/// isolation, but after the `file_name` and `file_stem`
+/// reads over the same boxed value it still stops: the
+/// slice-elements read meets the scalar form the
+/// earlier reads leave the name's remainder in. A
+/// remainder of the extraction family over boxed bases,
+/// outside the mutation family (see `mir_std_path_kind`).
+#[test]
+fn boxed_extension_after_name_and_stem_stops_std_mir() {
+    assert_mir_stops(
+        "boxed-seq-mir",
+        BOXED_SEQ_GUEST,
+        "name:Some(\"b.txt\")\nstem:Some(\"b\")\n",
+        "type mismatch in slice elements",
     );
 }

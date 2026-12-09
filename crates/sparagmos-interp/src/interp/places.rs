@@ -176,9 +176,33 @@ impl<'a> Interpreter<'a> {
                     // this step; it does not survive past it
                     // unless this step re-arms it.
                     let suspect = std::mem::take(&mut buf_suspect);
-                    fat_cap = None;
-                    fat_elem_string = None;
-                    fat_elem_ty = None;
+                    // A field step down the unsized tail of
+                    // the type a fat dereference traversed
+                    // keeps the fat length: the length
+                    // measures the slice the single-field
+                    // wrapper chain ends in, and the step
+                    // descends exactly that chain (a `Path`
+                    // value's byte field, reached through
+                    // its `OsStr` field, is the shape std's
+                    // own path bodies take). Any other field
+                    // step leaves the sequence the length
+                    // bounds, and the length is dropped, as
+                    // before.
+                    let keeps_fat = fat_cap.is_some()
+                        && fat_skip == 0
+                        && match &cur_ty {
+                            Some(ty) => self
+                                .adt_field_ty(ty, cur_variant, *idx)
+                                .is_some_and(|field_ty| {
+                                    self.unsized_slice_tail(&field_ty)
+                                }),
+                            None => false,
+                        };
+                    if !keeps_fat {
+                        fat_cap = None;
+                        fat_elem_string = None;
+                        fat_elem_ty = None;
+                    }
                     // The length slot of a `Vec` (field 1) read
                     // directly, the shape an inlined `Vec::len`
                     // inside a collected std body takes
@@ -3012,6 +3036,46 @@ impl<'a> Interpreter<'a> {
                 self.ty_extern_name_walk(elem, seen)
             }
             _ => None,
+        }
+    }
+
+    /// Whether `ty`'s unsized tail is a slice reached
+    /// through single-field wrappers: a slice itself, or
+    /// a one-field ADT whose only field is again such a
+    /// type. The fat length of a pointer to such a value
+    /// measures the slice the chain ends in, so a field
+    /// step down the chain keeps denoting the sequence
+    /// the length bounds. (A one-field chain cannot
+    /// cycle: no ADT holds itself by value.)
+    pub(crate) fn unsized_slice_tail(&self, ty: &Ty) -> bool {
+        self.unsized_slice_tail_depth(ty, 0)
+    }
+
+    fn unsized_slice_tail_depth(&self, ty: &Ty, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            Ty::Slice(_) => true,
+            Ty::Adt(name) => {
+                let Some(rows) = self.program().adt_field_tys.get(name)
+                else {
+                    return false;
+                };
+                let Some(row) = rows.first() else {
+                    return false;
+                };
+                if row.len() != 1 {
+                    return false;
+                }
+                match &row[0] {
+                    Some(field_ty) => {
+                        self.unsized_slice_tail_depth(field_ty, depth + 1)
+                    }
+                    None => false,
+                }
+            }
+            _ => false,
         }
     }
 

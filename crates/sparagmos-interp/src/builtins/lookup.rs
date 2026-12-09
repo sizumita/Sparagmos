@@ -1659,48 +1659,82 @@ fn mir_std_panic_kind(kind: Builtin) -> bool {
 /// the unsized-transmute work (the transmute
 /// conversion's wrapper-chain identity carries the
 /// fat pointer through the extraction body's cast
-/// unchanged), while a `file_stem` / `extension` read
-/// over the same base still stops at a displaced read
-/// over the allocation's own storage form. The boxed
+/// unchanged); a `file_stem` read over the same base
+/// serves since the element-block projection
+/// translation prices its displaced scan reads (see
+/// the mutation entries below). An `extension` read
+/// over the same base serves in isolation but still
+/// stops in the name / stem / extension sequence over
+/// one boxed value, in the slice-elements read over
+/// the form the earlier reads leave behind. The boxed
 /// conversion itself (`PathBufIntoBoxedPath`) serves
 /// from its body: its recorded stop was the following
 /// `parent` read the composition now prices.
 ///
-/// Eight kinds of the census family stay claimed even
-/// under the sysroot, because their collected bodies stop
-/// on shapes the modelled entries serve today (measured
-/// against the pre-retirement configuration, in both
-/// directions):
+/// The mutation entries (`PathBufNew`, `PathBufPush`,
+/// `PathBufSetFileName`, `PathJoin`, `SysPathAbsolute`,
+/// `PathBufPop`, `PathBufSetExtension`) serve from
+/// their collected bodies since three denomination
+/// judgements landed:
 ///
-/// * `PathBufPop`, `PathBufSetExtension` and
-///   `PathWithExtension` reach `Components`' backward
-///   parsing over the `PathBuf` buffer's own storage,
-///   whose bodies read the byte before a position
-///   through a pointer displaced from a value boundary
-///   over the buffer's aggregate form -- a position
-///   neither the byte view nor the projection
-///   composition prices (the composition folds the
-///   pair over a byte-denominated value base; the
-///   buffer is not one). (The first `pop` over a
-///   literal-built buffer is served by the body; the
-///   second stops there. The modelled `pop` stops at
-///   the same point over a body-built buffer, whose
-///   ADT form it refuses, so neither arrangement
-///   extends the other and the claim stands.)
-/// * `PathBufPush`, `PathBufSetFileName` (the same `_push`
-///   seam), `PathJoin` and `PathBufNew` form one
-///   interlocked set: `_push`'s inlined
-///   `as_encoded_bytes().last()` constant index resolves
-///   to a value without a length over a `PathBuf::new`
-///   buffer grown by body writes, while the modelled
-///   push refuses a body-built (ADT-form) buffer -- so
-///   neither arrangement serves the composition, and the
-///   modelled set (which serves every composition the
-///   default configuration serves) stands.
-/// * `SysPathAbsolute`'s body composes the modelled
-///   `PathBuf::push` over the body-built buffer
-///   `env::current_dir` returns, which the modelled push
-///   refuses (the interlocked-set judgement above).
+/// * The constant index in `_push`'s inlined
+///   `as_encoded_bytes().last()` resolves against the
+///   fat pointer's length: a field step into an unsized
+///   slice tail (a one-field wrapper chain ending in a
+///   slice) keeps the fat length the deref step
+///   recorded, instead of dropping it and pricing the
+///   index against the descended first byte, which has
+///   no length (see the `Field` arm of the place
+///   projection in `interp/places.rs`).
+/// * The backward scans (`Components`'
+///   `parse_next_component_back`,
+///   `rsplit_file_at_dot`) read bytes through pointers
+///   displaced in bytes from an element position of
+///   the buffer's element block: the element-block
+///   projection translation folds such a displacement
+///   into the block position it denotes -- behind
+///   position-zero steps (an element-0 step, a
+///   field-0 entry of the pointee's wrapper chain),
+///   behind a leading element step whose field-0
+///   entries follow, priced in the block's recorded
+///   element width, and iterated to a fixed point,
+///   because a scan over a sub-slice composes one
+///   displacement on another (see
+///   `elem_block_projection`).
+/// * `_set_extension`'s truncate length is pointer
+///   address arithmetic (the stem end's address minus
+///   the buffer start's): an element block's address
+///   prices through the same translation, walked from
+///   the block's element sequence (the recorded type,
+///   else a sequence of the recorded element width),
+///   where the generic walks denominate an element
+///   step by the leaf type alone and a type-erased
+///   (unit) leaf denominates nothing, collapsing the
+///   position onto the trailing displacement (see the
+///   `Alloc` arm of `target_address`).
+///
+/// One kind of the census family stays claimed even
+/// under the sysroot:
+///
+/// * `PathWithExtension`: `_with_extension` builds
+///   its buffer through `PathBuf::with_capacity` and
+///   `extend_from_slice_unchecked`, and over that
+///   buffer form two stops remain, both in the
+///   with-capacity buffer's own form rather than in
+///   the denominations above: `rsplit_file_at_dot`'s
+///   `== b".."` guard loads the file name's first two
+///   bytes as one word (a `[u8; 2]` to `u16`
+///   transmute), and over the bulk-copied buffer that
+///   load collapses to the first byte; and
+///   `set_extension` over a with-capacity-built
+///   buffer misprices the stem end's address (a
+///   with-capacity buffer pushed to `a/b.txt` then
+///   set to extension `rs` yields `a/b.txt.rs`). The
+///   second is also `PathBufSetExtension`'s remainder
+///   for that one construction route: over buffers
+///   built from a slice or through `to_path_buf` it
+///   serves, as measured in both configurations.
+///
 fn mir_std_path_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1717,6 +1751,13 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
             | Builtin::PathExtension
             | Builtin::PathPart(..)
             | Builtin::PathBufIntoBoxedPath
+            | Builtin::PathBufPush
+            | Builtin::PathBufPop
+            | Builtin::PathBufSetExtension
+            | Builtin::PathBufSetFileName
+            | Builtin::PathJoin
+            | Builtin::PathBufNew
+            | Builtin::SysPathAbsolute
     )
 }
 
