@@ -79,12 +79,31 @@ impl<'a> Interpreter<'a> {
                 // `io::Result<DirEntry>` value, so a per-entry
                 // host error surfaces at its own position
                 // exactly as the native iterator yields it.
+                // The directory itself is opened alongside:
+                // its file-table id is the stream word each
+                // entry carries (see `dir_entry_value`), the
+                // descriptor the entry metadata body stats
+                // through. A directory the open refuses (a
+                // race with the listing) leaves the word
+                // zero, the shape entries carried before the
+                // stream had a descriptor.
                 match std::fs::read_dir(&first) {
                     Ok(entries) => {
+                        let dir_id = match std::fs::File::open(&first) {
+                            Ok(dir) => {
+                                let id = self.register_file(dir);
+                                self.register_dir_root(
+                                    id,
+                                    host_path_bytes(&first)?,
+                                );
+                                id
+                            }
+                            Err(_) => 0,
+                        };
                         let mut items = Vec::new();
                         for entry in entries {
                             items.push(match entry {
-                                Ok(ent) => io_result_ok(self.dir_entry_value(&host_path_bytes(&first)?, &ent)?),
+                                Ok(ent) => io_result_ok(self.dir_entry_value(&host_path_bytes(&first)?, dir_id, &ent)?),
                                 Err(e) => io_result_err(host_io_error(&e)),
                             });
                         }
@@ -312,10 +331,15 @@ pub(super) fn replace_slice_bytes(
 /// file's birth time and the full statx mask when the host
 /// reports a birth time, `None` otherwise (the same fallback
 /// std takes when the birth time is unavailable).
+/// A guest `stat` struct value from host metadata, in
+/// libc's field order: the value the descriptor stat
+/// leaves (`fstatat` / `fstat`, in `builtins::libc_sys`)
+/// write through the caller's pointer, and the first
+/// half of the pair [`metadata_value`] returns.
 #[cfg(unix)]
-pub(super) fn metadata_value(md: &std::fs::Metadata) -> InterpResult<Value> {
+pub(super) fn stat_struct_value(md: &std::fs::Metadata) -> Value {
     use std::os::unix::fs::MetadataExt;
-    let stat = Value::Enum {
+    Value::Enum {
         variant: 0,
         fields: vec![
             Value::Uint(md.dev() as u128),
@@ -337,7 +361,12 @@ pub(super) fn metadata_value(md: &std::fs::Metadata) -> InterpResult<Value> {
             Value::Int(md.ctime_nsec() as i128),
             Value::Tuple(vec![Value::Int(0), Value::Int(0), Value::Int(0)]),
         ],
-    };
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn metadata_value(md: &std::fs::Metadata) -> InterpResult<Value> {
+    let stat = stat_struct_value(md);
     let statx_extra = match md.created() {
         Ok(created) => {
             let since_epoch = created
@@ -367,6 +396,82 @@ pub(super) fn metadata_value(md: &std::fs::Metadata) -> InterpResult<Value> {
         variant: 0,
         fields: vec![stat, statx_extra],
     })
+}
+
+/// A guest `statx` struct value from host metadata, in
+/// libc's field order, for the `SYS_statx` answer (see
+/// `exec_libc_syscall` in `builtins::libc_sys`): the
+/// basic fields and the birth time -- the fields std's
+/// statx-based `FileAttr` constructor reads -- with the
+/// mask naming exactly the fields filled. The mount id
+/// and the DIO alignment fields are zero: the host
+/// metadata API does not report them, and std's
+/// constructor does not read them.
+#[cfg(unix)]
+pub(super) fn statx_struct_value(md: &std::fs::Metadata) -> Value {
+    use std::os::unix::fs::MetadataExt;
+    fn timestamp(sec: i64, nsec: i64) -> Value {
+        Value::Enum {
+            variant: 0,
+            fields: vec![
+                Value::Int(sec as i128),
+                Value::Int(nsec as i128),
+                Value::Int(0),
+            ],
+        }
+    }
+    // The `dev_t` major/minor split, in the kernel's
+    // encoding (see `makedev` in the host headers).
+    fn major(dev: u64) -> u128 {
+        (((dev >> 8) & 0xfff) | ((dev >> 32) & 0xffff_f000)) as u128
+    }
+    fn minor(dev: u64) -> u128 {
+        ((dev & 0xff) | ((dev >> 12) & 0xffff_ff00)) as u128
+    }
+    let (btime, mask) = match md.created() {
+        Ok(created) => {
+            let since_epoch = created
+                .duration_since(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap_or_default();
+            (
+                timestamp(
+                    since_epoch.as_secs() as i64,
+                    since_epoch.subsec_nanos() as i64,
+                ),
+                0x0fff,
+            )
+        }
+        Err(_) => (timestamp(0, 0), 0x07ff),
+    };
+    Value::Enum {
+        variant: 0,
+        fields: vec![
+            Value::Uint(mask),
+            Value::Uint(md.blksize() as u128),
+            Value::Uint(0),
+            Value::Uint(md.nlink() as u128),
+            Value::Uint(md.uid() as u128),
+            Value::Uint(md.gid() as u128),
+            Value::Uint(md.mode() as u128),
+            Value::Tuple(vec![Value::Uint(0)]),
+            Value::Uint(md.ino() as u128),
+            Value::Uint(md.size() as u128),
+            Value::Uint(md.blocks() as u128),
+            Value::Uint(0),
+            timestamp(md.atime(), md.atime_nsec()),
+            btime,
+            timestamp(md.ctime(), md.ctime_nsec()),
+            timestamp(md.mtime(), md.mtime_nsec()),
+            Value::Uint(major(md.rdev())),
+            Value::Uint(minor(md.rdev())),
+            Value::Uint(major(md.dev())),
+            Value::Uint(minor(md.dev())),
+            Value::Uint(0),
+            Value::Uint(0),
+            Value::Uint(0),
+            Value::Tuple((0..12).map(|_| Value::Uint(0)).collect()),
+        ],
+    }
 }
 
 /// A `std::fs::Metadata` value on a non-Unix host: the

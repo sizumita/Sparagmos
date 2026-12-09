@@ -1091,18 +1091,20 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   retirement is what makes the leaf reachable from a
 ///   body-served caller at all.
 /// - the fs entry family: the `std::fs` whole-file
-///   read / read_to_string / write inners, whose bodies
-///   compose the `File` surface over the `OpenOptions`
-///   entry. The remaining members of the census family
-///   stay claimed (see `mir_std_fs_kind`): the open and
-///   create entries bottom out in libc leaves no claim
-///   serves, and of the `DirEntry` accessors only the
-///   file-name entry's body runs over the real entry
-///   layout the directory snapshot now builds.
-///   What the retired bodies bottom out in beyond the
-///   open entry -- the `std::sys::fs` layer -- stays
-///   claimed at the shim boundary in every
-///   configuration.
+///   read / read_to_string / write inners, the open
+///   and create entries, and the `DirEntry` file-name
+///   and metadata accessors (see `mir_std_fs_kind`).
+///   Their bodies compose the `File` surface over the
+///   `OpenOptions` entry and bottom out in libc leaves
+///   -- `open64`, `mkdir`, `dirfd`, the stat calls and
+///   the `statx` syscall -- which the libc shim layer
+///   serves as host calls, inside the shim boundary.
+///   Of the census family only the `DirEntry` path
+///   accessor stays claimed: its body stops copying
+///   the entry's `Arc` field out of the aggregate the
+///   directory snapshot builds. The `std::sys::fs`
+///   layer under the family stays claimed at the shim
+///   boundary in every configuration.
 /// - the index family: the `Index` / `IndexMut` method
 ///   claims, whose models read the receiver as a
 ///   sequence and compute the index-failure reports
@@ -1720,50 +1722,42 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
 
 /// The [`Builtin`] kinds of the fs entry family
 /// (see [`mir_std_retires_claim`]): the `std::fs`
-/// whole-file read / read_to_string / write inners.
-/// Their bodies compose `File::open` / `File::create`
-/// and the buffered read/write surface over the
-/// `OpenOptions` entry, which stays claimed (below),
-/// so the entries run std's own composition -- the
-/// capacity probe, the read loop, the UTF-8 check
-/// that makes `read_to_string`'s failure a body-built
-/// error with std's own message -- over the modelled
-/// open.
+/// whole-file read / read_to_string / write inners,
+/// the open and create entries, and the `DirEntry`
+/// file-name and metadata accessors. Their bodies run
+/// std's own composition -- the capacity probe, the
+/// read loop, the UTF-8 check that makes
+/// `read_to_string`'s failure a body-built error with
+/// std's own message, the open-options flag assembly,
+/// the statx probe and its `fstatat` fallback -- over
+/// the surfaces below them.
 ///
-/// Five kinds of the census family stay claimed even
-/// under the sysroot, because their collected bodies
-/// stop on shapes the modelled entries serve today
-/// (measured against the pre-retirement configuration,
-/// in both directions):
+/// What the bodies bottom out in is the libc syscall
+/// layer, which the shim serves as host calls: the
+/// open entry reaches `open64` (registered as
+/// `LibcOpen`: the host open, whose descriptor enters
+/// the file table as itself), the create entry
+/// reaches `mkdir` (`LibcMkdir`), and the entry
+/// metadata body reaches `dirfd` (`LibcDirfd`: the
+/// read_dir snapshot's stream word is the directory's
+/// own table descriptor, whose recorded root the stat
+/// resolution joins the entry name onto), the
+/// `fstatat64` / `fstat64` leaves and the `statx`
+/// number of the raw `syscall` entry. The `DirEntry`
+/// accessors read std's real entry layout, which the
+/// modelled `ReadDir` snapshot builds (see
+/// `dir_entry_value`): the shared `Arc<InnerReadDir>`
+/// handle, the minimal dirent and the owned `CString`
+/// name.
 ///
-/// * `FsOpen`'s body bottoms out in the sys layer's
-///   `File::open`, which calls the libc crate's
-///   `open64` directly: that leaf has no claim and no
-///   converted body, so the body stops there. (The
-///   `std::sys::fs` functions that do bottom out in
-///   the kept `FsSys` shim -- the metadata and
-///   read_dir entries -- are not the path the open
-///   entry takes.) `FsDirCreate` stops at the same
-///   layer: the sys builder's create calls the libc
-///   `mkdir`, likewise unclaimed.
-/// * The `DirEntry` accessors read std's real entry
-///   layout, which the modelled `ReadDir` snapshot
-///   now builds (see `dir_entry_value`): the shared
-///   `Arc<InnerReadDir>` handle, the minimal dirent
-///   and the owned `CString` name. Over that value
-///   the file-name body runs -- it copies the name's
-///   bytes out of the `CString` -- so `DirEntryFileName`
-///   retires above. The other two bodies still stop,
-///   each past the layout read: the path body copies
-///   the entry's `Arc` field out of the aggregate,
-///   and that copy reads back as the bare address
-///   word instead of the handle aggregate (a handle
-///   allocation nested in a shim-built aggregate;
-///   an `Arc` field a guest body builds itself
-///   copies fine), and the metadata body stats the
-///   name through the libc `dirfd` leaf, which no
-///   claim serves -- the same unclaimed-libc-leaf
-///   stop as the open and create entries above.
+/// One kind of the census family stays claimed even
+/// under the sysroot: `DirEntryPath`. Its body reads
+/// the layout, then copies the entry's `Arc` field
+/// out of the aggregate, and that copy reads back as
+/// the bare address word instead of the handle
+/// aggregate (a handle allocation nested in a
+/// shim-built aggregate; an `Arc` field a guest body
+/// builds itself copies fine).
 fn mir_std_fs_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1771,6 +1765,9 @@ fn mir_std_fs_kind(kind: Builtin) -> bool {
             | Builtin::FsReadToStringInner
             | Builtin::FsWriteInner
             | Builtin::DirEntryFileName
+            | Builtin::FsOpen
+            | Builtin::FsDirCreate
+            | Builtin::DirEntryMetadata
     )
 }
 

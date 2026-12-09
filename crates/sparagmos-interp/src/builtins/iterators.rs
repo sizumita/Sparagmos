@@ -4762,6 +4762,15 @@ impl<'a> Interpreter<'a> {
                 },
             ));
         }
+        if self_ty.starts_with("std::path::Ancestors") {
+            // The same step the place-based entry performs
+            // (see `ancestors_step`): an adapter over an
+            // `Ancestors` -- the `take` in std's own
+            // `create_dir_all` body above all -- steps the
+            // state as a value through here, and the chain
+            // below has no arm for the tag.
+            return self.ancestors_step(frames, state.clone());
+        }
         let fields = iterator_fields(state, self_ty)?;
         // A `vec::IntoIter` in its real field layout (the
         // aggregate an inlined `Vec::into_iter` construction

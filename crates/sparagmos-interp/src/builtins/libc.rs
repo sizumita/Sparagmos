@@ -70,6 +70,29 @@ extern "C" {
     /// faithful execution.
     #[link_name = "lgamma_r"]
     pub(super) fn host_lgamma_r(x: f64, signp: *mut std::ffi::c_int) -> f64;
+    /// The host C library's `open64`, backing
+    /// [`Builtin::LibcOpen`]: std's open body names this
+    /// symbol with the caller's own flag word, so the
+    /// host call itself is the faithful execution. The
+    /// third argument is the variadic creation-mode word,
+    /// which the caller passes whenever it passes one.
+    #[cfg(unix)]
+    #[link_name = "open64"]
+    pub(super) fn host_open64(
+        path: *const std::ffi::c_char,
+        flags: std::ffi::c_int,
+        ...
+    ) -> std::ffi::c_int;
+    /// The host C library's `mkdir`, backing
+    /// [`Builtin::LibcMkdir`]: the guest's extern
+    /// declaration names this symbol, so the host call
+    /// itself is the faithful execution.
+    #[cfg(unix)]
+    #[link_name = "mkdir"]
+    pub(super) fn host_mkdir(
+        path: *const std::ffi::c_char,
+        mode: std::ffi::c_uint,
+    ) -> std::ffi::c_int;
 }
 
 /// Registration fragment of the builtin name registry: the libc allocator surface.

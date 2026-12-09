@@ -1,22 +1,23 @@
 //! The fs entry surface under a MIR sysroot, end to
 //! end: with a MIR sysroot configured (`--mir-sysroot`),
-//! the whole-file entry claims -- the `std::fs::read`,
-//! `read_to_string` and `write` inners -- are retired:
-//! the inners are converted from the sysroot's MIR and
-//! executed by the interpreter, composing `File::open`
-//! / `File::create` and the buffered read/write surface
-//! over the `OpenOptions` entry, which stays claimed.
-//! The remaining census members stay claimed even under
-//! the sysroot (see `mir_std_fs_kind`): the open
-//! entry's body bottoms out in the libc `open64` leaf
-//! and the create entry's in the libc `mkdir`, neither
-//! of which any claim serves, and of the `DirEntry`
-//! accessors only the file-name entry's body runs
-//! over the real entry layout the modelled `ReadDir`
-//! snapshot now builds (see `driver_dir_entry`). The
-//! guests below exercise the two arrangements side by
-//! side and assert they agree, except at the two
-//! measured divergences the pins below record:
+//! the fs entry claims are retired -- the whole-file
+//! `std::fs::read` / `read_to_string` / `write`
+//! inners, the `OpenOptions` open entry, the
+//! `DirBuilder` create entry and the `DirEntry`
+//! file-name and metadata accessors (see
+//! `mir_std_fs_kind`). The bodies are converted from
+//! the sysroot's MIR and executed by the interpreter,
+//! composing the `File` surface and bottoming out in
+//! the libc leaves the shim layer serves as host
+//! calls: `open64`, `mkdir`, `dirfd`, the stat leaves
+//! and the `statx` syscall. Of the `DirEntry`
+//! accessors only the path entry stays claimed (its
+//! body stops copying the entry's `Arc` field out of
+//! the aggregate the modelled `ReadDir` snapshot
+//! builds; see `driver_dir_entry`). The guests below
+//! exercise the two arrangements side by side and
+//! assert they agree, except at the two measured
+//! divergences the pins below record:
 //!
 //! - in the default configuration the modelled
 //!   `read_to_string` failure message is the model's
@@ -28,7 +29,9 @@
 //!   symlinks (it answers with the host metadata of
 //!   the entry's path) where std's entry metadata is
 //!   the path's `lstat`: the `link.txt` row is pinned
-//!   as the model prints it, in both configurations.
+//!   per configuration -- the model's followed answer
+//!   in the default configuration, the native `lstat`
+//!   answer under the sysroot.
 //!
 //! Error lines print the error's kind and raw OS
 //! error rather than its Display text: kind and raw
@@ -537,6 +540,15 @@ alpha name again: "alpha.txt"
 read_dir missing kind=NotFound raw=Some(2)
 "##;
 
+const DIR_ENTRY_EXPECTED_MIR: &str = r##"name="alpha.txt" path="listing/alpha.txt" len=5 file=true dir=false sym=false
+name="beta.rs" path="listing/beta.rs" len=0 file=true dir=false sym=false
+name="link.txt" path="listing/link.txt" len=9 file=false dir=false sym=true
+name="sub" path="listing/sub" len=dir file=false dir=true sym=false
+alpha via entry path: [97, 108, 112, 104, 97]
+alpha name again: "alpha.txt"
+read_dir missing kind=NotFound raw=Some(2)
+"##;
+
 #[cfg(unix)]
 #[test]
 fn dir_entry_accessors_std_mir() {
@@ -544,7 +556,7 @@ fn dir_entry_accessors_std_mir() {
         "dir-entry-mir",
         setup_dir_entry,
         DIR_ENTRY_GUEST,
-        DIR_ENTRY_EXPECTED,
+        DIR_ENTRY_EXPECTED_MIR,
     );
 }
 

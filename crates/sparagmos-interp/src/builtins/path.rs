@@ -850,14 +850,19 @@ impl<'a> Interpreter<'a> {
     /// accessor copies the name's bytes out of the
     /// `CString`, and the metadata accessor stats the
     /// name against the stream's descriptor. The stream
-    /// word itself is null: the snapshot's iteration
-    /// state lives in the modelled `ReadDir` value, not
-    /// behind the pointer, and the only body that reads
-    /// the word passes it to the libc `dirfd` leaf, which
-    /// no claim serves.
+    /// word is the directory's guest descriptor (the
+    /// file-table id the snapshot's open registered, or
+    /// zero when that open failed): the snapshot's
+    /// iteration state lives in the modelled `ReadDir`
+    /// value, not behind the pointer, and the only body
+    /// that reads the word passes it to the libc `dirfd`
+    /// leaf, which answers the word back as the
+    /// descriptor the stat leaves resolve against the
+    /// recorded root.
     pub(super) fn dir_entry_value(
         &self,
         root: &[u8],
+        dir_id: u64,
         entry: &std::fs::DirEntry,
     ) -> InterpResult<Value> {
         let file_name = entry.file_name();
@@ -897,7 +902,7 @@ impl<'a> Interpreter<'a> {
                 // around the raw stream word.
                 Value::Enum {
                     variant: 0,
-                    fields: vec![Value::Uint(0)],
+                    fields: vec![Value::Uint(dir_id as u128)],
                 },
                 pathbuf_value(root),
             ],

@@ -883,6 +883,23 @@ impl<'a> Interpreter<'a> {
         id
     }
 
+    /// Record the root path of the directory opened for
+    /// a modelled `ReadDir` snapshot under the
+    /// directory's file-table id (see `dir_roots` in
+    /// `interp`): the `fstatat` leaf resolves the entry
+    /// names a directory entry's body stats against
+    /// this root.
+    pub(crate) fn register_dir_root(&self, id: u64, root: Vec<u8>) {
+        self.dir_roots.borrow_mut().insert(id, root);
+    }
+
+    /// The recorded root path of the directory the
+    /// file-table id `id` denotes, when the id is one a
+    /// modelled `ReadDir` snapshot opened.
+    pub(crate) fn dir_root(&self, id: u64) -> Option<Vec<u8>> {
+        self.dir_roots.borrow().get(&id).cloned()
+    }
+
     /// Whether table id `id` currently names an open file.
     pub(crate) fn has_file(&self, id: u64) -> bool {
         self.files.borrow().contains_key(&id)
@@ -1159,6 +1176,7 @@ impl<'a> Interpreter<'a> {
             DescRoute::Closed => false,
             DescRoute::File(id) => {
                 self.desc_routes.borrow_mut().remove(&fd);
+                self.dir_roots.borrow_mut().remove(&id);
                 self.file_handle_closed(id);
                 true
             }

@@ -8,17 +8,23 @@
 //! (see `dir_entry_value`) -- so the entry bodies read
 //! the values they were compiled against.
 //!
-//! Over that layout one of the three census accessors
-//! retires (see `mir_std_fs_kind`):
+//! Over that layout two of the three census accessors
+//! retire (see `mir_std_fs_kind`):
 //!
 //! - `DirEntry::file_name`'s body copies the name's
 //!   bytes out of the entry's `CString`; it runs under
 //!   the sysroot and agrees with the native run byte
 //!   for byte, including names that are not valid
 //!   UTF-8.
+//! - `DirEntry::metadata`'s body reads the layout and
+//!   stats the name through the libc leaves the shim
+//!   layer serves as host calls (`dirfd`, the statx
+//!   syscall and its `fstatat` fallback); it runs
+//!   under the sysroot with std's own `lstat`
+//!   semantics.
 //!
-//! The other two stay claimed, each stopped past the
-//! layout read (measured against this layout, in both
+//! The third stays claimed, stopped past the layout
+//! read (measured against this layout, in both
 //! directions):
 //!
 //! - `DirEntry::path`'s body copies the entry's `Arc`
@@ -29,20 +35,18 @@
 //!   found unsigned integer`). The handle allocation
 //!   is nested in a shim-built aggregate; an `Arc`
 //!   field a guest body builds itself copies fine.
-//! - `DirEntry::metadata`'s body stats the name
-//!   through the libc `dirfd` leaf, which no claim
-//!   serves -- the same unclaimed-libc-leaf stop as
-//!   the family's open and create entries.
 //!
-//! Both stay served by their models in every
-//! configuration, so the guests below assert the two
-//! driver configurations agree everywhere, with the
-//! one measured divergence pinned: the modelled
-//! `DirEntry::metadata` follows symlinks (it answers
-//! with the host metadata of the entry's path) where
-//! std's entry metadata is the path's `lstat`; the
-//! `link.txt` row is pinned as the model prints it,
-//! in both configurations.
+//! The path accessor stays served by its model in
+//! every configuration, so the guests below assert
+//! the two driver configurations agree everywhere,
+//! with the one measured divergence pinned per
+//! configuration: the modelled `DirEntry::metadata`
+//! follows symlinks (it answers with the host
+//! metadata of the entry's path) where std's entry
+//! metadata is the path's `lstat`; the `link.txt`
+//! row is the model's followed answer in the default
+//! configuration and the native `lstat` answer under
+//! the sysroot.
 //!
 //! The guests work on relative paths inside a fresh
 //! scratch directory per run (the driver runs with
@@ -303,8 +307,10 @@ fn main() {
 
 // The `link.txt` row is the modelled metadata's
 // symlink-following answer (the target's facts), not
-// the native `lstat` row: pinned in both
-// configurations, as in `driver_fs_retire`.
+// the native `lstat` row: pinned for the default
+// configuration, as in `driver_fs_retire`. Under the
+// sysroot the retired body answers with the native
+// `lstat` row (see `ACCESSORS_EXPECTED_MIR`).
 #[cfg(unix)]
 const ACCESSORS_EXPECTED: &str = concat!(
     "name=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\" path=\"listing/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\" len=1 file=true dir=false sym=false\n",
@@ -318,13 +324,25 @@ const ACCESSORS_EXPECTED: &str = concat!(
 );
 
 #[cfg(unix)]
+const ACCESSORS_EXPECTED_MIR: &str = concat!(
+    "name=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\" path=\"listing/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.txt\" len=1 file=true dir=false sym=false\n",
+    "name=\"alpha.txt\" path=\"listing/alpha.txt\" len=5 file=true dir=false sym=false\n",
+    "name=\"bad-\\xFF\\xFE-name\" path=\"listing/bad-\\xFF\\xFE-name\" len=1 file=true dir=false sym=false\n",
+    "name=\"beta.rs\" path=\"listing/beta.rs\" len=0 file=true dir=false sym=false\n",
+    "name=\"link.txt\" path=\"listing/link.txt\" len=9 file=false dir=false sym=true\n",
+    "name=\"sub\" path=\"listing/sub\" len=dir file=false dir=true sym=false\n",
+    "name=\"with space.txt\" path=\"listing/with space.txt\" len=1 file=true dir=false sym=false\n",
+    "read_dir missing kind=NotFound raw=Some(2)\n",
+);
+
+#[cfg(unix)]
 #[test]
 fn dir_entry_accessors_std_mir() {
     assert_mir_output(
         "accessors-mir",
         setup_listing,
         ACCESSORS_GUEST,
-        ACCESSORS_EXPECTED,
+        ACCESSORS_EXPECTED_MIR,
     );
 }
 

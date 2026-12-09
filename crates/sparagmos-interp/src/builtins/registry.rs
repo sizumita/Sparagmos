@@ -195,7 +195,9 @@ pub enum Builtin {
     DirEntryFileName,
     /// `std::fs::DirEntry::metadata(&entry) ->
     /// io::Result<Metadata>`: the host metadata of the entry's
-    /// path, following symlinks as std's does.
+    /// full path, following symlinks (std's own entry
+    /// metadata does not follow them; the divergence is
+    /// pinned in the driver's fs retirement battery).
     DirEntryMetadata,
     /// A `std::sys::fs` leaf operation, performed on the host
     /// filesystem: the arguments and results are plain values
@@ -1191,9 +1193,13 @@ pub enum Builtin {
     /// exports one and the host call otherwise (see
     /// [`rng_trait_method`] and `builtins::random`).
     RngFillBytes,
-    /// `libc::syscall(SYS_getrandom, buf, len, flags)`:
-    /// the raw host `getrandom` draw (see
-    /// `builtins::random`).
+    /// `libc::syscall(number, ...)`: the raw syscall
+    /// surface, of which two numbers are served:
+    /// `SYS_getrandom`, the raw host `getrandom` draw
+    /// (see `builtins::random`), and `SYS_statx`, the
+    /// host metadata answer std's metadata bodies probe
+    /// (see `exec_syscall_statx` in `builtins::libc_sys`).
+    /// Any other number is an explicit unsupported call.
     LibcSyscall,
     /// `alloc::io::error::custom_owner_from_box(kind, error)`:
     /// build the `Custom` payload of an `io::Error::new` (its
@@ -2305,6 +2311,41 @@ pub enum Builtin {
     /// command is an explicit unsupported call (see
     /// `exec_libc_fcntl` in `builtins::libc_sys`).
     LibcFcntl,
+    /// `libc::open64(path, flags, mode) -> c_int` (and
+    /// its `open` spelling): the host open itself, with
+    /// the caller's own flag word (see `exec_libc_open`
+    /// in `builtins::libc_sys`): the host descriptor is
+    /// wrapped in the file table and the guest answers
+    /// the table id, the number every other descriptor
+    /// call routes by; a failure answers -1 with the
+    /// host errno recorded in the errno cell.
+    LibcOpen,
+    /// `libc::mkdir(path, mode) -> c_int`: the host call
+    /// itself (see `exec_libc_mkdir` in
+    /// `builtins::libc_sys`): 0 on success, -1 with the
+    /// host errno recorded in the errno cell on failure.
+    LibcMkdir,
+    /// `libc::dirfd(dirp) -> c_int`: the descriptor the
+    /// directory stream denotes (see `exec_libc_dirfd`
+    /// in `builtins::libc_sys`): the modelled `ReadDir`
+    /// snapshot records the opened directory's guest
+    /// descriptor as the stream word, and this call
+    /// answers it back; a word naming no open directory
+    /// answers -1 with `EBADF`.
+    LibcDirfd,
+    /// `libc::fstatat64(dirfd, path, stat, flags) ->
+    /// c_int`: the host metadata of the entry the path
+    /// names against the directory descriptor, written
+    /// into the guest's `stat` struct (see
+    /// `exec_libc_fstatat` in `builtins::libc_sys`); -1
+    /// with the host errno recorded on failure.
+    LibcFstatat,
+    /// `libc::fstat64(fd, stat) -> c_int`: the host
+    /// metadata of the open file the descriptor denotes,
+    /// written into the guest's `stat` struct (see
+    /// `exec_libc_fstat` in `builtins::libc_sys`); -1
+    /// with the host errno recorded on failure.
+    LibcFstat,
     /// The `nftw` of glibc 2.2.5, reached through a
     /// versioned-symbol extern declaration
     /// (`#[link_name = "nftw@GLIBC_2.2.5"]`): walk the

@@ -8137,3 +8137,127 @@ shape, which no kernel exercises.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-09 — phase 2, pass 77 (the libc filesystem leaves join the shim layer; (b)-9 FsOpen / FsDirCreate / DirEntryMetadata retire)
+
+This pass retires the three remaining census
+(b)-9 kinds that bottomed out in unclaimed libc
+leaves. The leaves are inside the shim boundary
+the migration keeps (the libc syscall layer), so
+they are registered as shims that make the host
+calls themselves, and the std bodies above them
+run unchanged:
+
+- `LibcOpen` (`open` / `open64` in their libc
+  spellings): the host open with the guest's
+  flags and mode verbatim; the descriptor it
+  returns enters the interpreter's file table as
+  itself, so the descriptor routing every other
+  file consumer uses applies to body-opened
+  files unchanged.
+- `LibcMkdir`: the host `mkdir` with the guest's
+  mode.
+- `LibcDirfd`: the descriptor a directory stream
+  denotes. The modelled `ReadDir` snapshot's
+  stream word is now the directory's own table
+  descriptor — the snapshot producer opens the
+  directory once and records its root path in a
+  per-interpreter table (`dir_roots`) — and
+  `dirfd` answers that descriptor back.
+- `LibcFstatat` / `LibcFstat` (`fstatat64`,
+  `fstat64` and their base spellings) and the
+  `SYS_statx` number of the raw `syscall` entry:
+  the host metadata of the named entry, resolved
+  against the descriptor (a file descriptor's own
+  entry, a snapshot directory's recorded root, or
+  the host working directory), written into the
+  guest's `stat` / `statx` struct in the layout
+  std's own `FileAttr` construction reads. The
+  stat struct construction is shared with the
+  modelled metadata entry (`stat_struct_value`).
+
+Two shared judgements the bodies needed:
+
+- A descriptor argument can arrive behind
+  reference layers — a field read out of an
+  aggregate held as a value hands back a
+  reference to the field, and the stored scalar
+  can itself be an address-form reference to the
+  word (the snapshot's stream word reaches
+  `dirfd` exactly so). `word_arg` peels the
+  layers to the scalar.
+- An adapter step over an `Ancestors` state
+  (`next_on_state`) had no arm for the tag,
+  though the place-based step serves it: std's
+  own `create_dir_all` body collects the
+  uncreated ancestors through a `take`, which
+  stopped there in both configurations. The arm
+  now delegates to the same `ancestors_step`.
+
+All three kinds join `mir_std_fs_kind`:
+`FsOpen`, `FsDirCreate` and `DirEntryMetadata`
+retire. The census retireable backlog goes
+58 → 55 and the (b)-9 remainder goes 4 → 1
+(`DirEntryPath`, whose blocker is the nested
+handle copy, a different judgement).
+
+With the metadata body running, the modelled
+`DirEntry::metadata` divergence closes under
+the sysroot: the body stats with
+`AT_SYMLINK_NOFOLLOW`, so the symlink row is
+now the native `lstat` answer there, and the
+batteries pin it per configuration (the model
+still follows symlinks in the default
+configuration).
+
+The battery `driver_libc_fs` (5 tests) pins the
+open/create/append/truncate lifecycle, the
+mkdir surface and the entry metadata surface
+exact in both configurations (the metadata
+guest's symlink row per configuration).
+`driver_fs_retire` and `driver_dir_entry` pin
+the split metadata row the same way. The
+builtins pin test asserts the three retirements
+and the `DirEntryPath` keep.
+
+Two stops measured during the work are
+pre-existing and unchanged by this pass, each
+verified identical on the base: a guest
+`File::read_to_string` into a guest-owned
+`String` stops at the modelled consumer's
+abstract-string expectation under the sysroot
+(with the modelled open as well as the retired
+one), and in the default configuration a
+`DirEntry::file_type` call after a
+`DirEntry::metadata` call on the same entry
+finds no converted body.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,155 passed / 0 failed — the base's 3,150 plus
+the 5 new battery tests, reconciling exactly.
+Workspace 967 passed / 0 failed — the base's
+967 in total.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while two sibling lanes' work
+shared the host: the large kernels read above
+their quiet ranges under that load, the small
+kernels sit in them. No kernel exercises the
+filesystem leaves or the producer change.
+
+| kernel | legacy ea7df229 | pass 74 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 25.93 s | 12.26 s | 2.05x |
+| fib_rec | 9.758 s | 32.79 s | 16.93 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.52 s | 10.36 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.42 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.58x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.76 s | 2.74x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.08x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
