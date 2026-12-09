@@ -1095,6 +1095,40 @@ mod tests {
         assert!(mir_std_retires_claim("std::sync::Barrier::wait"));
     }
 
+    /// The range leaf family retires under a MIR
+    /// sysroot: the `RangeInclusive::new` constructor
+    /// claim and the range `contains` claims. The
+    /// operator leaves measured with the family do
+    /// NOT retire: `IntBitOp` / `SaturatingArith`
+    /// claim only compiler-intrinsic names, which
+    /// have no body to demand in any configuration
+    /// (see `mir_std_range_kind` in `lookup`).
+    #[test]
+    fn mir_std_retires_range_family_but_not_the_intrinsic_operator_leaves() {
+        assert!(mir_std_retires_claim(
+            "core::ops::RangeInclusive::new"
+        ));
+        assert!(mir_std_retires_claim("core::ops::Range::contains"));
+        assert!(mir_std_retires_claim(
+            "core::ops::RangeInclusive::contains"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::ops::RangeFrom::contains"
+        ));
+        assert!(mir_std_retires_claim("core::ops::RangeTo::contains"));
+        assert!(mir_std_retires_claim(
+            "core::ops::RangeToInclusive::contains"
+        ));
+        assert!(!mir_std_retires_claim("core::intrinsics::ctpop"));
+        assert!(!mir_std_retires_claim("core::intrinsics::ctlz"));
+        assert!(!mir_std_retires_claim(
+            "core::intrinsics::saturating_add"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::intrinsics::saturating_sub"
+        ));
+    }
+
     #[test]
     fn mir_std_retires_to_string_with_the_alloc_family() {
         assert!(mir_std_retires_claim(
