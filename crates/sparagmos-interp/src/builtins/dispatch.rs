@@ -4985,7 +4985,7 @@ impl<'a> Interpreter<'a> {
             Builtin::DirEntryPath | Builtin::DirEntryFileName => {
                 arity(1)?;
                 let entry = self.resolve_value(frames, &vals[0])?;
-                let (path, name) = dir_entry_parts(&entry).ok_or_else(|| {
+                let (path, name) = self.dir_entry_parts(&entry).ok_or_else(|| {
                     InterpError::type_mismatch(
                         format!("builtin {name}"),
                         "a directory entry value",
@@ -5001,7 +5001,7 @@ impl<'a> Interpreter<'a> {
             Builtin::DirEntryMetadata => {
                 arity(1)?;
                 let entry = self.resolve_value(frames, &vals[0])?;
-                let (path, _) = dir_entry_parts(&entry).ok_or_else(|| {
+                let (path, _) = self.dir_entry_parts(&entry).ok_or_else(|| {
                     InterpError::type_mismatch(
                         format!("builtin {name}"),
                         "a directory entry value",

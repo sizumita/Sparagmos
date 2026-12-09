@@ -8038,3 +8038,102 @@ the readings sit in the standing ranges.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-09 — phase 2, pass 74 (the read_dir snapshot builds the real DirEntry layout; (b)-9 remainder)
+
+This pass re-measures census family (b)-9's
+`DirEntry` accessors on the current main. The
+modelled `ReadDir` snapshot producer now builds
+each entry in std's real layout — the public
+one-field wrapper around the sys entry, whose
+fields are the shared `Arc<InnerReadDir>` handle
+(the directory stream word and the root path),
+the minimal dirent (the inode and the type byte)
+and the owned `CString` name — where it
+previously built the (full path, file name) pair
+the modelled accessors read. The modelled
+accessors now read the two facts they need out of
+the real layout (the root from the handle, the
+name out of the `CString`), so the default
+configuration's behaviour is unchanged.
+
+Over that layout one claim retires:
+`DirEntryFileName` joins `mir_std_fs_kind`. Its
+body copies the name's bytes out of the entry's
+`CString`, and it agrees with the native run byte
+for byte, including names that are not valid
+UTF-8. The census retireable backlog goes
+62 → 61 and the (b)-9 remainder goes 5 → 4.
+
+The kept claims, each with its blocker measured
+against the new layout (both stops moved past
+the layout read itself, which now succeeds):
+
+- `DirEntryPath`: the body's first step copies
+  the entry's `Arc` field out of the aggregate,
+  and that copy reads back as the bare address
+  word instead of the handle aggregate
+  (`type mismatch in assignment: expected
+  Adt("std::ptr::NonNull"), found unsigned
+  integer`). The handle allocation is nested in
+  a shim-built aggregate; an `Arc` field a guest
+  body builds itself copies fine, so the stop is
+  the value form of a nested handle, not the
+  layout.
+- `DirEntryMetadata`: the body stats the name
+  through the libc `dirfd` leaf, which no claim
+  serves — the same unclaimed-libc-leaf stop as
+  the family's open and create entries.
+
+The modelled `DirEntry::metadata` divergence is
+unchanged: it still answers with the host
+metadata of the entry's path (following
+symlinks) where the native entry metadata is
+the `lstat`; the battery pins the model's row in
+both configurations.
+
+The battery `driver_dir_entry` (4 tests) pins
+the retired file-name surface exact in both
+configurations (including a non-UTF-8 name, a
+name with a space and a 104-byte name), the
+kept claims' model-served surface exact, and
+the missing-directory error row. The builtins
+pin test asserts the one retirement and the two
+keeps.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,136 passed / 1 failed — the base's 3,133 plus
+the 4 new battery tests, reconciling exactly;
+the one failure is
+`collected_large_child_stdout_stays_bounded`,
+whose guest was still running after seven
+minutes under the host's shared load and was
+killed, the documented behaviour of that test
+in this environment; rerun standalone, its
+binary passes 3 / 0. Workspace 967 passed /
+0 failed — the base's 967 in total.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while two sibling lanes' full
+suites shared the host: the large kernels read
+far above their standing ranges under that
+load, the small kernels sit in them. The
+changes are the snapshot producer's value
+shape, which no kernel exercises.
+
+| kernel | legacy ea7df229 | pass 70 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.73 s | 25.93 s | 4.33x |
+| fib_rec | 9.758 s | 16.75 s | 32.79 s | 3.36x |
+| matmul_kernel | 5.350 s | 10.10 s | 10.52 s | 1.97x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.69x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.28 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
