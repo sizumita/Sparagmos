@@ -1389,20 +1389,49 @@ impl<'a> Interpreter<'a> {
         id: u64,
         projection: &[RefProj],
     ) -> Vec<RefProj> {
+        // The rules compose: a pointer displaced from an
+        // already displaced base carries one byte offset
+        // per displacement (a scan over a sub-slice of a
+        // path's buffer forms exactly it), and folding the
+        // first displacement can expose the next one's
+        // prefix in the folded form, so the translation
+        // runs to a fixed point. Each folding pass removes
+        // one byte-offset step and the field-first pass
+        // fires at most once ahead of them, so the loop
+        // terminates.
+        let mut current = projection.to_vec();
+        while let Some(next) = self.elem_block_projection_once(id, &current) {
+            if next == current {
+                break;
+            }
+            current = next;
+        }
+        current
+    }
+
+    fn elem_block_projection_once(
+        &self,
+        id: u64,
+        projection: &[RefProj],
+    ) -> Option<Vec<RefProj>> {
         if self.is_elem_block(id) {
             if let Some(RefProj::ByteOffset(d)) = projection.first() {
                 if let Ok(i) = usize::try_from(*d) {
                     let mut out = vec![RefProj::Index(i)];
                     out.extend_from_slice(&projection[1..]);
-                    return out;
+                    return Some(out);
                 }
             }
-            // A byte displacement behind leading element
-            // steps that all denote the block's first
-            // element (a buffer pointer formed as the
-            // block's element 0, then offset in bytes by a
-            // raw-pointer add -- the shape a vector's
-            // `as_mut_ptr().add(len)` takes at O3): the
+            // A byte displacement behind leading steps
+            // that all denote position zero (a buffer
+            // pointer formed as the block's element 0 --
+            // by an element step, or by the field-0 entries
+            // of the pointee's own wrapper chain, which
+            // start at the block's base -- then offset in
+            // bytes by a raw-pointer add -- the shape a
+            // vector's `as_mut_ptr().add(len)` takes at
+            // O3, and the shape a path's byte scan forms
+            // through the `Path`/`OsStr` field chain): the
             // steps before the displacement contribute
             // position zero, so the whole prefix is the
             // displacement's own byte position.
@@ -1410,10 +1439,76 @@ impl<'a> Interpreter<'a> {
                 .iter()
                 .position(|s| matches!(s, RefProj::ByteOffset(_)))
             {
+                // A byte displacement behind a leading
+                // element step and the field-0 entries of
+                // that element's wrapper chain (a pointer
+                // formed at element `k` of the block -- a
+                // sub-slice's start -- then offset in
+                // bytes: a byte scan over a path's
+                // file-name part forms exactly it): the
+                // prefix denotes element position `k`, and
+                // the displacement folds into it in the
+                // block's recorded element width -- one
+                // byte wide, the sum itself; wider, the
+                // byte position the pair denotes, folded
+                // only where it names a whole element.
+                // With no width on record the pair's
+                // denomination is unjudged and the
+                // projection keeps its form.
+                if at > 0 {
+                    let lead = match (projection.first(), &projection[at]) {
+                        (
+                            Some(RefProj::Index(k)),
+                            RefProj::ByteOffset(d),
+                        ) if *k > 0
+                            && projection[1..at]
+                                .iter()
+                                .all(|s| matches!(s, RefProj::Field(0))) => {
+                            Some((*k as u64, *d))
+                        }
+                        _ => None,
+                    };
+                    if let Some((k, d)) = lead {
+                        if let Ok(i) = u64::try_from(d) {
+                            let width = self.elem_block_width(id).or_else(|| {
+                                match self.alloc_ty(id) {
+                                    Some(
+                                        Ty::Array(elem, _)
+                                        | Ty::Slice(elem),
+                                    ) => self.ty_size_full(&elem),
+                                    Some(t) => self.ty_size_full(&t),
+                                    None => None,
+                                }
+                            });
+                            let folded = match width {
+                                Some(1) => k.checked_add(i),
+                                Some(size) => k
+                                    .checked_mul(size)
+                                    .and_then(|bytes| bytes.checked_add(i))
+                                    .filter(|bytes| bytes % size == 0)
+                                    .map(|bytes| bytes / size),
+                                None => None,
+                            };
+                            if let Some(idx) = folded {
+                                if let Ok(idx) = usize::try_from(idx) {
+                                    let mut out =
+                                        vec![RefProj::Index(idx)];
+                                    out.extend_from_slice(
+                                        &projection[at + 1..],
+                                    );
+                                    return Some(out);
+                                }
+                            }
+                        }
+                    }
+                }
                 if at > 0
-                    && projection[..at]
-                        .iter()
-                        .all(|s| matches!(s, RefProj::Index(0)))
+                    && projection[..at].iter().all(|s| {
+                        matches!(
+                            s,
+                            RefProj::Index(0) | RefProj::Field(0)
+                        )
+                    })
                 {
                     if let RefProj::ByteOffset(d) = projection[at] {
                         if let Ok(i) = usize::try_from(d) {
@@ -1440,7 +1535,7 @@ impl<'a> Interpreter<'a> {
                                 folded.unwrap_or(i as u64) as usize,
                             )];
                             out.extend_from_slice(&projection[at + 1..]);
-                            return out;
+                            return Some(out);
                         }
                     }
                 }
@@ -1464,10 +1559,10 @@ impl<'a> Interpreter<'a> {
             ) {
                 let mut out = vec![RefProj::Index(0)];
                 out.extend_from_slice(projection);
-                return out;
+                return Some(out);
             }
         }
-        projection.to_vec()
+        None
     }
 
     /// Mark element block `id` as demoted from guest

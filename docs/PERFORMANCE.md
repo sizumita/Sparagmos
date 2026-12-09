@@ -8239,6 +8239,129 @@ the 5 new battery tests, reconciling exactly.
 Workspace 967 passed / 0 failed — the base's
 967 in total.
 
+## 2026-12-09 — phase 2, pass 78 (the PathBuf mutation family: the fat length, the element-block projection translation and the block-denominated address; (b)-3 remainder)
+
+This pass retires seven of the eight remaining
+kinds of census family (b)-3: the push interlocked
+set (`PathBufNew`, `PathBufPush`,
+`PathBufSetFileName`, `PathJoin`,
+`SysPathAbsolute`), `PathBufPop` and
+`PathBufSetExtension`. Under the MIR sysroot their
+collected bodies now serve end to end, over buffers
+built by `new`, by `from` and by the bodies
+themselves, in chained mutation sequences. The
+census retireable backlog goes 55 → 48 and the
+(b)-3 remainder goes 8 → 1.
+
+Three denomination judgements carry the family,
+each a shared judgement, none of them path-shaped:
+
+* The constant index in `_push`'s inlined
+  `as_encoded_bytes().last()` — `(*p).0.0[len - 1]`
+  through a pointer-to-pointer cast over a `*const
+  Path` — resolved against the descended first
+  byte, which has no length, because the place
+  projection's field step dropped the fat length
+  the deref step had recorded. A field step into an
+  unsized slice tail (a one-field wrapper chain
+  ending in a slice) now keeps the recorded fat
+  length, and the index prices against it (the
+  `Field` arm of the place projection, with the
+  `unsized_slice_tail` judgement beside
+  `adt_field_ty`).
+* The backward scans (`Components`'
+  `parse_next_component_back`,
+  `rsplit_file_at_dot`, `pop`'s truncation) read
+  bytes through pointers displaced in bytes from an
+  element position of the buffer's element block —
+  a leading element step followed by field-0
+  entries of the `Path` / `OsStr` wrapper chain,
+  then a byte displacement. The element-block
+  projection translation now folds those shapes
+  into the block position they denote: position-zero
+  prefixes accept field-0 entries beside the
+  element-0 step, a leading element step with
+  field-0 entries behind it folds in the block's
+  recorded element width (width 1 folds directly;
+  a wider element folds only at an element
+  boundary), and the translation iterates to a
+  fixed point, because a scan over a sub-slice
+  composes one displacement on another (the stem
+  scan's pointer is displaced from the
+  already-displaced file-name base).
+* `_set_extension`'s truncate length is pointer
+  address arithmetic — the stem end's address minus
+  the buffer start's. Priced by the generic walks,
+  an element step denominates by the leaf type
+  alone, and the stem pointer's leaf is
+  type-erased (unit), so the position collapsed
+  onto its trailing displacement and the body
+  truncated at the wrong length, silently. An
+  element block's address now prices first through
+  the same projection translation, walked from the
+  block's element sequence (the recorded type, else
+  a sequence of the recorded element width); the
+  generic walks serve everything else unchanged.
+
+One kind stays claimed: `PathWithExtension`. Its
+body builds its buffer through
+`PathBuf::with_capacity` and
+`extend_from_slice_unchecked`, and over that
+buffer form two stops remain, both in the
+with-capacity form rather than in the
+denominations above: `rsplit_file_at_dot`'s
+`== b".."` guard loads the file name's first two
+bytes as one word (a `[u8; 2]` to `u16`
+transmute), and over the bulk-copied buffer that
+load collapses to the first byte; and
+`set_extension` over a with-capacity-built buffer
+misprices the stem end's address (a with-capacity
+buffer pushed to `a/b.txt`, then set to extension
+`rs`, yields `a/b.txt.rs`). The second is also
+`PathBufSetExtension`'s remainder for that one
+construction route: over buffers built from a
+slice or through `to_path_buf` it serves, in both
+configurations. The with-capacity buffer form is
+recorded as its own family.
+
+Two side effects of the shared judgements,
+measured and pinned in `driver_path_denom`: the
+boxed `file_stem` read, recorded as stopping at
+the displaced read, now serves (the translation
+prices its scan); and the `extension` read over a
+boxed base serves in isolation but still stops in
+the name / stem / extension sequence over one
+boxed value, in the slice-elements read over the
+form the earlier reads leave behind — the
+boxed-base remainder of the extraction family,
+unchanged in kind.
+
+The battery `driver_path_mutation_retire`
+(12 tests) pins the retired surface exact in both
+configurations: pushes from `new` and from a
+slice (trailing-separator and empty pushes),
+chained pops to the empty buffer and to the root,
+the `set_extension` edges (replace, clear,
+append, hidden file), a twelve-step mutation
+chain (push, join, set_file_name, pop,
+set_extension, absolute, rooted push, pop),
+`std::path::absolute`, and `with_extension`'s
+model-served surface under both arrangements. The
+existing `driver_path_retire` MIR mutation guest
+now runs the full chained sequence the default
+guest runs (it was limited to one mutation per
+fresh buffer while the claims stood). The
+builtins pin test asserts the seven retirements
+and the one keep.
+
+Suites, recounted from the raw `test result`
+lines with SPARAGMOS_MIR_SYSROOT unset: driver
+3,163 passed / 0 failed — the base's 3,150 plus
+the 12 new battery tests and the one new
+`driver_path_denom` pin, reconciling exactly.
+Workspace 967 passed / 0 failed — the base's 967
+in total.
+
 End-to-end driver runs (`sparagmos-driver run`,
 release, gpu-3070; large kernels median of 3,
 small median of 5), measured directly with the
@@ -8258,6 +8381,22 @@ filesystem leaves or the producer change.
 | matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.58x |
 | vec_push_sum_s | 0.279 s | 0.79 s | 0.76 s | 2.74x |
 | string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.08x |
+release driver on a quiet host: every kernel sits
+in its standing range. No kernel exercises the
+path surface; the projection translation runs on
+read and write paths generally, and the ranges
+show no movement from it.
+
+| kernel | legacy ea7df229 | pass 70 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.73 s | 12.16 s | 2.03x |
+| fib_rec | 9.758 s | 16.75 s | 16.65 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.10 s | 10.30 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.41 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.56x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.76 s | 2.71x |
+| string_concat_s | 0.267 s | 0.28 s | 0.28 s | 1.04x |
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.

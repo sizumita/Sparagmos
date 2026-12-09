@@ -815,22 +815,36 @@ mod tests {
         assert!(mir_std_retires_claim("std::path::Path::components"));
         assert!(mir_std_retires_claim("std::path::Path::is_file"));
         assert!(mir_std_retires_claim("std::path::Path::to_path_buf"));
-        assert!(!mir_std_retires_claim(
-            "std::sys::path::unix::absolute"
-        ));
         assert!(mir_std_retires_claim("std::path::Path::parent"));
         assert!(mir_std_retires_claim("std::path::Path::file_stem"));
         assert!(mir_std_retires_claim(
             "std::path::PathBuf::into_boxed_path"
         ));
-        // The entries whose collected bodies stop on shapes
-        // the modelled entries serve stay claimed (see
-        // `mir_std_path_kind`).
-        assert!(!mir_std_retires_claim("std::path::PathBuf::_push"));
-        assert!(!mir_std_retires_claim("std::path::PathBuf::pop"));
-        assert!(!mir_std_retires_claim(
-            "std::path::PathBuf::set_extension"
+        // The mutation entries retire with the
+        // denomination judgements in `mir_std_path_kind`:
+        // the push interlocked set, the pop and the
+        // extension setter.
+        assert!(mir_std_retires_claim("std::path::PathBuf::_push"));
+        assert!(mir_std_retires_claim("std::path::PathBuf::pop"));
+        assert!(mir_std_retires_claim(
+            "std::path::PathBuf::_set_extension"
         ));
+        assert!(mir_std_retires_claim(
+            "std::path::PathBuf::_set_file_name"
+        ));
+        assert!(mir_std_retires_claim("std::path::Path::_join"));
+        assert!(mir_std_retires_claim("std::path::PathBuf::new"));
+        assert!(mir_std_retires_claim(
+            "std::path::PathBuf::with_capacity"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::sys::path::unix::absolute"
+        ));
+        // `with_extension` stays claimed: its body builds
+        // its buffer through `with_capacity` and an
+        // unchecked extend, and over that buffer form the
+        // stem scan's two-byte load and the stem end's
+        // address still stop (see `mir_std_path_kind`).
         assert!(!mir_std_retires_claim(
             "std::path::Path::with_extension"
         ));

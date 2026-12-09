@@ -7,11 +7,14 @@
 //! are converted from the sysroot's MIR and executed by
 //! the interpreter, over the real `PathBuf` layout (an
 //! `OsString` over the `Vec<u8>` storage). The extraction
-//! and mutation entries stay claimed even under the
-//! sysroot (their collected bodies stop on shapes the
-//! modelled entries serve; see `mir_std_path_kind`), so
-//! the guests below exercise the two arrangements side by
-//! side and assert they agree. These tests assert the
+//! entries retired with the denomination judgements, and
+//! the mutation entries (`new`, `push`, `set_file_name`,
+//! `join`, `pop`, `set_extension`) with the fat-length,
+//! element-block projection and address denominations
+//! (see `mir_std_path_kind`); `with_extension` stays
+//! claimed, so its lines below are served by the model
+//! under both arrangements. The guests assert the two
+//! arrangements agree. These tests assert the
 //! exact stdout of guests whose path arguments are
 //! runtime values (`std::hint::black_box` keeps rustc
 //! from folding the operations into constants, which
@@ -389,56 +392,17 @@ we2="/a/b.log"
 we3="/a/.hidden.x"
 "#;
 
-/// The mutation surface under the MIR sysroot: one
-/// mutation per fresh buffer. (A second mutation of a
-/// buffer a mutation already rewrote stops in the
-/// modelled entries' buffer judgement -- identically in
-/// the pre-retirement configuration, so the shape is not
-/// part of this guest; the default-configuration guest
-/// above covers the full sequence, where the models serve
-/// every step over their own forms.)
-const MUTATION_MIR_GUEST: &str = r#"
-use std::path::{Path, PathBuf};
-
-fn main() {
-    let mut buf = PathBuf::new();
-    buf.push(std::hint::black_box("/abs"));
-    println!("push_abs={buf:?}");
-    let mut buf2 = PathBuf::from("/abs");
-    buf2.push("rel");
-    println!("push_rel={buf2:?}");
-    let mut buf3 = PathBuf::from("/a/b");
-    println!("pop1={} now={buf3:?}", buf3.pop());
-    let j = Path::new("/a/b").join(std::hint::black_box("c/d"));
-    println!("join={j:?}");
-    let j2 = Path::new("/a/b").join("/x");
-    println!("join_abs={j2:?}");
-    let mut b2 = PathBuf::from("/a/b.txt");
-    println!("se1={} now={b2:?}", b2.set_extension("md"));
-    let mut b3 = PathBuf::from("/a/b.txt");
-    b3.set_file_name("z.rs");
-    println!("sfn={b3:?}");
-    println!("we={:?}", Path::new("/a/b.txt").with_extension("log"));
-    println!("we2={:?}", Path::new("/a/b").with_extension("log"));
-    println!("we3={:?}", Path::new("/a/.hidden").with_extension("x"));
-}
-"#;
-
-const MUTATION_MIR_EXPECTED: &str = r#"push_abs="/abs"
-push_rel="/abs/rel"
-pop1=true now="/a"
-join="/a/b/c/d"
-join_abs="/x"
-se1=true now="/a/b.md"
-sfn="/a/z.rs"
-we="/a/b.log"
-we2="/a/b.log"
-we3="/a/.hidden.x"
-"#;
-
+/// The mutation surface under the MIR sysroot runs the
+/// same chained sequence as the default guest: repeated
+/// pushes over one buffer (including the second push,
+/// whose separator scan prices the buffer's tail
+/// through the fat length), chained pops down to the
+/// root, and a second `set_extension` over the buffer
+/// the first one rewrote.
+///
 #[test]
 fn pathbuf_mutation_runs_std_mir() {
-    assert_mir_output("mutation-mir", MUTATION_MIR_GUEST, MUTATION_MIR_EXPECTED);
+    assert_mir_output("mutation-mir", MUTATION_GUEST, MUTATION_EXPECTED);
 }
 
 #[test]
