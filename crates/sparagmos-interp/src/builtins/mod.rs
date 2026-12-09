@@ -839,41 +839,38 @@ mod tests {
         ));
     }
 
-    /// The fs entry family's whole-file inners retire
-    /// under a MIR sysroot: their bodies compose the
-    /// `File` surface over the `OpenOptions` entry. The
-    /// open and create entries themselves do not
-    /// retire: the open body bottoms out in the libc
-    /// `open64` leaf and the create body in the libc
-    /// `mkdir`, neither of which any claim serves. The
-    /// Of the `DirEntry` accessors, the file-name entry
-    /// retires: the modelled `ReadDir` snapshot builds
-    /// std's real entry layout, and its body copies the
-    /// name's bytes out of the entry's `CString`. The
-    /// path and metadata entries do not retire: the
-    /// path body stops copying the entry's `Arc` field
-    /// out of the aggregate, and the metadata body
-    /// bottoms out in the libc `dirfd` leaf. The
-    /// `std::sys::fs` layer under all of them is the
-    /// shim boundary and stays claimed.
+    /// The fs entry family retires under a MIR
+    /// sysroot: the whole-file inners, the open and
+    /// create entries and the `DirEntry` file-name and
+    /// metadata accessors. Their bodies compose the
+    /// `File` surface over the `OpenOptions` entry and
+    /// bottom out in the libc leaves the shim layer
+    /// serves as host calls (`open64`, `mkdir`, `dirfd`,
+    /// the stat leaves, the `statx` syscall). Of the
+    /// `DirEntry` accessors only the path entry does
+    /// not retire: its body stops copying the entry's
+    /// `Arc` field out of the aggregate the modelled
+    /// `ReadDir` snapshot builds. The `std::sys::fs`
+    /// layer under all of them is the shim boundary
+    /// and stays claimed.
     #[test]
-    fn mir_std_retires_fs_entry_inners_only() {
+    fn mir_std_retires_fs_entry_family() {
         assert!(mir_std_retires_claim("std::fs::read::inner"));
         assert!(mir_std_retires_claim(
             "std::fs::read_to_string::inner"
         ));
         assert!(mir_std_retires_claim("std::fs::write::inner"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::fs::OpenOptions::_open"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::fs::DirBuilder::_create"
         ));
         assert!(!mir_std_retires_claim("std::fs::DirEntry::path"));
         assert!(mir_std_retires_claim(
             "std::fs::DirEntry::file_name"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::fs::DirEntry::metadata"
         ));
         assert!(!mir_std_retires_claim("std::sys::fs::metadata"));

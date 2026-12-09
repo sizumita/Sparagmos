@@ -12629,6 +12629,32 @@ impl<'a> Interpreter<'a> {
                 }
                 self.exec_libc_fcntl(frames, name, &vals)
             }
+            Builtin::LibcOpen => {
+                if vals.len() < 2 || vals.len() > 3 {
+                    return Err(InterpError::type_mismatch(
+                        format!("builtin {name}"),
+                        "2 to 3 argument(s)",
+                        format!("{} argument(s)", vals.len()),
+                    ));
+                }
+                self.exec_libc_open(frames, name, &vals)
+            }
+            Builtin::LibcMkdir => {
+                arity(2)?;
+                self.exec_libc_mkdir(frames, name, &vals)
+            }
+            Builtin::LibcDirfd => {
+                arity(1)?;
+                self.exec_libc_dirfd(frames, name, &vals)
+            }
+            Builtin::LibcFstatat => {
+                arity(4)?;
+                self.exec_libc_fstatat(frames, name, &vals)
+            }
+            Builtin::LibcFstat => {
+                arity(2)?;
+                self.exec_libc_fstat(frames, name, &vals)
+            }
             Builtin::LibcExecve => {
                 arity(3)?;
                 self.exec_libc_execve(frames, &vals)

@@ -1126,6 +1126,16 @@ pub struct Interpreter<'a> {
     /// Interior-mutable for the same reason as the file
     /// table.
     desc_routes: std::cell::RefCell<sparagmos_mir::FastMap<u64, DescRoute>>,
+    /// The root path of each directory a modelled
+    /// `ReadDir` snapshot opened (see `register_dir_root`
+    /// in `interp::state`): the snapshot records the
+    /// opened directory's file-table id as each entry's
+    /// stream word, the `dirfd` leaf answers that id, and
+    /// the `fstatat` leaf resolves a relative entry name
+    /// against the root recorded here. Keyed by the
+    /// file-table id. Interior-mutable for the same
+    /// reason as the file table.
+    dir_roots: std::cell::RefCell<sparagmos_mir::FastMap<u64, Vec<u8>>>,
     /// The file-table id of the `/dev/null` entry the
     /// standard-input model hands out while descriptor 0
     /// is closed (see `null_file_id` in `interp::state`):
@@ -2048,6 +2058,9 @@ impl<'a> Interpreter<'a> {
             getrandom_available: std::cell::Cell::new(true),
             urandom_ready: std::cell::Cell::new(false),
             desc_routes: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
+            dir_roots: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),
             null_file: std::cell::RefCell::new(None),

@@ -6,8 +6,14 @@
 //! (`dlopen` / `dlsym`), the descriptor calls that run on
 //! the interpreter's descriptor routing (`dup`, `dup2`,
 //! `close`, `pipe`, `fcntl`; see `desc_route` in
-//! `interp::state`), and the file-tree walk reached
-//! only under versioned symbols (`nftw`). A `strlen`
+//! `interp::state`), the filesystem leaves std's own
+//! bodies bottom out in (`open64`, `mkdir`, `dirfd`,
+//! `fstatat64` / `fstat64` and the `statx` number of
+//! the raw `syscall` entry registered in
+//! `builtins::random`; the host calls themselves,
+//! with the descriptor a host open returns entering
+//! the file table as itself), and the file-tree walk
+//! reached only under versioned symbols (`nftw`). A `strlen`
 //! the guest declares under a renamed symbol routes to
 //! the existing string-length model through the same
 //! link-symbol fallback in conversion.
@@ -62,6 +68,18 @@ const EBADF: i32 = 9;
 #[cfg(unix)]
 const EINVAL: i32 = 22;
 const EIO: i32 = 5;
+#[cfg(unix)]
+const ENOTDIR: i32 = 20;
+
+/// The host `statx` syscall number, the number
+/// [`Interpreter::exec_syscall_statx`] serves through
+/// the `LibcSyscall` entry.
+#[cfg(target_arch = "x86_64")]
+pub(super) const SYS_STATX: i128 = 332;
+#[cfg(target_arch = "aarch64")]
+pub(super) const SYS_STATX: i128 = 291;
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub(super) const SYS_STATX: i128 = -1;
 
 /// The `fcntl` commands the model answers.
 const F_GETFD: i64 = 1;
@@ -92,7 +110,61 @@ const FTW_PHYS: i128 = 1;
 #[cfg(unix)]
 const FTW_DEPTH: i128 = 8;
 
+/// A host path from guest path bytes: guest paths are
+/// host paths throughout the file model, and on a Unix
+/// host the bytes are the path unchanged.
+#[cfg(unix)]
+fn host_path_buf(bytes: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStringExt as _;
+    std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec()))
+}
+
 /// A numeric descriptor argument.
+/// A pointer-sized word argument of one of the
+/// filesystem leaves: the scalar itself, or the scalar
+/// behind reference layers -- a field read out of an
+/// aggregate held as a value hands back a reference to
+/// the field rather than the field's scalar, and the
+/// stored scalar can itself be a reference to the word
+/// (the `Dir` stream word of a read_dir snapshot
+/// arrives exactly so through `DirEntry::metadata`'s
+/// body). Peels reference layers until the scalar
+/// shows.
+fn word_arg(
+    interp: &Interpreter,
+    frames: &[Frame],
+    name: &str,
+    value: &Value,
+) -> InterpResult<i128> {
+    let mut current = value.clone();
+    for _ in 0..5 {
+        match &current {
+            Value::Int(v) => return Ok(*v),
+            Value::Uint(v) => return Ok(*v as i128),
+            // A raw pointer carried as an address: the
+            // address is the word itself (the snapshot's
+            // stream word reaches the leaf in this form).
+            Value::Ref(RefTarget::Address(a)) => return Ok(*a as i128),
+            Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. } => {
+                let target = interp.deref_value(frames, &current)?;
+                current = interp.read_resolved(frames, &target)?;
+            }
+            other => {
+                return Err(InterpError::type_mismatch(
+                    format!("builtin {name}"),
+                    "a descriptor word",
+                    other.kind_name(),
+                ));
+            }
+        }
+    }
+    Err(InterpError::type_mismatch(
+        format!("builtin {name}"),
+        "a descriptor word",
+        current.kind_name(),
+    ))
+}
+
 fn descriptor_arg(name: &str, value: &Value) -> InterpResult<i64> {
     match value {
         Value::Int(v) => Ok(*v as i64),
@@ -454,6 +526,339 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Int(0))
     }
 
+    /// `int open64(const char *, int, mode_t)` (and the
+    /// `open` spelling): the host open itself. The flag
+    /// word is the caller's own composition (std's open
+    /// body folds the access mode, the creation mode
+    /// and the custom flags into it before the call), so
+    /// the host descriptor the call returns is the
+    /// faithful outcome; it is wrapped in the file table
+    /// and the guest answers the table id, the number
+    /// the whole descriptor surface routes by (see
+    /// `register_file` in `interp::state`). A failure
+    /// answers -1 with the host errno in the errno cell,
+    /// the shape the caller's `cvt_r` reads back. Hosts
+    /// without the call (Windows has no `open64`) name
+    /// it unsupported.
+    pub(super) fn exec_libc_open(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (frames, name, vals);
+            return Err(unsupported(format!(
+                "call to {name}: the open leaf is not modelled on this host platform"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            let path = self.c_str_arg(frames, &vals[0])?;
+            let flags = as_i128(&vals[1], name)? as std::ffi::c_int;
+            let mode = if vals.len() > 2 {
+                as_i128(&vals[2], name)? as std::ffi::c_int
+            } else {
+                0
+            };
+            let fd = unsafe { host_open64(path.as_ptr(), flags, mode) };
+            if fd < 0 {
+                let code = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(EIO);
+                self.set_errno(frames, code)?;
+                return Ok(Value::Int(-1));
+            }
+            use std::os::fd::FromRawFd as _;
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            let id = self.register_file(file);
+            Ok(Value::Int(id as i128))
+        }
+    }
+
+    /// `int mkdir(const char *, mode_t)`: the host call
+    /// itself (see `exec_libc_open` for the ground
+    /// rule): 0 on success, -1 with the host errno in
+    /// the errno cell on failure.
+    pub(super) fn exec_libc_mkdir(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (frames, name, vals);
+            return Err(unsupported(format!(
+                "call to {name}: the mkdir leaf is not modelled on this host platform"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            let path = self.c_str_arg(frames, &vals[0])?;
+            let mode = as_i128(&vals[1], name)? as std::ffi::c_uint;
+            let result = unsafe { host_mkdir(path.as_ptr(), mode) };
+            if result != 0 {
+                let code = std::io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(EIO);
+                self.set_errno(frames, code)?;
+                return Ok(Value::Int(-1));
+            }
+            Ok(Value::Int(0))
+        }
+    }
+
+    /// `int dirfd(DIR *)`: the modelled `ReadDir`
+    /// snapshot records the opened directory's guest
+    /// descriptor as the stream word in each entry (see
+    /// `dir_entry_value` in `builtins::path`), so the
+    /// word itself is the descriptor this call answers.
+    /// A word naming no directory a snapshot opened
+    /// (the null word of an entry whose snapshot open
+    /// failed, or a number no table entry carries)
+    /// answers -1 with `EBADF`, as the host call
+    /// answers for a stream it did not open.
+    pub(super) fn exec_libc_dirfd(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        let word = match &vals[0] {
+            Value::Ref(RefTarget::Null) => None,
+            _ => match word_arg(self, frames, name, &vals[0])? {
+                v if v >= 0 => Some(v as u64),
+                _ => None,
+            },
+        };
+        match word {
+            Some(id) if self.dir_root(id).is_some() => {
+                Ok(Value::Int(id as i128))
+            }
+            _ => {
+                self.set_errno(frames, EBADF)?;
+                Ok(Value::Int(-1))
+            }
+        }
+    }
+
+    /// The host metadata a `fstatat`-shaped call names:
+    /// the entry `path` denotes against the directory
+    /// descriptor `dirfd` -- an absolute path stands
+    /// alone, `AT_FDCWD` resolves against the working
+    /// directory, a snapshot directory resolves against
+    /// the root the snapshot recorded, and an empty
+    /// path with `AT_EMPTY_PATH` names the descriptor's
+    /// own entry -- following symlinks unless
+    /// `AT_SYMLINK_NOFOLLOW` is among the flags. The
+    /// answer is the host metadata, or the errno the
+    /// host call would leave.
+    #[cfg(unix)]
+    fn stat_at_metadata(
+        &self,
+        dirfd: i64,
+        path: &[u8],
+        flags: i128,
+    ) -> Result<std::fs::Metadata, i32> {
+        const AT_FDCWD: i64 = -100;
+        const AT_SYMLINK_NOFOLLOW: i128 = 0x100;
+        const AT_EMPTY_PATH: i128 = 0x1000;
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let stat_path = |p: &std::path::Path| -> Result<std::fs::Metadata, i32> {
+            let result = if follow {
+                std::fs::metadata(p)
+            } else {
+                std::fs::symlink_metadata(p)
+            };
+            result.map_err(|e| e.raw_os_error().unwrap_or(EIO))
+        };
+        if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
+            if dirfd == AT_FDCWD {
+                return stat_path(std::path::Path::new("."));
+            }
+            if dirfd < 0 {
+                return Err(EBADF);
+            }
+            let Some(id) = self.desc_entry_id(dirfd as u64) else {
+                return Err(EBADF);
+            };
+            return match self.with_file(id, |f| f.metadata()) {
+                Some(result) => {
+                    result.map_err(|e| e.raw_os_error().unwrap_or(EIO))
+                }
+                None => Err(EBADF),
+            };
+        }
+        if path.first() == Some(&b'/') || dirfd == AT_FDCWD {
+            return stat_path(&host_path_buf(path));
+        }
+        if dirfd < 0 {
+            return Err(EBADF);
+        }
+        match self.dir_root(dirfd as u64) {
+            Some(root) => {
+                let mut full = root;
+                if !full.ends_with(b"/") {
+                    full.push(b'/');
+                }
+                full.extend_from_slice(path);
+                stat_path(&host_path_buf(&full))
+            }
+            None => match self.desc_route(dirfd as u64) {
+                crate::interp::DescRoute::Closed => Err(EBADF),
+                _ => Err(ENOTDIR),
+            },
+        }
+    }
+
+    /// `int fstatat64(int, const char *, struct stat *,
+    /// int)`: the host metadata of the named entry (see
+    /// `stat_at_metadata`), written into the guest's
+    /// `stat` struct as the value the struct carries
+    /// (see `stat_struct_value` in `builtins::fs`); -1
+    /// with the host errno in the errno cell on
+    /// failure.
+    pub(super) fn exec_libc_fstatat(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (frames, name, vals);
+            return Err(unsupported(format!(
+                "call to {name}: the fstatat leaf is not modelled on this host platform"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            let dirfd = word_arg(self, frames, name, &vals[0])? as i64;
+            let path = self.read_c_str(frames, &vals[1])?;
+            let flags = as_i128(&vals[3], name)?;
+            match self.stat_at_metadata(dirfd, &path, flags) {
+                Ok(md) => {
+                    let target = self.deref_value(frames, &vals[2])?;
+                    self.write_resolved(
+                        frames,
+                        &target,
+                        stat_struct_value(&md),
+                    )?;
+                    Ok(Value::Int(0))
+                }
+                Err(code) => {
+                    self.set_errno(frames, code)?;
+                    Ok(Value::Int(-1))
+                }
+            }
+        }
+    }
+
+    /// `int fstat64(int, struct stat *)`: the host
+    /// metadata of the open file the descriptor
+    /// denotes, written into the guest's `stat` struct
+    /// (see `exec_libc_fstatat`); -1 with `EBADF` in
+    /// the errno cell for a descriptor naming no open
+    /// file.
+    pub(super) fn exec_libc_fstat(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (frames, name, vals);
+            return Err(unsupported(format!(
+                "call to {name}: the fstat leaf is not modelled on this host platform"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            let fd = descriptor_arg(name, &vals[0])?;
+            let md = if fd < 0 {
+                None
+            } else {
+                self.desc_entry_id(fd as u64).and_then(|id| {
+                    self.with_file(id, |f| f.metadata())
+                })
+            };
+            match md {
+                Some(Ok(md)) => {
+                    let target = self.deref_value(frames, &vals[1])?;
+                    self.write_resolved(
+                        frames,
+                        &target,
+                        stat_struct_value(&md),
+                    )?;
+                    Ok(Value::Int(0))
+                }
+                Some(Err(error)) => {
+                    let code = error.raw_os_error().unwrap_or(EIO);
+                    self.set_errno(frames, code)?;
+                    Ok(Value::Int(-1))
+                }
+                None => {
+                    self.set_errno(frames, EBADF)?;
+                    Ok(Value::Int(-1))
+                }
+            }
+        }
+    }
+
+    /// The `SYS_statx` answer of the raw syscall entry
+    /// (see `exec_libc_syscall` in `builtins::random`,
+    /// which dispatches here on the number): std's
+    /// metadata bodies probe `statx` before falling
+    /// back to the `fstatat` leaf. The answer fills the
+    /// guest's `statx` struct with the host metadata of
+    /// the named entry (see `stat_at_metadata` and
+    /// `statx_struct_value` in `builtins::fs`).
+    pub(super) fn exec_syscall_statx(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        #[cfg(not(unix))]
+        {
+            let _ = (frames, name, vals);
+            return Err(unsupported(format!(
+                "call to {name}: the syscall leaf is not modelled on this host platform"
+            )));
+        }
+        #[cfg(unix)]
+        {
+            if vals.len() < 6 {
+                return Err(InterpError::type_mismatch(
+                    format!("builtin {name}"),
+                    "6 argument(s) for SYS_statx",
+                    format!("{} argument(s)", vals.len()),
+                ));
+            }
+            let dirfd = word_arg(self, frames, name, &vals[1])? as i64;
+            let path = self.read_c_str(frames, &vals[2])?;
+            let flags = as_i128(&vals[3], name)?;
+            match self.stat_at_metadata(dirfd, &path, flags) {
+                Ok(md) => {
+                    let target = self.deref_value(frames, &vals[5])?;
+                    self.write_resolved(
+                        frames,
+                        &target,
+                        statx_struct_value(&md),
+                    )?;
+                    Ok(Value::Int(0))
+                }
+                Err(code) => {
+                    self.set_errno(frames, code)?;
+                    Ok(Value::Int(-1))
+                }
+            }
+        }
+    }
+
     /// `int nftw(const char *, int (*)(...), int, int)`:
     /// the file-tree walk. `legacy` selects the 2.2.5
     /// binding, which performs no flag validation; the
@@ -753,6 +1158,22 @@ pub(crate) fn libc_sys_lookup(canonical: &str) -> Option<Builtin> {
         "libc::close" | "libc::unix::close" => Builtin::LibcClose,
         "libc::pipe" | "libc::unix::pipe" => Builtin::LibcPipe,
         "libc::fcntl" | "libc::unix::fcntl" => Builtin::LibcFcntl,
+        "libc::open" | "libc::unix::open" | "libc::unix::linux_like::open"
+        | "libc::open64" | "libc::unix::open64"
+        | "libc::unix::linux_like::open64" => Builtin::LibcOpen,
+        "libc::mkdir" | "libc::unix::mkdir" => Builtin::LibcMkdir,
+        "libc::dirfd" | "libc::unix::dirfd"
+        | "libc::unix::linux_like::dirfd" => Builtin::LibcDirfd,
+        "libc::fstatat" | "libc::unix::fstatat"
+        | "libc::unix::linux_like::fstatat" | "libc::fstatat64"
+        | "libc::unix::fstatat64" | "libc::unix::linux_like::fstatat64" => {
+            Builtin::LibcFstatat
+        }
+        "libc::fstat" | "libc::unix::fstat"
+        | "libc::unix::linux_like::fstat" | "libc::fstat64"
+        | "libc::unix::fstat64" | "libc::unix::linux_like::fstat64" => {
+            Builtin::LibcFstat
+        }
         "libc::execve" | "libc::unix::execve" => Builtin::LibcExecve,
         "libc::fork" | "libc::unix::fork" => Builtin::LibcFork,
         "libc::waitpid" | "libc::unix::waitpid" => Builtin::LibcWaitpid,

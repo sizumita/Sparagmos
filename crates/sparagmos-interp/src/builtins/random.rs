@@ -95,9 +95,8 @@ pub(crate) fn is_system_rng_self(tag: &str) -> bool {
 /// raw-syscall entry to the host randomness source.
 pub(crate) fn random_lookup(canonical: &str) -> Option<Builtin> {
     Some(match canonical {
-        "libc::syscall" | "libc::unix::syscall" | "libc::unix::linux_like::syscall" => {
-            Builtin::LibcSyscall
-        }
+        "libc::syscall" | "libc::unix::syscall" | "libc::unix::linux_like::syscall"
+        | "libc::unix::linux_like::linux::syscall" => Builtin::LibcSyscall,
         _ => return None,
     })
 }
@@ -273,6 +272,9 @@ impl<'a> Interpreter<'a> {
         vals: &[Value],
     ) -> InterpResult<Value> {
         let number = as_i128(&vals[0], name)?;
+        if number == super::SYS_STATX {
+            return self.exec_syscall_statx(frames, name, vals);
+        }
         if Some(number) != crate::platform::host_sys_getrandom() {
             return Err(unsupported(format!(
                 "call to {name}: syscall number {number} is not modelled"
