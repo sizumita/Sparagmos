@@ -54,21 +54,21 @@
 //! - `CString::new`'s specialization entry: the
 //!   specialized bodies (for `&str` and `&[u8]`) and
 //!   the `Vec<u8>` / `String` inputs run
-//!   native-identical from std's own MIR, but the
+//!   native-identical from std's own MIR, and the
 //!   default specialization's body routes every other
 //!   input through its `Into<Vec<u8>>` conversion,
-//!   which the conversion serves with the `From::from`
-//!   model — and that model has no arm for a reference
-//!   source, so `CString::new(&[u8; N])` stops where
-//!   the claim's model serves it (the battery pins the
-//!   stop on the bare conversion). The missing arms
-//!   are the `From` / `Into` family's remainder; the
-//!   entry retires when that family does. The
-//!   body-built `NulError`'s stored form is also one
-//!   the `Result::unwrap` model's structural renderer
-//!   cannot walk (below), so an unwrapped
-//!   `CString::new` failure would degrade under this
-//!   configuration as well.
+//!   which the `From::from` model now serves for
+//!   reference sources as well (the `driver_from_ref`
+//!   battery). What keeps the entry claimed is the
+//!   composition with `into_boxed_c_str` below: over
+//!   the specialization-built buffer, the boxed
+//!   value's byte-slice iteration reads through a
+//!   pointer displaced one byte from a value boundary
+//!   (the body-built buffer stays in value form, and
+//!   displaced reads over a value-form base are the
+//!   Path family's recorded remainder). With the
+//!   claim kept, the model-built buffer composes
+//!   exact, as `into_boxed_c_str_bytes` pins.
 //!
 //! `CString::into_boxed_c_str` has since retired:
 //! the conversion serves the body's box rebuild --
@@ -86,7 +86,14 @@
 //!   for `CStr` / `CString` walks the stored fat
 //!   slice's full length, so the terminator shows in
 //!   the rendering (`"byte\0"` where native writes
-//!   `"byte"`). The default configuration's structural
+//!   `"byte"`) for a model-built value; the
+//!   body-served production renders exact (its one
+//!   stop was the formatting walk's first length,
+//!   through `ByteStr::from_bytes`' cast, which the
+//!   pointer-cast conversion now keeps fat for
+//!   `ByteStr` as for `CStr` -- the
+//!   `driver_bodyform_retire` battery records the
+//!   split). The default configuration's structural
 //!   rendering is exact. The battery pins both halves
 //!   as they stand; the shape is unchanged by this
 //!   family (it is identical with the claims kept).

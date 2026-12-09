@@ -1057,9 +1057,11 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   the allocator entry points and the runtime `strlen`
 ///   leaf the `from_raw` length recomputation calls --
 ///   stays claimed at the shim boundary in every
-///   configuration. Two family members stay claimed (see
-///   `mir_std_cstr_kind`): `CString::new`'s specialization
-///   entry and `into_boxed_c_str`.
+///   configuration. One family member stays claimed
+///   (see `mir_std_cstr_kind`): `CString::new`'s
+///   specialization entry, whose composition with the
+///   retired `into_boxed_c_str` still stops over the
+///   specialization-built buffer.
 /// - the `str` / `OsStr` residual surface: the inherent
 ///   `str` methods whose bodies are byte-level reads and
 ///   slices over the string's own storage (length, the
@@ -1165,17 +1167,21 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   the modelled constructor produces, so neither
 ///   kind retires alone.
 /// - the `Deref` / conversion leaf family: the
-///   `Deref::deref`, `AsRef::as_ref` and `AsMut::as_mut`
-///   method claims, whose models answer with a view of
-///   the receiver the runtime computed itself. Their
-///   real bodies are the impl bodies the compiler
-///   selected for each call, and across the measured
-///   matrix they agree with the models exactly. The
-///   cluster's remaining claims (`Clone::clone`,
-///   `DerefMut::deref_mut`, `ToOwned::to_owned`) stay
-///   claimed in every configuration, each for a
-///   measured reason (see
-///   `mir_std_deref_convert_kind`).
+///   `Deref::deref`, `DerefMut::deref_mut`,
+///   `AsRef::as_ref` and `AsMut::as_mut` method
+///   claims, whose models answer with a view of
+///   the receiver the runtime computed itself, and
+///   the `ToOwned::to_owned` conversion claim.
+///   Their real bodies are the impl bodies the
+///   compiler selected for each call, and across
+///   the measured matrix they agree with the
+///   models exactly. The cluster's remaining
+///   claims (`Clone::clone`, and the `From::from`
+///   / `Into::into` conversions, whose bodies'
+///   `Rc` / `Arc` products the kept handle model
+///   cannot consume) stay claimed in every
+///   configuration, each for a measured reason
+///   (see `mir_std_deref_convert_kind`).
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1922,24 +1928,31 @@ fn mir_std_time_kind(kind: Builtin) -> bool {
 /// configuration, blocked outside the family:
 ///
 /// - `CString::new`'s specialization entry
-///   (`CStringSpecNewImpl`): measured with the claim
-///   experimentally lifted, the specialized bodies
+///   (`CStringSpecNewImpl`): the specialized bodies
 ///   (for `&str` and `&[u8]`) and the default body --
 ///   whose `Into<Vec<u8>>` conversion the `From::from`
 ///   model now serves for reference sources as well --
-///   run native-identical for every byte consumer
-///   (`to_bytes`, `into_string`, equality, the
-///   `NulError` path and its rendering), but a
-///   body-built `CString` stops the `CStr` / `CString`
-///   `Debug` bodies with an assignment type mismatch
-///   (a `usize` place receives a unit value): the
-///   buffer the specialized body builds through
-///   `Vec::with_capacity` + `extend` carries a form
-///   the formatting walk misreads, where the same
-///   bodies over the claim's model-built form print
-///   (with the family's pinned trailing-NUL
-///   remainder). The entry retires when the `Debug`
-///   bodies read the body-built buffer form.
+///   run native-identical for every measured direct
+///   consumer (`to_bytes`, `into_string`, equality,
+///   the `NulError` path and its rendering, and the
+///   `CStr` / `CString` `Debug` bodies: their one
+///   stop was the formatting walk's first length,
+///   where `ByteStr::from_bytes`' cast `*const [u8]`
+///   to `*const ByteStr` was priced a thin cast
+///   because the pointer-cast conversion's
+///   byte-string-DST judgement did not name
+///   `ByteStr`; with it named beside `CStr` /
+///   `OsStr` / `Path`, the cast keeps the fat value
+///   whole). The composition with the family's own
+///   retired `into_boxed_c_str` still stops, though:
+///   over the specialization-built buffer, the boxed
+///   value's byte-slice iteration reads through a
+///   pointer displaced one byte from a value
+///   boundary -- the body-built buffer stays in
+///   value form, and displaced reads over a
+///   value-form base are the Path family's recorded
+///   remainder, not this family's. The entry retires
+///   when those reads price.
 fn mir_std_cstr_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1951,6 +1964,7 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
             | Builtin::CStringFromRaw
             | Builtin::CStringIntoString
             | Builtin::CStringIntoBoxedCStr
+
     )
 }
 
@@ -1974,20 +1988,78 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// formatted by the real `fmt` machinery.
 /// The [`Builtin`] kinds of the `Deref` / conversion
 /// leaf family (see [`mir_std_retires_claim`]): the
-/// `Deref::deref`, `AsRef::as_ref` and `AsMut::as_mut`
-/// method claims. The claims are keyed by the trait
-/// item name, so retirement is per method, not per
-/// instance: under a MIR sysroot the reach walk demands
-/// the selected impl body for every instance a converted
-/// body names -- std's impls and a guest's own alike --
+/// `Deref::deref`, `DerefMut::deref_mut`,
+/// `AsRef::as_ref` and `AsMut::as_mut` method claims,
+/// and the `ToOwned::to_owned` conversion claim. The
+/// claims are keyed by the trait item name, so
+/// retirement is per method, not per instance: under
+/// a MIR sysroot the reach walk demands the selected
+/// impl body for every instance a converted body
+/// names -- std's impls and a guest's own alike --
 /// and conversion binds the body in place of the view
 /// the model computed. Across the measured matrix
 /// (explicit calls, function-item values, the string /
 /// vector / boxed / handle / guard receivers) the
 /// bodies agree with the models exactly.
 ///
-/// Three sibling claims of the same census cluster
-/// stay claimed in every configuration, each for a
+/// The `ToOwned` claim retires on the strength of
+/// the body-built-product consumption judgements:
+/// the products the real conversion bodies build (a
+/// slice `to_owned`'s `Vec<String>` above all) carry
+/// their elements in the real aggregate form, and a
+/// consumer's fat pointer into an element's bytes is
+/// formed as a place inside the header aggregate
+/// with an element index appended, which the value
+/// walk priced as field access over the header. The
+/// shaped scalar load and the slice element read now
+/// price such an index through the buffer the
+/// header's pointer field names (see
+/// `header_buffer_ptr` in the projection code), so
+/// the `Debug` bodies, the byte readers and the
+/// equality walks over the products run
+/// native-identical. (An array receiver's
+/// `to_owned` completes under this configuration
+/// too, and a nested-collection `to_owned` as well;
+/// the default configuration's model still stops at
+/// the array assignment. The nested-collection
+/// CLONE still stops inside the integer `Display`
+/// machinery on an uninitialised read, recorded
+/// with the `Clone` claim below.)
+///
+/// The `From::from` / `Into::into` claims stay
+/// claimed in every configuration, for a reason
+/// measured on the current main: with those
+/// judgements in place the conversion bodies run
+/// native-identical across the measured matrix
+/// (slice / string / `Cow` / array / heap sources),
+/// but the slice conversions for the
+/// reference-counted targets — `Rc<[u8]>` and
+/// `Arc<[u8]>` built from a byte slice, the boxed
+/// enum-cast battery's surface — produce the real
+/// aggregate, and the kept `Rc` / `Arc` handle
+/// model answers it `expected a reference-counted
+/// handle, found ADT value`. The bodies retire
+/// when the handle model reads the real form (the
+/// handle-inside-an-aggregate judgement the
+/// `DirEntry::path` remainder also records).
+///
+/// `DerefMut` retires with the family: its recorded
+/// blocker -- a downstream std body consuming the
+/// body-served `deref_mut` result
+/// (`str::make_ascii_uppercase`) panicking in the
+/// std runtime's own cleanup (`RefCell already
+/// borrowed`) -- was the same header-priced element
+/// reading as the conversion products' stops, and
+/// with those judgements in place the direct-call
+/// and function-item shapes, and the `str` consumer
+/// itself, run native-identical. (The neighbouring
+/// `AsMut` generic-consumer guest keeps its
+/// pre-existing value divergence and its cleanup-
+/// panic ending, both identical with the claims
+/// modelled, so neither is a claim effect.)
+///
+/// One sibling claim of the same census cluster
+/// stays claimed in every configuration, for a
 /// reason measured on the current main:
 ///
 /// - `CloneClone`: a body-served `Box<String>` clone
@@ -1995,31 +2067,18 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   read as the string's (a one-byte clone of a
 ///   five-byte string), a derived clone reached
 ///   through a composed place stops, and the nested
-///   collection clones still stop on the shared
-///   raw-pointer aggregate-write judgement;
-/// - `DerefMut`: the body-served
-///   `<String as DerefMut>::deref_mut` result serves a
-///   direct byte write exactly, but a downstream std
-///   body consuming it (`str::make_ascii_uppercase`)
-///   leaves the guest panicking in the std runtime's
-///   own cleanup (`RefCell already borrowed`), in both
-///   the direct-call and the function-item shapes;
-/// - `ToOwned`: the body-served production itself is
-///   exact (str, slices of clone elements, paths,
-///   `Cow`, `CStr`, function items, `format!` guests
-///   all agree under both servings when the products
-///   are consumed by value), but the `Debug` bodies
-///   stop over the body-built products: a body-built
-///   `CString` hits an assignment type mismatch
-///   (`expected Uint(Usize), found unit`) in the
-///   `CStr` formatting walk, and a body-built
-///   `Vec<String>` a transmute type mismatch, where
-///   the model's forms print. The claim stays until
-///   the formatting bodies read the body-built forms.
+///   collection clones still stop (their stop now
+///   surfaces at the assignment of a cloned element
+///   back into the built aggregate, a raw word where
+///   the element's `NonNull` field belongs).
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,
-        Builtin::Deref | Builtin::AsRef | Builtin::AsMut
+        Builtin::Deref
+            | Builtin::DerefMut
+            | Builtin::AsRef
+            | Builtin::AsMut
+            | Builtin::ToOwned
     )
 }
 

@@ -1064,6 +1064,27 @@ impl<'a> Interpreter<'a> {
                 {
                     return Ok(v);
                 }
+                // A scalar load whose typed read lands on a
+                // header aggregate at an element position of
+                // the buffer the header heads (the `Vec` /
+                // `String` real aggregate form's `RawVec`
+                // chain): the target's trailing index denotes
+                // an element of the buffer the header's pointer
+                // field names, but the walk prices the index
+                // as field access over the header and lands on
+                // the header's inner aggregate, whose
+                // flattening is no verdict. The load is the
+                // element read through the header's pointer
+                // (see `header_element_bits`); every other
+                // aggregate result falls through to the
+                // compositions below.
+                if matches!(v, Value::Enum { .. } | Value::Tuple(_)) {
+                    if let Some(bits) =
+                        self.header_element_bits(frames, target, shape)
+                    {
+                        return self.construct_scalar(bits, shape);
+                    }
+                }
                 // A byte-denominated value base (a byte
                 // string or a string value behind a constant
                 // pointer) holds a word-width load's value as
@@ -1174,6 +1195,32 @@ impl<'a> Interpreter<'a> {
                 Err(e)
             }
         }
+    }
+
+    /// The bits of the element a buffer-header target
+    /// denotes (see the `header_element_bits` call in
+    /// [`Self::shaped_load`]): the target's trailing element
+    /// index, applied to the buffer the value at the index's
+    /// prefix heads. `None` when the target does not end at
+    /// an element index, the prefix value is no buffer
+    /// header, or the element does not flatten under the
+    /// shape -- the caller's ordinary outcome stands.
+    fn header_element_bits(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        shape: &ScalarShape,
+    ) -> Option<u128> {
+        let (prefix, idx) = split_trailing_index(target)?;
+        let header = self.read_resolved(frames, &prefix).ok()?;
+        let ptr = header_buffer_ptr(&header)?;
+        let fat = Value::FatRef {
+            base: Box::new(ptr),
+            len: idx as u128 + 1,
+        };
+        let (elems, _) = self.slice_elements(frames, &fat).ok()?;
+        let elem = elems.into_iter().nth(idx)?;
+        self.flatten_scalar(&elem, shape).ok()
     }
 
     /// A shaped whole-pointee store (see
@@ -2496,6 +2543,247 @@ fn erased_block_displaced(
                 },
                 false,
             )))
+        }
+    }
+}
+
+/// The buffer pointer a body-built collection header
+/// carries, when the value is a vector in its real
+/// aggregate form — the canonical parts judgement
+/// (`vec_real_aggregate_parts`), reached through any
+/// transparent one-field wrappers around the vector
+/// (a `String` around its `Vec`) — or the vector's
+/// buffer header itself: a `RawVec` aggregate (its
+/// inner triple plus the trailing marker) or the
+/// inner triple alone, whose fields are the pointer,
+/// the capacity (a count, possibly wrapped) and the
+/// zero-sized allocator marker. The pointer is the
+/// one the vector's own buffer reading extracts.
+/// Every other shape — an element block, an element
+/// aggregate, a bare pointer wrapper — is not a
+/// header this judgement prices, and answers `None`.
+pub(crate) fn header_buffer_ptr(value: &Value) -> Option<Value> {
+    fn is_count(v: &Value) -> bool {
+        match v {
+            Value::Uint(_) | Value::Int(_) => true,
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                is_count(&fields[0])
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                is_count(&items[0])
+            }
+            _ => false,
+        }
+    }
+    fn is_empty_marker(v: &Value) -> bool {
+        match v {
+            Value::Unit => true,
+            Value::Enum { fields, .. } => fields.is_empty(),
+            Value::Tuple(items) => items.is_empty(),
+            _ => false,
+        }
+    }
+    // The `RawVecInner` triple: pointer, capacity,
+    // allocator marker.
+    fn inner_ptr(fields: &[Value]) -> Option<Value> {
+        if fields.len() != 3 || !is_count(&fields[1]) {
+            return None;
+        }
+        if !is_empty_marker(&fields[2]) {
+            return None;
+        }
+        // The pointer itself, through the one-field
+        // wrappers around it (the `NonNull` / `Unique`
+        // spelling of the raw pointer).
+        let mut ptr = &fields[0];
+        loop {
+            match ptr {
+                Value::Ref(_) | Value::FatRef { .. } => {
+                    return Some(ptr.clone());
+                }
+                Value::Enum { fields, .. } if fields.len() == 1 => {
+                    ptr = &fields[0];
+                }
+                Value::Tuple(items) if items.len() == 1 => {
+                    ptr = &items[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+    let mut cur = value;
+    loop {
+        match cur {
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                cur = &fields[0];
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                cur = &items[0];
+            }
+            _ => break,
+        }
+    }
+    if crate::builtins::vec_real_aggregate_parts(cur).is_some() {
+        return Interpreter::real_vec_buffer_ptr(cur);
+    }
+    let fields = match cur {
+        Value::Enum { fields, .. } => fields,
+        Value::Tuple(items) => items,
+        _ => return None,
+    };
+    if fields.len() == 3 {
+        return inner_ptr(fields);
+    }
+    if fields.len() == 2 && is_empty_marker(&fields[1]) {
+        let inner = match &fields[0] {
+            Value::Enum { fields, .. } => fields,
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        return inner_ptr(inner);
+    }
+    None
+}
+
+/// The buffer pointer when the value is the vector's
+/// buffer header itself -- the `RawVec` aggregate or
+/// its inner triple alone, with no canonical real-form
+/// vector judgement: the narrower shape the slice
+/// element read's re-denomination prices, where the
+/// base the consumer formed denotes the header's own
+/// storage rather than a whole vector value.
+pub(crate) fn header_rawvec_buffer_ptr(value: &Value) -> Option<Value> {
+    fn is_count(v: &Value) -> bool {
+        match v {
+            Value::Uint(_) | Value::Int(_) => true,
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                is_count(&fields[0])
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                is_count(&items[0])
+            }
+            _ => false,
+        }
+    }
+    fn is_empty_marker(v: &Value) -> bool {
+        match v {
+            Value::Unit => true,
+            Value::Enum { fields, .. } => fields.is_empty(),
+            Value::Tuple(items) => items.is_empty(),
+            _ => false,
+        }
+    }
+    fn inner_ptr(fields: &[Value]) -> Option<Value> {
+        if fields.len() != 3 || !is_count(&fields[1]) {
+            return None;
+        }
+        if !is_empty_marker(&fields[2]) {
+            return None;
+        }
+        let mut ptr = &fields[0];
+        loop {
+            match ptr {
+                Value::Ref(_) | Value::FatRef { .. } => {
+                    return Some(ptr.clone());
+                }
+                Value::Enum { fields, .. } if fields.len() == 1 => {
+                    ptr = &fields[0];
+                }
+                Value::Tuple(items) if items.len() == 1 => {
+                    ptr = &items[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+    let mut cur = value;
+    loop {
+        match cur {
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                cur = &fields[0];
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                cur = &items[0];
+            }
+            _ => break,
+        }
+    }
+    let fields = match cur {
+        Value::Enum { fields, .. } => fields,
+        Value::Tuple(items) => items,
+        _ => return None,
+    };
+    if fields.len() == 3 {
+        return inner_ptr(fields);
+    }
+    if fields.len() == 2 && is_empty_marker(&fields[1]) {
+        let inner = match &fields[0] {
+            Value::Enum { fields, .. } => fields,
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        return inner_ptr(inner);
+    }
+    None
+}
+
+/// The target without its trailing element index, and the
+/// index itself: `None` when the target does not end at an
+/// element index.
+pub(crate) fn split_trailing_index(
+    target: &Resolved,
+) -> Option<(Resolved, usize)> {
+    match target {
+        Resolved::Alloc { id, projection } => {
+            let (last, rest) = projection.split_last()?;
+            let RefProj::Index(idx) = last else {
+                return None;
+            };
+            Some((
+                Resolved::Alloc {
+                    id: *id,
+                    projection: rest.to_vec(),
+                },
+                *idx,
+            ))
+        }
+        Resolved::Static { name, projection } => {
+            let (last, rest) = projection.split_last()?;
+            let RefProj::Index(idx) = last else {
+                return None;
+            };
+            Some((
+                Resolved::Static {
+                    name: name.clone(),
+                    projection: rest.to_vec(),
+                },
+                *idx,
+            ))
+        }
+        Resolved::Place {
+            frame_pos,
+            local,
+            projection,
+        } => {
+            let (last, rest) = projection.split_last()?;
+            let RefProj::Index(idx) = last else {
+                return None;
+            };
+            Some((
+                Resolved::Place {
+                    frame_pos: *frame_pos,
+                    local: *local,
+                    projection: rest.to_vec(),
+                },
+                *idx,
+            ))
+        }
+        Resolved::Value(base, projection) => {
+            let (last, rest) = projection.split_last()?;
+            let RefProj::Index(idx) = last else {
+                return None;
+            };
+            Some((Resolved::Value(base.clone(), rest.to_vec()), *idx))
         }
     }
 }

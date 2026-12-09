@@ -43,42 +43,57 @@
 //!   its field, and the byte reader stopped on the
 //!   field's slice reference).
 //!
-//! Verdicts for the four kinds the family names, all
-//! re-measured with the claims experimentally lifted
-//! (native / default / MIR, three directions):
+//! Verdicts for the four kinds the family names,
+//! re-measured again after this battery landed (the
+//! body-built-product consumption tranche):
 //!
-//! - `FromFrom` / `IntoInto` stay claimed. The bodies
-//!   stop on the shared body-form judgements: the
-//!   clone-element route of `Vec::from(&[String])`
-//!   hits a transmute type mismatch over an ADT value,
-//!   and a body-built `String`-to-`Vec<u8>` conversion
-//!   produces a real-aggregate vector the byte readers
-//!   stop on. The model's own surface is exact in both
-//!   configurations (this battery).
-//! - `ToOwned` stays claimed. The body-served
-//!   production is exact for every measured shape when
-//!   the products are consumed by value (pinned here),
-//!   but the `Debug` bodies stop over the body-built
-//!   products (a `CString` with an assignment type
-//!   mismatch in the `CStr` formatting walk, a
-//!   `Vec<String>` with a transmute type mismatch),
-//!   shapes the comparison tranche's battery pins as
-//!   running under the model.
+//! - `FromFrom` / `IntoInto` stay claimed. The
+//!   bodies stopped on the shared body-form
+//!   judgements -- the clone-element route of
+//!   `Vec::from(&[String])` hitting a transmute type
+//!   mismatch over an ADT value, a body-built
+//!   `String`-to-`Vec<u8>` conversion's real-aggregate
+//!   vector stopping the byte readers -- and those
+//!   judgements are now fixed (a consumer's fat
+//!   pointer into an element's bytes, formed as a
+//!   place inside the header aggregate with an
+//!   element index appended, is priced through the
+//!   buffer the header's pointer field names; the
+//!   slice element read of a bare collection value
+//!   sees through the collection's one-field wrapper
+//!   to its vector). What keeps the claims is the
+//!   composition past this family: the slice
+//!   conversions for the reference-counted targets
+//!   (`Rc<[u8]>` / `Arc<[u8]>` from a byte slice)
+//!   produce the real aggregate under the bodies,
+//!   and the kept `Rc` / `Arc` handle model answers
+//!   it `expected a reference-counted handle, found
+//!   ADT value` (the boxed enum-cast battery's
+//!   surface). The battery below pins the model's
+//!   surface, exact in both configurations.
+//! - `ToOwned` retires: the `Debug` bodies over the
+//!   body-built products were downstream of the same
+//!   reading, and the products under `Debug` below
+//!   are exact in both configurations now.
 //! - `CStringSpecNewImpl` stays claimed. The bodies
-//!   run native-identical for every byte consumer
-//!   (pinned here through the model's service, which
-//!   now covers the reference inputs), but a
-//!   body-built `CString` stops the same `Debug`
-//!   bodies as above, a shape the C-string battery
-//!   pins as running under the model.
+//!   run native-identical for every direct consumer
+//!   (the `Debug` stop over the body-built product
+//!   was the same formatting-walk length, cured by
+//!   the pointer-cast conversion keeping `ByteStr`
+//!   casts fat), but the composition with the retired
+//!   `into_boxed_c_str` still stops over the
+//!   specialization-built buffer, so the entry stays
+//!   claimed and this battery pins the model's
+//!   service, which now covers the reference inputs.
 //!
 //! One model remainder of the family stays pinned
-//! below: an array receiver's `to_owned`
-//! (`&[i32; 2]` -> `[i32; 2]`) returns an ADT value
-//! where the destination place holds the array form,
-//! and the assignment refuses it in both
-//! configurations -- the same place-shape remainder
-//! the comparison tranche pins for the tuple clone.
+//! below, in the default configuration only: an
+//! array receiver's `to_owned` (`&[i32; 2]` ->
+//! `[i32; 2]`) returns an ADT value where the
+//! destination place holds the array form, and the
+//! model's assignment refuses it -- under the MIR
+//! sysroot the retired body serves the conversion
+//! and it completes.
 //!
 //! Every expectation below is the native compiler's
 //! own output for the same guest (exit code, stdout,
@@ -223,6 +238,22 @@ fn assert_both(
 
 /// A guest that stops in both configurations with the
 /// given diagnostic on stderr.
+/// A guest the driver refuses (exit code 2) with
+/// `fragment` in its report.
+fn assert_stop(tag: &str, out: &Output, fragment: &str) {
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "guest {tag} should stop: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(fragment),
+        "guest {tag} stop should name {fragment:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 fn assert_stop_both(tag: &str, src: &str, needle: &str) {
     let dir = temp_dir(tag);
     let guest = fixture(&dir, "guest.rs", src);
@@ -445,10 +476,9 @@ fn from_fn_items() {
     );
 }
 
-/// `ToOwned` products consumed by value: the model's
-/// surface, exact in both configurations (and, as the
-/// header records, the body-served production's as
-/// well -- the claim stays for the `Debug` bodies).
+/// `ToOwned` products consumed by value: exact in
+/// both configurations, under the model before and
+/// under the retired claim's body now.
 #[test]
 fn to_owned_value_consumers() {
     assert_both(
@@ -483,11 +513,11 @@ fn main() {
     );
 }
 
-/// `ToOwned` products under `Debug`: exact in the
-/// default configuration; under the MIR sysroot the
-/// `CStr` line carries the trailing NUL (the C-string
-/// family's pinned remainder, the same line the
-/// comparison tranche's battery pins).
+/// `ToOwned` products under `Debug`: exact in both
+/// configurations. (The MIR half's `CStr` line once
+/// carried the trailing NUL -- the C-string family's
+/// remainder for model-built values; the product here
+/// is body-built, and renders exact.)
 #[test]
 fn to_owned_debug_forms() {
     let src = r#"use std::borrow::ToOwned;
@@ -522,29 +552,38 @@ fn main() {
         "toowneddbg/mir",
         &out,
         0,
-        "cstr \"cstr text\\0\"\n\
+        "cstr \"cstr text\"\n\
          strs [\"e1\", \"e2\"]\n\
          done\n",
         "",
     );
 }
 
-/// The family's pinned model remainder: an array
-/// receiver's `to_owned` produces an ADT value for an
-/// array-typed place, and the assignment refuses it in
-/// both configurations.
+/// An array receiver's `to_owned`: the default
+/// configuration's model produces an ADT value for an
+/// array-typed place and the assignment refuses it;
+/// under the MIR sysroot the retired claim's body
+/// serves the conversion and it completes exact.
 #[test]
-fn to_owned_array_receiver_blocker() {
-    assert_stop_both(
-        "toownedarray",
-        r#"use std::borrow::ToOwned;
+fn to_owned_array_receiver() {
+    let src = r#"use std::borrow::ToOwned;
 fn main() {
     let arr: &[i32; 2] = &[9, 10];
     let v: [i32; 2] = arr.to_owned();
     println!("arr {:?}", v);
     println!("done");
 }
-"#,
+"#;
+    let dir = temp_dir("toownedarray");
+    let guest = fixture(&dir, "guest.rs", src);
+    let out = run_driver(&guest, &[], &[]);
+    assert_stop(
+        "toownedarray/default",
+        &out,
         "type mismatch in assignment: expected Array(Int(I32), 2), found ADT value",
     );
+    let Some(out) = run_mir(&guest) else {
+        return;
+    };
+    assert_run("toownedarray/mir", &out, 0, "arr [9, 10]\ndone\n", "");
 }

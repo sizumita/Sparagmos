@@ -4,20 +4,20 @@
 //! `Deref::deref`, `DerefMut::deref_mut`,
 //! `AsRef::as_ref`, `AsMut::as_mut` and
 //! `ToOwned::to_owned` method claims, re-measured on
-//! the current main. Three of the six retire via
-//! `mir_std_deref_convert_kind` (`Deref`, `AsRef`,
-//! `AsMut`): under that configuration the reach walk
-//! demands the impl body the compiler selected for
-//! every instance a converted body names, and across
-//! the measured matrix -- explicit calls, function
-//! items demanded as values, the string / vector /
-//! boxed / handle / guard receivers -- the bodies
-//! agree with the models exactly. The battery pins
-//! that surface native-identical in both
-//! configurations.
+//! the current main. Five of the six retire via
+//! `mir_std_deref_convert_kind` (`Deref`, `DerefMut`,
+//! `AsRef`, `AsMut`, `ToOwned`): under that
+//! configuration the reach walk demands the impl body
+//! the compiler selected for every instance a
+//! converted body names, and across the measured
+//! matrix -- explicit calls, function items demanded
+//! as values, the string / vector / boxed / handle /
+//! guard receivers -- the bodies agree with the
+//! models exactly. The battery pins that surface
+//! native-identical in both configurations.
 //!
-//! The other three claims stay claimed in every
-//! configuration, each for a reason measured on this
+//! The one claim that stays claimed in every
+//! configuration, for a reason measured on this
 //! tranche's base:
 //!
 //! - `Clone::clone`: the model-served surface below
@@ -30,38 +30,33 @@
 //!   `clone_box_string` guest returns a one-byte
 //!   clone of the five-byte string), a derived clone
 //!   reached through a composed place stops, and the
-//!   nested-collection clones still stop on the
-//!   shared raw-pointer aggregate-write judgement.
-//!   The pre-existing stops the model-served
-//!   configuration itself shows -- the tuple clone's
-//!   assignment mismatch in both configurations, the
-//!   `HashMap` clone's freed-allocation read, the
-//!   nested-`Vec` and `RefCell` clones' MIR-side
-//!   stops -- are pinned below as they stand.
-//! - `DerefMut::deref_mut`: the model-served surface
-//!   below is exact in both configurations, including
-//!   the function-item shape. Serving the body
-//!   instead leaves `<String as DerefMut>::deref_mut`'s
-//!   result writable for a direct byte write, but a
-//!   downstream std body consuming it
-//!   (`str::make_ascii_uppercase`, the
-//!   `deref_mut_value_items` and
-//!   `deref_mut_direct_string` guests) panics in the
-//!   std runtime's own cleanup (`RefCell already
-//!   borrowed`) in both the direct-call and the
-//!   function-item shapes.
-//! - `ToOwned::to_owned`: the model-served surface
-//!   below is exact, and the battery pins it. Serving
-//!   the bodies instead stops the `CStr::to_owned`
-//!   case in the `CString` production with an
-//!   assignment type mismatch (`expected Uint(Usize),
-//!   found unit`) where the model completes the
-//!   conversion; the remaining shapes agree under
-//!   both servings. The one MIR-side divergence the
-//!   model-served configuration itself shows on this
-//!   surface -- the `CStr` `Debug` rendering carrying
-//!   its NUL terminator, the C-string family's pinned
-//!   remainder -- is pinned as it stands.
+//!   nested-collection clones still stop (their stop
+//!   now surfaces at the assignment of a cloned
+//!   element back into the built aggregate, a raw
+//!   word where the element's `NonNull` field
+//!   belongs). The pre-existing stops the
+//!   model-served configuration itself shows -- the
+//!   tuple clone's assignment mismatch in both
+//!   configurations, the `HashMap` clone's
+//!   freed-allocation read, the nested-`Vec` and
+//!   `RefCell` clones' MIR-side stops -- are pinned
+//!   below as they stand.
+//!
+//! `DerefMut` and `ToOwned` retired after this
+//! tranche first measured them: their stops were the
+//! body-built-product consumption judgements (a
+//! consumer's fat pointer into an element's bytes,
+//! formed as a place inside the header aggregate with
+//! an element index appended, priced as field access
+//! over the header), which the shaped scalar load and
+//! the slice element read now price through the
+//! buffer the header's pointer field names. The
+//! `DerefMut` consumer's cleanup panic
+//! (`str::make_ascii_uppercase` over the body-served
+//! result) and the `ToOwned` products' `Debug` stops
+//! were downstream of the same reading; the
+//! body-built-product battery pins those consumer
+//! shapes running.
 //!
 //! Two MIR-side stops on the `Deref` surface ride on
 //! the shared field-write judgement, not on the
@@ -870,8 +865,8 @@ fn main() {
 }
 
 /// The nested-collection clones: exact in the default
-/// configuration; the MIR half stops reading an
-/// uninitialized place inside the integer `Display`
+/// configuration; the MIR half stops on an
+/// uninitialized read inside the integer `Display`
 /// machinery. The stop is identical with the bodies
 /// served (the error moves, the stop stays), which is
 /// part of why the `Clone` claim stays.
@@ -1203,13 +1198,14 @@ fn deref_string_mir_panic() {
     );
 }
 
-/// The `ToOwned` surface: exact in the default
-/// configuration; the MIR half is exact except the
-/// `CStr` line, whose `Debug` rendering carries the
-/// NUL terminator (the C-string family's pinned
-/// remainder). With the bodies served instead, this
-/// guest stops outright in the `CStr::to_owned`
-/// production -- the measured reason the claim stays.
+/// The `ToOwned` surface: exact in both
+/// configurations with the bodies served. (The MIR
+/// half's `CStr` line once carried the terminator in
+/// its `Debug` rendering -- the C-string family's
+/// remainder for value-formed buffers -- and serving
+/// the bodies once stopped this guest outright in
+/// the `CStr::to_owned` production; both cleared with
+/// the body-built-product consumption judgements.)
 #[test]
 fn toowned_shapes_pinned() {
     let src = r#"use std::borrow::Cow;
@@ -1292,7 +1288,7 @@ fn main() {
          arr slice [1, 2, 3]\n\
          cow cowtext\n\
          fmt fmt\n\
-         cstr \"cstr\\0\"\n\
+         cstr \"cstr\"\n\
          strs [\"e1\", \"e2\"]\n\
          done\n",
         "",

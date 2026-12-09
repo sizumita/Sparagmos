@@ -1000,20 +1000,22 @@ mod tests {
     }
 
     /// The `Deref` / conversion leaf family (tranche 3
-    /// of the (b)-2 census) retires under a MIR
-    /// sysroot: the `Deref::deref`, `AsRef::as_ref` and
-    /// `AsMut::as_mut` claims under both their `core::`
-    /// and `std::` spellings. The cluster's remaining
-    /// claims stay claimed in every configuration, each
-    /// for the reason measured on the tranche's base
-    /// (see `mir_std_deref_convert_kind`): `Clone::clone`
+    /// of the (b)-2 census, completed by the
+    /// body-built-product tranche) retires under a MIR
+    /// sysroot: the `Deref::deref`, `DerefMut::deref_mut`,
+    /// `AsRef::as_ref`, `AsMut::as_mut` and
+    /// `ToOwned::to_owned` claims under both their
+    /// `core::` and `std::` spellings. The cluster's
+    /// remaining claims stay claimed in every
+    /// configuration, each for the reason measured on
+    /// the current main (see
+    /// `mir_std_deref_convert_kind`): `Clone::clone`
     /// (the body-served boxed clone reads the box's
-    /// length and capacity as the string's),
-    /// `DerefMut::deref_mut` (a downstream std body
-    /// consuming the body-served `String` result panics
-    /// in the runtime cleanup), and `ToOwned::to_owned`
-    /// (the body-served `CStr` production stops on an
-    /// assignment mismatch).
+    /// length and capacity as the string's), and
+    /// `From::from` / `Into::into` (their bodies'
+    /// `Rc` / `Arc` slice products meet the kept
+    /// handle model, which answers an ADT value where
+    /// it expects its handle).
     #[test]
     fn mir_std_retires_deref_convert_family() {
         assert!(mir_std_retires_claim("core::ops::Deref::deref"));
@@ -1022,15 +1024,21 @@ mod tests {
         assert!(mir_std_retires_claim("std::convert::AsRef::as_ref"));
         assert!(mir_std_retires_claim("core::convert::AsMut::as_mut"));
         assert!(mir_std_retires_claim("std::convert::AsMut::as_mut"));
-        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "core::ops::DerefMut::deref_mut"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::ops::DerefMut::deref_mut"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::borrow::ToOwned::to_owned"
+        ));
+        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(!mir_std_retires_claim(
+            "std::convert::From::from"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::convert::Into::into"
         ));
     }
 
@@ -1066,9 +1074,6 @@ mod tests {
         assert!(mir_std_retires_claim("std::fmt::UpperExp::fmt"));
         assert!(mir_std_retires_claim("std::fmt::Pointer::fmt"));
         assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
-        assert!(!mir_std_retires_claim(
-            "core::ops::DerefMut::deref_mut"
-        ));
     }
 
     /// The barrier pair (census family (b)-11)
