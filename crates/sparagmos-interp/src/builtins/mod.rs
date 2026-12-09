@@ -1010,8 +1010,9 @@ mod tests {
     /// configuration, each for the reason measured on
     /// the current main (see
     /// `mir_std_deref_convert_kind`): `Clone::clone`
-    /// (the body-served boxed clone reads the box's
-    /// length and capacity as the string's), and
+    /// (the `Box` clone body's `clone_to_uninit`
+    /// composition corrupts buffer-bearing pointees,
+    /// program-composition dependent), and
     /// `From::from` / `Into::into` (their bodies'
     /// `Rc` / `Arc` slice products meet the kept
     /// handle model, which answers an ADT value where

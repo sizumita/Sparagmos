@@ -8511,3 +8511,100 @@ which no kernel exercises.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+
+## 2026-12-09 — phase 2, pass 82 (CloneClone re-measured: the claim stays; (b)-2 remainder)
+
+This pass re-measures the `Clone::clone` claim on
+the current main, with the claim experimentally
+lifted so std's own bodies serve the calls, on the
+strength of the judgements that landed after the
+tranche-3 measurement (the fat-pointer transmute
+chain, the header-priced element reading, the
+one-field wrapper transparency). No runtime code
+changes: the claim stays claimed in every
+configuration, and the pass's product is the
+updated blocker record on `mir_std_deref_convert_kind`,
+the matching note on the registry pin test, and
+the new proof battery
+(`crates/sparagmos-driver/tests/driver_clone_retire.rs`,
+13 tests) pinning the model-served surface both
+configurations share today.
+
+What the lifted measurement showed: most of the
+matrix is exact body-served now -- primitives,
+plain `String` / `Vec` clones, array clones,
+derived clones through plain references, the
+function-item / generic / closure routes,
+`clone_from`, the `Cow` / `Rc` / `Arc` /
+boxed-slice / `Option` / `Result` receivers, and
+nested-collection production -- and body service
+cures the `RefCell` clone's MIR-side stop the
+model shows. Two measured blockers keep the claim:
+
+- The `Box` clone body -- the `clone_to_uninit`
+  composition (`new_uninit` plus
+  `CopySpec::clone_one` writing the pointee's
+  clone through a raw pointer into the uninit
+  box) -- corrupts buffer-bearing pointees: a
+  boxed `String` of five bytes comes back with
+  length 1, capacity 1 and the single first byte,
+  a boxed `Vec<u8>` of four elements comes back
+  with length 2 and capacity 2, and a struct
+  pointee's `String` field reads back
+  uninitialised. The corruption is
+  program-composition dependent: the identical
+  guest plus one more distinct `Vec<T>` clone
+  demand (any element type, boxed or plain)
+  comes out exact, elements included, and the
+  clone bodies' own reads are exact (under the
+  debugger the slice `to_vec` receives has the
+  right length) -- the defect sits in the generic
+  resolution of the clone chain when the program
+  demands a single `Vec` clone instance, not in
+  the clone bodies' semantics.
+- Consumption of a body-cloned `Vec<String>`:
+  the `Debug` list walk stops on a transmute
+  (expected a value of the source shape, found
+  ADT value) and iteration over the product
+  panics in the print machinery (`RefCell already
+  borrowed`) -- the body-built-product
+  consumption family.
+
+The tuple clone's assignment stop is identical
+under both services and both configurations, so
+it is not a claim effect. Census effect: none --
+the (b) backlog stays at 46 kinds.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,195 passed
+/ 0 failed -- the base's 3,182 plus the new
+battery's 13; workspace 967 passed / 0 failed in
+total -- the full run read 966 passed / 1 failed,
+the one failure being the load-sensitive
+guest-memory resident-pages test, which passes
+standalone on the same build.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver while other lanes' suites shared
+the host: the readings sit in the previous
+pass's ranges under that load. This pass changes
+no runtime code, so no kernel movement is
+expected or claimed.
+
+| kernel | legacy ea7df229 | pass 79 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 12.29 s | 2.05x |
+| fib_rec | 9.758 s | 16.79 s | 16.97 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.24 s | 10.53 s | 1.97x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.63x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.82 s | 2.92x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
