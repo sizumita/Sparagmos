@@ -10102,7 +10102,7 @@ previous passes' ranges.
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
 
-## 2026-12-10 — pass 93 (fix-forward for Issue #1275: a `fmt` method named by a function-item value keeps its designated server — the structural fmt engine — in the default configuration)
+## 2026-12-10 — pass 94 (fix-forward for Issue #1275: a `fmt` method named by a function-item value keeps its designated server — the structural fmt engine — in the default configuration)
 
 Pass 91's impl-scan judgement (the plain
 and bracket spellings of one impl are one
@@ -10218,3 +10218,121 @@ performance debt, unchanged in kind.
 | matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.59x |
 | vec_push_sum_s | 0.279 s | 0.76 s | 0.75 s | 2.69x |
 | string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09x |
+
+## 2026-12-11 — phase 2, pass 95 (CloneClone blocker (d) cured: the tuple `Clone` shim body materializes through the internal MIR, and the assignment normalisation takes the aggregate form into a tuple place; the claim stays for the (e) remainders)
+
+The bulk and iterator routes over aggregates
+with owned fields -- `extend_from_slice` and
+`Vec::clone_from` over tuple elements, a pair
+iterator's `collect` / `extend`, `Vec::clone`
+of a tuple-element vector, slice index reads of
+a popped `Vec` clone -- stopped, with the
+claim experimentally lifted, on a transmute
+shape judgement: a `usize` word flatten was
+demanded for a whole `String` aggregate read
+at a position inside a destination element.
+The flatten's target was exact; the body
+serving the call was not. The element clone
+travels as a function-item value (an iterator
+adapter's stored `<T as Clone>::clone`
+pointer), and for a tuple `T` that instance
+is a compiler-generated shim: it has no
+Stable MIR body, so every demand recorded
+"no MIR body available" and the call through
+the value resolved by the bare trait name to
+the first converted `Clone::clone` instance
+in the program -- a different `Self`'s body
+(a `Range<usize>`'s derived clone in the
+measured program), whose `*self` load read
+the pair buffer's first field through the
+range shape.
+
+Two shared judgements cure it. The driver now
+materializes a clone shim instance's body
+through the compiler's internal MIR at the
+fetch layer (`convert::clone_shim_body`,
+mirroring the tail-call and unsafe-binder
+fetches), hooked into the reach walk's
+no-body fallback chain, `fetch_instance_body`
+and the instance demand pass's `has_body`
+pre-check, so the tuple's own field-wise
+clone body is what every demand collects and
+every call runs. And the assignment
+normalisation (`normalize_for_ty`) now takes
+the single-variant aggregate form into a
+tuple-typed place as the tuple value it
+denotes: the shim body builds its result
+through field-projection writes, which leave
+the value in that form. The derived tuple
+clone body's direct-clone stop was the same
+form judgement, identical in the default
+configuration, and is cured by the same arm
+(the two `clone_tuple_adt_stop` pins become
+native-output pins); that is the only
+default-configuration behaviour change in
+this pass.
+
+The claim is not lifted. The (d) routes are
+native-identical with both judgements in
+place -- the tuple demands were never the
+model's to serve (it has no tuple arm), so
+they run the shim body whether or not the
+claim is registered -- but the whole-surface
+re-measurement with the claim lifted found
+two remainders, recorded as blocker (e) in
+the record at `mir_std_deref_convert_kind`:
+the `Debug` consumption of a body-built
+tuple-element product through an iterator
+reference, and the zero-sized-element `Vec`
+clone production (the zero-sized family's
+ground). A third candidate remainder on the
+lane's original base, the hashbrown
+integer-key set consumption, was
+re-measured on the base containing the
+hashbrown lane's sequence-element
+judgements and is native-identical with
+the claim lifted, so it does not stand. The nested-collection and
+`RefCell` clones do complete natively with
+the claim lifted, so (e) is the whole of
+what the lift still lacks. Census effect:
+none -- (b) stays at 15 kinds.
+
+The proof battery is `driver_cloneflat_consume`
+(11 tests): the (d) routes pinned in both
+configurations as shipped, with the two
+table guests split (the modelled clone
+completes their output and stops in the exit
+cleanup in both configurations).
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,304
+passed / 0 failed -- the base's 3,293 plus
+the new battery's 11, with the two tuple
+pins updated; workspace 969 passed / 0
+failed, matching the base exactly (the
+guestmem resident-pages test failed once in
+the full run and passes in isolation, the
+standing flake).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with
+the release driver: the readings sit in the
+previous passes' ranges. This pass changes
+no execution path the kernels exercise, so no
+kernel movement is expected or claimed.
+
+| kernel | legacy ea7df229 | pass 90 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.59 s | 12.09 s | 2.02x |
+| fib_rec | 9.758 s | 16.89 s | 16.53 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.32 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.66x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.41 s | 1.52x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.76 s | 2.73x |
+| string_concat_s | 0.267 s | 0.30 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

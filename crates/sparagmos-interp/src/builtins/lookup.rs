@@ -2303,11 +2303,17 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// panic ending, both identical with the claims
 /// modelled, so neither is a claim effect.)
 ///
-/// - `CloneClone` stays claimed in every
-///   configuration, but its lane-78 blockers are
-///   re-measured: (a), (b) and (c) are cured, and
-///   a fourth -- found on the surface (c) hid --
-///   keeps the claim.
+/// - `CloneClone` stays claimed: its lane-78
+///   blockers (a), (b), (c) and (d) are cured by
+///   the judgements recorded with them -- (d),
+///   the bulk and iterator routes over aggregates
+///   with owned fields, found on the surface
+///   (c) hid, by the two judgements recorded in
+///   (d) below. The claim itself is not lifted:
+///   re-measurement with it lifted found the
+///   remainders recorded as (e) below on the
+///   wider consumption surface, so the kind stays
+///   claimed on (e) alone.
 ///   (a) The `Box` clone body (the `clone_to_uninit`
 ///   composition: `new_uninit` plus
 ///   `CopySpec::clone_one` writing the pointee's
@@ -2439,32 +2445,93 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   products alike -- and with the claim lifted
 ///   the whole table surface is
 ///   native-identical. The proof battery is
-///   `driver_hashclone_consume.rs`. (d) The
-///   body-served bulk and iterator routes over
-///   aggregate elements with owning fields --
-///   `extend_from_slice`, `Vec::clone_from`,
-///   iterator `collect` / `extend` of pairs, and
-///   `Vec::clone` of elements whose fields own
-///   allocations (a `(Vec<u8>, u32, bool)` triple
-///   is the smallest measured shape), and a
-///   popped `Vec` clone's slice index read (the
-///   `driver_snapshot_len.rs` shape) -- stop on a
-///   transmute shape judgement: a scalar flatten
-///   (a `usize` word) is demanded of a whole
-///   `String` / `Vec` aggregate value read at a
-///   position inside the copied element (the
-///   popped clone stops on an index projection
-///   instead), where the modelled service is
-///   exact (the `driver_elem_copy_denom.rs`
-///   battery pins that surface). A/B attributes the stop to
-///   the claim lift alone -- present with the
-///   bodies served, absent with them modelled,
-///   independent of the (c) judgements above --
-///   so the kind stays claimed on (d) alone. The
-///   tuple
-///   clone's assignment stop is identical under
-///   both services and both configurations, so it
-///   is not a claim effect.
+///   `driver_hashclone_consume.rs`. (d) With
+///   (c) cured, the bulk and iterator routes over
+///   aggregates with owned fields --
+///   `extend_from_slice` and `Vec::clone_from`
+///   over tuple elements, a pair iterator's
+///   `collect` / `extend`, `Vec::clone` of a
+///   tuple-element vector, slice index reads of a
+///   popped `Vec` clone -- stopped on a transmute
+///   shape judgement (`expected a value of the
+///   source shape, found ADT value`): a `usize`
+///   word flatten was demanded for a whole
+///   aggregate value read at a position inside a
+///   destination element. The flatten's target
+///   was exact; the body serving the call was
+///   not. The element clone travels as a
+///   function-item value (an iterator adapter's
+///   stored `<T as Clone>::clone` pointer), and
+///   for a tuple `T` that instance is a
+///   compiler-generated shim: it has no Stable
+///   MIR body, so every demand recorded "no MIR
+///   body available" and the call through the
+///   value resolved by the bare trait name to
+///   the first converted `Clone::clone` instance
+///   in the program -- a different `Self`'s body
+///   (a `Range<usize>`'s derived clone in the
+///   measured program), whose `*self` load read
+///   the pair buffer's first field through the
+///   range shape. The driver now materializes a
+///   clone shim instance's body through the
+///   compiler's internal MIR at the fetch layer
+///   (`convert::clone_shim_body`, mirroring the
+///   tail-call and unsafe-binder fetches), so the
+///   tuple's own field-wise clone body is what
+///   every demand collects and every call runs.
+///   The body the shim materializes builds its
+///   result through field-projection writes,
+///   which leave the value in the single-variant
+///   aggregate form; the assignment normalisation
+///   now takes that form into a tuple-typed place
+///   as the tuple value it denotes (the derived
+///   tuple clone body's direct-clone stop was the
+///   same form judgement, identical in the default
+///   configuration, and is cured by the same
+///   arm). The (d) routes are native-identical
+///   with both judgements in place: the tuple
+///   demands were never the model's to serve (it
+///   has no tuple arm), so they run the shim body
+///   whether or not the claim is registered. (e)
+///   With the claim experimentally lifted, two
+///   remainders stand on the wider surface. (e1)
+///   The `Debug` consumption of a body-built
+///   tuple-element product through an iterator
+///   reference (the `clone_triple_with_vec_field`
+///   guest of `driver_elem_copy_denom`): scalar
+///   and index consumption of the same product
+///   are exact, and the same `Debug` walk over a
+///   push-built product is exact, but the walk
+///   over the iterator-yielded reference into the
+///   cloned buffer stops on the transmute shape
+///   judgement again. (e2) The production of a
+///   zero-sized-element `Vec` clone (the
+///   `clone_of_popped_macro_vec` guest of
+///   `driver_snapshot_len`): the body route stops
+///   on an index projection over a reference
+///   inside the bulk copy, where the sized-element
+///   shape is exact -- the zero-sized family's
+///   ground, the same formation remainder the
+///   iterator census recorded for the ZST end
+///   pointer. (e3) On this record's original
+///   base the hashbrown consumption of (c) still
+///   read uninitialised buckets for integer-key
+///   sets under the bodies; the hashbrown lane's
+///   judgements are the recorded cure, and
+///   re-measurement on the base they landed in
+///   finds the integer-key shapes native-identical
+///   with the claim lifted -- the `HashSet<i32>`
+///   and pair-map guests of
+///   `driver_hashclone_consume`, its
+///   hundred-entry map and its clone-of-clone
+///   chain -- so (e3) does not stand. The
+///   nested-collection and `RefCell` clones,
+///   whose MIR stops the batteries pin as
+///   model-served remainders, do complete
+///   natively with the claim lifted, so (e) is
+///   the whole of what the lift still lacks.
+///   The proof battery is
+///   `driver_cloneflat_consume.rs`.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,

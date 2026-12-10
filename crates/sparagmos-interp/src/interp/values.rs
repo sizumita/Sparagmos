@@ -812,6 +812,22 @@ impl<'a> Interpreter<'a> {
             | (Some(Ty::Unit), Value::Unit)
             | (Some(Ty::Tuple(_)), Value::Tuple(_))
             | (None, _) => Ok(value),
+            // A tuple value built field by field stands in
+            // the aggregate form: a body that constructs its
+            // result through field-projection writes (the
+            // compiler-generated tuple `Clone` shim is the
+            // measured shape, and the derived tuple `Clone`
+            // body takes the same form) leaves the value as
+            // the single-variant aggregate whose fields are
+            // the tuple's elements in order. The store into
+            // the tuple-typed place takes the tuple form the
+            // place denotes; any other variant or arity keeps
+            // the mismatch below.
+            (Some(Ty::Tuple(ts)), Value::Enum { variant: 0, fields })
+                if fields.len() == ts.len() =>
+            {
+                Ok(Value::Tuple(fields.clone()))
+            }
             (Some(Ty::Int(it)), Value::Int(v)) => Ok(Value::Int(wrap_signed(*v, it.bits()))),
             (Some(Ty::Uint(ut)), Value::Uint(v)) => Ok(Value::Uint(*v & ut.max())),
             // An `f32` place holds the `f32` rounding of the stored
