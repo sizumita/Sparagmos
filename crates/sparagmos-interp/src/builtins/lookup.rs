@@ -1183,6 +1183,56 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   retire there too, now that the consumption of
 ///   their bodies' counted-handle products runs
 ///   native-identical.
+/// - the memory / pointer leaf family: `mem::drop`,
+///   the `ptr::null` constructors and the
+///   `ManuallyDrop::new` constructor (see
+///   `mir_std_mem_leaf_kind`). Their siblings stay
+///   claimed for measured reasons: the swap pair
+///   (`mem::swap`, `ptr::swap_nonoverlapping`),
+///   whose bodies' byte-chunk exchange is silently
+///   wrong past one chunk and stops over
+///   handle-carrying elements, and the slice
+///   rotation branches (`ptr_rotate_gcd` /
+///   `ptr_rotate_swap`), whose bodies do not
+///   convert (see `mir_std_mem_leaf_kind`).
+/// - the `Default::default` leaf: the plain trait
+///   path claim, retired per method across every
+///   impl the compiler selected (see
+///   `mir_std_default_leaf_kind`).
+/// - the `hint::must_use` leaf: the identity body
+///   runs like any other (see
+///   `mir_std_hint_leaf_kind`).
+/// - the `FnPtr` leaf family: `addr`, and the
+///   `as_ptr` / `from_ptr` lang items, whose
+///   compiler-synthesised instances the conversion
+///   binds in place of the address models (see
+///   `mir_std_fn_ptr_leaf_kind`).
+///
+/// Three families measured in the same tranche stay
+/// claimed, each for a measured reason recorded in
+/// the tranche's battery (`driver_leaves2_retire`):
+/// the `dyn Any` leaf family (`is` / `downcast_ref`
+/// / `downcast`), whose bodies dispatch through
+/// `Any::type_id` -- resolvable over a body-built
+/// receiver, whose vtable is a collected constant,
+/// but not over a panic payload, which the modelled
+/// panic path (the shim boundary above) fabricates:
+/// the concrete `type_id` body is not in the
+/// program, so a caught payload's downcast stops
+/// under the bodies while the models serve it;
+/// the `FromStr::from_str` claim, whose float
+/// surface's Lemire path calls a helper the
+/// collection skips (its table's array length is a
+/// named constant the type conversion cannot
+/// evaluate), and the `Waker` wake pair: the
+/// `From` conversion has since retired with
+/// the counted-handle family, so an
+/// `Arc<Wake>` waker arrives body-built under
+/// that configuration and the still-claimed
+/// wake models stop on it (a read displaced
+/// -16 bytes from a value boundary), while
+/// the `from_raw` / noop / `LocalWaker`
+/// surfaces agree exactly.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1216,6 +1266,10 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_barrier_kind(kind)
             || mir_std_deref_convert_kind(kind)
             || mir_std_range_kind(kind)
+            || mir_std_mem_leaf_kind(kind)
+            || mir_std_default_leaf_kind(kind)
+            || mir_std_hint_leaf_kind(kind)
+            || mir_std_fn_ptr_leaf_kind(kind)
     )
 }
 
@@ -2363,6 +2417,137 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
         Builtin::RangeInclusiveNew | Builtin::RangeContains(_)
     )
 }
+
+/// The [`Builtin`] kinds of the memory / pointer
+/// leaf family (see [`mir_std_retires_claim`]):
+/// `std::mem::drop`, the `std::ptr::null` /
+/// `null_mut` constructors, and the
+/// `ManuallyDrop::new` constructor.
+///
+/// - `mem::drop`'s body only runs the argument's
+///   drop glue, which the collected body performs
+///   through the same drop plan the model served;
+///   across the measured matrix (plain values,
+///   heap and aggregate values, a guest `Drop`
+///   type's drop counting and order, the function
+///   value and generic spellings) the body agrees
+///   with the model exactly.
+/// - the `ptr::null` bodies build the zero address
+///   through the same provenance-free construction
+///   the model answered with; null comparisons,
+///   `NonNull` rejection and generic spellings
+///   agree exactly.
+/// - `ManuallyDrop::new`'s body is the one-field
+///   aggregate construction over the real layout;
+///   the deref read, `into_inner`, field / array /
+///   enum / generic compositions agree exactly.
+///   (A write through the wrapper's `DerefMut`
+///   composition -- `md.push_str(..)` over a
+///   `ManuallyDrop<String>` -- stops at conversion
+///   in this configuration both with the claim
+///   active and retired: a pre-existing stop on
+///   the `DerefMut` family's composition, not on
+///   this constructor; the tranche's battery pins
+///   it at exactly that shape.)
+///
+/// The family's siblings stay claimed, each for a
+/// measured reason:
+///
+/// - `mem::swap` and `ptr::swap_nonoverlapping`:
+///   the bodies exchange the two regions through
+///   `swap_nonoverlapping_bytes`' chunk loop
+///   (`swap_chunk` loads and stores of
+///   `MaybeUninit<[u8; N]>` at byte displacements
+///   inside the elements' storage). Measured
+///   against the native compiler, the body-served
+///   exchange agrees only for elements of at most
+///   one chunk: a wider all-scalar element
+///   (`[u64; 4]`, a three-word tuple or struct)
+///   silently exchanges only its first eight
+///   bytes, and a handle-carrying element
+///   (`String`, `Vec`, `Box` contents) stops with
+///   a read through a pointer displaced eight
+///   bytes from a value boundary. The models
+///   exchange the whole values and agree
+///   everywhere, so both kinds stay claimed until
+///   the byte-chunk exchange over value-denominated
+///   storage is itself exact.
+/// - the slice rotation branches
+///   (`ptr_rotate_gcd` / `ptr_rotate_swap`):
+///   lifting the conversion diversion (see
+///   `ptr_rotate_terminator` in `mir_convert`)
+///   under this configuration makes the branches'
+///   bodies fail to convert -- the exchange's
+///   `MaybeUninit` chunk transmute expects a value
+///   of the source shape and finds the chunk
+///   buffer uninitialised -- so the whole guest's
+///   conversion stops. The diversion and the
+///   claim stay.
+fn mir_std_mem_leaf_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::MemDrop | Builtin::PtrNull | Builtin::ManuallyDropNew
+    )
+}
+
+/// The [`Builtin`] kind of the `Default` leaf
+/// (see [`mir_std_retires_claim`]): the plain
+/// trait path claim on `Default::default`. The
+/// claim names the trait item, so retirement is
+/// per method, not per instance: under a MIR
+/// sysroot the reach walk demands the selected
+/// impl body for every instance a converted body
+/// names -- the primitive, derived and
+/// hand-written impls alike, std's and a guest's
+/// own -- and conversion binds it in place of the
+/// default-value model. Across the measured
+/// matrix (scalars, text and container types,
+/// tuples and arrays, derived and manual impls,
+/// generic constructors and the UFCS spelling)
+/// the bodies agree with the model exactly.
+fn mir_std_default_leaf_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::DefaultDefault)
+}
+
+/// The [`Builtin`] kind of the hint leaf (see
+/// [`mir_std_retires_claim`]): `std::hint::must_use`,
+/// whose body is the identity over its argument.
+/// The claim exists because the function is
+/// unstable, so only std's own bodies and
+/// feature-enabled guests name it; in this
+/// configuration the collected body runs like any
+/// other and agrees with the model on every
+/// measured shape (scalars, heap values, generic
+/// and const-context spellings).
+fn mir_std_hint_leaf_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::MustUse)
+}
+
+/// The [`Builtin`] kinds of the `FnPtr` leaf
+/// family (see [`mir_std_retires_claim`]): the
+/// `FnPtr::addr` default method and the
+/// `FnPtr::as_ptr` / `FnPtr::from_ptr` lang
+/// items. `addr`'s body is the default method
+/// over `as_ptr`; the lang items have no source
+/// body -- the compiler synthesises each
+/// instance's conversion between the function
+/// pointer and its `NonNull<Code>` form, and the
+/// conversion binds that instance in place of the
+/// address model. Across the measured matrix
+/// (safe, `unsafe` and `extern "C"` fn pointers,
+/// reference and multi-argument signatures, the
+/// generic and UFCS spellings) the synthesised
+/// instances agree with the models exactly:
+/// `addr` is the cast address, and a
+/// `from_ptr(as_ptr(f))` round trip yields a
+/// callable pointer equal to `f`.
+fn mir_std_fn_ptr_leaf_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::FnPtrAddr | Builtin::FnPtrAsPtr | Builtin::FnPtrFromPtr
+    )
+}
+
 
 fn mir_std_cmp_kind(kind: Builtin) -> bool {
     matches!(

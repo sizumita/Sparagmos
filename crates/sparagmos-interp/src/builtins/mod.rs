@@ -1126,6 +1126,61 @@ mod tests {
         ));
     }
 
+    /// The leaf tranche: the memory / pointer
+    /// leaves, `Default::default`, `hint::must_use`
+    /// and the `FnPtr` leaves retire under a MIR
+    /// sysroot; the swap pair, the rotation
+    /// branches, the `FromStr` claim, the `dyn Any`
+    /// leaves and the `Waker` wake pair measured
+    /// in the same tranche stay claimed.
+    #[test]
+    fn mir_std_retires_leaf_tranche() {
+        assert!(mir_std_retires_claim("std::mem::drop"));
+        assert!(mir_std_retires_claim("std::ptr::null"));
+        assert!(mir_std_retires_claim("std::ptr::null_mut"));
+        assert!(mir_std_retires_claim(
+            "std::mem::ManuallyDrop::<T>::new"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::default::Default::default"
+        ));
+        assert!(mir_std_retires_claim("std::hint::must_use"));
+        assert!(mir_std_retires_claim("std::ops::FnPtr::addr"));
+        assert!(mir_std_retires_claim("std::ops::FnPtr::as_ptr"));
+        assert!(mir_std_retires_claim(
+            "std::ops::FnPtr::from_ptr"
+        ));
+        assert!(!mir_std_retires_claim(
+            "<(dyn std::any::Any + 'static)>::is"
+        ));
+        assert!(!mir_std_retires_claim(
+            "<(dyn std::any::Any + 'static)>::downcast_ref"
+        ));
+        assert!(!mir_std_retires_claim(
+            "<(dyn std::any::Any + std::marker::Send + 'static)>::downcast_ref"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::boxed::convert::<impl std::boxed::Box<(dyn std::any::Any + 'static), A>>::downcast"
+        ));
+        assert!(!mir_std_retires_claim("std::mem::swap"));
+        assert!(!mir_std_retires_claim(
+            "std::ptr::swap_nonoverlapping"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::slice::rotate::ptr_rotate_gcd"
+        ));
+        assert!(!mir_std_retires_claim(
+            "core::slice::rotate::ptr_rotate_swap"
+        ));
+        assert!(!mir_std_retires_claim(
+            "std::str::FromStr::from_str"
+        ));
+        assert!(!mir_std_retires_claim("std::task::Waker::wake"));
+        assert!(!mir_std_retires_claim(
+            "std::task::Waker::wake_by_ref"
+        ));
+    }
+
     #[test]
     fn mir_std_retires_to_string_with_the_alloc_family() {
         assert!(mir_std_retires_claim(
