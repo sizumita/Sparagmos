@@ -75,6 +75,26 @@ impl<'a> Interpreter<'a> {
                     usize::try_from(*n).ok()?,
                 )
             }
+            Ty::Tuple(ts) => {
+                // A tuple's fields sit at the declaration-order
+                // layout the value model stores them in (see
+                // `Interpreter::tuple_layout`): the layout is
+                // the fields' own layouts at those offsets, so
+                // the byte view walks a tuple's storage field
+                // by field, as it walks an ADT's through its
+                // recorded rows.
+                let (spans, total) = self.tuple_layout(ts)?;
+                let mut fields = Vec::with_capacity(ts.len());
+                for (field, &(off, size)) in ts.iter().zip(spans.iter()) {
+                    let layout = self.byte_layout_of_ty(field)?;
+                    fields.push((
+                        usize::try_from(off).ok()?,
+                        usize::try_from(size).ok()?,
+                        layout,
+                    ));
+                }
+                ByteLayout::Fields(fields, usize::try_from(total).ok()?)
+            }
             Ty::Adt(name) => ByteLayout::Adt(
                 // The IR's ADT types carry only the
                 // definition's name, while the layout tables
@@ -251,6 +271,7 @@ impl<'a> Interpreter<'a> {
         match layout {
             ByteLayout::Scalar(scalar) => Some(scalar.width()),
             ByteLayout::Seq(_, elem_size, count) => elem_size.checked_mul(*count),
+            ByteLayout::Fields(_, total) => Some(*total),
             ByteLayout::Adt(name) => self
                 .program()
                 .adt_layouts
@@ -805,6 +826,27 @@ impl<'a> Interpreter<'a> {
                     _ => None,
                 }
             }
+            ByteLayout::Fields(fields, total) => {
+                if pos >= *total {
+                    return Some(Err(ByteVerdict::Outside(pos)));
+                }
+                let Value::Tuple(items) = value else {
+                    return None;
+                };
+                for (idx, &(off, size, ref field_layout)) in
+                    fields.iter().enumerate()
+                {
+                    if size > 0 && pos >= off && pos < off + size {
+                        let item = items.get(idx)?;
+                        return self.storage_byte(item, field_layout, pos - off);
+                    }
+                }
+                // No field covers the position: it is the
+                // padding between the tuple's fields, whose
+                // byte has no definite value, as on the ADT
+                // path below.
+                Some(Ok(StorageByte::Padding))
+            }
             ByteLayout::Adt(name) => {
                 // A union's fields all share offset zero, so
                 // no single field's slot holds the storage a
@@ -1046,6 +1088,31 @@ impl<'a> Interpreter<'a> {
                     }
                     _ => None,
                 }
+            }
+            ByteLayout::Fields(fields, total) => {
+                if pos >= *total {
+                    return Some(Err(ByteVerdict::Outside(pos)));
+                }
+                let Value::Tuple(items) = slot else {
+                    return None;
+                };
+                for (idx, &(off, size, ref field_layout)) in
+                    fields.iter().enumerate()
+                {
+                    if size > 0 && pos >= off && pos < off + size {
+                        let item = items.get_mut(idx)?;
+                        return self.splice_storage_byte(
+                            item,
+                            field_layout,
+                            pos - off,
+                            byte,
+                        );
+                    }
+                }
+                // A write position in the padding between the
+                // tuple's fields has no storage to splice
+                // into, as on the ADT path below.
+                Some(Err(ByteVerdict::Padding(pos)))
             }
             ByteLayout::Adt(name) => {
                 // The write side of the union byte view (see
@@ -5874,6 +5941,31 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // A `MaybeUninit` value extracts through its
+        // payload: the union adds no representation of its
+        // own, so both forms the value circulates in -- the
+        // canonical union form, whose one field is the
+        // payload, and the payload's own form (see
+        // `construct_from_bytes`) -- hold the payload's
+        // bytes. A byte-form union value keeps the union's
+        // own walk below.
+        if is_maybe_uninit_ty(ty) {
+            if let Some(payload) = Self::maybe_uninit_payload_ty(ty) {
+                match value {
+                    Value::Enum { fields, .. } if fields.len() == 1 => {
+                        return self.written_value_bytes(
+                            &fields[0],
+                            &payload,
+                            size,
+                        );
+                    }
+                    Value::Enum { .. } | Value::UnionBytes { .. } => {}
+                    _ => {
+                        return self.written_value_bytes(value, &payload, size);
+                    }
+                }
+            }
+        }
         let layout = self.byte_layout_of_ty(ty)?;
         let mut bytes = Vec::with_capacity(size);
         for pos in 0..size {
@@ -5906,6 +5998,15 @@ impl<'a> Interpreter<'a> {
         ty: &Ty,
         bytes: &[Option<u8>],
     ) -> Option<Value> {
+        // A `MaybeUninit` value in storage form is the
+        // payload itself (see `normalize_for_ty`): the union
+        // adds no representation of its own, so the value the
+        // bytes construct is the payload's value.
+        if is_maybe_uninit_ty(ty) {
+            if let Some(payload) = Self::maybe_uninit_payload_ty(ty) {
+                return self.construct_from_bytes(&payload, bytes);
+            }
+        }
         match ty {
             Ty::Bool | Ty::Int(_) | Ty::Uint(_) | Ty::Float(_) => {
                 let mut bits: u128 = 0;
@@ -6241,6 +6342,44 @@ impl<'a> Interpreter<'a> {
         discriminant(a) == discriminant(b)
     }
 
+    /// Whether a type is a flat byte chunk: a byte array, or
+    /// a `MaybeUninit` of one -- the shapes a byte-wise
+    /// formation (above all the chunked swap machinery of
+    /// `core::ptr::swap_nonoverlapping`) casts storage into.
+    /// The `MaybeUninit` payload is read from the rendered
+    /// instance name, as a collection's sequence element is
+    /// read from its tag (see `tag_sequence_elem`): the IR
+    /// type names the instance, whose argument the name
+    /// carries.
+    fn byte_chunk_ty(ty: &Ty) -> bool {
+        match ty {
+            Ty::Array(elem, _) => matches!(
+                &**elem,
+                Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)
+            ),
+            Ty::Adt(_) => match Self::maybe_uninit_payload_ty(ty) {
+                Some(payload) => Self::byte_chunk_ty(&payload),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The payload type of a `MaybeUninit` instance, read
+    /// from the rendered instance name (see `byte_chunk_ty`
+    /// for the naming). `None` for any other type, and for a
+    /// payload the simple tag grammar does not name.
+    fn maybe_uninit_payload_ty(ty: &Ty) -> Option<Ty> {
+        let Ty::Adt(name) = ty else {
+            return None;
+        };
+        let inner = name
+            .split("MaybeUninit<")
+            .nth(1)
+            .and_then(|rest| rest.strip_suffix('>'))?;
+        ty_of_simple_tag(inner)
+    }
+
     /// Record the denomination of a dereference on the
     /// target it resolved to (see
     /// [`RefProj::View`]): the steps a walk appends after the
@@ -6328,6 +6467,33 @@ impl<'a> Interpreter<'a> {
             pos_ty,
             Some(Ty::Array(..) | Ty::Slice(..))
         );
+        // A byte-chunk pointee (see `byte_chunk_ty`)
+        // denominates the storage it denotes in bytes, not in
+        // the position's own elements: the formation that
+        // produced the target (a cast chain through `*mut u8`,
+        // the shape `core::ptr`'s swap machinery forms) priced
+        // its steps in the birth type's elements, so a position
+        // the tables step to any other type -- a whole
+        // aggregate, one scalar field of it -- is a regrouping
+        // of exactly the recorded kind, whatever the two
+        // sizes' agreement. A position that already
+        // denominates in the chunk itself records nothing.
+        // The pointee the walk carries names the bare
+        // definition (the IR types erase generic arguments),
+        // so the chunk judgement reads the instance the
+        // executing body denotes, as the foreign view does
+        // (see `foreign_body_instance_ty`); the record below
+        // carries that instance, whose layout the consumers
+        // price.
+        let chunk_pointee = match frames.last() {
+            Some(frame) => match self.program().functions.get(&frame.func) {
+                Some(body) => self.foreign_body_instance_ty(body, pointee),
+                None => pointee.clone(),
+            },
+            None => pointee.clone(),
+        };
+        let chunk_regroup = Self::byte_chunk_ty(&chunk_pointee)
+            && pos_ty.as_ref() != Some(&chunk_pointee);
         let differ = if element_position {
             match pointee {
                 Ty::Array(e2, _) | Ty::Slice(e2) => {
@@ -6343,10 +6509,14 @@ impl<'a> Interpreter<'a> {
         } else {
             ordinary
         };
-        if !differ {
+        if !differ && !chunk_regroup {
             return resolved;
         }
-        let step = RefProj::View(pointee.clone());
+        let step = RefProj::View(if chunk_regroup {
+            chunk_pointee
+        } else {
+            pointee.clone()
+        });
         match resolved {
             Resolved::Place {
                 frame_pos,
@@ -6405,7 +6575,10 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
-        let birth_size = usize::try_from(self.ty_size(&birth)?).ok()?;
+        // The birth storage's size, by the full walk: a
+        // tuple birth's size is its layout's total, which the
+        // direct walk does not size (see `ty_size_full`).
+        let birth_size = usize::try_from(self.ty_size_full(&birth)?).ok()?;
         let mut ty: Option<Ty> = Some(birth);
         let mut off: usize = 0;
         let mut size: Option<usize> = Some(birth_size);
@@ -6431,6 +6604,19 @@ impl<'a> Interpreter<'a> {
                 RefProj::Field(i) | RefProj::UnionField { idx: i, .. } => {
                     let union = matches!(step, RefProj::UnionField { .. });
                     let cur = ty.as_ref()?;
+                    if let Ty::Tuple(ts) = cur {
+                        // A field step over a tuple prices
+                        // through the tuple's own layout, as an
+                        // index step over it does (see the
+                        // Index arm).
+                        let (spans, _) = self.tuple_layout(ts)?;
+                        let &(fo, fs) = spans.get(*i)?;
+                        off = off.checked_add(usize::try_from(fo).ok()?)?;
+                        size = Some(usize::try_from(fs).ok()?);
+                        ty = Some(ts.get(*i)?.clone());
+                        variant = 0;
+                        continue;
+                    }
                     let Ty::Adt(name) = cur else { return None };
                     let (fo, fs) = if union {
                         let field_ty = self.instance_field_ty(
@@ -6469,15 +6655,34 @@ impl<'a> Interpreter<'a> {
                 }
                 RefProj::Index(k) => {
                     let cur = ty.as_ref()?;
-                    let elem = match cur {
-                        Ty::Array(elem, _) | Ty::Slice(elem) => elem,
+                    match cur {
+                        Ty::Array(elem, _) | Ty::Slice(elem) => {
+                            let es =
+                                usize::try_from(self.ty_size(elem)?).ok()?;
+                            off = off.checked_add(k.checked_mul(es)?)?;
+                            size = Some(es);
+                            ty = Some((**elem).clone());
+                            variant = 0;
+                        }
+                        Ty::Tuple(ts) => {
+                            // An index step over a tuple prices
+                            // as the field it denotes: the
+                            // pointer arithmetic that formed the
+                            // target denominated the tuple's
+                            // fields as its elements (see
+                            // `Interpreter::absorb_displacement`),
+                            // whose spans the tuple's own
+                            // layout records.
+                            let (spans, _) = self.tuple_layout(ts)?;
+                            let &(fo, fs) = spans.get(*k)?;
+                            off =
+                                off.checked_add(usize::try_from(fo).ok()?)?;
+                            size = Some(usize::try_from(fs).ok()?);
+                            ty = Some(ts.get(*k)?.clone());
+                            variant = 0;
+                        }
                         _ => return None,
-                    };
-                    let es = usize::try_from(self.ty_size(elem)?).ok()?;
-                    off = off.checked_add(k.checked_mul(es)?)?;
-                    size = Some(es);
-                    ty = Some((**elem).clone());
-                    variant = 0;
+                    }
                 }
                 RefProj::Subslice { offset, len } => {
                     // A re-slice of a denominated view: the
@@ -7382,6 +7587,10 @@ pub(crate) enum ByteLayout {
     /// An ADT instance by its rendered name, resolved through
     /// the recorded field layouts and debug shapes.
     Adt(String),
+    /// A tuple's fields: (byte offset, field size, field
+    /// layout) per field, and the tuple's total size. The
+    /// positions no field covers are the tuple's padding.
+    Fields(Vec<(usize, usize, ByteLayout)>, usize),
 }
 
 /// The verdict a judged byte-view position meets (see

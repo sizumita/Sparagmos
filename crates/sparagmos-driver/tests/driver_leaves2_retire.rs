@@ -19,22 +19,28 @@
 //!
 //! - `mem::swap` and `ptr::swap_nonoverlapping`:
 //!   the bodies exchange regions through the
-//!   `swap_chunk` loop, which is silently wrong
-//!   past one chunk for wider elements and stops
-//!   over handle-carrying elements; the models
-//!   exchange the whole values and agree with
-//!   the native compiler everywhere, so the swap
+//!   `swap_chunk` loop; the byte-chunk
+//!   denomination fix (pass 91) made the
+//!   body-served exchange exact over
+//!   scalar-shaped storage, but a chunk spanning
+//!   a handle's pointer word has no byte image
+//!   to price and a `Vec` value's fiction defeats
+//!   the bodies' own non-overlap precondition,
+//!   so the pair stays claimed and the swap
 //!   surface is pinned as modelled; the scalar
 //!   guest's MIR half has stopped in the
 //!   `Display` of a swapped `String` since the
 //!   counted-handle landing (pass 86), and that
 //!   split is pinned with it.
-//! - the slice rotation branches: lifting the
-//!   conversion diversion under this
-//!   configuration makes the branches' bodies
-//!   fail to convert, so the rotation surface
-//!   stays served by the diversion in both
-//!   configurations.
+//! - the slice rotation branches: the diversion
+//!   that claimed them disengages under a MIR
+//!   sysroot since the denomination fix
+//!   (pass 91), and the branches' bodies serve
+//!   the rotation there; the surface below is
+//!   pinned at the same output in both
+//!   configurations, and the swap tranche's own
+//!   battery (`driver_swap_retire`) carries the
+//!   retirement proof.
 //! - the `dyn Any` leaves (`is`, `downcast_ref`,
 //!   `downcast`): over body-built receivers the
 //!   bodies agree with the models exactly, but
@@ -981,12 +987,14 @@ y2 x1
 "#);
 }
 
-/// The measured blocker surface for the swap
-/// pair: elements wider than one chunk
-/// (`[u64; 4]`, a three-word tuple and struct)
-/// exchange whole under the models in both
-/// configurations; the bodies exchanged only
-/// the first chunk.
+/// The wide-element surface for the swap pair:
+/// elements wider than one chunk (`[u64; 4]`, a
+/// three-word tuple and struct) exchange whole
+/// under the models in both configurations; the
+/// bodies exchanged only the first chunk until
+/// the denomination fix (pass 91), and now
+/// exchange this surface exactly too -- the
+/// claim stays for the handle remainders.
 #[test]
 fn swap_wide_elements_stay_modelled() {
     assert_both("swap_wide_elements_stay_modelled", r##"fn main() {
@@ -1023,8 +1031,10 @@ struct: 4 5 6 / 1 2 3
 /// pair: handle-carrying elements (`Vec`,
 /// string slices, `Box` contents) exchange
 /// whole under the models in both
-/// configurations; the bodies stopped at a
-/// displaced read.
+/// configurations; the bodies stop at the
+/// pointer word's missing byte image (text and
+/// boxed contents) and at their own non-overlap
+/// precondition over the `Vec` fiction.
 #[test]
 fn swap_handle_elements_stay_modelled() {
     assert_both("swap_handle_elements_stay_modelled", r##"fn main() {
@@ -1049,16 +1059,18 @@ box swap: boxed2 boxed1
 "#);
 }
 
-/// The rotation branches stay claimed (see the
-/// module docs): every branch shape -- the
-/// memmove-sized rotations, the gcd rotations
-/// over text and wide elements, the swap
-/// rotations over bytes, words and text, the
-/// subslice, no-op and ZST spellings -- pinned
-/// as served today in both configurations.
+/// The rotation surface (see the module docs):
+/// every branch shape -- the memmove-sized
+/// rotations, the gcd rotations over text and
+/// wide elements, the swap rotations over
+/// bytes, words and text, the subslice, no-op
+/// and ZST spellings -- pinned at one output in
+/// both configurations: the model under the
+/// default configuration, the branches' bodies
+/// under a MIR sysroot since pass 91.
 #[test]
-fn ptr_rotate_stays_modelled() {
-    assert_both("ptr_rotate_stays_modelled", r##"fn check<T: std::fmt::Debug>(label: &str, v: &[T]) {
+fn ptr_rotate_surface() {
+    assert_both("ptr_rotate_surface", r##"fn check<T: std::fmt::Debug>(label: &str, v: &[T]) {
     println!("{}: {:?}", label, v);
 }
 fn main() {
