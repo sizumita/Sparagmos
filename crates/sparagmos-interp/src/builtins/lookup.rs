@@ -1609,6 +1609,29 @@ fn mir_std_str_kind(kind: Builtin) -> bool {
 /// (`<[T]>::iter_mut`) has no claim to retire -- its body
 /// is collected in every configuration -- so the mutable
 /// iterator enrols through its steps and views alone.
+///
+/// The driving consumers (`count`, `nth`, `fold`,
+/// `try_fold`, `for_each`, `collect` and
+/// `FromIterator::from_iter`) retire on the same terms:
+/// their real bodies only drive the (still claimed) step
+/// and hint claims over the receiver state, so every
+/// state form the modelled constructors build is consumed
+/// exactly as the modelled drivers consumed it. The step
+/// and hint kinds themselves (`next`, `next_back`,
+/// `size_hint`, the exact-size `len`) and the `into_iter`
+/// constructor stay claimed: over a zero-sized element
+/// type, std's own `vec::IntoIter` encoding carries the
+/// remaining count in the end pointer's ADDRESS (a
+/// `wrapping_byte_add` over the dangling buffer pointer),
+/// while the model's state forms spell that position as
+/// an element index over the zero-sized root, whose
+/// address the address model prices at the root's base --
+/// so the real step and hint bodies read an empty range
+/// (the measured `vec![(); 4].into_iter()` shape: hint
+/// (0, Some(0)), next None). Until the byte denomination
+/// of that position survives its formation, the five
+/// kinds stay claimed and the consumers above drive the
+/// modelled steps.
 fn mir_std_iter_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1618,6 +1641,13 @@ fn mir_std_iter_kind(kind: Builtin) -> bool {
             | Builtin::StrChars
             | Builtin::StrBytes
             | Builtin::IterEmpty
+            | Builtin::IteratorCount
+            | Builtin::IteratorNth
+            | Builtin::IteratorFold
+            | Builtin::IteratorTryFold
+            | Builtin::IteratorForEach
+            | Builtin::IteratorCollect
+            | Builtin::FromIteratorFromIter
     )
 }
 

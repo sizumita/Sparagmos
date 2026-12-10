@@ -1444,7 +1444,7 @@ impl<'a> Converter<'a> {
         let mut found: Option<&String> = None;
         let mut ambiguous = false;
         for key in self.bodies.keys() {
-            let base = key.split('#').next().unwrap_or(key.as_str());
+            let base = strip_defid_suffix(key);
             let Some((self_part, trait_base, key_method)) =
                 parse_impl_key(base).or_else(|| parse_impl_block_key(base))
             else {
@@ -1456,7 +1456,10 @@ impl<'a> Converter<'a> {
             if !impl_self_matches(&self_part, self_name) {
                 continue;
             }
-            if found.is_some() {
+            if let Some(prev) = found {
+                if impl_key_spelling(strip_defid_suffix(prev)) == impl_key_spelling(base) {
+                    continue;
+                }
                 ambiguous = true;
                 break;
             }
@@ -1470,7 +1473,7 @@ impl<'a> Converter<'a> {
         }
         let mut erased: Option<&String> = None;
         for key in self.bodies.keys() {
-            let base = key.split('#').next().unwrap_or(key.as_str());
+            let base = strip_defid_suffix(key);
             let Some((self_part, trait_base, key_method)) =
                 parse_impl_key(base).or_else(|| parse_impl_block_key(base))
             else {
@@ -1482,7 +1485,10 @@ impl<'a> Converter<'a> {
             if !impl_self_matches_erased(&self_part, self_name) {
                 continue;
             }
-            if erased.is_some() {
+            if let Some(prev) = erased {
+                if impl_key_spelling(strip_defid_suffix(prev)) == impl_key_spelling(base) {
+                    continue;
+                }
                 return None;
             }
             erased = Some(key);

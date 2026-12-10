@@ -10,7 +10,9 @@ use super::converter::*;
 use super::drop_glue::DropGlueBuilder;
 use super::errors::*;
 use super::program::*;
-use super::helpers::{parse_impl_block_key, parse_impl_key};
+use super::helpers::{
+    impl_key_spelling, parse_impl_block_key, parse_impl_key, strip_defid_suffix,
+};
 
 
 /// The key each function of `program` is stored under in the
@@ -583,7 +585,7 @@ fn impl_tag_bodies(
         if !converted.contains_key(key) {
             continue;
         }
-        let base = key.split('#').next().unwrap_or(key.as_str());
+        let base = strip_defid_suffix(key);
         let Some((self_part, trait_base, method)) =
             parse_impl_key(base).or_else(|| parse_impl_block_key(base))
         else {
@@ -610,7 +612,10 @@ fn impl_tag_bodies(
             None => {
                 table.insert(entry, Some(key.clone()));
             }
-            Some(Some(existing)) if *existing != *key => {
+            Some(Some(existing))
+                if impl_key_spelling(strip_defid_suffix(existing))
+                    != impl_key_spelling(strip_defid_suffix(key)) =>
+            {
                 table.insert(entry, None);
             }
             _ => {}

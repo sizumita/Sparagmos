@@ -3,8 +3,8 @@
 //! and evaluating callable operands through it.
 
 use super::lookup::{
-    impl_self_matches, impl_self_matches_erased, normalize_impl_self, parse_impl_block_key,
-    parse_impl_key,
+    impl_key_spelling, impl_self_matches, impl_self_matches_erased, normalize_impl_self,
+    parse_impl_block_key, parse_impl_key, strip_defid_suffix,
 };
 use super::ref_shaped_receiver;
 use super::unwrap_callable_wrapper;
@@ -88,7 +88,7 @@ impl<'a> Interpreter<'a> {
         let wanted = normalize_impl_self(concrete);
         let mut exact: Option<&String> = None;
         for key in keys() {
-            let base = key.split('#').next().unwrap_or(key.as_str());
+            let base = strip_defid_suffix(key);
             let Some((self_part, trait_base, key_method)) = parse_impl_key(base) else {
                 continue;
             };
@@ -98,10 +98,10 @@ impl<'a> Interpreter<'a> {
             {
                 continue;
             }
-            if exact == Some(key) {
-                continue;
-            }
-            if exact.is_some() {
+            if let Some(prev) = exact {
+                if impl_key_spelling(strip_defid_suffix(prev)) == impl_key_spelling(base) {
+                    continue;
+                }
                 return None;
             }
             exact = Some(key);
@@ -112,7 +112,7 @@ impl<'a> Interpreter<'a> {
         let mut found: Option<String> = None;
         let mut ambiguous = false;
         for key in keys() {
-            let base = key.split('#').next().unwrap_or(key.as_str());
+            let base = strip_defid_suffix(key);
             // An impl-block key (`...::<impl Trait for Self>::m`)
             // also parses, wrongly, as an impl key — its first
             // ` as ` is the inner impl's — so the marker, not
@@ -130,10 +130,10 @@ impl<'a> Interpreter<'a> {
             {
                 continue;
             }
-            if found.as_deref() == Some(key.as_str()) {
-                continue;
-            }
-            if found.is_some() {
+            if let Some(prev) = &found {
+                if impl_key_spelling(strip_defid_suffix(prev)) == impl_key_spelling(base) {
+                    continue;
+                }
                 ambiguous = true;
                 break;
             }
@@ -155,7 +155,7 @@ impl<'a> Interpreter<'a> {
         // here, two distinct candidates resolve nothing.
         let mut erased: Option<String> = None;
         for key in keys() {
-            let base = key.split('#').next().unwrap_or(key.as_str());
+            let base = strip_defid_suffix(key);
             let Some((self_part, trait_base, key_method)) = (if base.contains("::<impl ") {
                 parse_impl_block_key(base)
             } else {
@@ -169,10 +169,10 @@ impl<'a> Interpreter<'a> {
             {
                 continue;
             }
-            if erased.as_deref() == Some(key.as_str()) {
-                continue;
-            }
-            if erased.is_some() {
+            if let Some(prev) = &erased {
+                if impl_key_spelling(strip_defid_suffix(prev)) == impl_key_spelling(base) {
+                    continue;
+                }
                 return None;
             }
             erased = Some(key.clone());
@@ -338,10 +338,10 @@ impl<'a> Interpreter<'a> {
             if arity != argc {
                 continue;
             }
-            if found.as_deref() == Some(key.as_str()) {
-                continue;
-            }
-            if found.is_some() {
+            if let Some(prev) = &found {
+                if impl_key_spelling(strip_defid_suffix(prev)) == impl_key_spelling(base) {
+                    continue;
+                }
                 return None;
             }
             found = Some(key.clone());

@@ -534,11 +534,53 @@ pub(super) fn mir_ty_size(ty: &mir::Ty) -> Option<u64> {
 // Drop glue construction
 // ---------------------------------------------------------------------------
 
+/// A program key with its trailing `#DefId(..)`
+/// disambiguator suffix (see `program_keys`) removed, or the
+/// key unchanged when it carries no such suffix. Only the
+/// trailing suffix goes: a `#` inside the key (a
+/// `{closure#0}` segment in a `Self` spelling, above all) is
+/// part of the name, not a suffix. Mirrors the copy of the
+/// same name in `interp::call::lookup`.
+pub(super) fn strip_defid_suffix(key: &str) -> &str {
+    match key.rfind("#DefId(") {
+        Some(i) if key.ends_with(')') => &key[..i],
+        _ => key,
+    }
+}
+
+/// The impl spelling a program key names its impl by: for a
+/// bracket-form key (`std::iter::Iterator::next [<Self as
+/// Trait>::next]`) the bracket segment, for a plain key
+/// (`<Self as Trait>::next`) the key itself. The compiler
+/// demands one body under both forms -- the trait method's
+/// definition path and the impl instance path name the same
+/// impl -- so the scans that collect impl candidates compare
+/// keys by this spelling: the two forms of one instance are
+/// one candidate, not two. Mirrors the copy of the same name
+/// in `interp::call::lookup`.
+pub(super) fn impl_key_spelling(base: &str) -> &str {
+    match base.find(" [<") {
+        Some(i) if !base.starts_with('<') => {
+            let seg = &base[i + 2..];
+            seg.strip_suffix(']').unwrap_or(seg)
+        }
+        _ => base,
+    }
+}
+
 /// Parse an impl-instance key `<Self as Trait>::method` (the
 /// trait may carry a generic argument list, and `Self` may carry
 /// one too) into `(Self section, trait path without arguments,
 /// method)`. `None` for any other key shape.
 pub(super) fn parse_impl_key(base: &str) -> Option<(String, String, String)> {
+    // An instance key may carry the impl in a trailing bracket
+    // segment instead of leading with it: the compiler names a
+    // trait method's own definition path first and the impl
+    // instance in brackets after it (`std::iter::Iterator::next
+    // [<Self as Trait>::next]`). The bracket segment is the
+    // `<Self as Trait>::method` form parsed below, so parse
+    // that segment when the key carries one.
+    let base = impl_key_spelling(base);
     let (head, method) = base.rsplit_once(">::")?;
     // An instance key spells the method's own generic arguments
     // as a trailing `::<...>` segment (`bar::<'_>` for a method
