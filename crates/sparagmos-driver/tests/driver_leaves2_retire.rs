@@ -20,7 +20,7 @@
 //! - `mem::swap` and `ptr::swap_nonoverlapping`:
 //!   the bodies exchange regions through the
 //!   `swap_chunk` loop; the byte-chunk
-//!   denomination fix (pass 91) made the
+//!   denomination fix (pass 92) made the
 //!   body-served exchange exact over
 //!   scalar-shaped storage, but a chunk spanning
 //!   a handle's pointer word has no byte image
@@ -35,7 +35,7 @@
 //! - the slice rotation branches: the diversion
 //!   that claimed them disengages under a MIR
 //!   sysroot since the denomination fix
-//!   (pass 91), and the branches' bodies serve
+//!   (pass 92), and the branches' bodies serve
 //!   the rotation there; the surface below is
 //!   pinned at the same output in both
 //!   configurations, and the swap tranche's own
@@ -992,7 +992,7 @@ y2 x1
 /// three-word tuple and struct) exchange whole
 /// under the models in both configurations; the
 /// bodies exchanged only the first chunk until
-/// the denomination fix (pass 91), and now
+/// the denomination fix (pass 92), and now
 /// exchange this surface exactly too -- the
 /// claim stays for the handle remainders.
 #[test]
@@ -1067,7 +1067,7 @@ box swap: boxed2 boxed1
 /// and ZST spellings -- pinned at one output in
 /// both configurations: the model under the
 /// default configuration, the branches' bodies
-/// under a MIR sysroot since pass 91.
+/// under a MIR sysroot since pass 92.
 #[test]
 fn ptr_rotate_surface() {
     assert_both("ptr_rotate_surface", r##"fn check<T: std::fmt::Debug>(label: &str, v: &[T]) {
