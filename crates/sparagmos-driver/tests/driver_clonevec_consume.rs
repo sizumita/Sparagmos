@@ -32,11 +32,16 @@
 //! in `find_string_position`), and with it the
 //! whole consumption surface below is
 //! native-identical with the claim lifted. The
-//! claim stays claimed on the hashbrown table
-//! clones (blocker (c) in the same record), so as
-//! shipped the guests below pin the modelled
-//! surface, which is native-exact for every shape
-//! here except the capacity reads: the abstract
+//! hashbrown table clones (blocker (c) in the
+//! same record) are cured by the sequence-access
+//! judgements recorded in
+//! `driver_hashclone_consume.rs`; the kind stays
+//! claimed on the bulk and iterator routes over
+//! aggregate elements recorded as blocker (d) in
+//! the same record, so as shipped the guests
+//! below pin the modelled surface, which is
+//! native-exact for every shape here except the
+//! capacity reads: the abstract
 //! string model does not track allocation capacity,
 //! so the capacity guest pins that stop in the
 //! default configuration and the native output
