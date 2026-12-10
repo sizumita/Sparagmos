@@ -54,38 +54,26 @@
 //! glue read the identity through `rc_denoted_id`;
 //! their count acts re-judge the contents themselves.
 //!
-//! `FromFrom` / `IntoInto` stay claimed. With their
-//! claims experimentally lifted, the reference-source
-//! conversions run native-identical under the bodies
-//! on this family's judgements (the slice, `str`,
-//! `String` and boxed-slice sources among them), but
-//! the kind's surface is not body-safe yet:
-//!
-//! - `Rc::from(Vec<T>)` (and the `Arc` twin): the
-//!   body's bulk copy into the `RcInner` value field
-//!   stores the source sequence as a single element
-//!   (the value field holds a tuple of one tuple), so
-//!   the length prices as the wrapper's arity. The
-//!   copy's destination pricing is a different family
-//!   (the bulk-copy denomination), not this one.
-//! - Sized `Rc::from(Box<T>)` / `Arc::from(Box<T>)`
-//!   stop in `from_box_in` on a read of an
-//!   uninitialised place, a separate defect recorded
-//!   when this family was measured.
-//!
-//! Two further compositions of the kept claim are
-//! divergent under the MIR sysroot today, identically
-//! on main before this family's work -- the model's
+//! `FromFrom` / `IntoInto` have since retired: the
+//! bulk-copy denomination closed the conversion
+//! bodies' own blockers, and the counted-handle
+//! consumption judgements closed the consumption of
+//! their products, so the bodies now serve the
+//! whole surface the claim covered. The two
+//! compositions that stood divergent under the MIR
+//! sysroot while the claim was kept -- the model's
 //! production consumed by the retired bodies: the
-//! `Vec` source reads its length as 2 and stops at
-//! the first element read (pinned in
-//! `rc_from_vec_mir_remainder`), and the boxed-slice
-//! source stops in its `Debug` consumption at the
-//! same element read (pinned in
-//! `from_boxed_slice_mir_remainder`). The slice and
-//! `str` sources compose exactly, pinned below
-//! through the model's service, which is what both
-//! configurations run today. (The battery reads entry
+//! `Vec` source reading its length as 2 and
+//! stopping at the first element read, and the
+//! boxed-slice source stopping in its `Debug`
+//! consumption at the same element read -- are
+//! exact under the bodies now, pinned in
+//! `rc_from_vec_mir_remainder` and
+//! `from_boxed_slice_mir_remainder` (their names
+//! keep the history). The shapes below pin the
+//! surface in both configurations: the model's
+//! service in the default configuration, the
+//! bodies' under the MIR sysroot. (The battery reads entry
 //! types through `metadata()`: `DirEntry::file_type`
 //! has no converted body in either configuration, a
 //! standing gap outside this family.)
@@ -389,15 +377,14 @@ fn main() {
     );
 }
 
-/// The standing MIR-sysroot divergence for the
-/// boxed-slice source, identical on main before this
-/// family's work (see the file header): the model's
-/// product stops in its body-served `Debug`
-/// consumption at the first element read. The
-/// default configuration is exact. With the claims
-/// experimentally lifted the same guest runs
-/// native-identical under the bodies on this
-/// family's judgements.
+/// The boxed-slice source: the model's product
+/// used to stop in its body-served `Debug`
+/// consumption at the first element read under the
+/// MIR sysroot (the standing divergence recorded
+/// here before). With the `From` / `Into` claims
+/// retired on the counted-handle consumption
+/// judgements, the bodies serve the whole
+/// composition and both configurations are exact.
 #[test]
 fn from_boxed_slice_mir_remainder() {
     let src = r#"use std::rc::Rc;
@@ -431,22 +418,12 @@ fn main() {
         &work,
         &["--mir-sysroot", sysroot.to_str().unwrap()],
     );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "guest from-boxed-slice/mir should stop: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "from boxed=[",
-        "guest from-boxed-slice/mir printed the wrong stdout"
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("type mismatch in assignment: expected Uint(U8), found ADT value"),
-        "guest from-boxed-slice/mir stop should name the assignment mismatch: {}",
-        String::from_utf8_lossy(&out.stderr)
+    assert_run(
+        "from-boxed-slice/mir",
+        &out,
+        0,
+        "from boxed=[7, 8, 9]\n",
+        "",
     );
 }
 
@@ -475,15 +452,15 @@ fn main() {
     );
 }
 
-/// The standing MIR-sysroot divergence for
-/// `Rc::from(Vec<T>)`, identical on main before this
-/// family's work (see the file header): the model's
-/// production composed with body-served consumption
-/// reads the length as 2 and stops at the first
-/// element read. The default configuration is exact.
-/// The pin holds the divergence to exactly this
-/// shape until the bulk-copy destination pricing
-/// (a different family) closes it.
+/// `Rc::from(Vec<T>)`: the model's production
+/// composed with body-served consumption used to
+/// read the length as 2 and stop at the first
+/// element read under the MIR sysroot (the standing
+/// divergence recorded here before). With the
+/// `From` / `Into` claims retired on the
+/// counted-handle consumption judgements, the
+/// bodies serve the whole composition and both
+/// configurations are exact.
 #[test]
 fn rc_from_vec_mir_remainder() {
     let src = r#"use std::rc::Rc;
@@ -518,21 +495,11 @@ fn main() {
         &work,
         &["--mir-sysroot", sysroot.to_str().unwrap()],
     );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "guest rc-from-vec/mir should stop: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "from vec len=2\nfirst=",
-        "guest rc-from-vec/mir printed the wrong stdout"
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stderr)
-            .contains("type mismatch in assignment: expected Uint(U8), found ADT value"),
-        "guest rc-from-vec/mir stop should name the assignment mismatch: {}",
-        String::from_utf8_lossy(&out.stderr)
+    assert_run(
+        "rc-from-vec/mir",
+        &out,
+        0,
+        "from vec len=4\nfirst=5\n",
+        "",
     );
 }

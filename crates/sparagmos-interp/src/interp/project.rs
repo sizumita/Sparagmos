@@ -5287,6 +5287,44 @@ pub(crate) fn project_value_ref_ev<'a>(
 
 /// Navigate a projection mutably inside a stored value and return the
 /// final slot (write direction).
+/// The field count a dynamically sized ADT's aggregate
+/// value carries, from the program's recorded DST
+/// descriptors (see `mir::AdtDstLayout`): the unsized
+/// tail field's index plus one. The IR's ADT types drop
+/// the generic arguments, so the name may be bare:
+/// every recorded instance of the ADT must name the
+/// same tail field, and a union (whose fields share one
+/// storage) answers nothing. `None` when the type names
+/// no ADT, the program records no descriptor for it, or
+/// the instances disagree.
+fn dst_adt_field_count(
+    program: Option<&Program>,
+    ty: Option<&Ty>,
+) -> Option<usize> {
+    let program = program?;
+    let Some(Ty::Adt(name)) = ty else {
+        return None;
+    };
+    let mut count: Option<usize> = None;
+    for (key, desc) in program.adt_dst_layouts.iter() {
+        if key != name
+            && key.split('<').next().unwrap_or(key.as_str()) != name.as_str()
+        {
+            continue;
+        }
+        if desc.union {
+            return None;
+        }
+        let n = desc.tail_field as usize + 1;
+        match count {
+            None => count = Some(n),
+            Some(prev) if prev != n => return None,
+            _ => {}
+        }
+    }
+    count
+}
+
 pub(crate) fn navigate_mut<'x>(
     slot: &'x mut Value,
     projection: &[RefProj],
@@ -5380,11 +5418,33 @@ pub(crate) fn navigate_mut_grow<'x>(
         // partially materialised aggregate): it materializes as
         // the sparse prefix below. Any other step has no honest
         // shape to materialize and stays an error.
-        match projection.first() {
+        let step0 = projection.first();
+        match step0 {
             Some(RefProj::Field(idx)) | Some(RefProj::UnionField { idx, .. }) => {
+                // A dynamically sized aggregate's value
+                // carries the recorded descriptor's full
+                // field count from its first materialised
+                // field (see `dst_adt_field_count`): the
+                // sparse form sized to the written field
+                // alone would leave the aggregate short of
+                // the fields its type declares -- a counted
+                // handle's inner aggregate built by its
+                // counts alone never grows its data field,
+                // and the shape judgements that read the
+                // whole aggregate (the counted allocations'
+                // own count machinery above all) then refuse
+                // the value the construction honestly made.
+                // The fields the write does not touch stay
+                // uninitialised, as the sparse form's do.
+                let mut count = *idx + 1;
+                if matches!(step0, Some(RefProj::Field(_))) {
+                    if let Some(full) = dst_adt_field_count(program, ty.as_ref()) {
+                        count = count.max(full);
+                    }
+                }
                 *slot = Value::Enum {
                     variant: 0,
-                    fields: vec![Value::Uninit; *idx + 1],
+                    fields: vec![Value::Uninit; count],
                 };
             }
             Some(RefProj::Downcast(variant)) => {
@@ -5675,6 +5735,19 @@ pub(crate) fn navigate_mut_grow<'x>(
                 let variant = *variant as usize;
                 if fields.len() <= *idx {
                     fields.resize(*idx + 1, Value::Uninit);
+                }
+                // The DST completion of the materialisation
+                // above, for an aggregate already partially
+                // built: a later field's write grows the
+                // value to the descriptor's full count too.
+                if variant == 0 {
+                    if let Some(full) =
+                        dst_adt_field_count(program, ty.as_ref())
+                    {
+                        if fields.len() < full {
+                            fields.resize(full, Value::Uninit);
+                        }
+                    }
                 }
                 return navigate_mut_grow(
                     &mut fields[*idx],

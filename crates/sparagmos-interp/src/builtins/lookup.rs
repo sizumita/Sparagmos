@@ -1175,13 +1175,14 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   Their real bodies are the impl bodies the
 ///   compiler selected for each call, and across
 ///   the measured matrix they agree with the
-///   models exactly. The cluster's remaining
-///   claims (`Clone::clone`, and the `From::from`
-///   / `Into::into` conversions, whose bodies'
-///   `Rc` / `Arc` products the kept handle model
-///   cannot consume) stay claimed in every
-///   configuration, each for a measured reason
-///   (see `mir_std_deref_convert_kind`).
+///   models exactly. The cluster's one remaining
+///   claim (`Clone::clone`) stays claimed in every
+///   configuration, for the measured reasons
+///   recorded at `mir_std_deref_convert_kind`; the
+///   `From::from` / `Into::into` conversions
+///   retire there too, now that the consumption of
+///   their bodies' counted-handle products runs
+///   native-identical.
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -2052,8 +2053,8 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// machinery on an uninitialised read, recorded
 /// with the `Clone` claim below.)
 ///
-/// The `From::from` / `Into::into` claims stay
-/// claimed in every configuration. The two
+/// The `From::from` / `Into::into` claims retire
+/// with this family. The two
 /// measured blockers in the counted handles' own
 /// conversion bodies -- both in the bulk copy
 /// that fills the handle inner's value field --
@@ -2101,24 +2102,94 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// box, slice, `str`, `String` and array sources
 /// for `Rc` / `Arc`, the `Into` twins, clone
 /// counts and drop glue) runs native-identical.
-/// The kinds stay claimed because the lift exposes
-/// the next family over: the consumption of
-/// body-built counted-handle products. Seventeen
-/// compositions pinned in the neighbouring
-/// batteries (`driver_rc_str_deref`,
-/// `driver_bodyform_retire`,
+/// The consumption family that lift exposed --
+/// the stops on body-built counted-handle
+/// products across the neighbouring batteries
+/// (`driver_rc_str_deref`, `driver_bodyform_retire`,
 /// `driver_boxed_enum_cast`, `driver_cmp_t3_retire`,
-/// `driver_tostring`) stop on body-built
-/// `Rc<str>` / `Arc<str>` products -- the
-/// downgrade / upgrade walk's read through a
-/// pointer displaced -16 bytes from a value
-/// boundary, `to_string`, comparisons, `get_mut`,
-/// struct-field storage, the boxed enum cast
-/// surface -- identically with the claims lifted
-/// on the base before this family's work, so none
-/// of it is an effect of the copy judgements
-/// above. The bodies retire when that consumption
-/// family closes (see `driver_bulkcopy_convert.rs`).
+/// `driver_tostring`): the downgrade / upgrade
+/// walk's read through a pointer displaced -16
+/// bytes from a value boundary, `to_string`,
+/// comparisons, `get_mut`, struct-field storage,
+/// the boxed enum cast surface -- is closed by
+/// the counted-handle consumption judgements:
+///
+/// - The recorded DST descriptors now price an
+///   unsized instance's fields (`dst_field_offset`):
+///   the tail sits at the sized prefix's end
+///   rounded up to its alignment, a bare ADT name
+///   prices only on consensus across the recorded
+///   instances, and `alloc_position_of` keeps the
+///   bare recorded name when the allocation's size
+///   cannot settle the instance, so the
+///   `from_raw` rebase prices the data pointer's
+///   -16 displacement over the counts and lands
+///   on the aggregate.
+/// - A field write through an allocation's slot
+///   step records the caller's root aggregate
+///   type for the block (see
+///   `write_resolved_typed`): the counted
+///   constructors fill their inner aggregate
+///   field by field and no root write ever
+///   reaches the block, so the rebase had no
+///   type to price with before. The record is
+///   licensed by the named type's recorded DST
+///   descriptor (its sized prefix fitting the
+///   block): a sized aggregate under the same
+///   write shape is a payload in a wrapper's
+///   block, where the record misprices the
+///   block for the demote seed (pass 84).
+/// - A bulk copy's packed-scalar reading now
+///   requires the packed form's own evidence at
+///   the source target (see
+///   `copy_source_has_real_siblings`): a base
+///   that is one element of a sequence with real
+///   later slots is read by the indexed snapshot,
+///   not unpacked out of the element's storage
+///   word -- a negative byte element's sign
+///   extension sprayed over the whole copied
+///   range that way, which was the enum-cast
+///   conversions' corruption.
+/// - An aggregate materialised or extended by
+///   field writes under a dynamically sized type
+///   carries the descriptor's full field count
+///   (see `dst_adt_field_count` in the write
+///   navigation), the unwritten fields staying
+///   uninitialised: a counted inner built by its
+///   counts alone now holds its data field for
+///   the whole-aggregate shape judgements (the
+///   counted allocations' own count machinery
+///   above all).
+/// - A read of that still-unwritten tail field
+///   answers the empty sequence when the
+///   allocation's extent ends exactly at the
+///   tail's offset (see
+///   `unwritten_dst_tail_value`): the empty
+///   string's and empty slice's handles, whose
+///   constructors write no data bytes.
+/// - The conversion records the `ArcInner`
+///   descriptors at all: a prefix field whose
+///   sizedness the driver's walk cannot prove --
+///   the atomic count's storage, reached through
+///   a projection -- is asked of the compiler's
+///   layout query in `record_dst_layout` instead
+///   of declining the whole descriptor.
+///
+/// Across the re-measured surface (the five
+/// batteries above, construction and consumption
+/// together) the bodies now agree with the models
+/// exactly, and the neighbouring pins that were
+/// downstream of the same readings -- the lock
+/// guards', guest `Deref` impls' and `String`
+/// deref's MIR stops and cleanup-panic ending in
+/// `driver_cmp_t3_retire`, the generic `AsMut`
+/// guest's cleanup-panic ending there, and
+/// `String::from(&String)` in
+/// `driver_bodyform_retire` (the model has no arm
+/// for it in the default configuration; the body
+/// serves it under this one) -- are updated to
+/// the measured behaviour. The proof battery is
+/// `driver_handle_consume.rs`.
 ///
 /// `DerefMut` retires with the family: its recorded
 /// blocker -- a downstream std body consuming the
@@ -2223,7 +2294,15 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   pointer writes into fresh boxes rely on. The
 ///   tuple clone's assignment stop is identical
 ///   under both services and both configurations,
-///   so it is not a claim effect.
+///   so it is not a claim effect. (b) was
+///   re-measured after the counted-handle
+///   consumption judgements that retired
+///   `From` / `Into` above: unchanged -- the
+///   body-served `Vec<String>` clone's elements
+///   still read back truncated and the print
+///   still ends in the cleanup panic -- so the
+///   kind stays claimed on (b) and (c) as
+///   recorded.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -2232,6 +2311,8 @@ fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
             | Builtin::AsRef
             | Builtin::AsMut
             | Builtin::ToOwned
+            | Builtin::FromFrom
+            | Builtin::IntoInto
     )
 }
 

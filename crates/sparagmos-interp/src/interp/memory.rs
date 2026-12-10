@@ -1131,6 +1131,89 @@ impl<'a> Interpreter<'a> {
         build(value, width)
     }
 
+    /// Whether a bulk copy's source target denotes one
+    /// element of a sequence whose later slots hold real
+    /// values: the target's trailing element step (an
+    /// index step, or a sub-slice step, ahead of any
+    /// whole-value entry steps) enters a sequence value
+    /// with a non-uninitialised slot past the entered
+    /// position. The scalar-packed reading of the base
+    /// (see `packed_scalar_elems`) presumes the base's
+    /// storage holds the whole sequence -- the packed
+    /// form's own evidence, judged over the value's
+    /// slots by `packed_scalar_form` -- and a lone
+    /// element's storage bytes past its own width are
+    /// its sign extension or its wider value's high
+    /// bytes, not packed siblings: a byte copy out of a
+    /// plain array's first element unpacked the
+    /// element's two's-complement word over the whole
+    /// range that way, and every later element read as
+    /// the first element's second byte. A target that
+    /// denotes the whole sequence, a sequence whose
+    /// later slots are all uninitialised (the packed
+    /// form's standing shape), and a head that does not
+    /// read as a sequence value all answer false.
+    fn copy_source_has_real_siblings(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> bool {
+        let projection = match target {
+            Resolved::Place { projection, .. }
+            | Resolved::Static { projection, .. }
+            | Resolved::Alloc { projection, .. }
+            | Resolved::Value(_, projection) => projection.as_slice(),
+        };
+        // Peel the whole-value entry steps the element
+        // step may carry (see `seq_element_target`).
+        let mut at = projection.len();
+        while at > 0 {
+            match projection[at - 1] {
+                RefProj::Field(0)
+                | RefProj::Downcast(_)
+                | RefProj::View(_) => at -= 1,
+                _ => break,
+            }
+        }
+        let (head_len, entered) = match projection[..at].last() {
+            Some(RefProj::Index(k)) => (at - 1, *k),
+            Some(RefProj::Subslice { offset, .. }) => (at - 1, *offset),
+            _ => return false,
+        };
+        let head = match target {
+            Resolved::Place {
+                frame_pos, local, ..
+            } => Resolved::Place {
+                frame_pos: *frame_pos,
+                local: *local,
+                projection: projection[..head_len].to_vec(),
+            },
+            Resolved::Static { name, .. } => Resolved::Static {
+                name: name.clone(),
+                projection: projection[..head_len].to_vec(),
+            },
+            Resolved::Alloc { id, .. } => Resolved::Alloc {
+                id: *id,
+                projection: projection[..head_len].to_vec(),
+            },
+            Resolved::Value(base, _) => Resolved::Value(
+                base.clone(),
+                projection[..head_len].to_vec(),
+            ),
+        };
+        let Ok(head_value) = self.read_resolved(frames, &head) else {
+            return false;
+        };
+        match head_value {
+            Value::Tuple(items) => items.get(entered + 1..).is_some_and(|rest| {
+                rest.iter().any(|item| *item != Value::Uninit)
+            }),
+            Value::Bytes(bytes) => bytes.len() > entered + 1,
+            Value::Str(text) => text.len() > entered + 1,
+            _ => false,
+        }
+    }
+
     pub(crate) fn exec_copy_nonoverlapping(
         &self,
         frames: &mut Vec<Frame>,
@@ -1611,8 +1694,20 @@ impl<'a> Interpreter<'a> {
                 // access can take apart (the indexed slots past
                 // the first are the uninitialised slots the form
                 // packs over).
-                let packed_elems = elem
-                    .and_then(|e| self.packed_scalar_elems(&src_base, e, n));
+                let packed_elems = elem.and_then(|e| {
+                    // The packed reading presumes the
+                    // base's storage holds the whole
+                    // sequence (see `packed_scalar_elems`):
+                    // a base that is one element of a
+                    // sequence with real later slots is
+                    // read by the indexed snapshot instead,
+                    // whose elements those slots are.
+                    if self.copy_source_has_real_siblings(frames, &src_target) {
+                        None
+                    } else {
+                        self.packed_scalar_elems(&src_base, e, n)
+                    }
+                });
                 // Whether the first element's snapshot was
                 // peeled out of a wrapper the source pointer
                 // names (see `copy_snapshot_first`): only a
@@ -4247,6 +4342,96 @@ impl<'a> Interpreter<'a> {
     /// the prefix, not the allocation — both are
     /// uninitialised reads, never guest bounds violations
     /// (a guest panic is control flow, not a read result).
+    /// The value of a dynamically sized allocation's
+    /// tail field that no write ever materialised, when
+    /// the allocation's own extent proves the tail is
+    /// empty: the type on record names a DST aggregate
+    /// whose recorded descriptor names the read's field
+    /// as its unsized tail, and the allocation's size
+    /// ends exactly at the tail's offset, so the tail
+    /// holds zero elements and reads as the empty
+    /// sequence -- the form the tail's own element
+    /// writes would have built for it, a tuple of no
+    /// elements, for a string tail and a slice tail
+    /// alike. A counted handle over an empty string is
+    /// the standing shape: the constructor writes the
+    /// counts and no data bytes, the fresh allocation's
+    /// value holds the counts alone, and every later
+    /// read of the data field (the deref that forms the
+    /// handle's slice, the raw constructor's own
+    /// re-read) meets the field the value never grew.
+    /// A tail with bytes in the allocation is not
+    /// judged here: its elements live in the byte form,
+    /// whose readers answer for it, and a field the
+    /// descriptors do not name as the tail keeps the
+    /// uninitialised read it was. `None` when the
+    /// projection does not end at the tail field
+    /// through the root's own entry steps, the type on
+    /// record names no DST aggregate, the recorded
+    /// instances disagree on which field is the tail,
+    /// or the tail is not a sequence kind.
+    fn unwritten_dst_tail_value(
+        &self,
+        id: u64,
+        projection: &[RefProj],
+    ) -> Option<Value> {
+        let (last, head) = projection.split_last()?;
+        let RefProj::Field(idx) = last else {
+            return None;
+        };
+        let idx = *idx;
+        // The field must be the root aggregate's own:
+        // the steps ahead of it are the root's entry
+        // steps (the block's slot step, a wrapper's
+        // field-0 step, a variant downcast).
+        if !head.iter().all(|step| {
+            matches!(
+                step,
+                RefProj::Index(0) | RefProj::Field(0) | RefProj::Downcast(_)
+            )
+        }) {
+            return None;
+        }
+        let Some(Ty::Adt(name)) = self.alloc_ty(id) else {
+            return None;
+        };
+        let program = self.program();
+        let mut judged = false;
+        for (key, desc) in program.adt_dst_layouts.iter() {
+            if key != &name
+                && key.split('<').next().unwrap_or(key.as_str()) != name
+            {
+                continue;
+            }
+            if desc.union || desc.tail_field as usize != idx {
+                return None;
+            }
+            // Only a sequence tail has an empty form
+            // this judgement can name: a string, or a
+            // slice (an array tag is a sized tail, whose
+            // field is an ordinary field).
+            let tail = desc.tail_ty.trim();
+            let is_slice = tail.starts_with('[')
+                && tail.ends_with(']')
+                && !tail[1..tail.len() - 1].contains(';');
+            if tail != "str" && !is_slice {
+                return None;
+            }
+            judged = true;
+        }
+        if !judged {
+            return None;
+        }
+        // The extent is the length evidence: the
+        // allocation ends exactly where the tail
+        // begins.
+        let offset = self.dst_field_offset(&name, 0, idx)?;
+        if u128::from(self.alloc_entry(id)?.size) != u128::from(offset) {
+            return None;
+        }
+        Some(Value::Tuple(Vec::new()))
+    }
+
     fn alloc_projected_read(
         &self,
         base: &Value,
@@ -4332,6 +4517,13 @@ impl<'a> Interpreter<'a> {
         ) {
             Ok(v) => v,
             Err(e) => {
+                if matches!(e, InterpError::UninitializedRead { .. }) {
+                    if let Some(empty) =
+                        self.unwritten_dst_tail_value(id, projection)
+                    {
+                        return Ok(empty);
+                    }
+                }
                 let prefix_bounds = is_index_oob_error(&e);
                 if past_unwritten || prefix_bounds {
                     return self.uninit_read_value(ty, func, place_desc);
@@ -4340,6 +4532,9 @@ impl<'a> Interpreter<'a> {
             }
         };
         if value == Value::Uninit {
+            if let Some(empty) = self.unwritten_dst_tail_value(id, projection) {
+                return Ok(empty);
+            }
             return self.uninit_read_value(ty, func, place_desc);
         }
         Ok(value)
@@ -8516,6 +8711,67 @@ impl<'a> Interpreter<'a> {
                                                     % size
                                                     == 0
                                         })
+                            }
+                            // A field of the root aggregate
+                            // through the block's slot step:
+                            // the caller's type names the
+                            // root aggregate the field
+                            // belongs to (the counted
+                            // allocations' constructors fill
+                            // their inner aggregate field by
+                            // field, exactly so, and no root
+                            // write need ever reach the
+                            // block), so it denominates the
+                            // block as the root writes above
+                            // do. The record claims the
+                            // block IS an instance of the
+                            // named aggregate, and the only
+                            // aggregates that fill their
+                            // block that way are the
+                            // dynamically sized ones: the
+                            // recorded DST descriptor for
+                            // the name, its sized prefix
+                            // fitting the block, is the
+                            // evidence. A sized aggregate
+                            // under the same write shape is
+                            // a payload written into a
+                            // wrapper's block (a `Vec`
+                            // ptr-written into a fresh
+                            // box), where the record would
+                            // misprice the block for the
+                            // demote seed and every walk
+                            // that trusts it.
+                            [RefProj::Index(0), RefProj::Field(_)]
+                            | [RefProj::Field(0), RefProj::Field(_)] => {
+                                match t {
+                                    Ty::Adt(name) => {
+                                        let size = self
+                                            .alloc_entry(*id)
+                                            .map(|info| info.size);
+                                        self.program()
+                                            .adt_dst_layouts
+                                            .iter()
+                                            .any(|(key, desc)| {
+                                                (key == name
+                                                    || key
+                                                        .split('<')
+                                                        .next()
+                                                        .unwrap_or(
+                                                            key.as_str(),
+                                                        )
+                                                        == name
+                                                            .as_str())
+                                                    && size
+                                                        .is_some_and(
+                                                            |size| {
+                                                                desc.prefix_end
+                                                                    <= size
+                                                            },
+                                                        )
+                                            })
+                                    }
+                                    _ => false,
+                                }
                             }
                             _ => false,
                         };

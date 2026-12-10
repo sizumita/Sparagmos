@@ -468,7 +468,54 @@ impl Converter {
                         prefix_end += size;
                     }
                 }
-                Sizedness::Unknown => return,
+                Sizedness::Unknown => {
+                    // A field whose sizedness the walk
+                    // cannot prove -- its type is an alias
+                    // or a projection (an atomic count's
+                    // storage type, reached through the
+                    // `AtomicPrimitive::Storage` projection,
+                    // is the standing case, and it kept
+                    // every `ArcInner` descriptor from
+                    // being recorded) -- is asked of the
+                    // compiler instead, through the field
+                    // type the instance carries: a sized
+                    // shape prices the field into the
+                    // prefix by the same accounting the
+                    // proven-sized arm below performs, an
+                    // unsized shape makes it the tail, and
+                    // a field the query cannot answer
+                    // keeps the decline.
+                    if ty_mentions_coroutine(&fty) {
+                        return;
+                    }
+                    let Some(layout) = guarded_layout(&fty) else {
+                        return;
+                    };
+                    let shape = layout.shape();
+                    if shape.is_unsized() {
+                        if tail.is_some() {
+                            return;
+                        }
+                        tail = Some((index, fty));
+                    } else {
+                        let size = shape.size.bytes() as u64;
+                        let eff_align = match pack {
+                            Some(cap) => shape.abi_align.min(cap),
+                            None => shape.abi_align,
+                        };
+                        prefix_align = prefix_align.max(eff_align);
+                        if kind == AdtKind::Union {
+                            prefix_end = prefix_end.max(size);
+                        } else if repr.flags.is_c {
+                            prefix_end =
+                                (prefix_end + eff_align - 1)
+                                    & !(eff_align - 1);
+                            prefix_end += size;
+                        } else {
+                            prefix_end += size;
+                        }
+                    }
+                }
             }
         }
         let Some((tail_index, tail_ty)) = tail else {
