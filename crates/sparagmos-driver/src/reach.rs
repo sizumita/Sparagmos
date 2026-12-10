@@ -680,6 +680,9 @@ pub fn collect_reachable(
         for (def, args, demand) in targets {
             let def_id = def.def_id();
             let def_name = def_id.name();
+            if def_name == "std::clone::Clone::clone" {
+                let d = match demand { Demand::Call => "Call", Demand::Value => "Value" };
+            }
             // Builtin-owned definitions are not collected (see the
             // module docs). The registry is keyed by canonical
             // definition name, so this check is per definition.
@@ -861,6 +864,8 @@ pub fn collect_reachable(
             if local_defs.contains(&inst.def.def_id()) {
                 continue;
             }
+            if def_name == "std::clone::Clone::clone" {
+            }
             if by_instance.contains_key(&(def_id, inst)) {
                 continue;
             }
@@ -943,7 +948,24 @@ pub fn collect_reachable(
                                     bodies_taken += 1;
                                     RecordKind::SyntheticAsm { inst, body }
                                 }
-                                None => no_body("no MIR body available"),
+                                // A compiler-generated `Clone`
+                                // shim instance (a tuple type's
+                                // `Clone` impl) has no Stable MIR
+                                // body either; its body
+                                // materializes through the
+                                // internal MIR (see
+                                // `convert::clone_shim_body`), and
+                                // is walked like any other
+                                // collected body.
+                                None => match crate::convert::clone_shim_body(&inst) {
+                                    Some(body) => {
+                                        bodies_taken += 1;
+                                        frontier.push(distance + 1, demand, body.clone());
+                                        walked_bodies.push(body.clone());
+                                        RecordKind::WithBody { inst, body }
+                                    }
+                                    None => no_body("no MIR body available"),
+                                },
                             },
                         },
                     },
@@ -975,6 +997,14 @@ pub fn collect_reachable(
                     }
                 },
             };
+            if def_name == "std::clone::Clone::clone" {
+                let k = match &kind {
+                    RecordKind::NoBody { reason } => format!("NoBody({reason})"),
+                    RecordKind::WithBody { .. } => "WithBody".to_string(),
+                    RecordKind::SyntheticCtor { .. } => "SyntheticCtor".to_string(),
+                    RecordKind::SyntheticAsm { .. } => "SyntheticAsm".to_string(),
+                };
+            }
             records.push(Record {
                 def: def_id,
                 def_name,

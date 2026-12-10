@@ -594,17 +594,21 @@ fn clone_from_route() {
     );
 }
 
-/// A tuple clone whose middle field is a `String`
-/// stops in both configurations on the shared
-/// assignment judgement (expected a tuple value,
-/// found the ADT the field's clone produced); the
-/// stop is identical with the bodies served, so the
-/// pin is the current behaviour, not a claim
-/// effect.
+/// A tuple clone whose middle field is a `String`:
+/// the field-wise body builds its result through
+/// field-projection writes, leaving the value in
+/// the single-variant aggregate form, and the
+/// assignment normalisation now takes that form
+/// into the tuple-typed place as the tuple value
+/// it denotes (see blocker (d) in the record at
+/// `mir_std_deref_convert_kind`), so the guest is
+/// native-exact in both configurations. (It
+/// previously stopped in both configurations on
+/// that judgement.)
 #[test]
-fn clone_tuple_adt_stop() {
-    assert_stop_both(
-        "clone-tuple-stop",
+fn clone_tuple_adt() {
+    assert_both(
+        "clone-tuple-adt",
         r#"fn main() {
     let t = (1, String::from("ab"), 3u8);
     let t2 = t.clone();
@@ -613,7 +617,9 @@ fn clone_tuple_adt_stop() {
     println!("done");
 }
 "#,
-        "type mismatch in assignment: expected Tuple([Int(I32), Adt(\"std::string::String\"), Uint(U8)]), found ADT value",
+        0,
+        "tuple 1 ab 3\norig 1 ab 3\ndone\n",
+        "",
     );
 }
 

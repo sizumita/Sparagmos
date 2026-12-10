@@ -570,14 +570,25 @@ pub(crate) fn collect_local_instances(
                 match sparagmos_driver::convert::eii_impl_instance(&inst) {
                     Some(impl_inst) => body_inst = impl_inst,
                     None => {
-                        let reason = match inst.kind {
-                            rustc_public::mir::mono::InstanceKind::Intrinsic => {
-                                "compiler intrinsic (no fallback body)"
-                            }
-                            _ => "no MIR body available",
-                        };
-                        fail_all(&mut *demands, &owners, reason.to_string());
-                        continue;
+                        // A compiler-generated `Clone` shim
+                        // instance (a tuple type's `Clone`
+                        // impl) has no Stable MIR body, but its
+                        // body materializes through the
+                        // internal MIR at the fetch below (see
+                        // `convert::clone_shim_body`), so the
+                        // demand is not unmet.
+                        if sparagmos_driver::convert::is_clone_shim_instance(&inst) {
+                            // fall through to the fetch
+                        } else {
+                            let reason = match inst.kind {
+                                rustc_public::mir::mono::InstanceKind::Intrinsic => {
+                                    "compiler intrinsic (no fallback body)"
+                                }
+                                _ => "no MIR body available",
+                            };
+                            fail_all(&mut *demands, &owners, reason.to_string());
+                            continue;
+                        }
                     }
                 }
             }

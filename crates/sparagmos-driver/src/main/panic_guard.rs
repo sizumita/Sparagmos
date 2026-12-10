@@ -513,6 +513,21 @@ pub(crate) fn fetch_instance_body(
     // overflow, instead of recording it as this definition's
     // demand failure.
     let fetched = fetch_query_normalize_aware(&inst.name(), false, || inst.body());
+    // A compiler-generated `Clone` shim instance (a tuple
+    // type's `Clone` impl) has no Stable MIR body: the fetch
+    // above finds none, and the demand is unmet unless the
+    // body materializes through the internal MIR (see
+    // `convert::clone_shim_body`). The materialization is
+    // attempted under the same body-materialization guard as
+    // the retries below.
+    if matches!(fetched, Ok(None)) {
+        if let Some(body) = sparagmos_driver::convert::with_body_materialization(
+            &inst.name(),
+            || sparagmos_driver::convert::clone_shim_body(inst),
+        ) {
+            return Ok(Some(body));
+        }
+    }
     // A body whose fetch died on the tail-call terminator (the
     // one Stable MIR conversion gap this reason names) is
     // retried through the internal materialization that
