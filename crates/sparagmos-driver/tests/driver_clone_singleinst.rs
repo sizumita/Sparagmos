@@ -29,8 +29,8 @@
 //! `Clone::clone` claim experimentally lifted during
 //! the measurement and modelled in the shipped
 //! configuration (the claim stays for the hashbrown
-//! table-clone and `fmt`-consumption blockers recorded
-//! in `builtins/lookup.rs`); the box-clone guests are
+//! table-clone blocker recorded in
+//! `builtins/lookup.rs`); the box-clone guests are
 //! native-exact in both configurations as shipped.
 //! The raw-pointer guests also pin, as it stands, the
 //! default configuration's own remainder of the same
@@ -43,18 +43,20 @@
 //! exact in both configurations.
 //!
 //! The last guest pins the shipped surface of the
-//! consumption remainder the census record now
-//! carries: with the claim experimentally lifted, a
-//! body-served `Vec<String>` clone's product reads
+//! consumption remainder the census record carried:
+//! with the claim experimentally lifted, a
+//! body-served `Vec<String>` clone's product read
 //! an element back with the wrong length (iteration
-//! sums 4 of 5), its `Debug` list walk stops on a
-//! transmute, and a later print panics in the print
-//! machinery -- while the un-cloned source is
+//! summed 4 of 5), its `Debug` list walk stopped on
+//! a transmute, and a later print panicked in the
+//! print machinery -- while the un-cloned source was
 //! native-exact in every consumption, for push-built
-//! and `vec!`-built sources alike (see
-//! `driver_clone_retire.rs` and the lookup record).
-//! As shipped the claim is modelled and the guest is
-//! native-exact in both configurations.
+//! and `vec!`-built sources alike. That remainder
+//! is cured (the string-position wrapper entry; see
+//! `driver_clonevec_consume.rs` and the lookup
+//! record). As shipped the claim is modelled and
+//! the guest is native-exact in both
+//! configurations.
 //!
 //! Every expectation below is the native compiler's
 //! own output for the same guest unless a paragraph
@@ -379,15 +381,17 @@ fn main() {
 /// consumed by `Debug` and by iteration. Native-
 /// exact in both configurations as shipped (the
 /// claim modelled). With the claim experimentally
-/// lifted, the body-served product reads an element
-/// back with the wrong length (the iteration below
-/// sums 4 of 5), the `Debug` walk stops on a
-/// transmute (expected a value of the source shape,
-/// found ADT value), and a later print panics in
-/// the print machinery (`RefCell already
-/// borrowed`) -- the slice `to_vec` element
-/// production family, independent of this lane's
-/// seed judgement (A/B identical with it reverted).
+/// lifted the body-served product once read an
+/// element back with the wrong length (the
+/// iteration below summed 4 of 5), the `Debug`
+/// walk stopped on a transmute, and a later print
+/// panicked in the print machinery -- the
+/// string-position materialisation's denomination
+/// of a `MaybeUninit`-wrapped element, cured by
+/// the wrapper entry in `find_string_position`
+/// (see `driver_clonevec_consume.rs`), independent
+/// of this lane's seed judgement (A/B identical
+/// with it reverted).
 #[test]
 fn vec_string_clone_consumption() {
     assert_both(

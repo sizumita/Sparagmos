@@ -2262,9 +2262,9 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///
 /// - `CloneClone` stays claimed in every
 ///   configuration, but its lane-78 blockers are
-///   re-measured: the first is cured, the second is
-///   a neighbouring family's remainder, and a third
-///   was found on the surface the first two hid.
+///   re-measured: the first two are cured, and the
+///   third -- found on the surface the first two
+///   hid -- is a neighbouring family's remainder.
 ///   (a) The `Box` clone body (the `clone_to_uninit`
 ///   composition: `new_uninit` plus
 ///   `CopySpec::clone_one` writing the pointee's
@@ -2313,23 +2313,50 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   struct pointees -- and body service cures the
 ///   `RefCell` clone's MIR-side stop the model
 ///   shows. (b) The body-served clone of a
-///   `Vec<String>` (the slice `to_vec` production):
-///   iteration over the product sums 4 where the
-///   native sum is 5 -- an element reads back with
-///   the wrong length -- the `Debug` list walk over
-///   it stops on a transmute (expected a value of
-///   the source shape, found ADT value), and a
-///   later print panics in the print machinery
-///   (`RefCell already borrowed`). The un-cloned
-///   source vector is native-exact in every
-///   consumption measured (`Debug`, iteration,
-///   indexing, `concat`), for push-built and
-///   `vec!`-built sources alike, and A/B attributes
-///   the product's state to the claim lift,
-///   independent of the seed judgement in (a): the
-///   element production of the slice clone into its
-///   fresh buffer, a raw-pointer element write
-///   family of its own. (c) The hashbrown table
+///   `Vec<String>` (the slice `to_vec` production)
+///   read its elements back wrong: iteration over
+///   the product summed 4 where the native sum is
+///   5 -- every element answered length 2 -- the
+///   `Debug` list walk over it stopped on a
+///   transmute (expected a value of the source
+///   shape, found ADT value), and a later print
+///   panicked in the print machinery (`RefCell
+///   already borrowed`). The production itself was
+///   exact: the body's spare-capacity writes leave
+///   each element in its `MaybeUninit` shell in the
+///   fresh buffer, and the dereference walk's peel
+///   enters that shell correctly. The corruption
+///   was in the string-position materialisation
+///   (`find_string_position`): the walk denominates
+///   a position by the payload type the block's
+///   record declares -- an element block records
+///   its elements as `String` -- so at a
+///   shell-wrapped element it named the shell's own
+///   slot as the `String` position, and the chain
+///   conversion (`materialise_chain_slot`) rewrote
+///   the shell's field, the payload `String`
+///   itself, as if the shell were the string,
+///   fabricating a one-element vector out of the
+///   payload's own `Vec` and leaving the slot
+///   denominated one level off; every later read
+///   through the peel-entered target then landed
+///   one level deep (the length slot priced the
+///   `RawVec`'s field count, the `Debug` walk met
+///   the fabricated shape). The position walk now
+///   enters the wrapper at the found position on
+///   the peel's own evidence (the shared
+///   `wrapper_payload_matches`), so the
+///   materialisation rewrites the payload's own
+///   slot. With it the whole (b) surface is
+///   native-identical with the claim lifted --
+///   iteration lengths and capacities, index reads
+///   before and after iteration, raw-pointer
+///   element reads, the `Debug` walk, push-built
+///   and `vec!`-built sources alike -- and body
+///   service also cures the nested-collection and
+///   `RefCell` clones' MIR-side stops the battery
+///   pins. The proof battery is
+///   `driver_clonevec_consume.rs`. (c) The hashbrown table
 ///   clones (`HashMap` / `HashSet` instances): with
 ///   the bodies served, consumption of the product
 ///   reads uninitialised buckets (in
@@ -2342,21 +2369,18 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   bucket copy is the bulk-copy destination
 ///   family's ground, the same family that keeps
 ///   the `From` / `Into` claims below. The kind
-///   retires when (b) and (c)'s families land;
-///   (a)'s cure
-///   is already the shared judgement other raw
-///   pointer writes into fresh boxes rely on. The
+///   retires when (c)'s family lands; (a)'s and
+///   (b)'s cures are already shared judgements
+///   other writes rely on. The
 ///   tuple clone's assignment stop is identical
 ///   under both services and both configurations,
 ///   so it is not a claim effect. (b) was
 ///   re-measured after the counted-handle
 ///   consumption judgements that retired
-///   `From` / `Into` above: unchanged -- the
-///   body-served `Vec<String>` clone's elements
-///   still read back truncated and the print
-///   still ends in the cleanup panic -- so the
-///   kind stays claimed on (b) and (c) as
-///   recorded.
+///   `From` / `Into` above and was unchanged
+///   then; its cure is the string-position
+///   wrapper entry recorded in (b) itself, so
+///   the kind now stays claimed on (c) alone.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,

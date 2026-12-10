@@ -2283,7 +2283,7 @@ impl<'a> Interpreter<'a> {
     /// A one-field ADT's own value stays ambiguous with its
     /// wrapper and is not entered; a union's fields are read
     /// through union steps, never through this entry.
-    fn wrapper_payload_matches(
+    pub(crate) fn wrapper_payload_matches(
         &self,
         field: &Value,
         stored_variant: u32,

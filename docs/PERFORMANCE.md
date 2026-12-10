@@ -9522,3 +9522,133 @@ expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-10 — phase 2, pass 90 (CloneClone blocker (b) cured: the string-position materialisation enters the `MaybeUninit` wrapper; the claim stays for the hashbrown table clones)
+
+This pass re-measures the `CloneClone` claim's
+blocker (b) — consumption of a body-built
+`Vec<String>` clone (the slice `to_vec`
+production) — with the claim experimentally
+lifted so std's own bodies serve the calls, and
+cures it. The claim itself stays: blocker (c),
+the hashbrown table clones, is unchanged, so
+the kind does not retire and the census does
+not move.
+
+The measured symptoms on the base: iteration
+over the product summed 4 where the native sum
+is 5 — every element read back with length 2,
+whatever its real length — the `Debug` list
+walk stopped on a transmute (expected a value
+of the source shape, found ADT value), index
+reads after an iteration degraded to the same
+wrong shape, and a later print panicked in the
+print machinery (`RefCell already borrowed`).
+The un-cloned source was native-exact in every
+consumption.
+
+The root was not the production. The body's
+spare-capacity writes leave each element in its
+`MaybeUninit` shell in the fresh buffer, the
+block records its elements under the payload
+type (`String`), and the dereference walk's
+peel (`peel_maybe_uninit_entry`) enters the
+shell correctly, so a reference to an element
+denotes the payload one field step in. The
+corruption sat in the string-position
+materialisation (`find_string_position` in
+`interp/memory.rs`): the walk denominates a
+position by the declared payload type alone,
+so at a shell-wrapped element it named the
+shell's own slot as the `String` position, and
+the chain conversion (`materialise_chain_slot`)
+rewrote the shell's field — the payload
+`String` itself — as if the shell were the
+string: `vec_modelled_to_real_form` read the
+`String` value as a modelled vector's element
+list and fabricated a one-element vector out of
+the payload's own `Vec`. The slot was left
+denominated one level off, and every later read
+through the peel-entered target landed one
+level deep (the length slot priced the
+`RawVec`'s field count, 2, for every element;
+the `Debug` walk met the fabricated shape).
+
+The cure is the shared judgement: at a found
+position, `find_string_position` now enters a
+`MaybeUninit` wrapper around the payload — the
+live-payload form and the raw member form —
+judged by the dereference peel's own evidence
+(`wrapper_payload_matches`, now `pub(crate)`),
+so the materialisation rewrites the payload's
+own slot, in allocations and in place-rooted
+preparations alike. No other judgement moves;
+the default configuration's behaviour is
+unchanged (the full suites below are the
+evidence).
+
+With the cure, the lifted measurement is
+native-identical across the whole CloneClone
+surface except blocker (c): the (b) matrix
+(iteration lengths and capacities, index reads
+before and after iteration, raw-pointer and
+slice element reads, the `Debug` walk,
+push-built and `vec!`-built sources, tuple and
+nested products), the rest of the
+`driver_clone_retire` / `driver_clone_singleinst`
+matrix, and — newly — the nested-collection
+and `RefCell` clones' MIR halves, which body
+service now completes (their pins record the
+model-served surface as shipped). Blocker (c)
+re-measured unchanged: the body-served
+hashbrown product's production completes, but
+any bucket consumption reads uninitialised
+buckets (a cloned `HashSet`'s `contains` stops
+in `PartialEq::eq`, its `into_iter` in
+`IntoIter::next`), where the modelled clone
+completes the guest's output and stops only in
+the exit cleanup. The claim therefore stays on
+(c) alone; the record at
+`mir_std_deref_convert_kind` is updated, as are
+the two clone batteries' headers. Census
+effect: none — (b) stays at 23 kinds; the kind
+retires when (c)'s bulk-copy destination family
+lands.
+
+The proof battery is `driver_clonevec_consume`
+(5 tests): the consumption matrix above pinned
+in both configurations as shipped, with the
+capacity reads split (the default
+configuration's abstract string model does not
+track allocation capacity and stops; the MIR
+configuration answers natively in both
+services).
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,271
+passed / 0 failed — the base's 3,266 plus the
+new battery's 5; workspace 969 passed / 0
+failed, matching the base exactly.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver: the readings sit in the
+previous passes' ranges. This pass changes no
+execution path the kernels exercise, so no
+kernel movement is expected or claimed.
+
+| kernel | legacy ea7df229 | pass 87 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.76 s | 12.59 s | 2.10x |
+| fib_rec | 9.758 s | 16.30 s | 16.89 s | 1.73x |
+| matmul_kernel | 5.350 s | 10.10 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.32 s | 1.71x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.43 s | 1.56x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.61x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.79 s | 2.85x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
