@@ -10101,3 +10101,120 @@ previous passes' ranges.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-10 — pass 93 (fix-forward for Issue #1275: a `fmt` method named by a function-item value keeps its designated server — the structural fmt engine — in the default configuration)
+
+Pass 91's impl-scan judgement (the plain
+and bracket spellings of one impl are one
+candidate in the scans) had a measured
+cost outside the iterator surface it was
+built for, found by the official
+measurement: runs 48539925170 and
+48542209265 both lose
+`tests/coverage/iffy/uses_crate.rs` and
+`tests/coverage/iffy/uses_inline_crate.rs`
+(2(b) 22,343 → 22,340) to "Debug formatting
+for an ADT value (no derived-Debug shape
+was recorded for its type)".
+
+The mechanism, bisected against the three
+changes in that pass: the strip and the
+bracket parse are innocent; the candidate
+dedupe in the conversion scan
+(`scan_impl_key` in
+`mir_convert/statements.rs`) is the cause.
+A function-item value naming a `fmt` trait
+method — the formatter pointer of a raw
+`fmt::Argument` a library body builds when
+`format_args!` is inlined into it at
+opt-level 2+ — is resolved by
+`fn_def_value_key` through
+`find_impl_key_for`, and only when no body
+resolves does the value take the synthetic
+instance name the structural fmt engine
+denominates the `Self` type from. For a
+`Vec` `Self` the resolution used to fail
+on its own: the exact candidate spells the
+allocator argument (`Vec<i32, Global>`)
+the body keys elide (`Vec<i32>`), and the
+scan then met the plain and bracket
+spellings of the `Vec` / `&Vec` `Debug`
+impls as two candidates and reported an
+ambiguity. With the spellings equated the
+scan resolves the instance, the value is
+named by the collected body, and the
+engine is handed a value it cannot
+denominate — formatting `&Vec<i32>` stops
+with the error above, halfway through the
+guest.
+
+The fix states the designated-server rule
+where it was missing. `find_impl_callee`
+already enforces it for direct calls (a
+`fmt` method on a foreign `Self` type is
+served by the structural fmt engine in
+the default configuration, never by a
+collected body); `fn_def_value_key` now
+applies the same guard to function-item
+values: in the default configuration, a
+`fmt` method whose `Self` is foreign (a
+`std` / `core` / `alloc` type, or a `dyn`
+receiver) is not resolved to a collected
+body there either, so the value falls
+through to the synthetic instance naming.
+Under the MIR sysroot the rule does not
+apply and the bodies serve, exactly as
+before. The scan dedupe itself is kept:
+the iterator surface it unblocked is
+unaffected (the `driver_iter2_retire`
+battery stays green, 9 / 9 in both
+configurations).
+
+Proof: the two records pass again under
+the subset runner (stage 1, both
+`unsupported` before the fix, both `pass`
+after; the pre-#1272 head 2552304b passes
+as the control). The new battery
+`driver_fmt_fn_def_value` (2 tests) pins
+the `uses_crate.rs` shape in one file —
+generic `Debug`-bound functions printing
+their argument, instantiated over
+`&Vec<i32>`, `Vec<i32>` and string slices
+from two call sites — at opt-level 2 and
+3 in both configurations at the native
+output; both tests fail on the unfixed
+base (the runs stop at the `&Vec` call)
+and pass with the fix.
+
+Suites, recounted from the raw
+`test result` lines with `--no-fail-fast`
+and SPARAGMOS_MIR_SYSROOT unset: driver
+3,286 passed / 0 failed — the base's
+3,284 plus the new battery's 2; workspace
+969 in total, unchanged.
+
+Census effect: none (no kind changes
+claim or status; the pass repairs a
+default-configuration regression the
+phase-2 scan work introduced).
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5). The
+change is one conversion-side guard in
+`fn_def_value_key`; every kernel sits in
+the previous passes' ranges and no
+movement is claimed. `vec_push_sum_s`
+remains above the gate, the standing
+performance debt, unchanged in kind.
+
+| kernel | legacy ea7df229 | pass 87 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.76 s | 11.90 s | 1.99x |
+| fib_rec | 9.758 s | 16.30 s | 15.75 s | 1.61x |
+| matmul_kernel | 5.350 s | 10.10 s | 9.95 s | 1.86x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.41 s | 1.51x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.75 s | 2.69x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09x |
