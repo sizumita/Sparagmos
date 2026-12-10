@@ -1610,16 +1610,31 @@ pub enum Builtin {
     /// this arm is the glue-free remainder (scalars, constants),
     /// where dropping has no guest-observable effect.
     MemDrop,
-    /// `std::mem::swap(&mut a, &mut b)`.
+    /// `std::mem::swap(&mut a, &mut b)`: its body is
+    /// `typed_swap_nonoverlapping`, so it stands and falls
+    /// with `SwapNonoverlapping` below.
     MemSwap,
     /// `std::ptr::swap_nonoverlapping(x, y, count)` and its
     /// intrinsic form `typed_swap_nonoverlapping`: the two
     /// ranges' elements exchanged pairwise. The collected body
-    /// swaps large values byte by byte through chunk buffers,
-    /// which the value model cannot follow (a byte-displaced
-    /// read of a structured value is not a value); the swap
-    /// itself is a whole-value operation, so it is served
-    /// directly over the elements the pointers denote.
+    /// swaps large values byte by byte through
+    /// `MaybeUninit<[u8; N]>` chunk buffers; the byte view
+    /// denominates those chunk dereferences against the
+    /// element storage, so over scalar-shaped storage (arrays,
+    /// tuples, structs, slice elements) the bodies now
+    /// exchange exactly. Two measured remainders keep the
+    /// claim in both configurations: a chunk spanning a
+    /// handle's pointer word cannot be byte-priced, because a
+    /// pointer leaf has no byte image in value-form storage
+    /// (a `String` element's first chunk stops at the
+    /// displaced read past its pointer word), and a `Vec`
+    /// value is the element-sequence fiction whose locals
+    /// price in the identity domain at sub-header spacing, so
+    /// the bodies' own non-overlap precondition judges two
+    /// distinct `Vec` locals overlapping and the guest aborts
+    /// before the exchange. The swap itself is a whole-value
+    /// operation, so it is served directly over the elements
+    /// the pointers denote.
     SwapNonoverlapping,
     /// `core::slice::rotate::ptr_rotate_gcd(left, mid, right)`
     /// and `core::slice::rotate::ptr_rotate_swap(left, mid,
@@ -1627,20 +1642,19 @@ pub enum Builtin {
     /// rotation primitive, rotating the `left + right` elements
     /// ending and starting at `mid` left by `left`. The
     /// collected bodies reach the exchange through
-    /// `ptr::swap_nonoverlapping`'s byte form, whose chunk
-    /// buffers (`MaybeUninit<[u8; N]>` loads and stores at byte
-    /// positions inside element-shaped storage) the value
-    /// model cannot follow -- the chunk width survives only
-    /// in the erased const generic, and a byte-displaced read
-    /// of a structured value is not a value (see
-    /// `SwapNonoverlapping`). The rotation itself is a
-    /// whole-element operation, so it is served directly over
-    /// the element sequence the pointer denotes, exactly as
-    /// the swap above is. The memmove branch
-    /// (`ptr_rotate_memmove`) keeps its collected body: its
-    /// exchange goes through the modelled `copy_nonoverlapping`
-    /// and the union temp buffer, both of which the model
-    /// follows.
+    /// `ptr::swap_nonoverlapping`'s byte form; the byte view
+    /// denominates its `MaybeUninit<[u8; N]>` chunk
+    /// dereferences against the element storage, so under a
+    /// MIR sysroot the conversion diversion does not engage
+    /// and the bodies serve the rotation (the claim retires
+    /// there). The builtin serves the default configuration:
+    /// the rotation is a whole-element operation, served
+    /// directly over the element sequence the pointer
+    /// denotes. The memmove branch (`ptr_rotate_memmove`)
+    /// keeps its collected body in both configurations: its
+    /// exchange goes through the modelled
+    /// `copy_nonoverlapping` and the union temp buffer, both
+    /// of which the model follows.
     PtrRotate,
     /// `std::mem::size_of::<T>()` (types with a known layout only).
     MemSizeOf,

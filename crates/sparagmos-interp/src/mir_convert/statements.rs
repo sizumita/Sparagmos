@@ -1783,18 +1783,20 @@ impl<'a> Converter<'a> {
 
     /// A direct call to one of the over-threshold slice
     /// rotation branches (`core::slice::rotate::ptr_rotate_gcd`
-    /// / `ptr_rotate_swap`) converts to a builtin node: the
-    /// collected bodies perform the exchange through
-    /// `ptr::swap_nonoverlapping`'s byte form, whose
-    /// `MaybeUninit<[u8; N]>` chunk loads and stores land at
-    /// byte positions inside element-shaped storage that the
-    /// value model cannot serve (the chunk width survives
-    /// only in the callee's erased const generic, so no
-    /// runtime judgment can recover it). The rotation is a
+    /// / `ptr_rotate_swap`) converts to a builtin node under
+    /// the default configuration: the rotation is a
     /// whole-element operation, so the builtin serves it over
     /// the element sequence directly (see
-    /// `Builtin::PtrRotate`). The memmove branch is not
-    /// diverted: its body runs on the modelled
+    /// `Builtin::PtrRotate`). Under a MIR sysroot the
+    /// diversion does not engage: the branches' bodies
+    /// perform the exchange through
+    /// `ptr::swap_nonoverlapping`'s byte form, and the byte
+    /// view denominates its `MaybeUninit<[u8; N]>` chunk
+    /// dereferences against the element storage (see the
+    /// byte-chunk denomination in `interp::byteview`), so
+    /// the collected bodies convert and run and the claim
+    /// retires there. The memmove branch is not diverted in
+    /// either configuration: its body runs on the modelled
     /// `copy_nonoverlapping` and the union temp buffer, and
     /// stays the resolution. Every other call keeps the
     /// normal paths.
@@ -1806,6 +1808,9 @@ impl<'a> Converter<'a> {
         destination: &mir::Place,
         target: Option<mir::BasicBlock>,
     ) -> Result<Option<ir::TerminatorKind>, ConvertError> {
+        if self.mir_std {
+            return Ok(None);
+        }
         let Some((name, generic_args, _raw)) = self.resolve_external_callee(func) else {
             return Ok(None);
         };

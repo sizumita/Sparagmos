@@ -9649,6 +9649,147 @@ kernel movement is expected or claimed.
 | matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.61x |
 | vec_push_sum_s | 0.279 s | 0.76 s | 0.79 s | 2.85x |
 | string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.11x |
+## 2026-12-10 — phase 2, pass 91 (the byte-chunk denomination: `PtrRotate` retires; the swap pair's exchange is exact over scalar-shaped storage and stays claimed for the pointer-word image and the `Vec` fiction)
+
+This pass takes up the swap pair where pass 87
+left it. The collected bodies of
+`ptr::swap_nonoverlapping` (and of `mem::swap`,
+whose body is the typed intrinsic) exchange
+regions through `swap_nonoverlapping_bytes`'
+chunk loop, and pass 87 measured the exchange
+silently wrong past one chunk. The root is a
+shared judgement in the byte view: a chunk
+target is formed by casting through `*mut u8`,
+so the displacement the pointer walk records
+denominates in the birth type's elements
+(chunk zero is the whole value, chunk `i` the
+`i`-th field), and the chunk loads and stores
+execute structurally against that shape --
+chunk zero exchanges the whole values, each
+later chunk exchanges one field back, and only
+the first eight bytes stay swapped.
+
+The fix, all in `interp::byteview` plus the
+rotation gate below:
+
+- `denominate_fat_deref` records the
+  denomination a dereference denotes: when the
+  pointee -- resolved to the instance the
+  executing body names, since the IR types
+  carry only the bare definition -- is a byte
+  chunk (a byte array or a `MaybeUninit` of
+  one), a `RefProj::View` of that instance is
+  recorded whatever stepped type the walk
+  priced, so the access prices in bytes.
+- Tuple storage gains a byte layout
+  (`ByteLayout::Fields` over `tuple_layout`),
+  and `view_span` prices index and field steps
+  over a tuple birth through it, with the
+  birth's size taken from the full walk.
+- A `MaybeUninit` value constructs from bytes
+  as its payload and extracts through its
+  payload in both circulating forms -- the
+  union's storage form is the payload itself.
+
+Measured against the native compiler with the
+swap claims experimentally lifted, the
+body-served exchange is then exact over the
+whole scalar-shaped surface: arrays, tuples
+and structs of any width, chunk tails (12-,
+20- and 24-byte shapes, mixed and padded
+tuples), the count spellings (0, 1, 3, 100),
+`u128`, and slice elements, in both
+configurations.
+
+Retired:
+
+- `PtrRotate`: the rotation branches stand on
+  the same exchange. The conversion diversion
+  (`ptr_rotate_terminator`) now disengages
+  under a MIR sysroot, and the branches'
+  bodies serve the rotation there: the gcd and
+  swap branches over words, bytes, text and
+  wide (40-byte) elements, the memmove branch
+  alongside, the subslice, no-op, single and
+  ZST spellings all agree with the native
+  compiler. The diversion alone carries the
+  retirement; the branch names stay out of
+  `mir_std_retires_claim`, where retiring them
+  is measured to change the service of the
+  text rotation composition (a `Vec<String>`
+  rotation panics with the predicate wired
+  in), and the default configuration keeps
+  the model.
+
+Stayed, with the measured remainders:
+
+- `MemSwap` / `SwapNonoverlapping`: two
+  remainders, each a different mechanism from
+  the denomination. A chunk spanning a
+  handle's pointer word cannot be byte-priced:
+  a pointer leaf has no byte image in
+  value-form storage, so a `String` element's
+  first chunk prices its cap and len words
+  but stops at the displaced read past the
+  pointer word. And a `Vec` value is the
+  element-sequence fiction whose locals price
+  in the identity domain at sub-header spacing
+  (two distinct `Vec` locals measured two
+  bytes apart), so the bodies' own non-overlap
+  precondition judges them overlapping and the
+  guest aborts before the exchange; where a
+  `Vec` local does hold the fiction, chunk
+  targets denominate into the element sequence
+  instead of the header. The models exchange
+  the whole values and agree everywhere, so
+  both kinds stay claimed; the registry and
+  lookup docs record the remainders.
+
+The battery `driver_swap_retire` (4 tests)
+pins the chunk machinery itself through a
+guest-written replica of the exchange (no
+claim serves guest code, so the replica runs
+the machinery in both configurations), the
+rotation surface as the retirement proof, and
+the wide-scalar and handle-carrying swap
+surfaces as modelled in both configurations.
+The leaves2 battery's rotation pin is renamed
+to the retired surface with its expectations
+unchanged. As with every phase-2 increment,
+the MIR configuration is not exercised by CI
+(no MIR sysroot there); the proof runs where
+a sysroot is built, and the default
+configuration is unchanged.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,270
+passed / 0 failed — the base's 3,266 plus the
+new battery's 4; workspace 969 passed /
+0 failed, the base's 969 unchanged.
+
+Census effect: the (b) retireable backlog
+moves 23 → 22 ((b)-2 remainder 10 → 9).
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels median
+of 3, small median of 5), measured directly
+with the release driver while two sibling
+lanes' suites shared the host, so the
+readings sit at the top of the previous
+passes' ranges; no default-configuration
+execution path is expected to move.
+
+| kernel | legacy ea7df229 | pass 83 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 13.55 s | 12.16 s | 2.03x |
+| fib_rec | 9.758 s | 17.43 s | 16.97 s | 1.74x |
+| matmul_kernel | 5.350 s | 10.71 s | 10.04 s | 1.88x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.44 s | 1.62x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.80 s | 2.87x |
+| string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.05x |
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.

@@ -1189,12 +1189,25 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   `mir_std_mem_leaf_kind`). Their siblings stay
 ///   claimed for measured reasons: the swap pair
 ///   (`mem::swap`, `ptr::swap_nonoverlapping`),
-///   whose bodies' byte-chunk exchange is silently
-///   wrong past one chunk and stops over
-///   handle-carrying elements, and the slice
-///   rotation branches (`ptr_rotate_gcd` /
-///   `ptr_rotate_swap`), whose bodies do not
-///   convert (see `mir_std_mem_leaf_kind`).
+///   whose bodies' byte-chunk exchange is now
+///   exact over scalar-shaped storage but stops
+///   over a handle's pointer word and over `Vec`
+///   values (see `mir_std_mem_leaf_kind`). The
+///   slice rotation branches (`ptr_rotate_gcd` /
+///   `ptr_rotate_swap`) retire in this
+///   configuration through their claim's own
+///   mechanism, the conversion diversion (see
+///   `ptr_rotate_terminator` in `mir_convert`):
+///   the diversion disengages under a MIR sysroot
+///   and the branches' bodies serve, now that the
+///   byte view denominates the chunk dereferences
+///   of the exchange's byte form against the
+///   element storage. The names stay out of this
+///   predicate: retiring them here is measured to
+///   change the service of the text rotation
+///   composition (the rotation of a `Vec<String>`
+///   panics), so the diversion alone carries the
+///   retirement.
 /// - the `Default::default` leaf: the plain trait
 ///   path claim, retired per method across every
 ///   impl the compiler selected (see
@@ -2482,31 +2495,26 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
 ///   `swap_nonoverlapping_bytes`' chunk loop
 ///   (`swap_chunk` loads and stores of
 ///   `MaybeUninit<[u8; N]>` at byte displacements
-///   inside the elements' storage). Measured
-///   against the native compiler, the body-served
-///   exchange agrees only for elements of at most
-///   one chunk: a wider all-scalar element
-///   (`[u64; 4]`, a three-word tuple or struct)
-///   silently exchanges only its first eight
-///   bytes, and a handle-carrying element
-///   (`String`, `Vec`, `Box` contents) stops with
-///   a read through a pointer displaced eight
-///   bytes from a value boundary. The models
-///   exchange the whole values and agree
-///   everywhere, so both kinds stay claimed until
-///   the byte-chunk exchange over value-denominated
-///   storage is itself exact.
-/// - the slice rotation branches
-///   (`ptr_rotate_gcd` / `ptr_rotate_swap`):
-///   lifting the conversion diversion (see
-///   `ptr_rotate_terminator` in `mir_convert`)
-///   under this configuration makes the branches'
-///   bodies fail to convert -- the exchange's
-///   `MaybeUninit` chunk transmute expects a value
-///   of the source shape and finds the chunk
-///   buffer uninitialised -- so the whole guest's
-///   conversion stops. The diversion and the
-///   claim stay.
+///   inside the elements' storage). The byte view
+///   now denominates those chunk dereferences
+///   against the element storage, and measured
+///   against the native compiler the body-served
+///   exchange is exact over scalar-shaped storage
+///   (arrays, tuples, structs and slice elements
+///   of any width, chunk tails included). Two
+///   remainders keep both kinds claimed: a chunk
+///   spanning a handle's pointer word cannot be
+///   byte-priced, because a pointer leaf has no
+///   byte image in value-form storage (a `String`
+///   element stops at the displaced read past its
+///   pointer word), and a `Vec` value is the
+///   element-sequence fiction whose locals price
+///   in the identity domain at sub-header spacing,
+///   so the bodies' own non-overlap precondition
+///   judges two distinct `Vec` locals overlapping
+///   and the guest aborts before the exchange.
+///   The models exchange the whole values and
+///   agree everywhere.
 fn mir_std_mem_leaf_kind(kind: Builtin) -> bool {
     matches!(
         kind,
