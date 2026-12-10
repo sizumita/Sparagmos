@@ -4451,8 +4451,22 @@ impl<'a> Interpreter<'a> {
         if let Resolved::Alloc { id, projection } = target {
             if self.is_elem_block(*id) {
                 if let [RefProj::ByteOffset(d)] = projection.as_slice() {
+                    // The stride is the element's full byte
+                    // size. `ty_size` declines the composite
+                    // element types -- a multi-field tuple, an
+                    // array of one, an ADT only the instance
+                    // table sizes -- whose layout the value
+                    // model itself records, and pricing one of
+                    // those at a single byte walks the sequence
+                    // through the previous element's interior
+                    // (a raw table's bulk bucket copy reading
+                    // every bucket after the first out of the
+                    // first bucket's own bytes).
+                    // `ty_size_full` prices exactly those
+                    // composites and agrees with `ty_size`
+                    // wherever `ty_size` answers.
                     let elem_size = elem
-                        .and_then(|ty| self.ty_size(ty))
+                        .and_then(|ty| self.ty_size_full(ty))
                         .unwrap_or(1);
                     let Some(step) =
                         (index as i128).checked_mul(elem_size as i128)
@@ -4522,8 +4536,13 @@ impl<'a> Interpreter<'a> {
                     // predicate). Any other shape keeps the
                     // block's record as its denomination
                     // evidence, as before.
+                    // The byte stride is priced by
+                    // `ty_size_full`, as in the byte-displaced
+                    // rule above: a composite element the
+                    // plain size table declines still
+                    // advances the sequence by its full size.
                     let elem_size = elem
-                        .and_then(|ty| self.ty_size(ty))
+                        .and_then(|ty| self.ty_size_full(ty))
                         .unwrap_or(1);
                     let bare_index = matches!(
                         orig_projection,

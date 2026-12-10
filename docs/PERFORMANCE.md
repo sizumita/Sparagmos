@@ -9976,3 +9976,128 @@ unchanged in kind.
 | matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.58x |
 | vec_push_sum_s | 0.279 s | 0.76 s | 0.77 s | 2.75x |
 | string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.06x |
+
+## 2026-12-10 — phase 2, pass 92 (CloneClone blocker (c) cured: the sequence access prices the element whole; the claim stays on the body-served aggregate routes (d))
+
+This pass re-measures the `CloneClone` claim's
+blocker (c) — consumption of a body-built
+hashbrown table clone (`HashMap` / `HashSet`) —
+with the claim experimentally lifted so std's
+own bodies serve the calls, and cures it. The
+claim itself stays: the lifted surface exposed
+a fourth blocker, (d), on routes (c) had hidden,
+so the kind does not retire and the census does
+not move.
+
+The measured symptoms on the base: production
+completed, but the `TrivialClone` products'
+bucket consumption read uninitialised buckets —
+a cloned `HashSet`'s `contains` stopped inside
+`PartialEq::eq`, its `into_iter` inside
+`IntoIter::next` — where the modelled clone
+completed the guest's output and stopped only
+in the exit cleanup. The per-element products
+(string keys) already consumed.
+
+The root was the bulk bucket copy inside
+hashbrown's `RawTable::clone`: for a
+`TrivialClone` element the body copies the
+whole bucket range out of a byte-displaced
+pointer (`copy_nonoverlapping` from
+`data_start()`), and two sequence access
+judgements mispriced that copy. The stride:
+`seq_element_target` advanced a
+byte-denominated sequence by `ty_size` of the
+element type, which declines the composite
+element types (a multi-field tuple above all —
+the map's `(K, V)` bucket) and so defaulted the
+advance to one byte; every bucket after the
+first was read and written inside the first
+bucket's own bytes. The element read:
+`read_seq_at_with_elem` read each element
+untyped, and an untyped read at a byte
+displacement over an allocation's storage
+denominates the position as a single byte, so
+a wider element read back as its own first
+byte even where the source slots were right.
+
+The cure is the two shared judgements. The
+stride is now the element's full size
+(`ty_size_full` — which prices exactly those
+composites, via the tuple layout, arrays of
+them and instance-resolved ADTs, and agrees
+with `ty_size` wherever it answers), in both
+the byte-displaced rule and the folded-index
+rule of `seq_element_target`. The element read
+is now typed by the element type
+(`read_resolved_typed`, as `read_bulk_base`
+already typed the base read), so the codec
+load at the displacement prices the element
+whole — and an all-uninitialised load answers
+the typed uninit aggregate instead of an
+error. No other judgement moves; the default
+configuration's behaviour is unchanged (the
+full suites below are the evidence).
+
+With the cure, the lifted measurement is
+native-identical across the whole CloneClone
+surface except blocker (d): the (a) production
+matrix, the (b) `Vec<String>` consumption, and
+the (c) table surface at every size measured —
+membership, lookup, shared and owning
+iteration, clone-of-clone, `clone_from`, the
+hundred-entry table, tuple keys, the `(i32,
+())` set stride, empty and single-entry
+tables. Blocker (d): the body-served bulk and
+iterator routes over aggregate elements with
+owning fields — `extend_from_slice`,
+`Vec::clone_from`, iterator `collect` /
+`extend` of pairs, `Vec::clone` of a
+`(Vec<u8>, u32, bool)` triple — and a popped
+`Vec` clone's slice index read stop on shape
+judgements (a scalar flatten, a `usize` word,
+demanded of a whole `String` / `Vec` aggregate
+value read at a position inside the copied
+element; an index projection for the popped
+clone), where the modelled service is exact.
+A/B attributes the stops to the claim lift
+alone — present with the bodies served, absent
+with them modelled, independent of the (c)
+judgements — so the kind stays claimed on (d)
+alone. The record at
+`mir_std_deref_convert_kind` is updated, as
+are the clone batteries' headers. Census
+effect: none — (b) stays at 23 kinds.
+
+The proof battery is `driver_hashclone_consume`
+(7 tests): the table surface above pinned as
+shipped (the modelled surface in both
+configurations), with the lifted-identical
+measurement recorded in its header.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,278
+passed / 0 failed — the base's 3,271 plus the
+new battery's 7; workspace 969 passed / 0
+failed, matching the base exactly.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver: the readings sit in the
+previous passes' ranges.
+
+| kernel | legacy ea7df229 | pass 87 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.76 s | 11.53 s | 1.93x |
+| fib_rec | 9.758 s | 16.30 s | 16.67 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.10 s | 9.89 s | 1.85x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.32 s | 1.67x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.76 s | 2.73x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.07x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

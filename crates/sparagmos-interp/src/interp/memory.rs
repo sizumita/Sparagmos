@@ -10066,7 +10066,20 @@ impl<'a> Interpreter<'a> {
         }
         match self.seq_element_target(frames, target, index, elem)? {
             Some(target) => {
-                let value = self.read_resolved(frames, &target)?;
+                // The read is typed by the element type, as
+                // `read_bulk_base` types the base read: a
+                // byte-displaced element position over an
+                // allocation's storage is priced by the
+                // caller's type evidence (the codec load at
+                // the displacement), and the untyped read
+                // denominates the same position as a single
+                // byte of the storage -- a wider element
+                // read back as its own first byte (a raw
+                // table's bulk bucket copy taking every
+                // bucket after the first for a byte of the
+                // first bucket it passed).
+                let value =
+                    self.read_resolved_typed(frames, &target, elem)?;
                 // An element read under a declared scalar
                 // element type over storage holding a fieldless
                 // enum value answers with the discriminant, as

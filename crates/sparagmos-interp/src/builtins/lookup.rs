@@ -2305,9 +2305,9 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///
 /// - `CloneClone` stays claimed in every
 ///   configuration, but its lane-78 blockers are
-///   re-measured: the first two are cured, and the
-///   third -- found on the surface the first two
-///   hid -- is a neighbouring family's remainder.
+///   re-measured: (a), (b) and (c) are cured, and
+///   a fourth -- found on the surface (c) hid --
+///   keeps the claim.
 ///   (a) The `Box` clone body (the `clone_to_uninit`
 ///   composition: `new_uninit` plus
 ///   `CopySpec::clone_one` writing the pointee's
@@ -2399,31 +2399,72 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   service also cures the nested-collection and
 ///   `RefCell` clones' MIR-side stops the battery
 ///   pins. The proof battery is
-///   `driver_clonevec_consume.rs`. (c) The hashbrown table
-///   clones (`HashMap` / `HashSet` instances): with
-///   the bodies served, consumption of the product
-///   reads uninitialised buckets (in
-///   `PartialEq::eq` under `contains`, in the
-///   set's `IntoIter::next`), where the modelled
-///   clone completes the guest's own output and
-///   stops only in the exit cleanup; A/B attributes
-///   the change to the claim lift, independent of
-///   the seed judgement in (a) -- the table clone's
-///   bucket copy is the bulk-copy destination
-///   family's ground, the same family that keeps
-///   the `From` / `Into` claims below. The kind
-///   retires when (c)'s family lands; (a)'s and
-///   (b)'s cures are already shared judgements
-///   other writes rely on. The
-///   tuple clone's assignment stop is identical
-///   under both services and both configurations,
-///   so it is not a claim effect. (b) was
-///   re-measured after the counted-handle
-///   consumption judgements that retired
-///   `From` / `Into` above and was unchanged
-///   then; its cure is the string-position
-///   wrapper entry recorded in (b) itself, so
-///   the kind now stays claimed on (c) alone.
+///   `driver_clonevec_consume.rs`. (c) The
+///   hashbrown table clones (`HashMap` / `HashSet`
+///   instances): with the bodies served,
+///   consumption of the product read uninitialised
+///   buckets (in `PartialEq::eq` under `contains`,
+///   in the set's `IntoIter::next`), where the
+///   modelled clone completes the guest's own
+///   output and stops only in the exit cleanup.
+///   The root was the bulk bucket copy inside
+///   hashbrown's `RawTable::clone` -- a
+///   `copy_nonoverlapping` of the whole bucket
+///   range out of a byte-displaced pointer --
+///   mispriced by two sequence-access judgements.
+///   `seq_element_target` advanced a
+///   byte-denominated sequence by `ty_size` of the
+///   element type, which declines composite
+///   element types (a bucket is a multi-field
+///   tuple) and so defaulted the advance to one
+///   byte: every bucket after the first was read
+///   and written inside the first bucket's own
+///   bytes. The stride is now the element's full
+///   size (`ty_size_full`, which prices exactly
+///   those composites and agrees with `ty_size`
+///   wherever it answers), in the byte-displaced
+///   rule and the folded-index rule alike. And
+///   `read_seq_at_with_elem` read each element
+///   untyped, which denominates a byte-displaced
+///   position over an allocation's storage as a
+///   single byte, so a wider element read back as
+///   its own first byte; the read is now typed by
+///   the element type, as `read_bulk_base` already
+///   typed the base read. With both, the table
+///   products consume native-identically --
+///   membership, lookup, shared and owning
+///   iteration, at every table size measured, for
+///   the bulk-copied trivially cloneable buckets
+///   and the per-element `clone_from_impl`
+///   products alike -- and with the claim lifted
+///   the whole table surface is
+///   native-identical. The proof battery is
+///   `driver_hashclone_consume.rs`. (d) The
+///   body-served bulk and iterator routes over
+///   aggregate elements with owning fields --
+///   `extend_from_slice`, `Vec::clone_from`,
+///   iterator `collect` / `extend` of pairs, and
+///   `Vec::clone` of elements whose fields own
+///   allocations (a `(Vec<u8>, u32, bool)` triple
+///   is the smallest measured shape), and a
+///   popped `Vec` clone's slice index read (the
+///   `driver_snapshot_len.rs` shape) -- stop on a
+///   transmute shape judgement: a scalar flatten
+///   (a `usize` word) is demanded of a whole
+///   `String` / `Vec` aggregate value read at a
+///   position inside the copied element (the
+///   popped clone stops on an index projection
+///   instead), where the modelled service is
+///   exact (the `driver_elem_copy_denom.rs`
+///   battery pins that surface). A/B attributes the stop to
+///   the claim lift alone -- present with the
+///   bodies served, absent with them modelled,
+///   independent of the (c) judgements above --
+///   so the kind stays claimed on (d) alone. The
+///   tuple
+///   clone's assignment stop is identical under
+///   both services and both configurations, so it
+///   is not a claim effect.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,
