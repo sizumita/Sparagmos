@@ -102,10 +102,37 @@ impl<'a> Converter<'a> {
         let name = self.def_display_name(def);
         if let Some((trait_path, method)) = name.rsplit_once("::") {
             if !trait_path.is_empty() && !method.is_empty() {
-                if let Some(impl_key) =
-                    self.find_impl_key_for(trait_path, method, args)
-                {
-                    return impl_key;
+                // The designated-server rule `find_impl_callee`
+                // enforces for direct calls binds function-item
+                // values too: in the default configuration a `fmt`
+                // trait method on a foreign `Self` type is served
+                // by the structural fmt engine, which recovers the
+                // `Self` type from the synthetic instance name the
+                // fallback below produces, so no collected impl
+                // body may be resolved for it here either. The
+                // resolution used to fail on its own for the
+                // instance spellings this hits (the exact candidate
+                // spells a `Vec`'s allocator argument the body
+                // keys elide, and the scan reported the plain and
+                // bracket spellings of one impl as two candidates);
+                // since the scan equates those spellings, the rule
+                // has to be stated, not inherited from the failure.
+                let fmt_engine_serves = method == "fmt"
+                    && !self.mir_std
+                    && crate::builtins::fmt_trait_method(&name).is_some()
+                    && args.first().is_some_and(|self_ty| {
+                        let self_name = self.concrete_ty_name(self_ty);
+                        let head =
+                            self_name.trim().trim_start_matches('&').trim_start();
+                        head.starts_with("dyn ")
+                            || !crate::builtins::guest_fmt_tag(&self_name)
+                    });
+                if !fmt_engine_serves {
+                    if let Some(impl_key) =
+                        self.find_impl_key_for(trait_path, method, args)
+                    {
+                        return impl_key;
+                    }
                 }
                 // No converted body carries this instance. For a
                 // `core::fmt` trait method the structural fmt
