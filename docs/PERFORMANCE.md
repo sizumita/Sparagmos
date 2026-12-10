@@ -9652,3 +9652,186 @@ kernel movement is expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-10 — phase 2, pass 91 (the (b)-1 iterator remainder: the driving consumers — `count`, `nth`, `fold`, `try_fold`, `for_each`, `collect`, `FromIterator::from_iter` — retire; the step, hint and constructor kinds stay claimed on the zero-sized `vec::IntoIter` end-pointer pricing; the bracket-form impl-instance keys become readable)
+
+This pass takes the twelve remaining (b)-1
+iterator kinds — the modelled state machine's
+constructor, steps, hints and drivers — each
+with its claim experimentally lifted so std's
+own bodies serve the calls under the MIR
+sysroot, against the native compiler in both
+configurations. Seven kinds retire; five stay
+claimed, for one measured reason. A shared
+judgement in the impl scan lands with them:
+it is what the collect chain was waiting on.
+
+The shared judgement (conversion and runtime,
+both copies of each function): std's impl
+instances are keyed in two forms — the plain
+`<Self as Trait>::method` and the trait item's
+own definition path with the instance in
+brackets, `std::iter::Iterator::next
+[<Self as Trait>::next]`. `parse_impl_key`
+read only the first form, so every scan for a
+bracket-keyed impl answered none: the
+modelled state machine's body-step fallback
+(`impl_body_next_step`) could not find the
+`CharIndices` step the adapter bodies demand,
+and the whole collect chain over `str`
+iterators stopped under the MIR sysroot. The
+parser now reads the bracket segment, the
+`#DefId(..)` disambiguator is stripped only
+where it trails a key (a `{closure#0}` inside
+a key is part of the name, not a suffix — the
+scans and the impl-tag walk no longer split
+keys at the first `#`), and the scans dedupe
+candidates by impl spelling: one DefId
+reached under its plain and bracket names is
+one candidate, not an ambiguity (without the
+dedupe, `Vec<&i32>`'s `Debug` body resolved
+to two candidates and no body). The measured
+effect: the `str` iterator surface runs
+body-served under the MIR sysroot (the
+battery's `str_iters` guest, failing there on
+the base, passes), and with the claims lifted
+experimentally the `Fuse` enrolment, `Drain`,
+`FromFn` / `Successors` steps and the
+`Peekable` / `Cycle` compositions also ran
+body-exact — their remaining blockers are
+the kinds below, not the scan.
+
+Retired (7 kinds), all in
+`mir_std_iter_kind`: `IteratorCount`,
+`IteratorNth`, `IteratorFold`,
+`IteratorTryFold`, `IteratorForEach`,
+`IteratorCollect`, `FromIteratorFromIter`.
+Their real bodies only drive the step and
+hint claims over the receiver state, so every
+state form the modelled constructors build is
+consumed exactly as the modelled drivers
+consumed it: measured native-identical over
+ranges, slice iterators, sized
+`vec::IntoIter`, array iterators, the `str`
+iterators and a guest-defined iterator, and
+over the served collect targets (`Vec`,
+`VecDeque`, `String`, the set types,
+`Result`, `partition`, explicit
+`Vec::from_iter`). The default configuration
+is unchanged.
+
+Stayed (5 kinds), one blocker: `IntoIter`,
+`IteratorNext`, `IteratorNextBack`,
+`IteratorSizeHint`, `IteratorLen`. Over a
+zero-sized element type, std's own
+`vec::IntoIter` encoding carries the
+remaining count in the end pointer's ADDRESS:
+the constructor forms it with
+`wrapping_byte_add(len)` over the dangling
+buffer pointer, `size_hint` reads
+`end.addr() - ptr.addr()`, and the step
+compares the two addresses. The model's
+state forms spell that position as an
+element index over the zero-sized root, and
+the address model prices an element position
+in a zero-sized sequence at the root's base
+(correctly, for element-denominated
+positions: a `&arr[i]` over a `[(); N]` sits
+at the base natively). So with any of the
+five claims lifted, the real bodies read an
+empty range over `vec![(); 4].into_iter()`:
+hint (0, Some(0)), next and next_back None,
+len 0 — where the modelled service answers
+(4, Some(4)). The byte denomination of that
+one position does not survive its formation
+(the displacement is absorbed into an index
+step at every formation site measured, while
+every pricing path already honours a
+`ByteOffset` step: `dangling_displaced`,
+`split_trailing_byte_offsets`, the
+`iter_ptr_index` zero-size reading). Until
+the formation keeps the byte denomination,
+the five stay claimed and the retired
+drivers drive the modelled steps; the
+blocker is recorded on `mir_std_iter_kind`.
+The battery pins the minimal shape at its
+native output in both configurations as the
+guard for that retirement.
+
+Remainders pinned at their measured shapes,
+all pre-existing on the base:
+
+- The wider zero-sized `vec::IntoIter`
+  guest: under the MIR sysroot its first
+  seven lines are native-exact and the drop
+  of a partially consumed, body-built state
+  stops at the modelled drop plan (`expected
+  a vec IntoIter state, found ADT value`) —
+  the state-form half of the same family,
+  identical on the base.
+- The `Fuse` enrolment: `into_iter` over a
+  `Fuse` adapter has no modelled constructor
+  arm, and its blanket body can only serve
+  once `IntoIter` retires; pinned at the
+  stop in both configurations.
+- The bare `CharIndices` collect: that
+  program shape never demands the step body
+  (the direct claims pre-empt the demand),
+  so the fallback finds none — the
+  value-demand gap family, the same family
+  as the `array::IntoIter` `Debug` demand
+  gap (also re-measured, unchanged). Pinned
+  at the stop in both configurations.
+- Collect into `LinkedList`: a target-side
+  gate in the modelled collect, a separate
+  mechanism; pinned at the stop in both
+  configurations.
+- The `HashMap` drain shape in the matrix
+  guest fails identically in both
+  configurations on the base (a read through
+  a freed allocation) and is untouched by
+  this pass.
+
+The battery `driver_iter2_retire` (9 tests)
+pins the retired drivers over the modelled
+states in both configurations, the served
+collect targets, the `str` surface's split
+(body-served under the MIR sysroot, stopped
+at the modelled `CharIndices` step in the
+default configuration), the zero-sized
+guard and split, and the three remainders.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,275
+passed / 0 failed — the base's 3,266 plus
+the new battery's 9; workspace 969 in
+total, unchanged.
+
+Census effect: the (b) retireable backlog
+moves 23 → 16 ((b)-1 remainder 12 → 5).
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5). The small
+kernels sit in the previous passes' ranges;
+the large kernels were measured under light
+background load from a parallel lane's suite
+and read at the top of their ranges. The
+`parse_impl_key` change is conversion-side
+and adds one bracket scan per key parse; no
+kernel movement beyond that noise is
+claimed. `vec_push_sum_s` remains above the
+gate, the standing performance debt,
+unchanged in kind.
+
+| kernel | legacy ea7df229 | pass 87 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.76 s | 12.09 s | 2.02x |
+| fib_rec | 9.758 s | 16.30 s | 17.33 s | 1.78x |
+| matmul_kernel | 5.350 s | 10.10 s | 10.18 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.30 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.40 s | 0.42 s | 1.53x |
+| matmul_kernel_s | 0.201 s | 0.31 s | 0.32 s | 1.58x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.77 s | 2.75x |
+| string_concat_s | 0.267 s | 0.29 s | 0.28 s | 1.06x |
