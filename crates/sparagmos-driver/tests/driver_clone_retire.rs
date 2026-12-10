@@ -10,8 +10,8 @@
 //! the demote-seed judgement of
 //! `driver_clone_singleinst.rs`, which cured the
 //! `clone_to_uninit` blocker below. The claim stays
-//! claimed in every configuration, for the two
-//! measured blockers that remain; the battery pins
+//! claimed in every configuration, for the one
+//! measured blocker that remains; the battery pins
 //! the model-served surface both configurations
 //! share today, which is the surface the tranche-3
 //! battery first recorded and these re-measurements
@@ -62,14 +62,25 @@
 //!   matrix.
 //! - Production and consumption of a body-served
 //!   `Vec<String>` clone (the slice `to_vec`
-//!   production): iteration over the product sums
-//!   4 where the native sum is 5 (an element reads
-//!   back with the wrong length), the `Debug` list
-//!   walk stops on a transmute (expected a value of
-//!   the source shape, found ADT value), and a
-//!   later print panics in the print machinery
-//!   (`RefCell already borrowed`). The un-cloned
-//!   source is exact in every consumption.
+//!   production): cured. Iteration over the
+//!   product summed 4 where the native sum is 5
+//!   (every element read back with length 2), the
+//!   `Debug` list walk stopped on a transmute
+//!   (expected a value of the source shape, found
+//!   ADT value), and a later print panicked in the
+//!   print machinery (`RefCell already borrowed`).
+//!   The root was the string-position
+//!   materialisation's denomination, not the
+//!   production: the position walk named a
+//!   `MaybeUninit` shell's slot as the `String`
+//!   position and the chain conversion rewrote the
+//!   payload as if the shell were the string (see
+//!   the record at `mir_std_deref_convert_kind`).
+//!   The consumption surface is pinned by
+//!   `driver_clonevec_consume.rs`; the nested and
+//!   `RefCell` guests below now also complete
+//!   body-served, so their pins record the
+//!   model-served surface alone.
 //! - The hashbrown table clones (`HashMap` /
 //!   `HashSet`): with the bodies served, consumption
 //!   of the product reads uninitialised buckets,
@@ -642,12 +653,11 @@ fn main() {
 /// The nested-collection clones: exact in the
 /// default configuration; the MIR half stops on an
 /// uninitialized read inside the integer `Display`
-/// machinery. With the bodies served the production
-/// runs (the nested `Vec<Vec<i32>>` clone prints in
-/// full) but the `Vec<String>` product's `Debug`
-/// walk stops on the transmute recorded in the
-/// header, so neither service takes the whole
-/// guest.
+/// machinery. With the bodies served the whole
+/// guest now completes (the `Vec<String>` product's
+/// `Debug` walk was blocker (b) of the header,
+/// cured since), so the pin below records the
+/// model-served surface as it stands.
 #[test]
 fn clone_nested_vec_mir_stop() {
     let src = r#"fn main() {
@@ -684,8 +694,7 @@ fn clone_nested_vec_mir_stop() {
 /// freed-allocation read with the claim modelled.
 /// Serving the body cures this shape (it is part of
 /// why the claim was re-measured), but the claim
-/// stays for the `to_vec` production and hashbrown
-/// blockers in the header.
+/// stays for the hashbrown blocker in the header.
 #[test]
 fn clone_refcell_mir_stop() {
     let src = r#"use std::cell::{Cell, RefCell};

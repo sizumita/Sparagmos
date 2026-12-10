@@ -3319,6 +3319,87 @@ impl<'a> Interpreter<'a> {
                         matches!(rest.first(), Some(RefProj::Field(_)))
                     };
                     if hit {
+                        // The type walk denominates the
+                        // position by the payload type, but the
+                        // stored value there can sit inside a
+                        // `MaybeUninit` wrapper the walk cannot
+                        // see: an element block records its
+                        // element type as the payload's, while a
+                        // body's spare-capacity writes leave the
+                        // union's shell in the slot. The position
+                        // the materialisation rewrites is the
+                        // payload's own, inside the shell -- the
+                        // entry the dereference walk's
+                        // `peel_maybe_uninit_entry` makes at the
+                        // same evidence, judged by the same
+                        // `wrapper_payload_matches`: without it
+                        // the chain conversion rewrites the
+                        // shell's field (the payload value
+                        // itself) as if the shell were the
+                        // string, fabricating a vector out of
+                        // the payload and leaving every later
+                        // read through the entered target one
+                        // level off.
+                        let named_ty = Ty::Adt(name.clone());
+                        if let Some(Value::Enum { variant, fields }) =
+                            self.project_position(root_value, &path)
+                        {
+                            let variant = *variant;
+                            if let Some(field) = fields.first() {
+                                if *field != Value::Uninit {
+                                    if self.wrapper_payload_matches(
+                                        field,
+                                        variant,
+                                        &named_ty,
+                                        fields.len(),
+                                    ) {
+                                        path.push(RefProj::Field(0));
+                                    }
+                                } else {
+                                    // The wrapper's raw form (see
+                                    // the peel): the payload in
+                                    // the one live member, inside
+                                    // that member's own one-field
+                                    // form.
+                                    let mut live = fields
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, f)| {
+                                            **f != Value::Uninit
+                                        });
+                                    if let Some((idx, member)) =
+                                        live.next()
+                                    {
+                                        if live.next().is_none() {
+                                            if let Value::Enum {
+                                                fields: inner,
+                                                ..
+                                            } = member
+                                            {
+                                                if inner.len() == 1
+                                                    && self
+                                                        .wrapper_payload_matches(
+                                                            &inner[0],
+                                                            variant,
+                                                            &named_ty,
+                                                            1,
+                                                        )
+                                                {
+                                                    path.push(
+                                                        RefProj::Field(
+                                                            idx,
+                                                        ),
+                                                    );
+                                                    path.push(
+                                                        RefProj::Field(0),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return Some((path, name.clone()));
                     }
                 }
