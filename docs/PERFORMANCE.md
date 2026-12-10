@@ -9356,3 +9356,169 @@ load.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+## 2026-12-10 — phase 2, pass 87 (the (b)-2 leaf tranche re-measured: `mem::drop`, `ptr::null`, `ManuallyDrop::new`, `Default::default`, `hint::must_use` and the `FnPtr` leaves retire; the swap pair, the rotation branches, `FromStr::from_str`, the `dyn Any` leaves and the `Waker` wake pair stay claimed)
+
+This pass re-measures the seventeen remaining
+(b)-2 leaf kinds on the current main, each with
+its claim experimentally lifted so std's own
+bodies serve the calls, against the native
+compiler in both configurations. Eight kinds
+retire; nine stay claimed, each for a measured
+reason.
+
+Retired:
+
+- `MemDrop`: the `mem::drop` body only runs the
+  argument's drop glue; plain, heap, aggregate
+  and function values, a guest `Drop` type's
+  counting and order, the taken-`Option` and
+  generic spellings all agree exactly.
+- `PtrNull`: the `ptr::null` / `null_mut`
+  bodies build the same zero address; `is_null`,
+  `NonNull` rejection, the without-provenance
+  spellings and the dangling distinction agree.
+- `ManuallyDropNew`: the one-field aggregate
+  construction over the real layout; deref
+  reads, `into_inner`, field / array / enum /
+  generic compositions agree.
+- `DefaultDefault`: the claim names the trait
+  item, so retirement is per method — the reach
+  walk binds the selected impl body for every
+  named instance (scalars, text, containers,
+  tuples, arrays, derived and hand-written
+  impls, a guest's own impl, the UFCS spelling).
+- `MustUse`: the identity body over scalars,
+  heap values, generic and const-context
+  spellings.
+- `FnPtrAddr` / `FnPtrAsPtr` / `FnPtrFromPtr`:
+  `addr`'s default body over `as_ptr`, and the
+  compiler-synthesised lang-item instances, over
+  safe, `unsafe` and `extern "C"` pointers,
+  reference and multi-argument signatures; a
+  `from_ptr(as_ptr(f))` round trip yields a
+  callable pointer equal to `f`.
+
+Stayed, with the measured blocker:
+
+- `MemSwap` / `SwapNonoverlapping`: the bodies
+  exchange regions through the `swap_chunk`
+  loop — silently wrong past one chunk (a
+  `[u64; 4]`, a three-word tuple or struct
+  exchanges only its first eight bytes) and
+  stopped over handle-carrying elements
+  (`String`, `Vec`, `Box` contents: a read
+  through a pointer displaced eight bytes from
+  a value boundary). The models exchange whole
+  values and agree everywhere.
+- `PtrRotate`: lifting the conversion
+  diversion makes the gcd / swap branch bodies
+  fail to convert (the `MaybeUninit` chunk
+  transmute finds the buffer uninitialised), so
+  the whole guest's conversion stops; the
+  diversion and the claim stay.
+- `FromStrParse`: the integer, boolean, char,
+  `NonZero`, address and guest-impl surfaces
+  and the float fast paths are body-exact (the
+  address and `NonZero` surfaces are in fact
+  MIR-only service today — the model refuses
+  them), but float inputs on the Lemire path
+  stop: `compute_product_approx` is skipped at
+  collection because its table's array length
+  is the named constant `N_POWERS_OF_FIVE`,
+  which the type conversion cannot evaluate.
+  Retiring would regress parses the model
+  serves, so the claim stays.
+- `DynAnyDowncastRef` / `DynAnyDowncast` /
+  `DynAnyIs`: body-exact over every body-built
+  receiver measured (references, boxes of
+  every auto-trait spelling, guest types), but
+  the bodies dispatch through `Any::type_id`,
+  and a panic payload is fabricated by the
+  modelled panic path — its vtable's concrete
+  `type_id` body is not in the program, so a
+  caught payload's downcast stops under the
+  bodies. The full driver suite caught this
+  composition after the tranche's own matrix
+  passed (the `driver_panic_claims` payload
+  tests and the `driver_tostring` panicking /
+  erroring `Display` tests); the retirement was
+  withdrawn on that evidence and the family
+  stays claimed as a unit.
+- `WakerWake` / `WakerWakeByRef`: the
+  `from_raw`, noop and `LocalWaker` surfaces
+  are body-exact. The blocker inverted when
+  the counted-handle family landed (pass 86):
+  the `From` conversion retired there, so a
+  waker built by `Waker::from(Arc<W>)` now
+  arrives body-built, and the still-modelled
+  wake stops on that shape — a read through
+  a pointer displaced -16 bytes from a value
+  boundary. The pair stays until the wake
+  side can consume the body-built shape.
+
+The retirement is four new predicates
+(`mir_std_mem_leaf_kind`,
+`mir_std_default_leaf_kind`,
+`mir_std_hint_leaf_kind`,
+`mir_std_fn_ptr_leaf_kind`) wired into
+`mir_std_retires_claim`; the staying families'
+reasons are recorded on that function's doc.
+Census effect: with pass 86 landed first,
+the (b) backlog moves 31 → 23 ((b)-2
+remainder 18 → 10); the correction is
+recorded on #1163.
+
+One remainder rides along, pristine-identical
+on the base with every claim active: polling
+a future through a `Context` stops at a
+transmute in the poll composition, and the
+battery pins it at exactly that shape. The
+second remainder the tranche measured, a
+write through `ManuallyDrop`'s `DerefMut`
+composition stopping at a field write, was
+cured by pass 86 before this pass landed;
+the battery pins the composition running in
+both configurations.
+
+The battery `driver_leaves2_retire` (26 tests)
+pins the retired surfaces in both
+configurations, the staying families' surfaces
+as modelled in both configurations (including
+the swap blocker shapes and the payload
+downcast composition), the model's `FromStr`
+refusals in both configurations, the wake
+pair's split shape (modelled in the default
+configuration, stopped on the body-built
+waker under a MIR sysroot), and the one
+remainder.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,266
+passed / 0 failed — the rebased base's 3,240
+(pass 86 included) plus the new battery's 26;
+workspace 969 in total — the base's 968 plus
+the new registry pin test.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver on a quiet host: the readings
+sit in the previous passes' ranges. This pass
+changes no execution path in the default
+configuration, so no kernel movement is
+expected or claimed.
+
+| kernel | legacy ea7df229 | pass 83 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 13.55 s | 11.76 s | 1.97x |
+| fib_rec | 9.758 s | 17.43 s | 16.30 s | 1.67x |
+| matmul_kernel | 5.350 s | 10.71 s | 10.10 s | 1.89x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.30 s | 1.59x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.40 s | 1.47x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.31 s | 1.54x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.76 s | 2.72x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
