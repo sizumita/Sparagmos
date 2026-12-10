@@ -9210,3 +9210,149 @@ is attributed to them).
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-10 — phase 2, pass 86 (the counted-handle consumption family: the DST descriptors price the fields, the slot-step record, the packed-scalar evidence, the field count and the unwritten tail; FromFrom / IntoInto retire, (b) 33 → 31; CloneClone re-measured, stays)
+
+This pass closes Issue #1268, the family the
+#1267 lift exposed: consuming a body-built
+counted-handle product (`Rc<str>` / `Arc<str>`
+above all) stopped -- the downgrade / upgrade
+walk's read through a pointer displaced -16
+bytes from a value boundary, `to_string`,
+comparisons, `get_mut`, the empty handles.
+Seventeen compositions pinned in the
+neighbouring batteries failed identically with
+the claims lifted on the base. Six shared
+judgements close it:
+
+- The recorded DST descriptors price an unsized
+  instance's fields (`dst_field_offset`): the
+  tail at the sized prefix's end rounded up to
+  its alignment, a bare ADT name only on
+  consensus across the recorded instances, and
+  `alloc_position_of` keeps the bare recorded
+  name when the allocation's size cannot settle
+  the instance (previously it abandoned the
+  judgement, always the case for unsized
+  instances). The `from_raw` rebase now prices
+  the -16 displacement over the counts.
+- A slot-step field write records the caller's
+  root aggregate type for the block
+  (`write_resolved_typed`) -- the counted
+  constructors fill their inner aggregate field
+  by field and no root write ever reaches the
+  block. The record is licensed by the named
+  type's recorded DST descriptor (its sized
+  prefix fitting the block): the unlicensed form
+  measured in this lane recorded `Vec` for a
+  ptr-written box block and mispriced it for the
+  pass-84 demote seed (the
+  `driver_clone_singleinst` pins read back
+  length 2, capacity 2); with the licence the
+  seed's surface is untouched and the counted
+  inners record.
+- A bulk copy's packed-scalar reading requires
+  the packed form's own evidence at the source
+  target (`copy_source_has_real_siblings`): a
+  base that is one element of a sequence with
+  real later slots is read by the indexed
+  snapshot, not unpacked out of the element's
+  storage word. The defect was pre-existing and
+  independent of the lift -- a plain `[i8; 5]`
+  `copy_nonoverlapping` produced
+  `[-2, -1, -1, -1, -1]` in both configurations;
+  the `repr(i8)` enum-cast conversions were its
+  counted-handle surface.
+- An aggregate materialised or extended by
+  field writes under a dynamically sized type
+  carries the descriptor's full field count
+  (`dst_adt_field_count`), the unwritten fields
+  staying uninitialised: a counted inner built
+  by its counts alone now holds its data field
+  for the shape judgements.
+- A read of that still-unwritten tail answers
+  the empty sequence when the allocation's
+  extent ends exactly at the tail's offset
+  (`unwritten_dst_tail_value`): the empty
+  string's and empty slice's handles.
+- The conversion records the `ArcInner`
+  descriptors at all: a prefix field whose
+  sizedness the walk cannot prove (the atomic
+  count's storage, through a projection) is
+  asked of the compiler's layout query in
+  `record_dst_layout`.
+
+With the claims lifted on these judgements the
+whole construction + consumption surface is
+native-identical under the MIR sysroot, and
+`FromFrom` / `IntoInto` retire into
+`mir_std_deref_convert_kind`. The pins that
+recorded the family's stops are updated to the
+measured behaviour: the lock guards', guest
+`Deref` impls' and `String` deref's MIR stops
+and the generic `AsMut` guest's cleanup-panic
+ending (`driver_cmp_t3_retire`),
+`String::from(&String)` (`driver_bodyform_retire`;
+the model has no arm for it in the default
+configuration, the body serves it under MIR),
+and the two `driver_nested_handle` remainders,
+whose compositions the bodies now serve
+exactly. The registry pin in `sparagmos-interp`
+follows the verdict.
+
+`CloneClone` was re-measured with the claim
+experimentally lifted on these judgements:
+blocker (b) is unchanged -- the body-served
+`Vec<String>` clone's elements still read back
+truncated and the print still ends in the
+cleanup panic -- and (c) was not reached
+because (b) panics first. The kind stays
+claimed, recorded on the predicate. The census
+moves (b) 33 → 31.
+
+One remainder on the family's edge,
+pristine-identical on the base: an `Arc<str>`
+equality against a separately built handle
+reads false in the default configuration once
+a downgrade / upgrade cycle has run (the
+model's handle identity, not the body service);
+the MIR configuration is exact. Recorded in
+the proof battery's header.
+
+The battery `driver_handle_consume` (8 tests)
+pins the retired surface: the `Rc<str>` /
+`Arc<str>` consumption walks, the slice
+handles, the empty handles and `get_mut`, the
+enum-cast conversions, the negative-byte copy,
+and the sized round-trip control, exact in
+both configurations.
+
+Suites, recounted from the raw `test result`
+lines with `--no-fail-fast` and
+SPARAGMOS_MIR_SYSROOT unset: driver 3,240
+passed / 0 failed -- the base's 3,232 plus the
+new battery's 8; workspace 968 passed /
+0 failed -- the base's 968 in total (the one
+failure of the first run was this lane's own
+registry pin, updated above and passing).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured while the suites
+and sibling lanes shared the host: the readings
+sit in the previous passes' ranges under that
+load.
+
+| kernel | legacy ea7df229 | pass 85 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.43 s | 12.16 s | 2.03x |
+| fib_rec | 9.758 s | 16.94 s | 16.64 s | 1.71x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.36 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.84 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.33 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

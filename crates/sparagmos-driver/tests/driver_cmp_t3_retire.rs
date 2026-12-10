@@ -565,13 +565,14 @@ fn asmut_value_items() {
 /// The generic `AsMut` surface: the default
 /// configuration stops on the same shared assignment
 /// judgement as the function-item shape; the MIR half
-/// runs the surface and ends in the std runtime's own
-/// `RefCell already borrowed` cleanup panic after the
-/// `arr` line (its `Box<[i32]>` line carries a
-/// pre-existing value divergence). Both halves are
-/// pinned as they stand; neither is an `AsMut` claim
-/// effect -- the same halves print with the claim
-/// served by the model.
+/// runs the surface to completion (its `Box<[i32]>`
+/// line carries a pre-existing value divergence,
+/// measured with the claim served by the model as
+/// well, so it is not an `AsMut` claim effect). The
+/// cleanup-panic ending the MIR half used to show
+/// was downstream of the body-built-product
+/// consumption readings and is cured with that
+/// family; the divergence stands as it stood.
 #[test]
 fn asmut_shapes_pinned() {
     let src = r#"fn bump<S: AsMut<[i32]>>(mut s: S) -> Vec<i32> {
@@ -628,22 +629,19 @@ fn main() {
     let Some(out) = run_mir(&guest) else {
         return;
     };
-    assert_eq!(
-        out.status.code(),
-        Some(101),
-        "guest asmut-shapes/mir should end in the cleanup panic: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stdout)
-            .starts_with("bump [2, 3, 4]\nbump2 [11, 21]\n"),
-        "guest asmut-shapes/mir printed the wrong stdout head: {}",
-        String::from_utf8_lossy(&out.stdout)
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("RefCell already borrowed"),
-        "guest asmut-shapes/mir should name the cleanup panic: {}",
-        String::from_utf8_lossy(&out.stderr)
+    assert_run(
+        "asmut-shapes/mir",
+        &out,
+        0,
+        "bump [2, 3, 4]\n\
+         bump2 [11, 21]\n\
+         bump3 [1542, 7]\n\
+         owned LOUD\n\
+         v [42, 2]\n\
+         arr [3, 2, 1]\n\
+         bs bsx\n\
+         done\n",
+        "",
     );
 }
 
@@ -1000,13 +998,14 @@ fn main() {
     );
 }
 
-/// The lock-guard surface: exact in the default
-/// configuration; the MIR half stops on the shared
-/// field-write judgement inside the guard bodies,
-/// identically with the `Deref` claim retired or
-/// modelled. Pinned as it stands.
+/// The lock-guard surface: exact in both
+/// configurations. The MIR half used to stop on a
+/// shared field-write judgement inside the guard
+/// bodies; that stop was downstream of the
+/// body-built-product consumption readings and is
+/// cured with that family.
 #[test]
-fn deref_guards_mir_stop() {
+fn deref_guards_mir_exact() {
     let src = r#"use std::sync::{Mutex, RwLock};
 struct Val(i32);
 impl Val {
@@ -1062,19 +1061,26 @@ fn main() {
     let Some(out) = run_mir(&guest) else {
         return;
     };
-    assert_stop(
+    assert_run(
         "deref-guards/mir",
         &out,
-        "expected tuple or ADT value, found reference",
+        0,
+        "mutex guard 21\n\
+         mutex bumped 22\n\
+         mutex vec [1, 2, 3]\n\
+         rw read 3\n\
+         rw write rwv!\n\
+         done\n",
+        "",
     );
 }
 
 /// A guest's own `Deref` / `DerefMut` impls: exact in
-/// the default configuration; the MIR half stops on
-/// the same shared field-write judgement. Pinned as
-/// it stands.
+/// both configurations. The MIR half's stop was the
+/// same downstream consumption reading as the lock
+/// guards' above and is cured with that family.
 #[test]
-fn deref_guest_mir_stop() {
+fn deref_guest_mir_exact() {
     let src = r#"use std::ops::{Deref, DerefMut};
 struct Wrap<T> {
     inner: T,
@@ -1127,22 +1133,31 @@ fn main() {
     let Some(out) = run_mir(&guest) else {
         return;
     };
-    assert_stop(
+    assert_run(
         "deref-guest/mir",
         &out,
-        "expected tuple or ADT value, found reference",
+        0,
+        "guest deref_mut runs\n\
+         pushed wrapped+\n\
+         guest deref_mut runs\n\
+         num 42\n\
+         explicit wrapped+\n\
+         guest deref_mut runs\n\
+         explicit mut wrapped+?\n\
+         done\n",
+        "",
     );
 }
 
-/// The `String` deref surface: exact in the default
-/// configuration; the MIR half prints its first four
-/// lines and ends in the std runtime's own
-/// `RefCell already borrowed` cleanup panic -- the
-/// same ending the model-served configuration shows,
-/// so the retirement neither causes nor cures it.
-/// Pinned as it stands.
+/// The `String` deref surface: exact in both
+/// configurations. The MIR half used to print its
+/// first four lines and end in the std runtime's
+/// own `RefCell already borrowed` cleanup panic;
+/// that ending was the modelled-product reading
+/// the consumption family cured, and the body
+/// service now completes the guest.
 #[test]
-fn deref_string_mir_panic() {
+fn deref_string_mir_exact() {
     let src = r#"fn main() {
     let mut s = String::from("hello");
     println!("str {} {} {:?}", s.len(), s.to_uppercase(), s.as_bytes());
@@ -1177,24 +1192,18 @@ fn deref_string_mir_panic() {
     let Some(out) = run_mir(&guest) else {
         return;
     };
-    assert_eq!(
-        out.status.code(),
-        Some(101),
-        "guest deref-string/mir should end in the cleanup panic: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
+    assert_run(
+        "deref-string/mir",
+        &out,
+        0,
         "str 5 HELLO [104, 101, 108, 108, 111]\n\
          find Some(2)\n\
          starts true ends true\n\
-         ascii HELLO\n",
-        "guest deref-string/mir printed the wrong stdout"
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains("RefCell already borrowed"),
-        "guest deref-string/mir should name the cleanup panic: {}",
-        String::from_utf8_lossy(&out.stderr)
+         ascii HELLO\n\
+         box push inbox!\n\
+         box ascii INBOX!\n\
+         done\n",
+        "",
     );
 }
 

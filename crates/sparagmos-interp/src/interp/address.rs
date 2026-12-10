@@ -4769,13 +4769,19 @@ impl<'a> Interpreter<'a> {
                 self.tuple_layout(ts)?.0.get(idx).map(|&(off, _)| off)
             }
             WalkTy::Ty(Ty::Adt(name)) => {
-                let key = self.adt_instance_key(name)?;
-                self.program()
-                    .adt_field_layouts
-                    .get(&key)?
-                    .get(variant as usize)?
-                    .get(idx)
-                    .map(|&(off, _)| off)
+                let sized = self.adt_instance_key(name).and_then(|key| {
+                    self.program()
+                        .adt_field_layouts
+                        .get(&key)?
+                        .get(variant as usize)?
+                        .get(idx)
+                        .map(|&(off, _)| off)
+                });
+                // An unsized instance has no field layout
+                // entry: its tail field's offset is the
+                // recorded DST descriptor's judgement (see
+                // `dst_field_offset`).
+                sized.or_else(|| self.dst_field_offset(name, variant, idx))
             }
             WalkTy::Tag(tag) => {
                 let tag = tag.trim();
@@ -4792,6 +4798,9 @@ impl<'a> Interpreter<'a> {
                         .get(variant as usize)?
                         .get(idx)
                         .map(|&(off, _)| off);
+                }
+                if let Some(off) = self.dst_field_offset(tag, variant, idx) {
+                    return Some(off);
                 }
                 // A tuple's rendered tag: compute the layout
                 // from the parts' recorded layouts.
@@ -4816,6 +4825,151 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+
+    /// The byte offset of field `idx` of a dynamically
+    /// sized ADT instance, judged from the program's
+    /// recorded DST descriptors (see `mir::AdtDstLayout`)
+    /// when the sized field layouts do not answer: the
+    /// descriptor records the sized prefix only as a
+    /// whole, so the fields it prices are field 0 (the
+    /// base, as in every layout) and the one unsized tail
+    /// field, which sits at the prefix's end rounded up
+    /// to the tail's effective alignment. `name` may be
+    /// a full instance key or a bare ADT name (the IR's
+    /// ADT types drop the generic arguments): a bare name
+    /// prices only on consensus -- every recorded
+    /// instance of the ADT, sized ones through their
+    /// field layouts and unsized ones through their
+    /// descriptors, must have the field and price it at
+    /// the same offset, the same agreement the instance
+    /// resolution itself requires before it names one
+    /// instance for a bare name. An instance without the
+    /// field, or one whose offset the descriptor cannot
+    /// price, declines the whole judgement.
+    pub(crate) fn dst_field_offset(
+        &self,
+        name: &str,
+        variant: u32,
+        idx: usize,
+    ) -> Option<u64> {
+        if variant != 0 {
+            return None;
+        }
+        let program = self.program();
+        let mut offset: Option<u64> = None;
+        let mut judged = false;
+        for (key, variants) in program.adt_field_layouts.iter() {
+            if key != name
+                && key.split('<').next().unwrap_or(key.as_str()) != name
+            {
+                continue;
+            }
+            let off = variants
+                .get(variant as usize)?
+                .get(idx)
+                .map(|&(off, _)| off)?;
+            match offset {
+                None => offset = Some(off),
+                Some(prev) if prev != off => return None,
+                _ => {}
+            }
+            judged = true;
+        }
+        for (key, desc) in program.adt_dst_layouts.iter() {
+            if key != name
+                && key.split('<').next().unwrap_or(key.as_str()) != name
+            {
+                continue;
+            }
+            let off = self.dst_desc_field_offset(desc, idx)?;
+            match offset {
+                None => offset = Some(off),
+                Some(prev) if prev != off => return None,
+                _ => {}
+            }
+            judged = true;
+        }
+        if judged {
+            offset
+        } else {
+            None
+        }
+    }
+
+    /// One DST descriptor's judgement of a field offset
+    /// (see [`Self::dst_field_offset`]).
+    pub(crate) fn dst_desc_field_offset(
+        &self,
+        desc: &sparagmos_mir::AdtDstLayout,
+        idx: usize,
+    ) -> Option<u64> {
+        if desc.union {
+            // A union's fields all share the base.
+            return Some(0);
+        }
+        if idx == 0 {
+            return Some(0);
+        }
+        if idx != desc.tail_field as usize {
+            // The descriptor records the sized prefix
+            // only as a whole: a prefix field past field
+            // 0 has no recorded offset.
+            return None;
+        }
+        let tail_align = self.dst_tail_align(&desc.tail_ty)?;
+        let eff_align = match desc.pack {
+            Some(pack) => tail_align.min(pack),
+            None => tail_align,
+        };
+        let off = align_up_u128(u128::from(desc.prefix_end), eff_align);
+        u64::try_from(off).ok()
+    }
+
+    /// The static alignment of a DST tail field's type,
+    /// from its rendered tag: a string's alignment is 1,
+    /// a slice's is its element type's, and a sized
+    /// type's is its recorded layout's. A trait object's
+    /// alignment is dynamic (it is the pointee's own,
+    /// carried in the vtable) and prices nothing.
+    fn dst_tail_align(&self, tag: &str) -> Option<u64> {
+        let tag = tag.trim();
+        if tag == "str" {
+            return Some(1);
+        }
+        if tag.starts_with("dyn ") {
+            return None;
+        }
+        if tag.starts_with('[') && tag.ends_with(']') {
+            // A slice tag (an array tag carries its
+            // length at the bracket's own depth and is
+            // sized, so the layout table below prices
+            // it): the alignment is the element's.
+            let inner = &tag[1..tag.len() - 1];
+            let mut depth = 0i32;
+            let mut prev = '\0';
+            let mut is_array = false;
+            for c in inner.chars() {
+                match c {
+                    '<' | '(' | '[' => depth += 1,
+                    '>' if prev == '-' => {}
+                    '>' | ')' | ']' => depth -= 1,
+                    ';' if depth == 0 => is_array = true,
+                    _ => {}
+                }
+                prev = c;
+            }
+            if !is_array {
+                let elem = inner.trim();
+                return self
+                    .layout_of(elem)
+                    .map(|(_, align)| u64::try_from(align).ok())
+                    .and_then(|align| align);
+            }
+        }
+        self.layout_of(tag)
+            .map(|(_, align)| u64::try_from(align).ok())
+            .and_then(|align| align)
+    }
 
     /// A fat pointer's base value with its target normalised
     /// (see [`Self::canonical_target`]); a non-reference base
@@ -5701,18 +5855,32 @@ impl<'a> Interpreter<'a> {
         // drop generic arguments), and a bare name the
         // instance resolution cannot settle -- several
         // instances of the one ADT in the program -- prices
-        // nothing. The allocation's own recorded size settles
-        // it: the instance whose layout spans exactly the
-        // allocation is the type the storage was created
-        // for, and the walk runs under its full instance
-        // name (an `ArcInner` beside an `ArcInner` of a
-        // larger pointee is the standing case).
+        // nothing by itself. The allocation's own recorded
+        // size settles it when it can: the instance whose
+        // layout spans exactly the allocation is the type
+        // the storage was created for, and the walk runs
+        // under its full instance name (an `ArcInner`
+        // beside an `ArcInner` of a larger pointee is the
+        // standing case). A size that settles nothing --
+        // an unsized instance's allocation, whose extent
+        // is the sized prefix plus a runtime tail -- keeps
+        // the bare name instead of giving the position up:
+        // the walks under a bare name price only what
+        // their own judgements prove (the unique-instance
+        // resolution, the DST descriptors' consensus, the
+        // value cursor), and a step none of them can
+        // denominate still ends the walk unanswered.
         let resolved;
         let root_ty = match root_ty {
             Some(Ty::Adt(name)) if self.adt_instance_key(name).is_none() => {
                 let size = self.alloc_entry(id)?.size;
-                resolved = Ty::Adt(self.adt_instance_for_size(name, size)?);
-                Some(&resolved)
+                match self.adt_instance_for_size(name, size) {
+                    Some(instance) => {
+                        resolved = Ty::Adt(instance);
+                        Some(&resolved)
+                    }
+                    None => root_ty,
+                }
             }
             other => other,
         };

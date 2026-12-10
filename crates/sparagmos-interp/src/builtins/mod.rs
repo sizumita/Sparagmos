@@ -1008,20 +1008,17 @@ mod tests {
     /// of the (b)-2 census, completed by the
     /// body-built-product tranche) retires under a MIR
     /// sysroot: the `Deref::deref`, `DerefMut::deref_mut`,
-    /// `AsRef::as_ref`, `AsMut::as_mut` and
-    /// `ToOwned::to_owned` claims under both their
-    /// `core::` and `std::` spellings. The cluster's
-    /// remaining claims stay claimed in every
-    /// configuration, each for the reason measured on
-    /// the current main (see
+    /// `AsRef::as_ref`, `AsMut::as_mut`,
+    /// `ToOwned::to_owned`, `From::from` and
+    /// `Into::into` claims under both their `core::`
+    /// and `std::` spellings. The cluster's one
+    /// remaining claim stays claimed in every
+    /// configuration, for the reasons measured on the
+    /// current main (see
     /// `mir_std_deref_convert_kind`): `Clone::clone`
-    /// (the `Box` clone body's `clone_to_uninit`
-    /// composition corrupts buffer-bearing pointees,
-    /// program-composition dependent), and
-    /// `From::from` / `Into::into` (their bodies'
-    /// `Rc` / `Arc` slice products meet the kept
-    /// handle model, which answers an ADT value where
-    /// it expects its handle).
+    /// (the body-served `Vec<String>` clone's element
+    /// production into its fresh buffer, and the
+    /// hashbrown table clones, recorded there).
     #[test]
     fn mir_std_retires_deref_convert_family() {
         assert!(mir_std_retires_claim("core::ops::Deref::deref"));
@@ -1040,10 +1037,10 @@ mod tests {
             "std::borrow::ToOwned::to_owned"
         ));
         assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::convert::From::from"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::convert::Into::into"
         ));
     }

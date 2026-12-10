@@ -7,8 +7,9 @@
 //! them, on the strength of the judgements that
 //! price a body-built value's consumption.
 //! `ToOwned` and `DerefMut` retire on those
-//! judgements; `From` / `Into` stay claimed for the
-//! `Rc` / `Arc` composition recorded below.
+//! judgements; `From` / `Into` retire on the
+//! counted-handle consumption judgements recorded
+//! below.
 //!
 //! The conversions' production side was already
 //! served (the `From` model's reference-source arms,
@@ -41,22 +42,34 @@
 //! the runtime's cleanup, downstream of the same
 //! mispriced reading.
 //!
-//! `From` / `Into` stay claimed, for a composition
-//! the same measurement exposed: the conversion
-//! bodies run native-identical across the matrix
-//! below (which the battery pins through the
-//! model's service, unchanged), but the slice
-//! conversions for the reference-counted targets
-//! (`Rc<[u8]>` / `Arc<[u8]>` from a byte slice, the
-//! boxed enum-cast battery's surface) produce the
-//! real aggregate, and the kept `Rc` / `Arc` handle
-//! model answers it `expected a reference-counted
-//! handle, found ADT value`. The `From` shapes
-//! below pin the model-served surface both
-//! configurations share; the one shape the model
-//! itself has no arm for (`String::from(&String)`)
-//! stops in both, pinned in
-//! `from_string_reference`.
+//! `From` / `Into` stayed claimed past that
+//! measurement, for the composition it exposed:
+//! the slice conversions for the reference-counted
+//! targets (`Rc<[u8]>` / `Arc<[u8]>` from a byte
+//! slice, the boxed enum-cast battery's surface)
+//! produce the real aggregate, and consuming a
+//! body-built counted handle stopped -- the
+//! downgrade / upgrade walk's read through a
+//! pointer displaced -16 bytes from a value
+//! boundary above all. That consumption family is
+//! closed by the counted-handle judgements (the
+//! DST descriptors pricing the inner aggregate's
+//! fields for the `from_raw` rebase, the root
+//! type a slot-step field write records, the
+//! packed-scalar evidence guard on bulk copies,
+//! the DST field count a field-built aggregate
+//! carries, the unwritten tail's empty-sequence
+//! read, and the `ArcInner` descriptors'
+//! recording), recorded at
+//! `mir_std_deref_convert_kind` in the runtime.
+//! The `From` shapes below now pin the surface in
+//! both configurations -- the model's service in
+//! the default configuration, the bodies' under
+//! the MIR sysroot -- exact in each; the one shape
+//! the model itself has no arm for
+//! (`String::from(&String)`) still stops in the
+//! default configuration and runs exact under the
+//! MIR sysroot, pinned in `from_string_reference`.
 //!
 //! `CString::new`'s specialization entry
 //! (`CStringSpecNewImpl`) has since retired: the
@@ -352,20 +365,36 @@ fn main() {
 }
 
 /// `String::from(&String)`: the `From` model has no
-/// arm for a `String` reference source, and the
-/// claim stays (see the header), so both
-/// configurations stop on the model's refusal.
+/// arm for a `String` reference source, so the
+/// default configuration stops on the model's
+/// refusal; under the MIR sysroot the claim is
+/// retired and the body serves the conversion
+/// exactly.
 #[test]
 fn from_string_reference() {
-    assert_stop_both(
-        "from-string-ref",
-        r#"fn main() {
+    let src = r#"fn main() {
     let s: String = String::from(&"fg".to_string());
     println!("{}", s);
     println!("done");
 }
-"#,
+"#;
+    let dir = temp_dir("from-string-ref");
+    let guest = fixture(&dir, "guest.rs", src);
+    let out = run_driver(&guest, &[], &[]);
+    assert_stop(
+        "from-string-ref/default",
+        &out,
         "From::from from &std::string::String to std::string::String is not runtime-supported",
+    );
+    let Some(out) = run_mir(&guest) else {
+        return;
+    };
+    assert_run(
+        "from-string-ref/mir",
+        &out,
+        0,
+        "fg\ndone\n",
+        "",
     );
 }
 
