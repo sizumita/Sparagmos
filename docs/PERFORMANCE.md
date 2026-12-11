@@ -10756,3 +10756,91 @@ expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-11 — phase 2, pass 100 (the swap pair's non-overlap precondition: a bare `Vec` place priced through the type-erased `*const ()` leaf no longer denotes the element storage; `MemSwap` / `SwapNonoverlapping` stay claimed on the pointer-word image)
+
+The `mem::swap` / `ptr::swap_nonoverlapping`
+bodies price their non-overlap precondition's
+pointer captures through the type-erased
+`*const ()` pointee. A bare `Vec` place priced
+with that leaf denoted the vector's element
+storage, so two distinct `Vec` locals priced
+over their buffers — a few bytes apart in the
+allocator's dense carve domain — and a
+header-sized range over each read as
+overlapping: the guest aborted before the
+exchange. The erased capture names the
+pointer's own target object, so
+`vec_buffer_address`'s bare-place arm now
+denotes the elements only for the element type
+itself and the slice of it; a bare place priced
+with any other leaf — the `Vec` type, a field
+type, the erased unit pointee — keeps the slot
+price, and the precondition's arithmetic
+holds. Measured with the claims lifted
+experimentally, the `Vec` exchange now passes
+the precondition (it previously panicked at
+the precondition capture inside
+`typed_swap_nonoverlapping`); a guest spelling
+the same pricing out in guest code is pinned
+in the new battery.
+
+The pointer-word remainder was measured one
+level deeper and stays open. The first wall is
+the byte view's root-layout computation, which
+declines on a pointer leaf, so no displaced
+access over a `String` header is served. An
+experimental pointer layout (the leaf's bytes
+priced through the address model) opened the
+displaced reads over both built forms of the
+header — the `with_capacity` form, whose
+buffer pointer is an allocation target under a
+non-empty projection, included — but a
+successful displaced read over a `String`
+local leaves a following structural `len()`
+reading an address word where the length
+stood, in both built forms, so the read path's
+interaction with the local's stored form has
+to be understood before the layout can land;
+the experiment was reverted in full. Behind
+that wall the exchange is unfaithful as well:
+with the reads open the bodies run to
+completion over `String` values, but only the
+offset-zero word exchanges — a displaced chunk
+write over a pointer-carrying local does not
+reach the store the structural reads observe
+(one measured probe left address bytes in the
+length word), while the same displaced write
+over a plain scalar aggregate lands exactly.
+A `Vec` value's header positions also still
+denominate in the element domain in the byte
+view: a chunk access at byte displacement 8
+over a `Vec` local stops with an element index
+past the end of the stored value. Both kinds
+stay claimed in both configurations; the
+models exchange the whole values and agree
+with the native compiler everywhere, which the
+battery's modelled-surface test pins. The full
+account is recorded on the two kinds in the
+registry and on `mir_std_mem_leaf_kind`.
+
+Verification in this pass: lane verification
+is CI's, and the local runs were the new
+battery `driver_memswap_retire` (2 passed /
+0 failed, both configurations, the MIR halves
+against the release sysroot), the neighbouring
+battery `driver_swap_retire` (4 passed /
+0 failed), and the single-record reproductions
+the entry above cites (the claims-lifted swap
+matrix over `Vec`, `String`, `Box` and plain
+struct guests, and the displaced read/write
+probes over `String` headers).
+
+End-to-end driver runs were not re-measured in
+this pass: the change is one match arm in the
+pointer pricing of bare `Vec` places, a path
+the bench kernels do not exercise, so no
+kernel movement is expected or claimed; the
+pass 98 readings stand. vec_push_sum_s remains
+above the gate, the standing performance debt,
+unchanged in kind.

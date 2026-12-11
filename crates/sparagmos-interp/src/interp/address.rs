@@ -4091,19 +4091,24 @@ impl<'a> Interpreter<'a> {
                 // overlapping ranges to the
                 // `copy_nonoverlapping` precondition). The
                 // leaves that denote the element storage are
-                // the element type itself, the slice of it
-                // (a fat pointer's own pricing), and the
-                // unit pointee of the type-erased `*const ()`
-                // the core pointer helpers price through. A
-                // bare place priced with any other leaf --
-                // the `Vec` type itself, a field type --
-                // keeps the slot price below.
+                // the element type itself and the slice of
+                // it (a fat pointer's own pricing). A bare
+                // place priced with any other leaf -- the
+                // `Vec` type itself, a field type, the
+                // type-erased unit pointee of the `*const ()`
+                // a core precondition capture prices
+                // through -- keeps the slot price below: the
+                // erased capture names the pointer's own
+                // target object (the vector header, for this
+                // place), not its buffer, and pricing it as
+                // the buffer would read two distinct
+                // vectors' header ranges over their buffers'
+                // dense carve domain, where the buffers sit
+                // a few bytes apart and a header-sized range
+                // over each reads as overlapping.
                 let leaf = leaf_ty?;
                 let (_, elem_ty) = self.sequence_elem(&WalkTy::Ty(root_ty.clone()))?;
                 let denotes_elements = match (&elem_ty, leaf) {
-                    // The type-erased pointee needs no
-                    // element identity.
-                    (_, Ty::Unit) => true,
                     (WalkTy::Ty(elem), _) => {
                         leaf == elem
                             || matches!(leaf, Ty::Slice(inner) if &**inner == elem)
