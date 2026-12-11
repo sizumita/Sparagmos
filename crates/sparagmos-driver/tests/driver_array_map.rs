@@ -209,38 +209,6 @@ fn assert_mir(tag: &str, src: &str, code: i32, stdout: &str) {
     assert_run(&format!("{tag}/mir"), &out, code, stdout, "");
 }
 
-/// Run `src` under the MIR sysroot only (skipped when
-/// this host has none) and require a conversion stop:
-/// exit code 2, empty stdout, and a stderr naming
-/// `needle`.
-fn assert_stop_mir(tag: &str, src: &str, needle: &str) {
-    let Some(sysroot) = mir_sysroot() else {
-        return;
-    };
-    let dir = temp_dir(tag);
-    let guest = fixture(&dir, "guest.rs", src);
-    let out = run_driver(
-        &guest,
-        &["--mir-sysroot", sysroot.to_str().unwrap()],
-        &[],
-    );
-    assert_eq!(
-        out.status.code(),
-        Some(2),
-        "guest {tag}/mir exited wrong: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        "",
-        "guest {tag}/mir printed on a stop"
-    );
-    assert!(
-        String::from_utf8_lossy(&out.stderr).contains(needle),
-        "guest {tag}/mir stopped on the wrong error: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
 
 /// The minimal defect shape: a `[u16; 3]` mapped
 /// element-wise. On the base commit this stops in
@@ -448,22 +416,27 @@ fn char_case_count() {
     );
 }
 
-/// The `char` spellings' stepping stays at the
-/// modelled iterator state machine's runtime-support
-/// gate under the MIR sysroot: stepping a
-/// body-built `char::ToUppercase` belongs to the
-/// iterator enrolment family. The same guest stops in
-/// the default configuration too, at the model's
-/// refusal of a `char` argument.
+/// Stepping a body-built `char::ToUppercase` under
+/// the MIR sysroot is native-exact: the case
+/// mapping's buffer product crosses in the
+/// payload spelling the fabrication installs (see
+/// `vec_modelled_to_real_form`), so the enrolled
+/// iterator bodies step it like any other product.
+/// (The guest previously stopped at the modelled
+/// iterator state machine's runtime-support gate
+/// for this shape; the default configuration still
+/// stops, at the model's refusal of a `char`
+/// argument, and is not this pin's subject.)
 #[test]
-fn char_case_stepping_gate() {
-    assert_stop_mir(
+fn char_case_stepping() {
+    assert_mir(
         "char-case-step",
         r#"fn main() {
     for c in 'a'.to_uppercase() { print!("{}", c); }
     println!();
 }
 "#,
-        "IntoIterator::into_iter for std::char::ToUppercase is not runtime-supported",
+        0,
+        "A\n",
     );
 }

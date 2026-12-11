@@ -257,19 +257,6 @@ fn assert_stop(tag: &str, out: &Output, fragment: &str) {
     );
 }
 
-/// Run `src` in both configurations and require the
-/// same refusal in each.
-fn assert_stop_both(tag: &str, src: &str, fragment: &str) {
-    let dir = temp_dir(tag);
-    let guest = fixture(&dir, "guest.rs", src);
-    let out = run_driver(&guest, &[], &[]);
-    assert_stop(&format!("{tag}/default"), &out, fragment);
-    let Some(out) = run_mir(&guest) else {
-        return;
-    };
-    assert_stop(&format!("{tag}/mir"), &out, fragment);
-}
-
 #[test]
 fn clone_primitives() {
     assert_both(
@@ -623,16 +610,16 @@ fn clone_tuple_adt() {
     );
 }
 
-/// A `HashMap` clone stops in both configurations
-/// on a read through a reference into a freed
-/// allocation (the stop surfaces in the exit
-/// cleanup, after the guest's own output); pinned
-/// as it stands.
+/// A `HashMap` clone stops in the default
+/// configuration on a read through a reference
+/// into a freed allocation (the stop surfaces in
+/// the exit cleanup, after the guest's own
+/// output); with the claim retired the body-served
+/// configuration runs the whole guest
+/// native-exact, exit cleanup included.
 #[test]
 fn clone_hashmap_freed_stop() {
-    assert_stop_both(
-        "clone-hashmap-stop",
-        r#"use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+    let src = r#"use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 fn main() {
     let mut hm = HashMap::new();
     hm.insert(String::from("k"), 3);
@@ -651,22 +638,50 @@ fn main() {
     println!("deque {:?}", dq.clone());
     println!("done");
 }
-"#,
+"#;
+    let dir = temp_dir("clone-hashmap-stop");
+    let guest = fixture(&dir, "guest.rs", src);
+    let out = run_driver(&guest, &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "hashmap 3\n\
+         btree {1: \"one\", 2: \"two\"}\n\
+         hashset [5, 6]\n\
+         deque [1, 2, 3]\n\
+         done\n",
+        "guest clone-hashmap-stop/default printed the wrong stdout"
+    );
+    assert_stop(
+        "clone-hashmap-stop/default",
+        &out,
         "reference into freed allocation",
+    );
+    let Some(out) = run_mir(&guest) else {
+        return;
+    };
+    assert_run(
+        "clone-hashmap-stop/mir",
+        &out,
+        0,
+        "hashmap 3\n\
+         btree {1: \"one\", 2: \"two\"}\n\
+         hashset [5, 6]\n\
+         deque [1, 2, 3]\n\
+         done\n",
+        "",
     );
 }
 
-/// The nested-collection clones: exact in the
-/// default configuration; the MIR half stops on an
-/// uninitialized read inside the integer `Display`
-/// machinery. With the bodies served the whole
-/// guest now completes (the `Vec<String>` product's
-/// `Debug` walk was blocker (b) of the header,
-/// cured since), so the pin below records the
-/// model-served surface as it stands.
+/// The nested-collection clones: native-exact in
+/// both configurations with the claim retired.
+/// (The MIR half stopped on an uninitialized read
+/// inside the integer `Display` machinery while
+/// the claim stood between the body and the call.)
 #[test]
-fn clone_nested_vec_mir_stop() {
-    let src = r#"fn main() {
+fn clone_nested_vec() {
+    assert_both(
+        "clone-nested",
+        r#"fn main() {
     let nested = vec![vec![1, 2], vec![3]];
     println!("nested {:?}", nested.clone());
     let vs = vec![String::from("a"), String::from("bb")];
@@ -675,13 +690,7 @@ fn clone_nested_vec_mir_stop() {
     println!("vecT {:?}", vt.clone());
     println!("done");
 }
-"#;
-    let dir = temp_dir("clone-nested");
-    let guest = fixture(&dir, "guest.rs", src);
-    let out = run_driver(&guest, &[], &[]);
-    assert_run(
-        "clone-nested/default",
-        &out,
+"#,
         0,
         "nested [[1, 2], [3]]\n\
          vecS [\"a\", \"bb\"]\n\
@@ -689,21 +698,17 @@ fn clone_nested_vec_mir_stop() {
          done\n",
         "",
     );
-    let Some(out) = run_mir(&guest) else {
-        return;
-    };
-    assert_stop("clone-nested/mir", &out, "read of uninitialized place");
 }
 
-/// The `RefCell` clone: exact in the default
-/// configuration; the MIR half stops on a
-/// freed-allocation read with the claim modelled.
-/// Serving the body cures this shape (it is part of
-/// why the claim was re-measured), but the claim
-/// stays for the hashbrown blocker in the header.
+/// The `RefCell` clone: native-exact in both
+/// configurations with the claim retired. (The
+/// MIR half stopped on a freed-allocation read
+/// while the claim modelled the call.)
 #[test]
-fn clone_refcell_mir_stop() {
-    let src = r#"use std::cell::{Cell, RefCell};
+fn clone_refcell() {
+    assert_both(
+        "clone-refcell",
+        r#"use std::cell::{Cell, RefCell};
 fn main() {
     let cell = Cell::new(17);
     let cell2 = cell.clone();
@@ -719,13 +724,7 @@ fn main() {
     println!("refcellS {:?}", rfs.clone().borrow().clone());
     println!("done");
 }
-"#;
-    let dir = temp_dir("clone-refcell");
-    let guest = fixture(&dir, "guest.rs", src);
-    let out = run_driver(&guest, &[], &[]);
-    assert_run(
-        "clone-refcell/default",
-        &out,
+"#,
         0,
         "cell 17\n\
          cell after set 18 17\n\
@@ -734,13 +733,5 @@ fn main() {
          refcellS \"cell text\"\n\
          done\n",
         "",
-    );
-    let Some(out) = run_mir(&guest) else {
-        return;
-    };
-    assert_stop(
-        "clone-refcell/mir",
-        &out,
-        "reference into freed allocation",
     );
 }

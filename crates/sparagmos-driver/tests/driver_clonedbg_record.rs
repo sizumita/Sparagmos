@@ -1,34 +1,34 @@
 //! The `CloneClone` claim's last remainder, (e1),
-//! pinned at its measured boundary. With the claim
-//! experimentally lifted, the body-built product of
-//! `Vec<(Vec<u8>, u32, bool)>::clone` is exact under
-//! index-rooted and local-rooted consumption, but
-//! consumption through the outer iterator's yielded
-//! element reference stops: the cloned buffer's held
-//! fiction diverges from the storage the body built
-//! (element 0's stored form collapses the tuple
-//! layer and its inner header names the interned
-//! source element allocation, while the clone body's
-//! own fresh buffer stands orphaned), the header
-//! read through the yielded reference misprices on
-//! that fiction, and the shaped load over the chain
-//! stops in `header_element_bits` on the transmute
-//! shape judgement -- the full record is on
+//! and its cure. The guests below are the surface
+//! the remainder was measured on: the body-built
+//! product of `Vec<(Vec<u8>, u32, bool)>::clone`,
+//! consumed through the outer iterator's yielded
+//! element reference (plain and `Debug` walks),
+//! and the `slice::to_vec`-built inner product
+//! consumed through the same iterator. While the
+//! claim stood, the modelled clone served the
+//! calls and every guest was native-identical in
+//! both configurations; a bare lift turned the
+//! iterator-consumption guests red under the MIR
+//! configuration -- the cloned buffer's held
+//! fiction diverged from the storage the body
+//! built (the tuple layer collapsed in element
+//! 0's slot, its inner header naming the interned
+//! source element allocation while the clone
+//! body's own fresh buffer stood orphaned), and
+//! the shaped load over the yielded reference
+//! stopped on the transmute shape judgement.
+//! The cure is the single judgement recorded at
 //! `mir_std_deref_convert_kind` in
-//! `builtins/lookup`. The modelled clone serves no
-//! call in these guests; every clone call runs its
-//! collected body once the claim is lifted, so the
-//! guests below are the guards a lift must keep
-//! green: with the claim registered (the state this
-//! battery runs in) the model serves the calls and
-//! every guest is native-identical in both
-//! configurations, and an uncured lift turns the
-//! iterator-consumption and capacity guests red
-//! under the MIR configuration. The
-//! `slice::to_vec`-built inner product, consumed
-//! through the same iterator, is exact even with
-//! the claim lifted, and pins the boundary from the
-//! other side.
+//! `builtins/lookup`: the buffer fabrication
+//! (`vec_modelled_to_real_form`) installs a
+//! `MaybeUninit` storage spelling's tuple
+//! payload as the element value itself, the
+//! spelling the aggregate-built elements of the
+//! same vector already carry. With the claim
+//! retired on that judgement every guest here
+//! is native-identical in both configurations,
+//! and the guests stand as the lift's guards.
 //!
 //! The MIR sysroot is a host artifact, not a repo
 //! one: the tests locate it through
@@ -177,9 +177,8 @@ const CLONE_PRELUDE: &str = r#"fn build() -> Vec<(Vec<u8>, u32, bool)> {
 
 /// The (e1) product consumed by index: exact in both
 /// configurations. The index-rooted reading decodes
-/// the body-built storage directly, so this guest
-/// also stays exact with the claim lifted; it pins
-/// that the (e1) split is specific to the
+/// the body-built storage directly; it pins that
+/// the (e1) split was specific to the
 /// iterator-yielded reference's chain.
 #[test]
 fn cloned_product_index_consumption() {
@@ -203,10 +202,11 @@ fn cloned_product_index_consumption() {
 /// The (e1) guest itself: the product consumed
 /// through the outer iterator, formatting the inner
 /// vector through the yielded element reference.
-/// Native-identical with the claim registered; with
-/// the claim lifted and (e1) uncured, the MIR half
-/// stops after printing the first element's opening
-/// bracket, so this pin is the guard on the lift.
+/// Native-identical in both configurations with the
+/// claim retired. (With the claim lifted and (e1)
+/// uncured, the MIR half stopped after printing the
+/// first element's opening bracket; this pin is the
+/// guard on the cure.)
 #[test]
 fn cloned_product_iterator_debug_consumption() {
     let src = format!(
@@ -228,10 +228,10 @@ fn cloned_product_iterator_debug_consumption() {
 
 /// The same consumption with no formatting at all:
 /// plain iteration over the inner vector through
-/// the yielded reference. The (e1) stop is not
-/// `Debug`-specific -- with the claim lifted this
-/// guest's MIR half stops the same way -- so the
-/// pin guards the lift on the plain-iteration
+/// the yielded reference. The (e1) stop was not
+/// `Debug`-specific -- the uncured lift stopped
+/// this guest's MIR half the same way -- so the
+/// pin guards the cure on the plain-iteration
 /// surface too.
 #[test]
 fn cloned_product_iterator_plain_consumption() {
@@ -260,12 +260,12 @@ fn cloned_product_iterator_plain_consumption() {
 /// capacity the index route and the
 /// iterator-yielded reference each report for the
 /// cloned inner vector. Both name the same buffer
-/// and the same capacity with the claim registered;
-/// with the claim lifted the yielded reference's
-/// header read misprices on the buffer's held
-/// fiction (it reports the outer container's count,
-/// 2, for the true 3), so this pin guards the lift
-/// on the header surface.
+/// and the same capacity in both configurations.
+/// (The uncured lift's yielded-reference header
+/// read mispriced on the buffer's held fiction,
+/// reporting the outer container's count, 2, for
+/// the true 3; this pin guards the cure on the
+/// header surface.)
 #[test]
 fn cloned_product_capacity_by_route() {
     let src = format!(
@@ -287,10 +287,9 @@ fn cloned_product_capacity_by_route() {
 /// vectors built by `slice::to_vec` and the outer
 /// vector then cloned, consumed through the same
 /// iterator. This product is exact in both
-/// configurations even with the claim lifted --
-/// the (e1) stop needs the body-built inner
-/// product itself, not the consumption route
-/// alone.
+/// configurations -- the (e1) stop needed the
+/// body-built inner product itself, not the
+/// consumption route alone.
 #[test]
 fn to_vec_product_iterator_consumption() {
     let src = r#"fn main() {

@@ -2324,17 +2324,17 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 /// panic ending, both identical with the claims
 /// modelled, so neither is a claim effect.)
 ///
-/// - `CloneClone` stays claimed: its lane-78
-///   blockers (a), (b), (c) and (d) are cured by
-///   the judgements recorded with them -- (d),
-///   the bulk and iterator routes over aggregates
-///   with owned fields, found on the surface
-///   (c) hid, by the two judgements recorded in
-///   (d) below. The claim itself is not lifted:
-///   re-measurement with it lifted found the
-///   remainders recorded as (e) below on the
-///   wider consumption surface, so the kind stays
-///   claimed on (e) alone.
+/// - `CloneClone` retires with the family: its
+///   lane-78 blockers (a), (b), (c) and (d) are
+///   cured by the judgements recorded with them
+///   -- (d), the bulk and iterator routes over
+///   aggregates with owned fields, found on the
+///   surface (c) hid, by the two judgements
+///   recorded in (d) below -- and the last
+///   remainder on the wider consumption surface,
+///   (e1), by the judgement recorded with
+///   it below, so the kind is body-served under
+///   this configuration.
 ///   (a) The `Box` clone body (the `clone_to_uninit`
 ///   composition: `new_uninit` plus
 ///   `CopySpec::clone_one` writing the pointee's
@@ -2516,8 +2516,9 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   whether or not the claim is registered. (e)
 ///   With the claim experimentally lifted, two
 ///   remainders stood on the wider surface; the
-///   read-side lane cured (e2), so the claim now
-///   stands on (e1) alone. (e1)
+///   read-side lane cured (e2) and the clonemat
+///   lane cured (e1), so nothing of (e) stands.
+///   (e1)
 ///   The `Debug` consumption of a body-built
 ///   tuple-element product through an iterator
 ///   reference (the `clone_triple_with_vec_field`
@@ -2579,7 +2580,38 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   with and the body's own element writes,
 ///   and no shared judgement this lane could
 ///   bound reaches it: the claim stays on
-///   (e1), narrowed to that spelling. (e2) The
+///   (e1), narrowed to that spelling. Cured by
+///   the clonemat lane, with one judgement on
+///   the fabrication the record names: where
+///   the receiving store fabricates a buffer
+///   from the modelled form
+///   (`vec_modelled_to_real_form`), an element
+///   whose spelling is the one-field aggregate
+///   wrapper around a tuple payload -- the
+///   `MaybeUninit` storage spelling the body's
+///   spare-capacity writes leave in the slot --
+///   is installed as the payload itself. The
+///   fabricated buffer is a value medium whose
+///   slots are read back as element values;
+///   the wrapper is the slot's storage form
+///   rather than the element's value, and the
+///   aggregate-built elements of the same
+///   vector (the exact `build()` product of
+///   the record) already carry the payload
+///   spelling -- the divergence was never the
+///   crossing or the destination shape: with
+///   the payload installed, the translated
+///   product consumes exactly through every
+///   destination the record measured,
+///   bare-local and projection alike, so the
+///   return crossing's translation stands as
+///   it was. With the judgement the (e1)
+///   guests are native-identical with the
+///   claim lifted, through the
+///   iterator-yielded reference and the Debug
+///   walk alike; the proof batteries are
+///   `driver_clonedbg_record.rs` and
+///   `driver_cloneflat_consume.rs`. (e2) The
 ///   production of a zero-sized-element `Vec`
 ///   clone (the `clone_of_popped_macro_vec` guest
 ///   of `driver_snapshot_len`): the body route
@@ -2676,17 +2708,16 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   `driver_hashclone_consume`, its
 ///   hundred-entry map and its clone-of-clone
 ///   chain -- so (e3) does not stand. The
-///   nested-collection and `RefCell` clones,
-///   whose MIR stops the batteries pin as
-///   model-served remainders, do complete
-///   natively with the claim lifted, so (e) is
-///   the whole of what the lift still lacks.
-///   The proof battery is
+///   nested-collection and `RefCell` clones
+///   likewise complete natively with the claim
+///   lifted, and with (e1) cured above nothing
+///   of (e) stands. The proof battery is
 ///   `driver_cloneflat_consume.rs`.
 fn mir_std_deref_convert_kind(kind: Builtin) -> bool {
     matches!(
         kind,
-        Builtin::Deref
+        Builtin::CloneClone
+            | Builtin::Deref
             | Builtin::DerefMut
             | Builtin::AsRef
             | Builtin::AsMut

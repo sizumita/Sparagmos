@@ -883,15 +883,16 @@ grab none: None
 /// The swap pair stays claimed (see the module
 /// docs): the modelled exchange over scalars,
 /// text, vectors, tuples, arrays and options,
-/// pinned as it runs today in the default
-/// configuration. Under a MIR sysroot the
-/// same guest stops in the `Display` of a
-/// swapped `String` (a read of an
-/// uninitialized place) since the
+/// native-exact in both configurations. (Under
+/// a MIR sysroot the guest used to stop in the
+/// `Display` of a swapped `String` -- a read of
+/// an uninitialized place in the repeat-clone
+/// product's product, recorded since the
 /// counted-handle landing (pass 86, PR #1269);
-/// the exchange itself is the model in both
-/// configurations, so the stop rides along as
-/// a neighbouring family's remainder.
+/// with the `Clone` claim retired that product
+/// is body-built and reads back exact, so the
+/// stop is gone. The exchange itself is the
+/// model in both configurations throughout.)
 #[test]
 fn swap_pair_stays_modelled_scalars() {
     assert_split("swap_pair_stays_modelled_scalars", r##"fn gswap<T>(x: &mut T, y: &mut T) {
@@ -945,7 +946,15 @@ two 1 one 2
 yy x
 None Some("some")
 "#),
-        Expect::Stop("read of uninitialized place"),
+        Expect::Exact(r#"2 1
+bbbbb aaa
+[9] [1, 2, 3]
+two 1 one 2
+[4, 5, 6] [1, 2, 3]
+[30, 20, 10]
+yy x
+None Some("some")
+"#),
     );
 }
 

@@ -685,6 +685,9 @@ fn boxed_array_into_iter_stays_modelled_and_stops() {
         "boxed-array",
         BOXED_ARRAY_GUEST,
         &Expect::StopAfter("n0 Some(1)\n", "expected [items, next index]"),
-        &Expect::StopAfter("", "type mismatch in slice elements"),
+        &Expect::StopAfter(
+            "n0 Some(1)\nlen 2\n",
+            "expected [items, next index]",
+        ),
     );
 }
