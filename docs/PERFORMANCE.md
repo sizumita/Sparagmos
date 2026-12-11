@@ -10465,3 +10465,102 @@ is expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-11 — phase 2, pass 97 (the `Waker` wake pair retires: std's wake bodies read the body-built `RawWaker` and call the vtable entry, the consumption the models performed by hand)
+
+The `Waker` wake pair -- `Waker::wake` /
+`wake_by_ref` and the `LocalWaker` counterparts
+(`WakerWake` / `WakerWakeByRef`) -- retires
+into `mir_std_waker_kind`. std's bodies read
+the waker's `RawWaker` (the data pointer and
+the vtable reference) out of the waker value
+and call the vtable's wake / wake_by_ref entry
+with the data pointer: exactly the consumption
+the models performed by hand in
+`exec_waker_wake`. Over a body-built waker --
+the shape the retired `From` conversion
+produces under this configuration, and the
+shape a guest's own `from_raw` construction
+builds -- the bodies land on the same fields,
+and the measured matrix agrees with the models
+exactly: the `Arc<Wake>` conversion
+(zero-sized and sized targets, the `from` and
+`into` spellings), the `Rc<LocalWake>`
+conversion, the `from_raw` vtable surface, the
+noop waker and `will_wake` over two
+`From`-built wakers, in both the consuming and
+the by-reference forms. The pair retires
+together: the two bodies read the same two
+fields of the same value.
+
+The stop the leaves2 tranche recorded against
+this pair is bisected in this pass and is not
+in the wake bodies: in its guest, `wake` and
+`wake_by_ref` complete under the sysroot, and
+the read displaced -16 bytes from a value
+boundary sits in the guest's `waker.clone()`.
+The clone of a `From`-built waker stays the
+`CloneClone` model's vtable composition, whose
+`Arc` clone entry's body is `Arc::clone` over
+the handle `Arc::from_raw` recovers; that
+body's strong-count read goes through the
+`ArcInner` pointer the recovery computes by a
+-16 byte displacement from the data pointer,
+and over a zero-sized pointee the counted
+handle's storage holds no value at that
+displacement for the structural projector to
+land on. Over a sized pointee the
+byte-materialised allocation serves the same
+read exactly. The minimal shape is a bare
+`Arc` round trip (`into_raw` / `from_raw` /
+`clone` over a zero-sized pointee, no waker
+involved); both shapes are pinned at their
+splits in the battery as the clone family's
+remainder, and the leaves2 battery's
+composition pin is re-recorded on the clone
+stop alone. Census effect: (b) 10 -> 8 kinds;
+the (b)-2 remainder is seven kinds.
+
+The proof battery is `driver_waker_retire`
+(11 tests): the wake matrix pinned
+native-identical in both configurations, the
+clone remainder and its minimal `Arc` shape
+pinned at their measured splits, and the
+sized side of the remainder's boundary pinned
+running in both configurations. The
+`driver_leaves2_retire` battery's waker pins
+are updated to the new state (its composition
+pin's split is unchanged; the three
+surface pins' records now name the bodies as
+the MIR configuration's server). Suites are
+not recounted in this pass: lane verification
+is CI's, and the local runs were the new
+battery (11 passed / 0 failed, both
+configurations, the MIR halves against the
+release sysroot), the updated leaves2 battery
+(26 passed / 0 failed) and the interp
+predicate tests (21 passed / 0 failed).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with
+the release driver: the readings sit in the
+previous passes' ranges. The retirement moves
+two names from the claim table to the
+collected bodies; no execution path the
+kernels exercise changes, so no kernel
+movement is expected or claimed.
+
+| kernel | legacy ea7df229 | pass 90 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.59 s | 11.96 s | 2.00x |
+| fib_rec | 9.758 s | 16.89 s | 16.57 s | 1.70x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.16 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.42 s | 1.54x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.28 s | 1.05x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

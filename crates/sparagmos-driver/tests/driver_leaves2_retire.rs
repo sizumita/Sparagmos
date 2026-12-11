@@ -64,20 +64,22 @@
 //!   is pinned in both configurations, and the
 //!   types the model refuses stay refused in
 //!   both.
-//! - the `Waker` wake pair: the `from_raw`,
-//!   noop and `LocalWaker` surfaces are
-//!   body-exact. A waker built by the `From`
-//!   conversion arrived as the model's one-field
-//!   handle aggregate on the tranche's base; the
-//!   conversion has since retired with the
-//!   counted-handle family (pass 86), so the
-//!   waker now arrives body-built and the
-//!   still-modelled wake stops on it -- a read
-//!   through a pointer displaced -16 bytes from
-//!   a value boundary. The wake surface is
-//!   pinned as modelled in the default
-//!   configuration and at that stop under a MIR
-//!   sysroot.
+//! - the `Waker` wake pair: retired in
+//!   pass 97 (`driver_waker_retire`), once the
+//!   stop recorded against it was bisected to
+//!   the guest's `clone()` call rather than the
+//!   wake bodies. The `from_raw`, noop and
+//!   `LocalWaker` surfaces below stay pinned at
+//!   their exact outputs in both configurations
+//!   (modelled in the default configuration,
+//!   body-served under a MIR sysroot since the
+//!   retirement); the `From`-built composition
+//!   below stays split, now on the clone stop
+//!   alone -- a read through a pointer displaced
+//!   -16 bytes from a value boundary, inside
+//!   `Arc::clone`'s strong-count read over a
+//!   zero-sized pointee, the `CloneClone`
+//!   family's remainder recorded in pass 97.
 //!
 //! One pin is a remainder of a neighbouring
 //! family, identical on the base commit with
@@ -1354,12 +1356,13 @@ fn main() {
     );
 }
 
-/// The wake pair stays claimed (see the module
-/// docs): the `from_raw` vtable surface --
+/// The `from_raw` vtable surface --
 /// wake-by-ref counting, clone, `will_wake`,
 /// the consuming wake and the drop accounting
-/// -- is body-exact and pinned as modelled in
-/// both configurations.
+/// -- runs exactly in both configurations:
+/// modelled in the default configuration and,
+/// since the wake pair retired (pass 97),
+/// body-served under a MIR sysroot.
 #[test]
 fn waker_from_raw_stays_modelled() {
     assert_both("waker_from_raw_stays_modelled", r##"use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1402,8 +1405,10 @@ drops after=1
 "#);
 }
 
-/// `Waker::noop`: body-exact and pinned as
-/// modelled in both configurations.
+/// `Waker::noop`: exact in both
+/// configurations (modelled in the default
+/// configuration, body-served under a MIR
+/// sysroot since pass 97).
 #[test]
 fn waker_noop_stays_modelled() {
     assert_both("waker_noop_stays_modelled", r##"use std::task::Waker;
@@ -1420,8 +1425,10 @@ noop done
 "#);
 }
 
-/// The `LocalWaker` surface: body-exact and
-/// pinned as modelled in both configurations.
+/// The `LocalWaker` surface: exact in both
+/// configurations (modelled in the default
+/// configuration, body-served under a MIR
+/// sysroot since pass 97).
 #[test]
 fn local_waker_stays_modelled() {
     assert_both_env("local_waker_stays_modelled", r##"#![feature(local_waker)]
@@ -1455,21 +1462,26 @@ wakes=1
 "#, true);
 }
 
-/// The measured blocker surface for the wake
-/// pair: a waker built by `Waker::from(Arc<W>)`
-/// and by `.into()` wakes through the modelled
-/// composition in the default configuration.
-/// Under a MIR sysroot the `From` conversion
-/// has since retired with the counted-handle
-/// family (pass 86, PR #1269), so the waker
-/// arrives body-built and the still-modelled
-/// wake stops on it -- a read through a
-/// pointer displaced -16 bytes from a value
-/// boundary. The pair stays claimed until the
-/// wake side can consume the body-built shape.
+/// The `From`-built waker composition: the
+/// wake surfaces run in both configurations
+/// (the wake pair retired in pass 97; see
+/// `driver_waker_retire`), but the composition
+/// still splits on its `clone()` call. Under a
+/// MIR sysroot the clone is the `CloneClone`
+/// model's vtable composition, whose `Arc`
+/// clone entry's body reads the strong count
+/// through the `ArcInner` pointer
+/// `Arc::from_raw` recovers by a -16 byte
+/// displacement from the data pointer, and a
+/// zero-sized pointee's counted-handle storage
+/// holds no value at that displacement. The
+/// default configuration serves the whole
+/// composition through the models. Pinned at
+/// that split as the clone family's remainder
+/// (pass 97).
 #[test]
-fn waker_from_arc_wake_stays_modelled() {
-    assert_split("waker_from_arc_wake_stays_modelled", r##"use std::sync::atomic::{AtomicUsize, Ordering};
+fn waker_from_arc_clone_remainder() {
+    assert_split("waker_from_arc_clone_remainder", r##"use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Wake, Waker};
 static WAKES: AtomicUsize = AtomicUsize::new(0);

@@ -1130,9 +1130,9 @@ mod tests {
     /// leaves, `Default::default`, `hint::must_use`
     /// and the `FnPtr` leaves retire under a MIR
     /// sysroot; the swap pair, the rotation
-    /// branches, the `FromStr` claim, the `dyn Any`
-    /// leaves and the `Waker` wake pair measured
-    /// in the same tranche stay claimed.
+    /// branches, the `FromStr` claim and the
+    /// `dyn Any` leaves measured in the same
+    /// tranche stay claimed.
     #[test]
     fn mir_std_retires_leaf_tranche() {
         assert!(mir_std_retires_claim("std::mem::drop"));
@@ -1175,9 +1175,34 @@ mod tests {
         assert!(!mir_std_retires_claim(
             "std::str::FromStr::from_str"
         ));
-        assert!(!mir_std_retires_claim("std::task::Waker::wake"));
-        assert!(!mir_std_retires_claim(
+    }
+
+    /// The `Waker` wake pair retires under a MIR
+    /// sysroot: `Waker::wake` / `wake_by_ref` and
+    /// the `LocalWaker` counterparts, under both
+    /// the `std` and `core` spellings (see
+    /// `mir_std_waker_kind` in `lookup`).
+    #[test]
+    fn mir_std_retires_waker_wake_pair() {
+        assert!(mir_std_retires_claim("std::task::Waker::wake"));
+        assert!(mir_std_retires_claim(
             "std::task::Waker::wake_by_ref"
+        ));
+        assert!(mir_std_retires_claim("core::task::Waker::wake"));
+        assert!(mir_std_retires_claim(
+            "core::task::Waker::wake_by_ref"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::task::LocalWaker::wake"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::task::LocalWaker::wake_by_ref"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::task::LocalWaker::wake"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::task::LocalWaker::wake_by_ref"
         ));
     }
 
