@@ -1279,6 +1279,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_hint_leaf_kind(kind)
             || mir_std_fn_ptr_leaf_kind(kind)
             || mir_std_waker_kind(kind)
+            || mir_std_from_str_kind(kind)
     )
 }
 
@@ -2879,6 +2880,46 @@ fn mir_std_default_leaf_kind(kind: Builtin) -> bool {
 /// and const-context spellings).
 fn mir_std_hint_leaf_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::MustUse)
+}
+
+/// The [`Builtin`] kind of the `FromStr` claim
+/// (see [`mir_std_retires_claim`]):
+/// `str::FromStr::from_str`, claimed by the trait
+/// item's name, so retirement is per method, not
+/// per instance: under a MIR sysroot the selected
+/// impl body serves every instance the claim
+/// covered -- the primitives the model served and
+/// the address and `NonZero` types the model
+/// refuses alike -- and the model serves the
+/// default configuration, refusals included.
+///
+/// The measured blocker was the float surface:
+/// dec2flt's Lemire path calls
+/// `lemire::compute_product_approx` over the
+/// `POWER_OF_FIVE_128` table, whose element type
+/// is an array whose length is the named constant
+/// `N_POWERS_OF_FIVE`, and the type conversion
+/// could not evaluate a length written as a
+/// constant item, so the helper's body was
+/// skipped in collection and retiring the claim
+/// regressed the float parses the model serves.
+/// The conversion now evaluates such a length
+/// through the compiler's own constant
+/// evaluation (`eval_array_len` in the driver's
+/// type conversion): a length mentioning no
+/// parameter of the enclosing definition is
+/// answered by `const_eval_resolve` under the
+/// usual containments, and one that does mention
+/// a parameter keeps the caller's not-evaluable
+/// accounting. With the helper's body collected,
+/// the bodies agree with the model on every
+/// surface the model serves -- the integer,
+/// boolean, char and float surfaces, the Lemire
+/// inputs included, projected to bits -- and
+/// the refused surfaces run body-served under a
+/// MIR sysroot instead.
+fn mir_std_from_str_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::FromStrParse)
 }
 
 /// The [`Builtin`] kinds of the `FnPtr` leaf

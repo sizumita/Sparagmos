@@ -10844,3 +10844,89 @@ kernel movement is expected or claimed; the
 pass 98 readings stand. vec_push_sum_s remains
 above the gate, the standing performance debt,
 unchanged in kind.
+
+## 2026-12-11 — phase 2, pass 101 (FromStrParse retires: the type conversion evaluates a named constant as an array length, collecting dec2flt's Lemire helper)
+
+The `FromStr` claim names the trait item, so
+the model served every std/core instance --
+the primitives exactly, the address and
+`NonZero` types by refusal. The measured
+blocker was inside the float surface:
+dec2flt's Lemire path calls
+`lemire::compute_product_approx` over the
+`POWER_OF_FIVE_128` table, whose element type
+is an array whose length is the named
+constant `N_POWERS_OF_FIVE`, and the type
+conversion could not evaluate a length
+written as a constant item, so the helper's
+body was skipped in collection. With the
+claim lifted experimentally and no other
+change, a long-digit parse stops at the call
+to the helper (`no converted body`); that
+stop is the A/B proof that the length
+evaluation is the binding judgement.
+
+The conversion now evaluates such a length
+through the compiler's own constant
+evaluation (`eval_array_len` in the driver's
+type conversion). A literal length is read
+as before; a length written as a constant
+item -- or an anonymous constant over named
+ones, the shape of the length the compiler
+records in a static item's own type -- that
+mentions no parameter of the enclosing
+definition is answered by
+`const_eval_resolve` under the usual
+containments, and a question that cannot be
+posed, or whose evaluation the compiler
+reports as an error, keeps the previous
+not-evaluable accounting; a length that does
+mention a parameter keeps it too, for the
+caller's generic accounting. The judgement
+is in the type conversion, so it serves both
+configurations; only the claim's retirement
+is gated on the MIR sysroot. With the
+helper's body collected, the bodies agree
+with the model on every surface the model
+serves, and the surfaces the model refuses
+(the address types, `NonZero`, the socket
+address behind it) run body-served under a
+MIR sysroot, pinned as splits in the new
+battery and in the leaves2 record, which now
+counts `FromStr` among its tranche's retired
+kinds. Census (b) stands at 7.
+
+Verification in this pass: the new battery
+`driver_fromstr_retire` (5 passed / 0
+failed, both configurations, the MIR halves
+against the release sysroot) and the
+neighbouring battery `driver_leaves2_retire`
+(26 passed / 0 failed), the interp predicate
+unit tests (21 passed / 0 failed), and the
+full suites on the lane host with
+`--no-fail-fast` (interp 749 passed / 0
+failed; driver 3,321 passed / 14 failed of
+3,335 -- the total is the pass 100 lane's
+local total plus this pass's five battery
+tests). Of the 14 driver failures, 13 are
+pre-existing on the pristine base, verified
+by re-running the nine affected binaries
+with this pass's changes stashed (the
+`dir_entry` MIR halves, the `fmt` fn-def
+pair, the char-case gate, the boxed-array
+and fuse IntoIter remainders, the snapshot
+partial-consumption drop count), and one is
+the recorded host artifact: the stdout
+memory test's guest hangs on pristine main
+on this host and was killed at seven
+minutes.
+
+End-to-end driver runs were not re-measured
+in this pass: the new question is posed only
+where a length previously failed to
+evaluate, a path the bench kernels'
+conversions do not take, so no kernel
+movement is expected or claimed; the pass
+100 readings stand. vec_push_sum_s remains
+above the gate, the standing performance
+debt, unchanged in kind.

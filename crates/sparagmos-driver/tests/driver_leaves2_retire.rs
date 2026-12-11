@@ -12,10 +12,14 @@
 //! these calls, and the default configuration's
 //! behaviour is unchanged.
 //!
-//! Nine kinds measured in the same tranche stay
-//! claimed, each for a measured reason the
-//! corresponding test below pins at today's
-//! behaviour:
+//! Nine kinds measured in the same tranche
+//! stayed claimed at that pass, each for a
+//! measured reason the corresponding test
+//! below pins; four of the nine have since
+//! retired (the rotation branches in pass 92,
+//! the `Waker` pair in pass 97, `FromStr` in
+//! pass 101), and their bullets record the
+//! retirement instead:
 //!
 //! - `mem::swap` and `ptr::swap_nonoverlapping`:
 //!   the bodies exchange regions through the
@@ -52,18 +56,20 @@
 //!   stops under the bodies. The surface is
 //!   pinned as modelled in both configurations,
 //!   including the payload composition.
-//! - `FromStr::from_str`: the integer, boolean,
-//!   char and float fast-path surfaces are
-//!   body-exact, but the float surface's Lemire
-//!   path calls a helper the collection skips
-//!   (its table's array length is a named
-//!   constant the type conversion cannot
-//!   evaluate), so retiring the claim would
-//!   regress float parses the model serves
-//!   today; the parse surface the model serves
-//!   is pinned in both configurations, and the
-//!   types the model refuses stay refused in
-//!   both.
+//! - `FromStr::from_str`: retired in pass 101
+//!   (`driver_fromstr_retire`), once the type
+//!   conversion learned to evaluate a named
+//!   constant as an array length, so the
+//!   Lemire helper's body is collected. The
+//!   parse surface below stays pinned at its
+//!   exact output in both configurations
+//!   (modelled in the default configuration,
+//!   body-served under a MIR sysroot since the
+//!   retirement), and the types the model
+//!   refuses (the address types, `NonZero`)
+//!   stay refused in the default configuration
+//!   while the bodies serve them under a MIR
+//!   sysroot, pinned as splits below.
 //! - the `Waker` wake pair: retired in
 //!   pass 97 (`driver_waker_retire`), once the
 //!   stop recorded against it was bisected to
@@ -1143,17 +1149,19 @@ g g0=250 g349=599 g350=0 g599=249
 "#);
 }
 
-/// `FromStr::from_str` stays claimed (see the
-/// module docs): the integer, boolean and char
-/// surface, with parse failures rendered as
-/// static labels (a parse error's own
-/// formatting is a neighbouring family's
-/// surface), pinned as the model serves it in
-/// both configurations. Wide-integer results
-/// are projected to comparisons: printing a
-/// `u128` value under a MIR sysroot is the
-/// fmt-sink family's remainder, identical with
-/// the claim active.
+/// The integer, boolean and char surface of
+/// `FromStr::from_str`, with parse failures
+/// rendered as static labels (a parse error's
+/// own formatting is a neighbouring family's
+/// surface): pinned at the same output in both
+/// configurations -- the model serves it in the
+/// default configuration and the collected
+/// bodies serve it under a MIR sysroot since
+/// the retirement (pass 101). Wide-integer
+/// results are projected to comparisons:
+/// printing a `u128` value under a MIR sysroot
+/// is the fmt-sink family's remainder,
+/// identical on both sides of the retirement.
 #[test]
 fn from_str_integers_stay_modelled() {
     assert_both("from_str_integers_stay_modelled", r##"use std::str::FromStr;
@@ -1236,11 +1244,13 @@ empty vs invalid differ: true
 
 /// The float parse surface on the fast paths
 /// (short decimals, exponents, the special
-/// values, a subnormal): body-exact under the
-/// bodies and pinned as the model serves it in
-/// both configurations. The Lemire-path inputs
-/// are the measured blocker recorded in the
-/// module docs.
+/// values, a subnormal): pinned at the same
+/// output in both configurations, body-served
+/// under a MIR sysroot since the retirement
+/// (pass 101). The Lemire-path inputs that
+/// were this tranche's measured blocker are
+/// the retirement battery's proof
+/// (`driver_fromstr_retire`).
 #[test]
 fn from_str_floats_stay_modelled() {
     assert_both("from_str_floats_stay_modelled", r##"fn main() {
@@ -1280,13 +1290,14 @@ k subnormal: true
 "#);
 }
 
-/// The model refuses the address types in both
-/// configurations today; the bodies would
-/// serve them, and the claim stays for the
-/// Lemire blocker, so the refusal is pinned.
+/// The model refuses the address types, so
+/// the default configuration stops at the
+/// refusal; under a MIR sysroot the collected
+/// bodies serve them since the retirement
+/// (pass 101), at the native output.
 #[test]
-fn from_str_ipaddr_refused_in_both() {
-    assert_split("from_str_ipaddr_refused_in_both", 
+fn from_str_ipaddr_refused_in_default_only() {
+    assert_split("from_str_ipaddr_refused_in_default_only", 
         r##"fn main() {
     let ip = "127.0.0.1".parse::<std::net::IpAddr>().unwrap();
     println!("ip4: {}", ip);
@@ -1303,19 +1314,28 @@ fn from_str_ipaddr_refused_in_both() {
 }
 "##,
         Expect::Stop("from_str for std::net::IpAddr is not runtime-supported"),
-        Expect::Stop("from_str for std::net::IpAddr is not runtime-supported"),
+        Expect::Exact(r#"ip4: 127.0.0.1
+ip4 is_loopback: true
+ip6: ::1
+ip6 is_loopback: true
+bad err: true
+v4 octets: [192, 168, 0, 1]
+v6 segments[0]: 2001
+v6: 2001:db8::1
+"#),
     );
 }
 
 /// The model refuses `NonZero` (and the
-/// socket address behind it) in both
-/// configurations today; a guest `FromStr`
-/// impl in the same guest is body-served under
-/// a MIR sysroot but the run stops at the
-/// refusal in both configurations, as pinned.
+/// socket address behind it), so the default
+/// configuration stops at the refusal, after
+/// the guest `FromStr` impl's own lines; under
+/// a MIR sysroot the bodies serve the whole
+/// guest since the retirement (pass 101), at
+/// the native output.
 #[test]
-fn from_str_nonzero_refused_in_both() {
-    assert_split("from_str_nonzero_refused_in_both", 
+fn from_str_nonzero_refused_in_default_only() {
+    assert_split("from_str_nonzero_refused_in_default_only", 
         r##"use std::str::FromStr;
 struct Pair(i32, i32);
 impl FromStr for Pair {
@@ -1352,7 +1372,16 @@ fn main() {
 }
 "##,
         Expect::Stop("from_str for std::num::NonZero<u32> is not runtime-supported"),
-        Expect::Stop("from_str for std::num::NonZero<u32> is not runtime-supported"),
+        Expect::Exact(r#"pair 3 4
+err no comma
+Ok(5)
+zero err: true
+Ok(777)
+Some(55)
+Some(true)
+gp f64: Some(true)
+sa: 127.0.0.1:8080 port 8080
+"#),
     );
 }
 
