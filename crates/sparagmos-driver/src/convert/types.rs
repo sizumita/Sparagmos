@@ -2,6 +2,80 @@
 
 use super::*;
 
+/// Evaluate an array-length constant to the value it
+/// denotes, when it has one.
+///
+/// The bridge evaluates a literal length itself
+/// (`TyConst::eval_target_usize`); what it cannot
+/// evaluate is a length written as a constant item -- a
+/// named constant (`[T; N_POWERS_OF_FIVE]`, the shape of
+/// std's dec2flt tables) or an anonymous constant over
+/// named ones (the length the compiler records in a
+/// static item's own type, `POWER_OF_FIVE_128`'s
+/// `{constant#0}`). Such a length mentions no parameter
+/// of the enclosing definition -- a length that does is
+/// a generic definition's own and stays unevaluated
+/// for the caller's generic accounting -- so the
+/// compiler's own constant evaluation answers it. The
+/// question is asked under the usual containments: a
+/// constant whose evaluation the compiler reports as
+/// an error, or a question that cannot be posed at
+/// all, answers `None` and the caller keeps its
+/// not-evaluable accounting.
+pub(crate) fn eval_array_len(len: &TyConst) -> Option<u64> {
+    if let Ok(n) = len.eval_target_usize() {
+        return Some(n);
+    }
+    let TyConstKind::Unevaluated(_, args) = len.kind() else {
+        return None;
+    };
+    if args_mention_params(args) {
+        return None;
+    }
+    let tcx = compiler_tcx()?;
+    let (result, emitted) = with_instance_resolution_contained(|| {
+        screen_question(|| {
+            let internal: rustc_middle::ty::Const<'_> =
+                rustc_public::rustc_internal::internal(tcx, len.clone());
+            let rustc_middle::ty::ConstKind::Alias(_, alias) = internal.kind()
+            else {
+                return None;
+            };
+            let def_id = match alias.kind {
+                rustc_middle::ty::AliasConstKind::Projection { def_id }
+                | rustc_middle::ty::AliasConstKind::InherentImpl { def_id }
+                | rustc_middle::ty::AliasConstKind::Free { def_id }
+                | rustc_middle::ty::AliasConstKind::Anon { def_id } => def_id,
+                rustc_middle::ty::AliasConstKind::InherentSelf { .. } => {
+                    return None;
+                }
+            };
+            // The bridge's own length evaluation only reads
+            // a constant that is already a value; a constant
+            // item is evaluated here through the compiler's
+            // constant evaluation, which resolves the item
+            // (and, for an anonymous constant, the named
+            // constants its expression mentions).
+            let uneval =
+                rustc_middle::mir::UnevaluatedConst::new(def_id, alias.args);
+            match tcx.const_eval_resolve(
+                rustc_middle::ty::TypingEnv::fully_monomorphized(),
+                uneval,
+                rustc_span::DUMMY_SP,
+            ) {
+                Ok(rustc_middle::mir::ConstValue::Scalar(
+                    rustc_middle::mir::interpret::Scalar::Int(int),
+                )) => Some(int.to_target_usize(tcx)),
+                _ => None,
+            }
+        })
+    });
+    if emitted {
+        return None;
+    }
+    result.ok().flatten()
+}
+
 impl Converter {
     pub(crate) fn place(&mut self, p: &mir::Place) -> sm::Place {
         let mut place = sm::Place::from_local(sm::Local(p.local as u32));
@@ -1510,9 +1584,9 @@ impl Converter {
             }
             RigidTy::Array(elem, len) => {
                 let e = self.ty(elem);
-                let l = match len.eval_target_usize() {
-                    Ok(n) => sm::ArrayLen::Known(n),
-                    Err(_) => {
+                let l = match eval_array_len(len) {
+                    Some(n) => sm::ArrayLen::Known(n),
+                    None => {
                         self.err("Ty::Array (length not evaluable)");
                         sm::ArrayLen::Param("?".to_string())
                     }

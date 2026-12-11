@@ -1130,9 +1130,12 @@ mod tests {
     /// leaves, `Default::default`, `hint::must_use`
     /// and the `FnPtr` leaves retire under a MIR
     /// sysroot; the swap pair, the rotation
-    /// branches, the `FromStr` claim and the
-    /// `dyn Any` leaves measured in the same
-    /// tranche stay claimed.
+    /// branches and the `dyn Any` leaves measured
+    /// in the same tranche stay claimed. The
+    /// `FromStr` claim measured with the tranche
+    /// retired later (pass 101), once the type
+    /// conversion learned to evaluate a named
+    /// constant as an array length.
     #[test]
     fn mir_std_retires_leaf_tranche() {
         assert!(mir_std_retires_claim("std::mem::drop"));
@@ -1172,8 +1175,11 @@ mod tests {
         assert!(!mir_std_retires_claim(
             "core::slice::rotate::ptr_rotate_swap"
         ));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim(
             "std::str::FromStr::from_str"
+        ));
+        assert!(mir_std_retires_claim(
+            "core::str::FromStr::from_str"
         ));
     }
 

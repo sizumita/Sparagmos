@@ -2414,6 +2414,18 @@ pub enum Builtin {
     /// core ships, so results and error kinds match exactly.
     /// Collected impl bodies for other types win over this
     /// model through the usual impl-resolution path.
+    /// The stock-rlib position the first sentences
+    /// describe is the default configuration's: under a
+    /// MIR sysroot (phase 2, Issue #1163) the sysroot is
+    /// built with `-Zalways-encode-mir`, the impl bodies
+    /// are collected from core's own MIR -- dec2flt's
+    /// Lemire table included, once the type conversion
+    /// learned to evaluate a named constant as an array
+    /// length -- and the kind retires (see
+    /// `mir_std_from_str_kind`); the model serves every
+    /// other configuration, including its refusals of the
+    /// address and `NonZero` types, which the bodies
+    /// serve under a MIR sysroot.
     FromStrParse,
     /// `std::intrinsics::volatile_load(ptr)`: a plain load;
     /// volatility only orders accesses, which a sequential
