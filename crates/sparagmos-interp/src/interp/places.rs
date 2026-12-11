@@ -651,7 +651,18 @@ impl<'a> Interpreter<'a> {
                                         // and only for an element
                                         // type with a provably
                                         // single value; every other
-                                        // outcome is the step's.
+                                        // outcome is the step's. A
+                                        // union element type -- a
+                                        // `MaybeUninit` slot above
+                                        // all -- has no single
+                                        // value, but its unwritten
+                                        // form needs no storage
+                                        // either, so the step
+                                        // denotes that form instead,
+                                        // the shape
+                                        // `storage_less_zst_deref`
+                                        // fabricates for a union
+                                        // pointee.
                                         if matches!(
                                             e,
                                             InterpError::TypeMismatch { .. }
@@ -660,6 +671,9 @@ impl<'a> Interpreter<'a> {
                                                 .as_ref()
                                                 .and_then(|t| {
                                                     self.zst_single_value(t)
+                                                        .or_else(|| {
+                                                            self.union_uninit_slot(t)
+                                                        })
                                                 })
                                             {
                                                 Resolved::Value(
@@ -874,7 +888,18 @@ impl<'a> Interpreter<'a> {
                                         // and only for an element
                                         // type with a provably
                                         // single value; every other
-                                        // outcome is the step's.
+                                        // outcome is the step's. A
+                                        // union element type -- a
+                                        // `MaybeUninit` slot above
+                                        // all -- has no single
+                                        // value, but its unwritten
+                                        // form needs no storage
+                                        // either, so the step
+                                        // denotes that form instead,
+                                        // the shape
+                                        // `storage_less_zst_deref`
+                                        // fabricates for a union
+                                        // pointee.
                                         if matches!(
                                             e,
                                             InterpError::TypeMismatch { .. }
@@ -883,6 +908,9 @@ impl<'a> Interpreter<'a> {
                                                 .as_ref()
                                                 .and_then(|t| {
                                                     self.zst_single_value(t)
+                                                        .or_else(|| {
+                                                            self.union_uninit_slot(t)
+                                                        })
                                                 })
                                             {
                                                 Resolved::Value(
