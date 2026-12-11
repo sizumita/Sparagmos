@@ -464,9 +464,10 @@ fn fuse_into_iter_remainder() {
             "map [2, 4, 6, 8, 10, 12]\nfilter [2, 4, 6]\nenum [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]\nzip [7, 7, 7, 7, 7, 7]\nchain 12\ntake [1, 2, 3]\nskip [5, 6]\ncopied 21\ncloned [1, 2, 3, 4, 5, 6]\nflatten [1, 2, 3]\nflatmap [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]\n",
             "IntoIterator::into_iter for std::iter::Fuse<std::slice::Iter<i32>> is not runtime-supported",
         ),
-        &Expect::StopAfter(
-            "map [2, 4, 6, 8, 10, 12]\nfilter [2, 4, 6]\nenum [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]\nzip [7, 7, 7, 7, 7, 7]\nchain 12\ntake [1, 2, 3]\nskip [5, 6]\ncopied 21\ncloned [1, 2, 3, 4, 5, 6]\nflatten [1, 2, 3]\nflatmap [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]\n",
-            "IntoIterator::into_iter for std::iter::Fuse<std::slice::Iter<i32>> is not runtime-supported",
+        &Expect::Exact(
+            0,
+            "map [2, 4, 6, 8, 10, 12]\nfilter [2, 4, 6]\nenum [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]\nzip [7, 7, 7, 7, 7, 7]\nchain 12\ntake [1, 2, 3]\nskip [5, 6]\ncopied 21\ncloned [1, 2, 3, 4, 5, 6]\nflatten [1, 2, 3]\nflatmap [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]\nfuse [1, 2, 3, 4, 5, 6]\n",
+            "",
         ),
     );
 }

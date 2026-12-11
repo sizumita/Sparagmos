@@ -209,32 +209,44 @@ fn assert_stop(tag: &str, out: &Output, fragment: &str) {
 }
 
 
-/// A guest the modelled service stops on in both
-/// configurations (the shipped surface while the
-/// claim stands): both halves are pinned by the
-/// stop fragment.
-fn assert_both_stop(tag: &str, src: &str, fragment: &str) {
+/// A guest the modelled service stops on in the
+/// default configuration while the body-served
+/// (MIR) configuration runs it native-exact: the
+/// default half is pinned by the stdout it printed
+/// before the stop and the stop fragment, the MIR
+/// half by the full native run.
+fn assert_stop_default_mir_exact(
+    tag: &str,
+    src: &str,
+    default_stdout: &str,
+    fragment: &str,
+    mir_stdout: &str,
+) {
     let dir = temp_dir(tag);
     let guest = fixture(&dir, "guest.rs", src);
     let out = run_driver(&guest, &[], &[]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        default_stdout,
+        "guest {tag}/default printed the wrong stdout"
+    );
     assert_stop(&format!("{tag}/default"), &out, fragment);
     let Some(out) = run_mir(&guest) else {
         return;
     };
-    assert_stop(&format!("{tag}/mir"), &out, fragment);
+    assert_run(&format!("{tag}/mir"), &out, 0, mir_stdout, "");
 }
-
 
 /// A `HashSet<i32>` clone (the bucket element is
 /// the pair `(i32, ())`, a four-byte stride):
 /// membership, both iteration forms and the length
-/// over the copied buckets. With the claim lifted
-/// this guest is native-identical; as shipped the
-/// modelled service stops on a freed-allocation
-/// read in the exit cleanup.
+/// over the copied buckets. The modelled service
+/// stops on a freed-allocation read partway in the
+/// default configuration; with the claim retired
+/// the body-served configuration is native-exact.
 #[test]
 fn hashset_int_clone_consumption() {
-    assert_both_stop(
+    assert_stop_default_mir_exact(
         "hashset-int-clone",
         r#"use std::collections::HashSet;
 fn main() {
@@ -255,7 +267,14 @@ fn main() {
     println!("done");
 }
 "#,
+        "contains5 true\ncontains9 false\ninto [5, 6, 7]\n",
         "reference into freed allocation",
+        "contains5 true\n\
+         contains9 false\n\
+         into [5, 6, 7]\n\
+         iter [5, 6, 7]\n\
+         len 3\n\
+         done\n",
     );
 }
 
@@ -297,12 +316,13 @@ fn main() {
 /// A `HashMap<String, i32>` clone: the per-element
 /// `clone_from_impl` production (no bulk bucket
 /// copy), consumed by lookup and owning iteration.
-/// Native-identical with the claim lifted; as
-/// shipped the modelled service stops in the exit
-/// cleanup.
+/// The modelled service completes the guest's own
+/// output and stops in the exit cleanup in the
+/// default configuration; with the claim retired
+/// the body-served configuration is native-exact.
 #[test]
 fn hashmap_string_key_clone_consumption() {
-    assert_both_stop(
+    assert_stop_default_mir_exact(
         "hashmap-string-clone",
         r#"use std::collections::HashMap;
 fn main() {
@@ -318,18 +338,21 @@ fn main() {
     println!("done");
 }
 "#,
+        "getk Some(3)\ncontains true\ninto [(\"j\", 4), (\"k\", 3)]\ndone\n",
         "reference into freed allocation",
+        "getk Some(3)\ncontains true\ninto [(\"j\", 4), (\"k\", 3)]\ndone\n",
     );
 }
 
 /// A `HashSet<String>` clone: membership and
 /// owning iteration over the per-element product.
-/// Native-identical with the claim lifted; as
-/// shipped the modelled service stops in the exit
-/// cleanup.
+/// The modelled service completes the guest's own
+/// output and stops in the exit cleanup in the
+/// default configuration; with the claim retired
+/// the body-served configuration is native-exact.
 #[test]
 fn hashset_string_clone_consumption() {
-    assert_both_stop(
+    assert_stop_default_mir_exact(
         "hashset-string-clone",
         r#"use std::collections::HashSet;
 fn main() {
@@ -344,7 +367,9 @@ fn main() {
     println!("done");
 }
 "#,
+        "contains true false\ninto [\"a\", \"bb\"]\ndone\n",
         "reference into freed allocation",
+        "contains true false\ninto [\"a\", \"bb\"]\ndone\n",
     );
 }
 
@@ -387,12 +412,14 @@ fn main() {
 }
 
 /// A clone of a clone, a map `clone_from`, and the
-/// empty map's clone. Native-identical with the
-/// claim lifted; as shipped the modelled service
-/// stops on a freed-allocation read.
+/// empty map's clone. The modelled service stops
+/// on a freed-allocation read before any output in
+/// the default configuration; with the claim
+/// retired the body-served configuration is
+/// native-exact.
 #[test]
 fn hashmap_clone_of_clone_and_clone_from() {
-    assert_both_stop(
+    assert_stop_default_mir_exact(
         "hashmap-clone-chain",
         r#"use std::collections::HashMap;
 fn main() {
@@ -412,7 +439,12 @@ fn main() {
     println!("done");
 }
 "#,
+        "",
         "reference into freed allocation",
+        "cc Some(\"one\") None\n\
+         from 2 Some(3)\n\
+         empty 0 true\n\
+         done\n",
     );
 }
 

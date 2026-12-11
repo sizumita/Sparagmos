@@ -10999,5 +10999,117 @@ this pass: the change adds demanded bodies only
 in the MIR-std configuration the bench kernels
 do not run under, so no kernel movement is
 expected or claimed; the pass 98 readings stand.
+
+## 2026-12-11 — phase 2, pass 103 (CloneClone retires: the buffer fabrication installs a `MaybeUninit` slot's tuple payload as the element value, and the (e1) divergence closes)
+
+The `CloneClone` claim retires under the MIR
+configuration: `Clone::clone` is body-served,
+and the census (b) count goes from 4 kinds to
+3. The last remainder was (e1), measured to
+its mechanism in pass 99: the cloned buffer's
+held fiction diverged from the storage the
+clone body built -- element 0's stored form
+collapsed the tuple layer and its inner header
+named the interned source element allocation,
+while the body's own fresh buffer stood
+orphaned -- and no projected write through the
+typed write path ever touched the buffer.
+
+The cure is one judgement on the fabrication
+the record names. Where the receiving store
+fabricates a buffer from the modelled form
+(`vec_modelled_to_real_form`), an element
+whose spelling is the one-field aggregate
+wrapper around a tuple payload -- the
+`MaybeUninit` storage spelling the body's
+spare-capacity writes (`clone_to_uninit`, the
+extend family) leave in the slot, denominated
+by the payload type in the body's own buffer --
+is installed as the payload itself. The
+fabricated buffer is a value medium: its slots
+are read back as element values, and the
+aggregate-built elements of the same vector
+(the exact `build()` product of the record)
+already carry the payload spelling, so the
+wrapper is the slot's storage form rather than
+the element's value. With the payload installed
+the translated product consumes exactly through
+every destination pass 99 measured -- the
+iterator-yielded reference and the `Debug`
+walk included -- and the return crossing's
+translation stands as it was: the divergence
+was never the crossing or the destination
+shape, but the one slot spelling the
+fabrication carried over.
+
+The lift's wider surface, re-measured with the
+claim retired, closes with it. The
+nested-collection and `RefCell` clones are
+native-exact in both configurations (their MIR
+halves stopped while the claim modelled the
+call); the hashbrown table consumption --
+membership, equality, owning iteration over
+cloned maps and sets -- completes native-exact
+under the MIR configuration, exit cleanup
+included, where the modelled service stopped
+on a freed-allocation read; the `Fuse`
+remainder completes; the boxed-array
+`IntoIter` stop moves to the same modelled
+boundary in both configurations; a body-built
+`char::ToUppercase` steps native-exact (its
+buffer product crosses in the payload spelling
+the fabrication installs); and the swap pair's
+guest no longer stops in the `Display` of a
+swapped `String`, its repeat-clone product now
+body-built. The default configuration is
+unchanged throughout: the models serve the
+calls there and the pins keep their modelled
+endings.
+
+Verification in this pass: the proof batteries
+are `driver_clonedbg_record` (5 passed / 0
+failed) and `driver_cloneflat_consume` (11
+passed / 0 failed), and the neighbouring
+batteries whose pins the lift moves are all
+green (`driver_clone_retire` 13,
+`driver_hashclone_consume` 7,
+`driver_cmp_t3_retire` 26,
+`driver_leaves2_retire` 26,
+`driver_array_map` 9, `driver_iter2_retire` 9,
+`driver_iter_t2_retire` 11 -- all passed / 0
+failed, both configurations, the MIR halves
+against the release sysroot). The interp suite
+is 749 passed / 0 failed, the predicate unit
+tests included. The driver suite is 3,320
+passed / 10 failed of 3,330: the 10 are the
+pristine base's pre-existing set (the
+`dir_entry` MIR halves, the `fmt` fn-def-value
+pair, `into_iter_partial_consumption_drops`),
+and three of the base's failures are cured by
+this pass (the `char` case-stepping gate, the
+boxed-array stop point, the `Fuse` remainder),
+so the failure set is the base set minus the
+cured three and nothing is new.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver: the readings sit in the
+previous passes' ranges. The fabrication
+judgement is one match on the modelled-to-real
+crossing, off the kernels' paths; no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 99 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.35 s | 12.15 s | 2.03x |
+| fib_rec | 9.758 s | 16.52 s | 16.40 s | 1.68x |
+| matmul_kernel | 5.350 s | 9.73 s | 10.17 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.69x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.42 s | 1.55x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.80 s | 2.85x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.10x |
+
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.

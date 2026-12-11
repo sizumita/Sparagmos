@@ -409,11 +409,11 @@ fn vec_of_pairs_clone() {
     );
 }
 
-/// A guest whose run prints the full native
-/// stdout and then stops in both configurations
-/// (the modelled service's known ending for the
-/// shape): pin both halves.
-fn assert_prints_then_stops_both(
+/// The split form of the guest below: the default
+/// configuration prints the full native stdout and
+/// stops in the exit cleanup, while the body-served
+/// (MIR) configuration completes native-exact.
+fn assert_prints_then_stops_default_mir_exact(
     tag: &str,
     src: &str,
     stdout: &str,
@@ -431,12 +431,7 @@ fn assert_prints_then_stops_both(
     let Some(out) = run_mir(&guest) else {
         return;
     };
-    assert_eq!(
-        String::from_utf8_lossy(&out.stdout),
-        stdout,
-        "guest {tag}/mir printed the wrong stdout"
-    );
-    assert_stop(&format!("{tag}/mir"), &out, fragment);
+    assert_run(&format!("{tag}/mir"), &out, 0, stdout, "");
 }
 
 /// The hashbrown table surface of blocker (c),
@@ -444,11 +439,13 @@ fn assert_prints_then_stops_both(
 /// `contains_key` and `get` over the cloned map.
 /// The modelled clone completes the guest's own
 /// output and stops in the exit cleanup (the
-/// ending the (c) record names) in both
-/// configurations as shipped.
+/// ending the (c) record names) in the default
+/// configuration; with the claim retired the
+/// body-served configuration completes the guest
+/// native-exact, exit cleanup included.
 #[test]
 fn hashmap_clone_consumption() {
-    assert_prints_then_stops_both(
+    assert_prints_then_stops_default_mir_exact(
         "hashmap-clone-consume",
         r#"use std::collections::HashMap;
 fn main() {
@@ -478,11 +475,10 @@ fn main() {
 /// The equality walk over a cloned map (the
 /// `PartialEq::eq` consumption (c) named) and a
 /// cloned set consumed through its own iterator.
-/// Both configurations end as the map guest
-/// above does.
+/// Both halves end as the map guest above does.
 #[test]
 fn hashmap_clone_eq_and_set_into_iter() {
-    assert_prints_then_stops_both(
+    assert_prints_then_stops_default_mir_exact(
         "hashmap-clone-eq-set",
         r#"use std::collections::{HashMap, HashSet};
 fn main() {

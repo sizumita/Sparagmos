@@ -986,7 +986,7 @@ mod tests {
             "core::result::Result<T, E>::is_err"
         ));
         assert!(mir_std_retires_claim("core::option::Option<T>::take"));
-        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(!mir_std_retires_claim("core::panicking::panic_fmt"));
     }
 
     /// The index family's claims retire under a MIR
@@ -1006,19 +1006,16 @@ mod tests {
 
     /// The `Deref` / conversion leaf family (tranche 3
     /// of the (b)-2 census, completed by the
-    /// body-built-product tranche) retires under a MIR
-    /// sysroot: the `Deref::deref`, `DerefMut::deref_mut`,
+    /// body-built-product tranche and the clonemat
+    /// tranche) retires under a MIR sysroot: the
+    /// `Deref::deref`, `DerefMut::deref_mut`,
     /// `AsRef::as_ref`, `AsMut::as_mut`,
     /// `ToOwned::to_owned`, `From::from` and
     /// `Into::into` claims under both their `core::`
-    /// and `std::` spellings. The cluster's one
-    /// remaining claim stays claimed in every
-    /// configuration, for the reasons measured on the
-    /// current main (see
-    /// `mir_std_deref_convert_kind`): `Clone::clone`
-    /// (the body-served `Vec<String>` clone's element
-    /// production into its fresh buffer, and the
-    /// hashbrown table clones, recorded there).
+    /// and `std::` spellings, and `Clone::clone`,
+    /// whose last remainder (e1) the clonemat
+    /// judgement cured (see
+    /// `mir_std_deref_convert_kind`).
     #[test]
     fn mir_std_retires_deref_convert_family() {
         assert!(mir_std_retires_claim("core::ops::Deref::deref"));
@@ -1036,7 +1033,7 @@ mod tests {
         assert!(mir_std_retires_claim(
             "std::borrow::ToOwned::to_owned"
         ));
-        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(mir_std_retires_claim("core::clone::Clone::clone"));
         assert!(mir_std_retires_claim(
             "std::convert::From::from"
         ));
@@ -1076,7 +1073,7 @@ mod tests {
         assert!(mir_std_retires_claim("core::fmt::LowerExp::fmt"));
         assert!(mir_std_retires_claim("std::fmt::UpperExp::fmt"));
         assert!(mir_std_retires_claim("std::fmt::Pointer::fmt"));
-        assert!(!mir_std_retires_claim("core::clone::Clone::clone"));
+        assert!(!mir_std_retires_claim("core::panicking::panic_fmt"));
     }
 
     /// The barrier pair (census family (b)-11)

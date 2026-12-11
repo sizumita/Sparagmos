@@ -7364,6 +7364,35 @@ impl<'a> Interpreter<'a> {
             _ => None,
         }?;
         let (elements, cap) = elements;
+        // An element the producing body wrote through a
+        // `MaybeUninit` slot -- the spare-capacity writes
+        // of a body-built vector (`clone_to_uninit`, the
+        // extend family) -- stands in the modelled form
+        // in its storage spelling, the one-field
+        // aggregate wrapping the element's own value,
+        // where the same slot in the body's own buffer
+        // is denominated by the payload type and every
+        // typed reader enters the wrapper. The
+        // fabricated buffer is a value medium: its slots
+        // are read back as element values, so an element
+        // whose spelling is the wrapper around a tuple
+        // payload is installed as the payload itself,
+        // the spelling the aggregate-built elements of
+        // the same vector already carry.
+        let elements: Vec<Value> = elements
+            .into_iter()
+            .map(|elem| match elem {
+                Value::Enum {
+                    variant: 0,
+                    fields,
+                } if fields.len() == 1
+                    && matches!(fields[0], Value::Tuple(_)) =>
+                {
+                    fields.into_iter().next().unwrap()
+                }
+                other => other,
+            })
+            .collect();
         let len = elements.len();
         // The fabricated buffer carries the modelled
         // capacity, not just the live elements: a body that
