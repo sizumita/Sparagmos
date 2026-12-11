@@ -1629,22 +1629,39 @@ fn mir_std_str_kind(kind: Builtin) -> bool {
 /// their real bodies only drive the (still claimed) step
 /// and hint claims over the receiver state, so every
 /// state form the modelled constructors build is consumed
-/// exactly as the modelled drivers consumed it. The step
-/// and hint kinds themselves (`next`, `next_back`,
-/// `size_hint`, the exact-size `len`) and the `into_iter`
-/// constructor stay claimed: over a zero-sized element
-/// type, std's own `vec::IntoIter` encoding carries the
-/// remaining count in the end pointer's ADDRESS (a
-/// `wrapping_byte_add` over the dangling buffer pointer),
-/// while the model's state forms spell that position as
-/// an element index over the zero-sized root, whose
-/// address the address model prices at the root's base --
-/// so the real step and hint bodies read an empty range
-/// (the measured `vec![(); 4].into_iter()` shape: hint
-/// (0, Some(0)), next None). Until the byte denomination
-/// of that position survives its formation, the five
-/// kinds stay claimed and the consumers above drive the
-/// modelled steps.
+/// exactly as the modelled drivers consumed it.
+///
+/// The step and hint kinds themselves (`next`,
+/// `next_back`, `size_hint`, the exact-size `len`) and
+/// the `into_iter` constructor retire since the
+/// end-pointer formation judgement landed: over a
+/// zero-sized element type, std's own `vec::IntoIter`
+/// encoding carries the remaining count in the end
+/// pointer's ADDRESS (a `wrapping_byte_add` over the
+/// dangling buffer pointer, the count recovered by
+/// subtracting the pointers' addresses), while the
+/// model's state forms spelled that position as an
+/// element index over the zero-sized root, whose address
+/// the address model prices at the root's base -- so the
+/// real step and hint bodies read an empty range (the
+/// measured `vec![(); 4].into_iter()` shape: hint
+/// (0, Some(0)), next None, while `count`, driving a
+/// different body path, answered exactly). The formation
+/// now carries the displacement as a byte offset when
+/// the position ranges over a fat value on a dangling
+/// base with nonzero length -- the value form of a
+/// zero-sized root, whose elements occupy no storage
+/// (see the `RefTarget::Value` arm of `offset_target`
+/// in `interp/address.rs`) -- and the pricing paths
+/// already honour a byte displacement over such a root,
+/// so the real bodies run native-identical over the
+/// measured surface: the `vec![(); 4]` step, back-step,
+/// hint, len, count, collect and nth matrix, and the
+/// sized direct-`next` shape the same retirement cures
+/// (the modelled step's real-layout arm declined
+/// address-based pointers, and its fallback arm stopped
+/// on the six-field state the real constructor builds).
+/// The proof battery is `driver_zstform_retire.rs`.
 fn mir_std_iter_kind(kind: Builtin) -> bool {
     matches!(
         kind,
@@ -1661,6 +1678,11 @@ fn mir_std_iter_kind(kind: Builtin) -> bool {
             | Builtin::IteratorForEach
             | Builtin::IteratorCollect
             | Builtin::FromIteratorFromIter
+            | Builtin::IntoIter
+            | Builtin::IteratorNext
+            | Builtin::IteratorNextBack
+            | Builtin::IteratorSizeHint
+            | Builtin::IteratorLen
     )
 }
 
@@ -2513,7 +2535,25 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   shape is exact -- the zero-sized family's
 ///   ground, the same formation remainder the
 ///   iterator census recorded for the ZST end
-///   pointer. (e3) On this record's original
+///   pointer. Re-measured with the end-pointer
+///   formation judgement landed (the `vec::IntoIter`
+///   family's retirement above): the stop is
+///   unchanged -- an index projection on
+///   `_43.*[_13]`, expected an array, byte or string
+///   value, found a reference, identical with the
+///   formation reverted -- so (e2) does not stand on
+///   the formation site. The bulk copy's element
+///   step projects through the place projector over
+///   the storage-less fat value's bare-reference
+///   base, the read-side sibling of the formation
+///   defect: the fat arm delegates the index step
+///   onto the base reference, which no projector
+///   answers (the same delegation a user-code
+///   `as_ptr` / `wrapping_byte_add` over a `Vec<()>`
+///   meets later, when a pointer-metadata read
+///   projects the fat value's element position the
+///   same way). (e2) stands until that delegation
+///   learns the storage-less base's element. (e3) On this record's original
 ///   base the hashbrown consumption of (c) still
 ///   read uninitialised buckets for integer-key
 ///   sets under the bodies; the hashbrown lane's

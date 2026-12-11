@@ -6597,6 +6597,51 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
+                    // A fat value over a dangling base whose
+                    // length is nonzero denotes a sequence of
+                    // zero-sized elements: the elements occupy
+                    // no storage, so the base is the element
+                    // type's dangling address however many of
+                    // them there are (the value form of the
+                    // zero-sized roots `target_address` prices
+                    // through `dangling_displaced`). A
+                    // displacement denominated in nonzero-sized
+                    // elements over such a sequence is a byte
+                    // displacement in native terms -- std's ZST
+                    // iterator encoding carries the remaining
+                    // count in the end pointer's address itself
+                    // (`wrapping_byte_add` on the dangling
+                    // pointer, the count recovered by
+                    // subtracting the pointers' addresses) -- so
+                    // it is carried as a byte displacement, not
+                    // absorbed into the element index, whose
+                    // pricing denominates in the zero-sized
+                    // elements and would collapse every such
+                    // position onto the base address.
+                    if head.is_empty() {
+                        if let Value::FatRef { base, len } = &*v {
+                            if *len > 0
+                                && matches!(elem_size, Some(s) if s > 0)
+                                && matches!(
+                                    &**base,
+                                    Value::Ref(RefTarget::Address(a))
+                                        if *a != 0
+                                            && a.is_power_of_two()
+                                            && *a < (1 << 16)
+                                )
+                            {
+                                if let Some(d) = disp {
+                                    return Ok(RefTarget::Value(
+                                        v,
+                                        vec![
+                                            RefProj::Index(i),
+                                            RefProj::ByteOffset(d),
+                                        ],
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     // A value target projected to an element of
                     // the constant aggregate (the shape a
                     // first-element cast of a constant array or

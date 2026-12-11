@@ -1,7 +1,9 @@
 //! The (b)-1 iterator remainder under the MIR
 //! sysroot (phase 2, Issue #1163): the driving
 //! consumers retire, the step / hint / constructor
-//! kinds stay claimed, and the shared judgement
+//! kinds stay claimed (they retire in the
+//! ZST end-pointer formation lane; see
+//! `driver_zstform_retire`), and the shared judgement
 //! that unblocks the collect chain -- the
 //! bracket-form impl-instance keys -- is pinned
 //! with them.
@@ -42,7 +44,8 @@
 //! the modelled `CharIndices` step, exactly as
 //! on the base -- the split is pinned.
 //!
-//! Staying claimed, with their blockers:
+//! Retired in the following lane, with the
+//! guard pins below kept:
 //!
 //! - `IntoIter`, `IteratorNext`,
 //!   `IteratorNextBack`, `IteratorSizeHint` and
@@ -51,20 +54,25 @@
 //!   the remaining count in the end pointer's
 //!   address (a `wrapping_byte_add` over the
 //!   dangling buffer pointer), while the model's
-//!   state forms spell that position as an
+//!   state forms spelled that position as an
 //!   element index over the zero-sized root,
 //!   whose address prices at the root's base --
 //!   the real step and hint bodies then read an
 //!   empty range (measured: hint (0, Some(0)),
-//!   next None over `vec![(); 4]`). The battery
-//!   pins the minimal shape at its current
-//!   native-identical output in both
-//!   configurations as the guard for that
+//!   next None over `vec![(); 4]`). The ZST
+//!   end-pointer formation lane carries the
+//!   displacement as a byte offset over the
+//!   storage-less root (see
+//!   `driver_zstform_retire`), and the five kinds
+//!   retire there. The battery pins the minimal
+//!   shape at its native-identical output in
+//!   both configurations as the guard for that
 //!   retirement, and the wider ZST guest at its
-//!   measured split (the partially-consumed
-//!   drop meets a body-built state the modelled
-//!   drop plan declines -- pre-existing on the
-//!   base, identical before this lane).
+//!   measured split, which stands unchanged: the
+//!   partially-consumed drop meets a body-built
+//!   state the modelled drop plan declines --
+//!   pre-existing on the base, identical before
+//!   and after that lane.
 //! - The `Fuse` enrolment: `into_iter` over a
 //!   `Fuse` adapter has no modelled constructor
 //!   arm, and its blanket body can only serve

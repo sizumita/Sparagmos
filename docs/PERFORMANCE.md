@@ -10336,3 +10336,132 @@ kernel movement is expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-11 — phase 2, pass 96 (ZST end-pointer formation: a byte displacement over a storage-less sequence is carried as a byte offset, not absorbed into the element index; the `vec::IntoIter` constructor / step / hint family retires)
+
+Over a zero-sized element type, std's own
+`vec::IntoIter` encoding carries the remaining
+count in the end pointer's ADDRESS: the
+constructor forms the end by a
+`wrapping_byte_add` over the dangling buffer
+pointer (`alloc::vec::IntoIter`'s
+`end = begin.wrapping_byte_add(len)` for a ZST),
+`next` steps the end back one byte at a time,
+and `size_hint` recovers the count by
+subtracting the pointers' addresses. The
+formation spelled that position as an element
+index over the zero-sized root: in
+`offset_target`'s `RefTarget::Value` arm, a
+trailing element index absorbed the offset's
+count "whatever the element size", so the
+byte-denominated displacement of a
+`wrapping_byte_add` (denominated in `u8` after
+the cast inside the byte family) became an
+element count over the `()` sequence, and every
+pricing path denominates an element step over a
+zero-sized root at zero -- the end priced at the
+begin, and the real step and hint bodies read
+an empty range (the measured
+`vec![(); 4].into_iter()` shape: hint
+(0, Some(0)), len 0, next None, next_back None,
+while `count`, whose body reads a different
+path, answered 2 exactly, and collect and nth
+split the same way).
+
+The cure is one formation judgement, in the
+same arm: when the position ranges over a fat
+value on a dangling base with nonzero length --
+the value form of a zero-sized root, whose
+elements occupy no storage, so the base is the
+element type's dangling address however many
+elements there are (the shape `target_address`
+already prices through `dangling_displaced`) --
+and the offset is denominated in nonzero-sized
+elements, the displacement is carried on the
+projection as a `ByteOffset` behind the element
+index instead of being absorbed into it. Every
+pricing path already honours a byte
+displacement over such a root, so the end now
+prices at begin + len, the back-step
+accumulates the carried offset, and the
+address subtraction in `size_hint` recovers the
+count. The five kinds whose bodies this
+unblocks -- `IntoIter`, `IteratorNext`,
+`IteratorNextBack`, `IteratorSizeHint`,
+`IteratorLen` -- retire into
+`mir_std_iter_kind`. The same retirement cures
+the sized direct-`next` shape measured on the
+base (`vec![1u8, 2, 3].into_iter().next()`
+stopped under the sysroot: the modelled step's
+real-layout arm declined address-based
+pointers, and its fallback arm stopped on the
+six-field state the real constructor builds).
+
+Two remainders on this ground are re-measured
+and stand. The drop of a body-built
+`vec::IntoIter` whose element type carries
+drop glue still stops on the modelled drop
+plan's state judgement (expected a vec
+IntoIter state, found ADT value) -- pre-existing
+on the base, identical with the formation
+reverted. And the `CloneClone` record's (e2),
+the body-served production of a
+zero-sized-element `Vec` clone, is unchanged
+by this judgement: with the claim
+experimentally lifted, `clone_of_popped_macro_vec`
+stops on the same index projection over a
+reference inside the bulk copy
+(`_43.*[_13]`), with and without the formation
+-- the bulk copy's element step projects
+through the place projector over the
+storage-less fat value's bare-reference base,
+the read-side sibling of the formation defect
+(the same delegation a user-code `as_ptr` /
+`wrapping_byte_add` over a `Vec<()>` meets in
+a pointer-metadata read). `CloneClone` stays
+claimed on (e1) and (e2); the records at
+`mir_std_iter_kind` and
+`mir_std_deref_convert_kind` carry the full
+measurements. Census effect: (b) 15 -> 10
+kinds; the five retired kinds leave the
+(b)-1 remainder empty.
+
+The proof battery is `driver_zstform_retire`
+(5 tests): the ZST matrix and the sized
+direct-`next` shape pinned native-identical
+in both configurations, the drop remainder
+and the `as_ptr` remainder pinned at their
+measured splits. The `driver_iter2_retire`
+guard and split pins are unchanged (its
+header record is updated to name the
+retirement). Suites are not recounted in
+this pass: lane verification is CI's, and
+the local runs were the new battery (5
+passed / 0 failed, both configurations, the
+MIR halves against the release sysroot) and
+the single-record reproductions the entry
+above cites.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with
+the release driver: the readings sit in the
+previous passes' ranges. The formation
+judgement adds one pattern match on the
+value-target offset path the kernels do not
+exercise differently, so no kernel movement
+is expected or claimed.
+
+| kernel | legacy ea7df229 | pass 90 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.59 s | 12.29 s | 2.05x |
+| fib_rec | 9.758 s | 16.89 s | 16.88 s | 1.73x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.19 s | 1.90x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.43 s | 1.58x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
