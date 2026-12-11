@@ -1130,12 +1130,13 @@ mod tests {
     /// leaves, `Default::default`, `hint::must_use`
     /// and the `FnPtr` leaves retire under a MIR
     /// sysroot; the swap pair, the rotation
-    /// branches and the `dyn Any` leaves measured
-    /// in the same tranche stay claimed. The
-    /// `FromStr` claim measured with the tranche
-    /// retired later (pass 101), once the type
-    /// conversion learned to evaluate a named
-    /// constant as an array length.
+    /// branches stay claimed. The `FromStr` claim
+    /// measured with the tranche retired later
+    /// (pass 101), once the type conversion learned
+    /// to evaluate a named constant as an array
+    /// length; the `dyn Any` leaves measured with
+    /// them retired later still (pass 102; see
+    /// `mir_std_retires_dyn_any_family`).
     #[test]
     fn mir_std_retires_leaf_tranche() {
         assert!(mir_std_retires_claim("std::mem::drop"));
@@ -1152,18 +1153,6 @@ mod tests {
         assert!(mir_std_retires_claim("std::ops::FnPtr::as_ptr"));
         assert!(mir_std_retires_claim(
             "std::ops::FnPtr::from_ptr"
-        ));
-        assert!(!mir_std_retires_claim(
-            "<(dyn std::any::Any + 'static)>::is"
-        ));
-        assert!(!mir_std_retires_claim(
-            "<(dyn std::any::Any + 'static)>::downcast_ref"
-        ));
-        assert!(!mir_std_retires_claim(
-            "<(dyn std::any::Any + std::marker::Send + 'static)>::downcast_ref"
-        ));
-        assert!(!mir_std_retires_claim(
-            "std::boxed::convert::<impl std::boxed::Box<(dyn std::any::Any + 'static), A>>::downcast"
         ));
         assert!(!mir_std_retires_claim("std::mem::swap"));
         assert!(!mir_std_retires_claim(
@@ -1209,6 +1198,39 @@ mod tests {
         ));
         assert!(mir_std_retires_claim(
             "core::task::LocalWaker::wake_by_ref"
+        ));
+    }
+
+    /// The `dyn Any` leaf family retires under a MIR
+    /// sysroot: `is`, `downcast_ref` and the by-value
+    /// `downcast` of both `dyn Any` spellings, plus
+    /// the inherent `Box` downcast guest code calls
+    /// (see `mir_std_dyn_any_kind` in `lookup`).
+    #[test]
+    fn mir_std_retires_dyn_any_family() {
+        assert!(mir_std_retires_claim(
+            "<(dyn std::any::Any + 'static)>::downcast_ref"
+        ));
+        assert!(mir_std_retires_claim(
+            "<(dyn std::any::Any + std::marker::Send + 'static)>::downcast_ref"
+        ));
+        assert!(mir_std_retires_claim(
+            "<(dyn std::any::Any + 'static)>::downcast"
+        ));
+        assert!(mir_std_retires_claim(
+            "<(dyn std::any::Any + std::marker::Send + 'static)>::downcast"
+        ));
+        assert!(mir_std_retires_claim(
+            "<(dyn std::any::Any + 'static)>::is"
+        ));
+        assert!(mir_std_retires_claim(
+            "<(dyn std::any::Any + std::marker::Send + 'static)>::is"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::boxed::convert::<impl std::boxed::Box<(dyn std::any::Any + 'static), A>>::downcast"
+        ));
+        assert!(mir_std_retires_claim(
+            "std::boxed::convert::<impl std::boxed::Box<(dyn std::any::Any + std::marker::Send + 'static), A>>::downcast"
         ));
     }
 

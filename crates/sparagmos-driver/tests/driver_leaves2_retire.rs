@@ -15,10 +15,11 @@
 //! Nine kinds measured in the same tranche
 //! stayed claimed at that pass, each for a
 //! measured reason the corresponding test
-//! below pins; four of the nine have since
+//! below pins; five of the nine have since
 //! retired (the rotation branches in pass 92,
 //! the `Waker` pair in pass 97, `FromStr` in
-//! pass 101), and their bullets record the
+//! pass 101, the `dyn Any` leaves in
+//! pass 102), and their bullets record the
 //! retirement instead:
 //!
 //! - `mem::swap` and `ptr::swap_nonoverlapping`:
@@ -46,16 +47,14 @@
 //!   battery (`driver_swap_retire`) carries the
 //!   retirement proof.
 //! - the `dyn Any` leaves (`is`, `downcast_ref`,
-//!   `downcast`): over body-built receivers the
-//!   bodies agree with the models exactly, but
-//!   the bodies dispatch through `Any::type_id`,
-//!   and a panic payload -- fabricated by the
-//!   modelled panic path -- carries a vtable
-//!   whose concrete `type_id` body is not in the
-//!   program, so a caught payload's downcast
-//!   stops under the bodies. The surface is
-//!   pinned as modelled in both configurations,
-//!   including the payload composition.
+//!   `downcast`): retired in pass 102
+//!   (`driver_dyn_any_retire`), once the
+//!   driver's dyn demand began naming the panic
+//!   payloads' `Any` vtables itself, putting the
+//!   concrete `type_id` bodies in the program.
+//!   The surface below is pinned at the same
+//!   output in both configurations, including
+//!   the payload composition.
 //! - `FromStr::from_str`: retired in pass 101
 //!   (`driver_fromstr_retire`), once the type
 //!   conversion learned to evaluate a named
@@ -776,19 +775,21 @@ ref addr eq: true
 "#, true);
 }
 
-/// The `dyn Any` leaves stay claimed (see the
-/// module docs): `is`, `downcast_ref` and
-/// `downcast` over body-built receivers --
-/// references, mutable references and boxes of
-/// every auto-trait spelling, a guest type,
-/// wrong-type rejection, `type_id` agreement
-/// and the generic grab helper -- agree with
-/// the models exactly and are pinned as
-/// modelled in both configurations; the
-/// payload composition that blocks retirement
-/// is pinned by the next test.
+/// The `dyn Any` leaves retire under a MIR
+/// sysroot (see the module docs): `is`,
+/// `downcast_ref` and `downcast` over
+/// body-built receivers -- references, mutable
+/// references and boxes of every auto-trait
+/// spelling, a guest type, wrong-type
+/// rejection, `type_id` agreement and the
+/// generic grab helper -- are served by the
+/// collected bodies there and agree with the
+/// models exactly; the surface is pinned at
+/// the same output in both configurations, and
+/// the payload composition is pinned by the
+/// next test.
 #[test]
-fn dyn_any_surface_stays_modelled() {
+fn dyn_any_surface_agrees_in_both_configurations() {
     assert_both("dyn_any_surface_stays_modelled", r##"use std::any::Any;
 struct Guest(u32);
 fn main() {
@@ -1605,20 +1606,21 @@ wakes_ref total: 1
     );
 }
 
-/// The measured blocker for the `dyn Any`
-/// family: a panic payload downcast. The
-/// payload is fabricated by the modelled panic
-/// path; under the bodies its downcast
-/// dispatched `Any::type_id` over that
-/// fabrication and stopped (the concrete
-/// `type_id` body is not in the program), while
-/// the models serve it. Pinned as modelled in
-/// both configurations: exact stdout, and the
-/// panic report on stderr (its text names the
-/// guest's own path, so only its presence is
-/// pinned).
+/// The composition that blocked the `dyn Any`
+/// family until pass 101: a panic payload
+/// downcast. The payload is fabricated by the
+/// modelled panic path; its downcast dispatches
+/// `Any::type_id` over that fabrication, and
+/// the concrete `type_id` body enters the
+/// program only through the driver's payload
+/// vtable demand (see `payload_trait_refs` in
+/// the driver). Pinned at the same behaviour
+/// in both configurations: exact stdout, and
+/// the panic report on stderr (its text names
+/// the guest's own path, so only its presence
+/// is pinned).
 #[test]
-fn catch_unwind_payload_downcast_stays_modelled() {
+fn catch_unwind_payload_downcast_agrees_in_both_configurations() {
     let src = r#"fn main() {
     let r = std::panic::catch_unwind(|| {
         let mut v = vec![1, 2];

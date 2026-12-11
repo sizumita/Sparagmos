@@ -160,9 +160,14 @@ pub(crate) fn catch_unwind_lookup(canonical: &str) -> Option<Builtin> {
         // The panic-catching path: the `catch_unwind` intrinsic
         // itself (its std wrapper's body is collected and runs;
         // only the intrinsic is modelled here), the payload
-        // plumbing around it, and the `dyn Any` downcast methods,
-        // whose collected bodies dispatch through `Any::type_id`,
-        // a virtual call this model cannot resolve.
+        // plumbing around it, and the `dyn Any` downcast methods.
+        // The downcast claims retire under the collected std
+        // bodies (see `mir_std_dyn_any_kind` in the lookup
+        // module): the driver demands the `Any` vtable bodies
+        // of the payload types a program can raise, so the
+        // bodies' virtual `type_id` dispatch resolves over a
+        // caught payload exactly as over a body-built
+        // receiver.
         "std::intrinsics::catch_unwind" | "core::intrinsics::catch_unwind" => {
             Builtin::CatchUnwind
         }
