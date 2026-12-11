@@ -3254,7 +3254,56 @@ impl<'a> Interpreter<'a> {
             Rvalue::DataPtr(op) => {
                 let value = self.eval_operand(frames, body, op)?;
                 match value {
-                    Value::FatRef { base, .. } => Ok((*base).clone()),
+                    Value::FatRef { base, .. } => {
+                        // The data pointer of a fat pointer
+                        // denotes the sequence's first element,
+                        // not the sequence as a whole: extract
+                        // it with the first-element judgement
+                        // the `PtrFirstElem` cast applies, so
+                        // the extracted pointer carries the
+                        // element position. Returning the bare
+                        // base would leave it denoting the
+                        // sequence value's own storage -- for a
+                        // slice deref-coerced from a `Vec`, the
+                        // vector's header -- and an address
+                        // demand on it (std's ub-check
+                        // preconditions price through the
+                        // type-erased `*const ()`) would read
+                        // the header's slot range over the
+                        // buffer's span. A thin pointer to the
+                        // vector itself never passes through a
+                        // fat extraction, so it keeps denoting
+                        // the header. Shapes the judgement does
+                        // not cover keep the base as it stands.
+                        let elem_string = match op {
+                            Operand::Copy(place) | Operand::Move(place)
+                                if place.projection.is_empty() =>
+                            {
+                                body.local_ty(place.local)
+                                    .and_then(fat_slice_elem_is_string_carrier)
+                            }
+                            _ => None,
+                        };
+                        let elem_ty = match op {
+                            Operand::Copy(place) | Operand::Move(place)
+                                if place.projection.is_empty() =>
+                            {
+                                body.local_ty(place.local)
+                                    .and_then(|ty| fat_slice_elem_ty(&ty))
+                            }
+                            _ => None,
+                        };
+                        match self.ptr_first_elem_value(
+                            frames,
+                            body,
+                            (*base).clone(),
+                            elem_string,
+                            elem_ty.as_ref(),
+                        ) {
+                            Ok(v) => Ok(v),
+                            Err(_) => Ok((*base).clone()),
+                        }
+                    }
                     Value::DynRef { base, .. } => Ok(self.dyn_data_pointer(&base)),
                     other => Ok(other),
                 }
