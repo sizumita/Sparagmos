@@ -2532,7 +2532,51 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   bracket before the first element's `Debug`
 ///   stops -- and it is unchanged by that lane's
 ///   judgements, so (e1) does not stand on the
-///   read-side delegation (e2) stood on. (e2) The
+///   read-side delegation (e2) stood on.
+///   Re-measured to the mechanism by the
+///   clonedbg lane: the modelled clone serves no
+///   call in the guest at all -- every clone
+///   call, the inner `Vec`'s through the derived
+///   tuple shim included, runs its collected
+///   body -- and the failing consumer is not
+///   `Debug`-specific: plain iteration over the
+///   inner vector through the yielded reference
+///   stops identically, while index-rooted and
+///   local-rooted consumption of the same
+///   product are exact. The cloned buffer's
+///   held fiction diverges from the storage the
+///   body built: element 0's stored form
+///   collapses the tuple layer (the `Vec`
+///   field's value sits in the element's slot
+///   where the tuple aggregate belongs; element
+///   1's spelling keeps the layer), and its
+///   inner header names the interned source
+///   element allocation, while the clone body's
+///   own fresh buffer stands orphaned beside
+///   it. The header read through the
+///   iterator-yielded reference misprices on
+///   that fiction (capacity 2, the outer
+///   container's count, for the true 3; the
+///   pointer itself is the same one the exact
+///   reads name), and the shaped load over the
+///   yielded reference lands on the stored
+///   header aggregate: `header_element_bits`
+///   follows the header's pointer to the
+///   interned source element, whose held
+///   snapshot's first field is the whole inner
+///   sequence as one aggregate, so the element
+///   flatten fails and the elem-block branch
+///   stops on the transmute shape judgement.
+///   No projected write to the buffer passes
+///   through the typed write path -- the
+///   buffer arrives with its whole-value
+///   fiction already spelled that way -- so
+///   the divergence stands between the
+///   whole-value spelling the buffer arrives
+///   with and the body's own element writes,
+///   and no shared judgement this lane could
+///   bound reaches it: the claim stays on
+///   (e1), narrowed to that spelling. (e2) The
 ///   production of a zero-sized-element `Vec`
 ///   clone (the `clone_of_popped_macro_vec` guest
 ///   of `driver_snapshot_len`): the body route

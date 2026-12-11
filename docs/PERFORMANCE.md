@@ -10660,3 +10660,99 @@ no kernel movement is expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+## 2026-12-11 — phase 2, pass 99 (CloneClone remainder (e1) re-measured to the mechanism: the cloned buffer's whole-value spelling; the claim stays, narrowed to that spelling)
+
+This pass retires nothing: it takes the
+`CloneClone` claim's last remainder, (e1), from
+a consumption-side stop to a measured
+mechanism, and pins the boundary with a guard
+battery. With the claim experimentally lifted
+under the MIR configuration, the modelled clone
+serves no call in the (e1) guest (a
+`Vec<(Vec<u8>, u32, bool)>` cloned, then
+consumed through the outer iterator) -- every
+clone call, the inner `Vec`'s through the
+derived tuple shim included, runs its collected
+body, and production completes body-exact. The
+failing consumer is not `Debug`-specific:
+plain iteration over the inner vector through
+the yielded element reference stops
+identically, while index-rooted and
+local-rooted consumption of the same product
+are exact, and a `slice::to_vec`-built inner
+product consumed through the same iterator is
+exact.
+
+The cloned buffer's held fiction diverges from
+the storage the body built: element 0's stored
+form collapses the tuple layer (the `Vec`
+field's value sits in the element's slot where
+the tuple aggregate belongs; element 1's
+spelling keeps the layer), and its inner
+header names the interned source element
+allocation, while the clone body's own fresh
+buffer stands orphaned beside it. No projected
+write to the buffer passes through the typed
+write path -- the buffer arrives with its
+whole-value fiction already spelled that way.
+The header read through the yielded reference
+misprices on that fiction (capacity 2, the
+outer container's count, for the true 3; the
+pointer itself is the same one the exact reads
+name), and the shaped load over the chain
+lands on the stored header aggregate:
+`header_element_bits` follows the header's
+pointer to the interned source element, whose
+held snapshot's first field is the whole inner
+sequence as one aggregate, so the element
+flatten fails and the elem-block branch stops
+on the transmute shape judgement. No shared
+judgement this lane could bound reaches the
+divergence -- it stands between the
+whole-value spelling the buffer arrives with
+and the body's own element writes -- so the
+claim stays on (e1), with the record on
+`mir_std_deref_convert_kind` narrowed to that
+spelling. The census (b) count is unchanged at
+8 kinds.
+
+Verification in this pass: lane verification
+is CI's, and the local runs were the new
+battery `driver_clonedbg_record` (5 passed / 0
+failed, both configurations, the MIR halves
+against the release sysroot) and the
+neighbouring batteries (`driver_elem_copy_denom`
+9, `driver_cloneflat_consume` 11,
+`driver_clonevec_consume` 5,
+`driver_readside_retire` 3 and
+`driver_zstform_retire` 5, all green), plus
+the single-guest reproductions the record
+cites. The battery pins the (e1) boundary as
+guards on a future lift: the
+iterator-consumption, plain-iteration and
+capacity guests are native-identical with the
+claim registered and turn red under the MIR
+configuration if the claim is lifted without
+the cure.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver: the readings sit in the
+previous passes' ranges. This pass changes no
+execution path, so no kernel movement is
+expected or claimed.
+
+| kernel | legacy ea7df229 | pass 98 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.94 s | 11.35 s | 1.90x |
+| fib_rec | 9.758 s | 16.52 s | 16.52 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.29 s | 9.73 s | 1.82x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.31 s | 1.64x |
+| fib_rec_s | 0.272 s | 0.42 s | 0.42 s | 1.55x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.75 s | 0.77 s | 2.75x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.08x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
