@@ -385,11 +385,25 @@ impl<'a> Converter<'a> {
                             // DST struct target (`CStr` and its kin)
                             // is a fat target, not a thin one: its
                             // metadata is the byte length, and the
-                            // cast keeps the value whole.
+                            // cast keeps the value whole. The same
+                            // holds for every DST struct target (a
+                            // struct or union whose tail field is
+                            // unsized): a cast between sibling
+                            // wrappers over one slice (`*const
+                            // FooS<[u32]>` to `*const BarS<[u32]>`)
+                            // keeps the fat value whole, because
+                            // the metadata word is the tail's
+                            // length. Routing it through `DataPtr`
+                            // would drop that word and step the
+                            // base to the tail field's position,
+                            // where metadata recovery answers the
+                            // tail's own sized metadata (the unit
+                            // value) instead of the length.
                             !matches!(
                                 p,
                                 mir::Ty::Slice(_) | mir::Ty::Str | mir::Ty::Dynamic(..)
                             ) && !self.pointee_is_byte_string_dst(p)
+                                && !self.ty_is_unsized(p)
                         }) {
                             // A cast to a pointee type with a
                             // recorded materialisation plan: a
