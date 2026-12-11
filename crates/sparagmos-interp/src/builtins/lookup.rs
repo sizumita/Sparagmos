@@ -2787,20 +2787,60 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
 ///   against the native compiler the body-served
 ///   exchange is exact over scalar-shaped storage
 ///   (arrays, tuples, structs and slice elements
-///   of any width, chunk tails included). Two
-///   remainders keep both kinds claimed: a chunk
-///   spanning a handle's pointer word cannot be
-///   byte-priced, because a pointer leaf has no
-///   byte image in value-form storage (a `String`
-///   element stops at the displaced read past its
-///   pointer word), and a `Vec` value is the
-///   element-sequence fiction whose locals price
-///   in the identity domain at sub-header spacing,
-///   so the bodies' own non-overlap precondition
-///   judges two distinct `Vec` locals overlapping
-///   and the guest aborts before the exchange.
-///   The models exchange the whole values and
-///   agree everywhere.
+///   of any width, chunk tails included). One
+///   earlier remainder is cured: the bodies'
+///   non-overlap precondition prices its captures
+///   through the type-erased `*const ()` pointee,
+///   and a bare `Vec` place priced with that leaf
+///   no longer denotes the element storage -- the
+///   erased capture names the pointer's own
+///   target object (the vector header), so two
+///   distinct `Vec` locals' header ranges price
+///   at header spacing and the precondition
+///   passes (measured with the claims lifted
+///   experimentally; the guest in the tranche's
+///   battery spells the same pricing out). The
+///   pointer-word remainder is measured one level
+///   deeper than before and stays open: the
+///   first wall is the byte view's root-layout
+///   computation, which declines on a pointer
+///   leaf, so no displaced access over a
+///   `String` header is served at all. An
+///   experimental pointer layout (the leaf's
+///   bytes priced through the address model)
+///   opened the reads -- displaced reads over a
+///   `String` header then price in both built
+///   forms, including the `with_capacity` form
+///   whose buffer pointer is an allocation
+///   target under a non-empty projection -- but
+///   a successful displaced read over a `String`
+///   local leaves the local disturbed: a
+///   following structural `len()` reads an
+///   address word where the length stood, in
+///   both built forms, so the read path's
+///   interaction with the local's stored form
+///   has to be understood before the layout can
+///   land. Behind that wall the exchange is
+///   unfaithful as well: with the reads open the
+///   bodies run to completion over `String`
+///   values, but only the offset-zero word
+///   exchanges -- a displaced chunk *write* over
+///   a pointer-carrying local does not reach the
+///   store the structural reads observe (one
+///   measured probe left address bytes in the
+///   length word), while the same displaced
+///   write over a plain scalar aggregate lands
+///   exactly. And a `Vec` value's header
+///   positions still denominate in the element
+///   domain in the byte view, so a chunk access
+///   at byte displacement 8 over a `Vec` local
+///   stops with an element index past the end of
+///   the stored value, where the denomination
+///   must distinguish the header (the pointee is
+///   the `Vec` itself) from the elements. The
+///   models exchange the whole values and agree
+///   everywhere.
+///
 fn mir_std_mem_leaf_kind(kind: Builtin) -> bool {
     matches!(
         kind,

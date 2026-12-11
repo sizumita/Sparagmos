@@ -3254,7 +3254,108 @@ impl<'a> Interpreter<'a> {
             Rvalue::DataPtr(op) => {
                 let value = self.eval_operand(frames, body, op)?;
                 match value {
-                    Value::FatRef { base, .. } => Ok((*base).clone()),
+                    Value::FatRef { base, len } => {
+                        // The data pointer of a fat pointer
+                        // denotes the position its base
+                        // denotes, carried to the sequence's
+                        // first element where the base still
+                        // denotes the sequence as a whole:
+                        // extract it with the first-element
+                        // judgement the `PtrFirstElem` cast
+                        // applies, run on the fat pointer
+                        // itself, so the judgement sees the
+                        // base's provenance. A base that
+                        // denotes the sequence value's own
+                        // storage -- the bare place of a `Vec`
+                        // a slice was deref-coerced from --
+                        // takes the first-element step, and
+                        // the extracted pointer prices over
+                        // the buffer; returning it bare would
+                        // leave it denoting the vector's
+                        // header, whose slot range an address
+                        // demand (std's ub-check preconditions
+                        // price through the type-erased
+                        // `*const ()`) reads over the buffer's
+                        // span. A base that already denotes an
+                        // element position -- a subslice formed
+                        // over a buffer mid-way, the shape the
+                        // sort machinery's re-sliced pointers
+                        // take -- stands as it is: a second
+                        // first-element step would index into
+                        // the element itself, a position the
+                        // address walk cannot denominate. A
+                        // thin pointer to the vector itself
+                        // never passes through a fat
+                        // extraction, so it keeps denoting the
+                        // header. Shapes the judgement does
+                        // not cover keep the base as it stands.
+                        let elem_string = match op {
+                            Operand::Copy(place) | Operand::Move(place)
+                                if place.projection.is_empty() =>
+                            {
+                                body.local_ty(place.local)
+                                    .and_then(fat_slice_elem_is_string_carrier)
+                            }
+                            _ => None,
+                        };
+                        let elem_ty = match op {
+                            Operand::Copy(place) | Operand::Move(place)
+                                if place.projection.is_empty() =>
+                            {
+                                body.local_ty(place.local)
+                                    .and_then(|ty| fat_slice_elem_ty(&ty))
+                            }
+                            _ => None,
+                        };
+                        // A base position holding the sequence
+                        // itself -- an array aggregate, a repeated
+                        // or byte value of exactly the fat length,
+                        // or another fat pointer stored at the
+                        // position (a slice reference formed as
+                        // `&*p`) -- already denotes the data the
+                        // pointer ranges over: the data pointer
+                        // is the base as it stands, and consumers
+                        // reading through it (the metadata
+                        // recovery above all) must find the
+                        // sequence there, not its first element.
+                        let base_is_sequence = match self
+                            .deref_value(frames, &base)
+                        {
+                            Ok(resolved) => match self
+                                .read_resolved_peek(frames, &resolved)
+                            {
+                                Ok(v) => match &*v {
+                                    Value::FatRef { .. } => true,
+                                    Value::Tuple(_)
+                                    | Value::Repeated { .. }
+                                    | Value::Bytes(_)
+                                    | Value::Str(_) => {
+                                        v.len() == Some(len)
+                                    }
+                                    _ => false,
+                                },
+                                Err(_) => false,
+                            },
+                            Err(_) => false,
+                        };
+                        if base_is_sequence {
+                            return Ok((*base).clone());
+                        }
+                        let fat = Value::FatRef {
+                            base: base.clone(),
+                            len,
+                        };
+                        match self.ptr_first_elem_value(
+                            frames,
+                            body,
+                            fat,
+                            elem_string,
+                            elem_ty.as_ref(),
+                        ) {
+                            Ok(v) => Ok(v),
+                            Err(_) => Ok((*base).clone()),
+                        }
+                    }
                     Value::DynRef { base, .. } => Ok(self.dyn_data_pointer(&base)),
                     other => Ok(other),
                 }

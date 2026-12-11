@@ -978,7 +978,12 @@ pub enum Rvalue {
     BoxDerefTransmute(Operand),
     /// The data pointer of a fat pointer value (a fat-to-thin
     /// pointer cast, e.g. `<[T]>::as_ptr`'s `*const [T]` to
-    /// `*const T`): evaluates to the fat pointer's base, or to the
+    /// `*const T`): evaluates to the fat pointer's base carried
+    /// to the sequence's first element where the base still
+    /// denotes the sequence as a whole (the denotation a data
+    /// pointer has; the bare base would denote the sequence
+    /// value's own storage), or to the base as it stands where
+    /// it already denotes an element position, or to the
     /// operand itself when it is not fat.
     DataPtr(Operand),
     /// A pointer cast whose target pointee type has a recorded

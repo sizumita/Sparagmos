@@ -1622,19 +1622,37 @@ pub enum Builtin {
     /// denominates those chunk dereferences against the
     /// element storage, so over scalar-shaped storage (arrays,
     /// tuples, structs, slice elements) the bodies now
-    /// exchange exactly. Two measured remainders keep the
-    /// claim in both configurations: a chunk spanning a
-    /// handle's pointer word cannot be byte-priced, because a
-    /// pointer leaf has no byte image in value-form storage
-    /// (a `String` element's first chunk stops at the
-    /// displaced read past its pointer word), and a `Vec`
-    /// value is the element-sequence fiction whose locals
-    /// price in the identity domain at sub-header spacing, so
-    /// the bodies' own non-overlap precondition judges two
-    /// distinct `Vec` locals overlapping and the guest aborts
-    /// before the exchange. The swap itself is a whole-value
-    /// operation, so it is served directly over the elements
-    /// the pointers denote.
+    /// exchange exactly. One earlier remainder is cured:
+    /// the bodies' non-overlap precondition prices its
+    /// captures through the type-erased `*const ()`
+    /// pointee, and a bare `Vec` place priced with that
+    /// leaf no longer denotes the element storage (the
+    /// erased capture names the header), so distinct
+    /// `Vec` locals pass the precondition. The
+    /// pointer-word remainder is measured one level
+    /// deeper and stays open: the byte view's
+    /// root-layout computation declines on a pointer
+    /// leaf, so no displaced access over a `String`
+    /// header is served; an experimental pointer layout
+    /// priced through the address model opened the
+    /// reads (both built forms of the header, the
+    /// `with_capacity` form's projected allocation
+    /// target included), but a successful displaced
+    /// read over a `String` local leaves a following
+    /// structural `len()` reading an address word, and
+    /// behind that wall a displaced chunk *write* over
+    /// a pointer-carrying local does not reach the
+    /// store the structural reads observe (the same
+    /// write over a plain scalar aggregate lands
+    /// exactly), so the body-served exchange is
+    /// unfaithful past the offset-zero word. A `Vec`
+    /// value's header positions also still denominate
+    /// in the element domain in the byte view, so a
+    /// chunk access at byte displacement over a `Vec`
+    /// local stops with an element index past the end
+    /// of the stored value. The swap itself is a
+    /// whole-value operation, so it is served directly
+    /// over the elements the pointers denote.
     SwapNonoverlapping,
     /// `core::slice::rotate::ptr_rotate_gcd(left, mid, right)`
     /// and `core::slice::rotate::ptr_rotate_swap(left, mid,
