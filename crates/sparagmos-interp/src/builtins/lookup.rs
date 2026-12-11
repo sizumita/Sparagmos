@@ -1220,8 +1220,11 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 ///   compiler-synthesised instances the conversion
 ///   binds in place of the address models (see
 ///   `mir_std_fn_ptr_leaf_kind`).
+/// - the `Waker` wake pair: `Waker::wake` /
+///   `wake_by_ref` and the `LocalWaker`
+///   counterparts (see `mir_std_waker_kind`).
 ///
-/// Three families measured in the same tranche stay
+/// Two families measured in the same tranche stay
 /// claimed, each for a measured reason recorded in
 /// the tranche's battery (`driver_leaves2_retire`):
 /// the `dyn Any` leaf family (`is` / `downcast_ref`
@@ -1237,15 +1240,7 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 /// surface's Lemire path calls a helper the
 /// collection skips (its table's array length is a
 /// named constant the type conversion cannot
-/// evaluate), and the `Waker` wake pair: the
-/// `From` conversion has since retired with
-/// the counted-handle family, so an
-/// `Arc<Wake>` waker arrives body-built under
-/// that configuration and the still-claimed
-/// wake models stop on it (a read displaced
-/// -16 bytes from a value boundary), while
-/// the `from_raw` / noop / `LocalWaker`
-/// surfaces agree exactly.
+/// evaluate).
 ///
 /// Under that configuration the family's bodies are collected
 /// from std's own MIR and executed like any other body; the
@@ -1283,6 +1278,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_default_leaf_kind(kind)
             || mir_std_hint_leaf_kind(kind)
             || mir_std_fn_ptr_leaf_kind(kind)
+            || mir_std_waker_kind(kind)
     )
 }
 
@@ -2883,6 +2879,63 @@ fn mir_std_buf_guard_kind(kind: Builtin) -> bool {
 /// retires alone.
 fn mir_std_barrier_kind(kind: Builtin) -> bool {
     matches!(kind, Builtin::BarrierNew | Builtin::BarrierWait)
+}
+
+/// The [`Builtin`] kinds of the `Waker` wake pair
+/// (see [`mir_std_retires_claim`]): `Waker::wake` /
+/// `wake_by_ref` and the `LocalWaker` counterparts.
+///
+/// std's bodies read the waker's `RawWaker` -- the
+/// data pointer and the vtable reference -- out of
+/// the waker value and call the vtable's wake /
+/// wake_by_ref entry with the data pointer. That
+/// is exactly the consumption the models performed
+/// by hand in `exec_waker_wake`, and over a
+/// body-built waker it lands on the same fields:
+/// the `From` conversion has retired with the
+/// counted-handle family, so an `Arc<Wake>` waker
+/// arrives in the real layout under this
+/// configuration, and the bodies read it exactly.
+/// Measured against the native compiler the bodies
+/// agree with the models across the whole wake
+/// matrix: the `Arc<Wake>` conversion (zero-sized
+/// and sized targets, the `from` and `into`
+/// spellings), the `Rc<LocalWake>` conversion,
+/// the `from_raw` vtable surface and the noop
+/// waker, in both the consuming and the
+/// by-reference forms. The pair retires together:
+/// the two bodies read the same two fields of the
+/// same value, and neither has a measured surface
+/// the other lacks.
+///
+/// The stop the leaves2 tranche recorded against
+/// this pair -- a read displaced -16 bytes from a
+/// value boundary -- is not in the wake bodies:
+/// bisecting its guest shows `wake` and
+/// `wake_by_ref` completing, and the stop sitting
+/// in the guest's `waker.clone()`. The clone of a
+/// `From`-built waker stays the `CloneClone`
+/// model's service; its vtable composition calls
+/// the `Arc` vtable's clone entry, whose body is
+/// `Arc::clone` over the handle `Arc::from_raw`
+/// recovers -- and that body's strong-count read
+/// goes through the `ArcInner` pointer the
+/// recovery computes by a -16 byte displacement
+/// from the data pointer. Over a zero-sized
+/// pointee the counted handle's storage holds no
+/// value at that displacement for the structural
+/// projector to land on, so the read stops; over
+/// a sized pointee the byte-materialised
+/// allocation serves the same read exactly. The
+/// minimal shape is a bare `Arc` round trip
+/// (`into_raw` / `from_raw` / `clone` over a
+/// zero-sized pointee, no waker involved), pinned
+/// at its split in the tranche's battery
+/// (`driver_waker_retire`) as the clone family's
+/// remainder, alongside the full waker
+/// composition.
+fn mir_std_waker_kind(kind: Builtin) -> bool {
+    matches!(kind, Builtin::WakerWake | Builtin::WakerWakeByRef)
 }
 
 /// Whether a `Write` method's `Self` type names one of the
