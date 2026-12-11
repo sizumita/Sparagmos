@@ -10930,3 +10930,74 @@ movement is expected or claimed; the pass
 100 readings stand. vec_push_sum_s remains
 above the gate, the standing performance
 debt, unchanged in kind.
+
+## 2026-12-11 — phase 2, pass 102 (the `dyn Any` leaf family retires: the dyn demand names the panic payloads' `Any` vtables, so a caught payload's `type_id` body is in the program)
+
+The `dyn Any` bodies (`is`, `downcast_ref` /
+`downcast_mut`, the by-value `downcast`) judge
+through a virtual `Any::type_id` call on the
+receiver. Over a body-built receiver the call
+always resolved — the vtable is a collected
+constant naming the concrete body — but over a
+caught panic payload it stopped: the payload's
+box is fabricated by the modelled panic path, no
+unsizing cast in any collected body names its
+vtable, and the concrete `type_id` body was not
+in the program. The dyn demand now names the
+payload vtables itself: for every payload type a
+scanned body can raise — a `panic_any` /
+`begin_panic` call's argument type, and the
+`&str` / `String` pair of the modelled message
+panics, which a `catch_unwind` call in the body
+also names — it demands the `Any` vtable's method
+bodies, and the dispatch over a caught payload
+resolves exactly as over a body-built receiver.
+The demand runs only in the MIR-std
+configuration, the one whose claims retire: in
+every other configuration the models serve the
+payload downcasts, and a body the JIT cannot
+compile (a `type_id` body returns its `TypeId`
+as an ADT constant) would poison a JIT run whose
+program merely mentions a panic — the ungated
+demand failed the JIT panic battery exactly that
+way, and the gate cured it. The three kinds
+retire through `mir_std_dyn_any_kind`; the census
+(b) count goes 7 to 4.
+
+Two payload compositions stop under a MIR
+sysroot identically with the claims modelled and
+with them retired (both A/B-verified against the
+pre-retirement main in this pass), for reasons
+outside the family, and are pinned at their
+splits in the new battery: dropping a caught
+`panic_any` payload's box whose type has a
+recorded drop glue (the glue calls a destructor
+body holding a Drop terminator the conversion
+cannot plan), and a panic hook's `payload()`
+downcast (the fabricated hook info carries the
+payload as an address-only pointer).
+
+Verification in this pass: lane verification is
+CI's, and the local runs were the new battery
+`driver_dyn_any_retire` (5 passed / 0 failed,
+both configurations, the MIR halves against the
+release sysroot), the neighbouring batteries
+`driver_panic_claims` (20 passed / 0 failed — its
+two payload tests stopped under the bodies
+before this pass), `driver_leaves2_retire` (26
+passed / 0 failed, its dyn surface re-pinned at
+the same output in both configurations) and
+`driver_jit_panic` (19 passed / 0 failed), and
+the interp + driver suites (750 passed /
+0 failed; 3,322 passed / 13 failed, the 13 the
+host's pre-existing MIR-half set, A/B-verified
+against the base: the base totals reconcile as
+3,317 + the 5 new battery tests).
+
+End-to-end driver runs were not re-measured in
+this pass: the change adds demanded bodies only
+in the MIR-std configuration the bench kernels
+do not run under, so no kernel movement is
+expected or claimed; the pass 98 readings stand.
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

@@ -158,6 +158,25 @@ pub struct Converter {
     /// `demand_dyn_instances` in the driver). Drained by that
     /// pass.
     pub vtable_demand: Vec<rustc_public::ty::TraitRef>,
+    /// Memoised resolution of the `Any` trait reference
+    /// the panic-payload vtable demand asks for (see
+    /// `payload_trait_refs` in the driver): the modelled
+    /// panic path forms a caught payload's `dyn Any`
+    /// vtable itself, so no cast in any scanned body names
+    /// the reference and the demand resolves it from the
+    /// trait's own declaration instead. `None` until first
+    /// asked; the inner `None` records a resolution that
+    /// found no declaration (a crate graph without
+    /// `core`), which is not retried.
+    pub any_trait_ref: Option<Option<ExistentialTraitRef>>,
+    /// Memoised `String` type for the same demand: the
+    /// concrete payload type of a formatted panic, which
+    /// the modelled panic path names (as the tag
+    /// `std::string::String`) but no scanned body need
+    /// mention. `None` until first asked; the inner
+    /// `None` records a lookup that found no `String`
+    /// ADT, which is not retried.
+    pub string_ty: Option<Option<Ty>>,
     /// Discriminant values of every enum ADT converted so far,
     /// keyed by the converted `DefId` (variant index -> value).
     /// Handed to the interpreter with the converted program: its

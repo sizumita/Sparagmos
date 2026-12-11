@@ -3191,6 +3191,138 @@ fn impl_instance_key_for(registered: &str, instance: &str) -> bool {
     }
 }
 
+/// The `Any` trait references of the payload vtables the
+/// modelled panic path forms at runtime, named by one
+/// scanned body (see [`demand_dyn_instances`]): the
+/// interpreter is the panic runtime, so a caught payload's
+/// `Box<dyn Any + Send>` is fabricated by the modelled
+/// panic path (`PanicCleanup` in the interpreter) rather
+/// than formed by an unsizing cast in any body -- no cast
+/// names its vtable, and the vtable's method bodies (the
+/// concrete type's `type_id` above all) enter the program
+/// only when demanded here. Without the demand, a caught
+/// payload's `is` / `downcast_ref` / `downcast` under the
+/// collected std bodies stops at the virtual `type_id`
+/// call, whose concrete body is not in the program.
+///
+/// The payload types a body can raise are the ones the
+/// modelled path fabricates:
+///
+/// - the argument type of a `panic_any` / `begin_panic`
+///   call in the body: that call raises its argument as
+///   the payload, boxed as that very type.
+/// - `&str` and `String`, for the message panics: the
+///   modelled panic entries (the `core::panicking`
+///   entries, `assert_failed`, the borrow leaf) raise a
+///   literal message as a `&str` payload and a formatted
+///   message as a `String` payload. A body calling
+///   `catch_unwind` names the same pair on its own: the
+///   raise it catches can hide inside a modelled
+///   operation no scanned body spells out, and the pair
+///   is the whole set of message payloads such a raise
+///   can carry.
+///
+/// A payload type still mentioning a generic parameter
+/// names no concrete vtable and is skipped, exactly as
+/// in [`dyn_trait_refs`]. The `Any` reference and the
+/// `String` type are resolved once per program on the
+/// converter (see `Converter::any_trait_ref` /
+/// `Converter::string_ty`): no scanned body need mention
+/// either for a payload of that type to be raised.
+///
+/// The demand runs only in the MIR-std configuration
+/// (`conv.mir_std`), the one configuration whose claims
+/// retire: in every other configuration the models serve
+/// the payload downcasts, the demanded bodies would
+/// never be called, and a body the JIT cannot compile
+/// (a `type_id` body returns its `TypeId` as an ADT
+/// constant) would poison a JIT run whose program
+/// merely mentions a panic.
+fn payload_trait_refs(
+    conv: &mut Converter,
+    body: &rustc_public::mir::Body,
+) -> Vec<rustc_public::ty::TraitRef> {
+    if !conv.mir_std {
+        return Vec::new();
+    }
+    let mut payload_tys: Vec<Ty> = Vec::new();
+    let mut message_payload = false;
+    for bb in &body.blocks {
+        let rustc_public::mir::TerminatorKind::Call { func, .. } = &bb.terminator.kind
+        else {
+            continue;
+        };
+        let rustc_public::mir::Operand::Constant(c) = func else {
+            continue;
+        };
+        let TyKind::RigidTy(RigidTy::FnDef(def, args)) = c.const_.ty().kind() else {
+            continue;
+        };
+        match def.name().as_str() {
+            // `panic_any` raises its argument as the
+            // payload; `begin_panic` is the entry it (and
+            // the `panic_any` lang machinery) lowers to,
+            // with the payload type as its first argument
+            // in both spellings.
+            "std::panic::panic_any" | "std::panicking::begin_panic" | "std::rt::begin_panic" => {
+                if let Some(GenericArgKind::Type(t)) = args.0.first() {
+                    if !args_mention_params(&GenericArgs(vec![GenericArgKind::Type(*t)])) {
+                        payload_tys.push(*t);
+                    }
+                }
+            }
+            // The modelled message-panic entries and the
+            // catching entry itself: their payloads are
+            // the `&str` / `String` pair (see the doc
+            // above).
+            "core::panicking::panic"
+            | "core::panicking::panic_fmt"
+            | "std::rt::panic_fmt"
+            | "core::panicking::panic_bounds_check"
+            | "core::panicking::panic_misaligned_pointer_dereference"
+            | "core::panicking::panic_invalid_enum_construction"
+            | "core::panicking::panic_null_pointer_dereference"
+            | "core::panicking::assert_failed"
+            | "core::panicking::assert_failed_inner"
+            | "core::cell::panic_already_borrowed"
+            | "std::cell::panic_already_borrowed"
+            | "std::panicking::catch_unwind"
+            | "core::intrinsics::catch_unwind"
+            | "std::intrinsics::catch_unwind" => {
+                message_payload = true;
+            }
+            _ => {}
+        }
+    }
+    if payload_tys.is_empty() && !message_payload {
+        return Vec::new();
+    }
+    let Some(any_ref) = conv.any_trait_ref() else {
+        return Vec::new();
+    };
+    let mut out: Vec<rustc_public::ty::TraitRef> = Vec::new();
+    if message_payload {
+        // The `&str` payload type: a shared reference to
+        // the string type, regions erased exactly as the
+        // vtable queries elsewhere erase them.
+        let str_ref = Ty::from_rigid_kind(RigidTy::Ref(
+            rustc_public::ty::Region {
+                kind: rustc_public::ty::RegionKind::ReErased,
+            },
+            Ty::from_rigid_kind(RigidTy::Str),
+            rustc_public::mir::Mutability::Not,
+        ));
+        out.push(any_ref.with_self_ty(str_ref));
+        if let Some(string_ty) = conv.string_ty() {
+            out.push(any_ref.with_self_ty(string_ty));
+        }
+    }
+    for t in payload_tys {
+        out.push(any_ref.with_self_ty(t));
+    }
+    out
+}
+
 pub(crate) fn demand_dyn_instances(
     conv: &mut Converter,
     report: &mut ConversionReport,
@@ -3227,6 +3359,7 @@ pub(crate) fn demand_dyn_instances(
             for tref in dyn_trait_refs(&body)
                 .into_iter()
                 .chain(extra_refs.drain(..))
+                .chain(payload_trait_refs(conv, &body))
             {
                 if !seen_refs.insert(format!("{tref:?}")) {
                     continue;

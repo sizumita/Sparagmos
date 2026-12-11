@@ -1223,19 +1223,20 @@ fn inherent_method_flattened(canonical: &str) -> Option<String> {
 /// - the `Waker` wake pair: `Waker::wake` /
 ///   `wake_by_ref` and the `LocalWaker`
 ///   counterparts (see `mir_std_waker_kind`).
+/// - the `dyn Any` leaf family: `is`,
+///   `downcast_ref` / `downcast_mut` and the
+///   by-value `downcast` of the `dyn Any` types
+///   (see `mir_std_dyn_any_kind`). Their bodies
+///   dispatch through `Any::type_id`, which the
+///   driver's payload vtable demand now puts in
+///   the program for every payload type a body
+///   can raise, so a caught payload's downcast
+///   runs under the bodies exactly as a
+///   body-built receiver's does.
 ///
-/// Two families measured in the same tranche stay
-/// claimed, each for a measured reason recorded in
-/// the tranche's battery (`driver_leaves2_retire`):
-/// the `dyn Any` leaf family (`is` / `downcast_ref`
-/// / `downcast`), whose bodies dispatch through
-/// `Any::type_id` -- resolvable over a body-built
-/// receiver, whose vtable is a collected constant,
-/// but not over a panic payload, which the modelled
-/// panic path (the shim boundary above) fabricates:
-/// the concrete `type_id` body is not in the
-/// program, so a caught payload's downcast stops
-/// under the bodies while the models serve it;
+/// One family measured in the leaves2 tranche stays
+/// claimed, for a measured reason recorded in the
+/// tranche's battery (`driver_leaves2_retire`):
 /// the `FromStr::from_str` claim, whose float
 /// surface's Lemire path calls a helper the
 /// collection skips (its table's array length is a
@@ -1280,6 +1281,7 @@ pub fn mir_std_retires_claim(canonical: &str) -> bool {
             || mir_std_fn_ptr_leaf_kind(kind)
             || mir_std_waker_kind(kind)
             || mir_std_from_str_kind(kind)
+            || mir_std_dyn_any_kind(kind)
     )
 }
 
@@ -3409,4 +3411,49 @@ pub(crate) fn direct_intrinsic_lookup(canonical: &str) -> Option<Builtin> {
         "std::intrinsics::va_arg" | "core::intrinsics::va_arg" => Builtin::VaArg,
         _ => return None,
     })
+}
+
+
+/// The [`Builtin`] kinds of the `dyn Any` leaf family
+/// (see [`mir_std_retires_claim`]): the `is`,
+/// `downcast_ref` / `downcast_mut` and by-value
+/// `downcast` methods of the `dyn Any` types, whose
+/// models judge the receiver's payload tag directly.
+/// Their real bodies judge through a virtual
+/// `Any::type_id` call on the receiver, which resolves
+/// over a body-built receiver from the start (its
+/// vtable is a collected constant) but not over a
+/// caught panic payload: the modelled panic path (the
+/// shim boundary) fabricates the payload's box, no
+/// unsizing cast in any collected body names its
+/// vtable, and the concrete `type_id` body is not in
+/// the program. The driver's dyn demand now names the
+/// payload vtables itself (see `payload_trait_refs`
+/// in the driver): for every payload type a scanned
+/// body can raise -- a `panic_any` / `begin_panic`
+/// call's argument type, and the `&str` / `String`
+/// pair of the modelled message panics -- it demands
+/// the `Any` vtable's method bodies, so the dispatch
+/// resolves over a caught payload (assert and
+/// formatted messages, `panic_any` payloads of guest
+/// and std types, resumed and thread-joined payloads
+/// alike) exactly as over a body-built receiver, and
+/// the three kinds retire together.
+///
+/// Two payload compositions stop identically with the
+/// claims modelled and with them retired (both
+/// A/B-verified against the pre-retirement main), for
+/// reasons outside this family: dropping a caught
+/// `panic_any` payload's box, whose recorded drop
+/// glue calls a destructor body holding a Drop
+/// terminator the conversion cannot plan; and a
+/// panic hook's `payload()` downcast, whose fabricated
+/// reference is an address-only pointer in this
+/// model. Both are pinned at their split in the
+/// tranche's battery (`driver_dyn_any_retire`).
+fn mir_std_dyn_any_kind(kind: Builtin) -> bool {
+    matches!(
+        kind,
+        Builtin::DynAnyDowncastRef | Builtin::DynAnyDowncast(_) | Builtin::DynAnyIs
+    )
 }

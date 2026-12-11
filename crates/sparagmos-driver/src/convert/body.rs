@@ -18,6 +18,8 @@ impl Converter {
             vtable_identities: sparagmos_mir::FastMap::default(),
             vtable_methods_cache: sparagmos_mir::FastMap::default(),
             vtable_demand: Vec::new(),
+            any_trait_ref: None,
+            string_ty: None,
             adt_discriminants: sm::AdtDiscriminants::default(),
             adt_layouts: sm::AdtLayouts::default(),
             adt_dst_layouts: sm::AdtDstLayouts::default(),
@@ -1157,6 +1159,73 @@ impl Converter {
         }
         self.vtable_methods_cache.insert(key, names.clone());
         names
+    }
+
+    /// The existential trait reference of `core::any::Any`
+    /// (the `std` re-export names the same declaration),
+    /// for the panic-payload vtable demand (see
+    /// `payload_trait_refs` in the driver): the reference
+    /// a `dyn Any` bound in any body would carry, resolved
+    /// from the trait's declaration because the modelled
+    /// panic path's payload formation names no cast the
+    /// demand could read it from. Memoised on the
+    /// converter (see the `any_trait_ref` field).
+    pub fn any_trait_ref(&mut self) -> Option<ExistentialTraitRef> {
+        if let Some(found) = &self.any_trait_ref {
+            return found.clone();
+        }
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rustc_public::all_trait_decls().into_iter().find_map(|decl| {
+                let name = decl.name();
+                if name.as_str() == "core::any::Any" || name.as_str() == "std::any::Any" {
+                    Some(ExistentialTraitRef {
+                        def_id: decl,
+                        generic_args: GenericArgs(Vec::new()),
+                    })
+                } else {
+                    None
+                }
+            })
+        }))
+        .ok()
+        .flatten();
+        self.any_trait_ref = Some(found.clone());
+        found
+    }
+
+    /// The `String` type, for the panic-payload vtable
+    /// demand (see `payload_trait_refs` in the driver):
+    /// the concrete type of a formatted panic's payload,
+    /// resolved from the `alloc` crate's ADT declarations
+    /// because no scanned body need mention the type for
+    /// the modelled panic path to raise one. Memoised on
+    /// the converter (see the `string_ty` field).
+    pub fn string_ty(&mut self) -> Option<Ty> {
+        if let Some(found) = &self.string_ty {
+            return *found;
+        }
+        let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rustc_public::external_crates()
+                .iter()
+                .flat_map(|krate| krate.adts())
+                .find_map(|def| {
+                    let name = def.name();
+                    if name.as_str() == "alloc::string::String"
+                        || name.as_str() == "std::string::String"
+                    {
+                        Some(Ty::from_rigid_kind(RigidTy::Adt(
+                            def,
+                            GenericArgs(Vec::new()),
+                        )))
+                    } else {
+                        None
+                    }
+                })
+        }))
+        .ok()
+        .flatten();
+        self.string_ty = Some(found);
+        found
     }
 
     /// The compiler-resolved vtable method instance names for
