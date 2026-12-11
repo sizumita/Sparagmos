@@ -2338,6 +2338,30 @@ impl<'a> Interpreter<'a> {
         Some(Resolved::Value(single, Vec::new()))
     }
 
+    /// The unwritten form of a union-typed value (a
+    /// `MaybeUninit` above all): the union's uninit
+    /// form, one field holding the uninit value -- the
+    /// shape `MaybeUninit::uninit()` materialises and
+    /// `storage_less_zst_deref` fabricates for a union
+    /// pointee. `None` when the type is not a union.
+    pub(crate) fn union_uninit_slot(&self, ty: &Ty) -> Option<Value> {
+        match ty {
+            Ty::Adt(name)
+                if matches!(
+                    self.debug_shape_for_def(name)
+                        .map(|shape| &shape.kind),
+                    Some(sparagmos_mir::AdtShapeKind::Union)
+                ) =>
+            {
+                Some(Value::Enum {
+                    variant: 0,
+                    fields: vec![Value::Uninit],
+                })
+            }
+            _ => None,
+        }
+    }
+
     /// The resolution of a dereference of a pointer whose
     /// address denotes a function: a function pointer exposed
     /// as an integer (its code slot, in the `fn_by_addr` side

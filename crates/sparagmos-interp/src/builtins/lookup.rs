@@ -2512,7 +2512,9 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   has no tuple arm), so they run the shim body
 ///   whether or not the claim is registered. (e)
 ///   With the claim experimentally lifted, two
-///   remainders stand on the wider surface. (e1)
+///   remainders stood on the wider surface; the
+///   read-side lane cured (e2), so the claim now
+///   stands on (e1) alone. (e1)
 ///   The `Debug` consumption of a body-built
 ///   tuple-element product through an iterator
 ///   reference (the `clone_triple_with_vec_field`
@@ -2522,34 +2524,100 @@ fn mir_std_cstr_kind(kind: Builtin) -> bool {
 ///   push-built product is exact, but the walk
 ///   over the iterator-yielded reference into the
 ///   cloned buffer stops on the transmute shape
-///   judgement again. (e2) The production of a
-///   zero-sized-element `Vec` clone (the
-///   `clone_of_popped_macro_vec` guest of
-///   `driver_snapshot_len`): the body route stops
-///   on an index projection over a reference
-///   inside the bulk copy, where the sized-element
-///   shape is exact -- the zero-sized family's
-///   ground, the same formation remainder the
-///   iterator census recorded for the ZST end
-///   pointer. Re-measured with the end-pointer
-///   formation judgement landed (the `vec::IntoIter`
-///   family's retirement above): the stop is
-///   unchanged -- an index projection on
-///   `_43.*[_13]`, expected an array, byte or string
-///   value, found a reference, identical with the
-///   formation reverted -- so (e2) does not stand on
-///   the formation site. The bulk copy's element
-///   step projects through the place projector over
-///   the storage-less fat value's bare-reference
-///   base, the read-side sibling of the formation
-///   defect: the fat arm delegates the index step
-///   onto the base reference, which no projector
-///   answers (the same delegation a user-code
-///   `as_ptr` / `wrapping_byte_add` over a `Vec<()>`
-///   meets later, when a pointer-metadata read
-///   projects the fat value's element position the
-///   same way). (e2) stands until that delegation
-///   learns the storage-less base's element. (e3) On this record's original
+///   judgement again. Re-measured by the read-side
+///   lane: the stop is on the consumption side,
+///   not the production side -- with the claim
+///   lifted the guest's production completes
+///   body-exact and the walk prints its opening
+///   bracket before the first element's `Debug`
+///   stops -- and it is unchanged by that lane's
+///   judgements, so (e1) does not stand on the
+///   read-side delegation (e2) stood on. (e2) The
+///   production of a zero-sized-element `Vec`
+///   clone (the `clone_of_popped_macro_vec` guest
+///   of `driver_snapshot_len`): the body route
+///   stopped on an index projection over a
+///   reference inside the bulk copy, where the
+///   sized-element shape is exact -- the
+///   zero-sized family's ground, the same
+///   formation remainder the iterator census
+///   recorded for the ZST end pointer. Re-measured
+///   with the end-pointer formation judgement
+///   landed (the `vec::IntoIter` family's
+///   retirement above): the stop was unchanged --
+///   an index projection on `_43.*[_13]`,
+///   expected an array, byte or string value,
+///   found a reference, identical with the
+///   formation reverted -- so (e2) did not stand
+///   on the formation site. The bulk copy's
+///   element step projects through the place
+///   projector over the storage-less fat value's
+///   bare-reference base, the read-side sibling
+///   of the formation defect: the fat arm
+///   delegated the index step onto the base
+///   reference, which no projector answers (the
+///   same delegation a user-code `as_ptr` /
+///   `wrapping_byte_add` over a `Vec<()>` met
+///   later, when a pointer-metadata read projects
+///   the fat value's element position the same
+///   way). The read-side lane cured the
+///   delegation at the place walk's rescue: the
+///   walk already rescues a type mismatch on an
+///   index step over a storage-less sequence
+///   when the element type has a provably single
+///   value, but the spare-capacity element type
+///   is `MaybeUninit<T>` -- a union, which the
+///   strict fabrication refuses -- so the step
+///   the bulk copy takes onto the spare slot
+///   stood unrescued. The rescue now also
+///   answers a union element type's unwritten
+///   form (the union's uninit form, one field
+///   holding the uninit value -- the shape
+///   `storage_less_zst_deref` fabricates for a
+///   union pointee, factored out as
+///   `union_uninit_slot`), at both rescue sites
+///   (the index and constant-index arms of
+///   `resolve_place_mode`). Measured: with the
+///   claim lifted, the
+///   `clone_of_popped_macro_vec` guest is
+///   native-identical, drop counts exact; with
+///   the claim registered, the same site is
+///   reached through the retired `ToOwned`
+///   route -- a slice `to_vec` over a
+///   zero-sized element type, whose
+///   `ConvertVec::to_vec` body writes the spare
+///   capacity slots the stop named -- and is
+///   native-identical there too. The proof
+///   battery is `driver_readside_retire.rs`.
+///   The user-code `as_ptr` /
+///   `wrapping_byte_add` guest of
+///   `driver_zstform_retire` is NOT cured: its
+///   stop is the same delegation one consumer
+///   further out -- the slice element reading's
+///   sibling walk reads the entered snapshot
+///   spelling's elements untyped, and the
+///   projector's mismatch is what stops it --
+///   and the two cure sites the lane measured
+///   for it each regress the drop fabrication
+///   over elided sequences. A slot answer in
+///   the projectors pre-empts the mismatch the
+///   typed reads rescue on (a macro-built
+///   vector's `truncate` then drops nothing:
+///   its elements reach the drop glue as
+///   uninitialised slots instead of the single
+///   values the typed rescue fabricates), and
+///   a storage-less fallback in the slice
+///   element reading makes the return-place
+///   translation succeed eagerly with
+///   uninitialised elements, which loses the
+///   real form the drop glue's own snapshot
+///   translation (`vec_drop_translation`)
+///   depends on -- the same truncate guest
+///   loses its drops that way too. The guest
+///   stays pinned at its measured split in
+///   `driver_zstform_retire`; its cure needs a
+///   site that leaves both the typed rescue
+///   and the drop translation their inputs. (e3) On this record's original
 ///   base the hashbrown consumption of (c) still
 ///   read uninitialised buckets for integer-key
 ///   sets under the bodies; the hashbrown lane's

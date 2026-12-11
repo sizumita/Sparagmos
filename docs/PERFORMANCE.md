@@ -10564,3 +10564,99 @@ movement is expected or claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-11 — phase 2, pass 98 (read-side projection: the place walk's storage-less rescue answers a union element's unwritten form; CloneClone blocker (e2) cured, the claim stays on (e1))
+
+A `Vec` of zero-sized elements never allocates:
+its buffer pointer is the dangling address, and
+its spare capacity is unbounded. Body-served
+producers that write the spare slots one by one
+-- the `ConvertVec::to_vec` body behind a slice
+`to_vec`, and the body route of the `Clone` shim
+itself -- take an index step onto a spare slot of
+the spare-capacity slice over that buffer, and
+the step stopped: the place projector delegates
+an index step over the storage-less fat value
+onto its bare-reference base, which no projector
+answers ("type mismatch in index projection on
+`_43.*[_13]`: expected array, byte or string
+value, found reference"). The place walk already
+rescues that mismatch when the element type has
+a provably single value, but the spare slot's
+element type is `MaybeUninit<T>` -- a union,
+which the strict fabrication refuses -- so the
+step stood unrescued (the `CloneClone` record's
+blocker (e2)).
+
+The cure extends the walk's rescue, at both of
+its sites (the index and constant-index arms of
+`resolve_place_mode`): a union element type's
+unwritten form -- the union's uninit form, one
+field holding the uninit value, the shape
+`storage_less_zst_deref` fabricates for a union
+pointee, factored out as `union_uninit_slot` --
+is the value the step denotes. The slot a
+producer goes on to write is exactly that form
+before the write. Measured: with the `Clone`
+claim experimentally lifted, the
+`clone_of_popped_macro_vec` guest is
+native-identical (drop counts exact); with the
+claim registered, the same site is reached
+through the retired `ToOwned` route (a slice
+`to_vec` over a zero-sized element type) and is
+native-identical there too. `CloneClone` stays
+claimed on its (e1) remainder alone -- the
+consumption-side transmute stop over an
+iterator-yielded reference, a different ground,
+re-measured unchanged by this pass.
+
+The sibling stop the same delegation causes one
+consumer further out -- a user-code `as_ptr` /
+`wrapping_byte_add` over a `Vec<()>` -- is not
+cured here. Both cure sites measured for it
+regress the drop fabrication over elided
+sequences: a slot answer in the projectors
+pre-empts the mismatch the typed reads rescue
+on (a macro-built vector's `truncate` then
+drops nothing), and a storage-less fallback in
+the slice element reading makes the return-place
+translation succeed eagerly with uninitialised
+elements, losing the real form the drop glue's
+snapshot translation depends on (the same
+truncate guest loses its drops that way too).
+The guest stays pinned at its measured split in
+`driver_zstform_retire`.
+
+Verification in this pass: lane verification is
+CI's, and the local runs were the new battery
+`driver_readside_retire` (3 passed / 0 failed,
+both configurations, the MIR halves against the
+release sysroot), the neighbouring batteries
+(`driver_snapshot_len` 11 passed with only its
+pre-existing base failure, `driver_zstform_retire`,
+`driver_cloneflat_consume`, `driver_clonevec_consume`
+and `driver_elem_copy_denom` all green), and the
+single-record reproductions the entry above
+cites.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver: the readings sit in the previous
+passes' ranges. The rescue adds one shape check
+on a walk path the kernels do not exercise, so
+no kernel movement is expected or claimed.
+
+| kernel | legacy ea7df229 | pass 96 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.29 s | 11.94 s | 2.00x |
+| fib_rec | 9.758 s | 16.88 s | 16.52 s | 1.69x |
+| matmul_kernel | 5.350 s | 10.19 s | 10.29 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.31 s | 0.32 s | 1.68x |
+| fib_rec_s | 0.272 s | 0.43 s | 0.42 s | 1.55x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.32 s | 1.61x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.75 s | 2.70x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
