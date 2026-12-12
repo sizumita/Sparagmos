@@ -4398,6 +4398,44 @@ impl<'a> Interpreter<'a> {
         Some(ty)
     }
 
+    /// Whether the byte pricing of a byte-denominated
+    /// sequence composition over element block `id` can
+    /// be served from the block's stored elements (see
+    /// `seq_element_target`'s denomination judgement and
+    /// the sequence accessors' `seq_byte_denom_storage`):
+    /// the block is handle-held with an element tuple
+    /// stored, its recorded type names a scalar element
+    /// of the block's width, so the elements' flattened
+    /// images are the position's bytes. Any other block
+    /// keeps the element denomination its typed paths
+    /// price.
+    fn seq_byte_denom_servable(&self, id: u64, width: u64) -> bool {
+        let Some(ty) = self.alloc_ty(id) else {
+            return false;
+        };
+        let elem_ty = match ty {
+            Ty::Array(elem, _) | Ty::Slice(elem) => *elem,
+            ty => ty,
+        };
+        if self.ty_size_full(&elem_ty) != Some(width) {
+            return false;
+        }
+        let Some(shape) = scalar_shape_of_ty(&elem_ty) else {
+            return false;
+        };
+        if !matches!(
+            shape,
+            ScalarShape::Int { .. }
+                | ScalarShape::Float { .. }
+                | ScalarShape::Bool
+                | ScalarShape::Char
+        ) {
+            return false;
+        }
+        let store = self.alloc_handles.borrow();
+        matches!(store.get(&id), Some(Value::Tuple(_)))
+    }
+
     /// The directly-resolved target of element `index` of the
     /// sequence starting at `target`, when `target` denotes a
     /// single element of it (see [`Self::read_seq_at`]); `None`
@@ -4576,6 +4614,75 @@ impl<'a> Interpreter<'a> {
                                 .is_some(),
                             _ => false,
                         };
+                    // A bare index step denominates in the
+                    // block's elements, but an access whose
+                    // element size is known and differs from
+                    // the block's element width cannot
+                    // compose in that denomination: its steps
+                    // would land one block element apart
+                    // where they mean one access element
+                    // (a byte-array read over a word buffer
+                    // walks out of the buffer by its third
+                    // byte). The position is priced in bytes
+                    // outright -- the base index by the
+                    // block's width, the step by the access's
+                    // size -- which is the plain paths' own
+                    // pricing of the position the step names.
+                    // The block's width is the evidence the
+                    // `elem_block_projection` fold prices
+                    // with (see `elem_block_elem_size`). The
+                    // byte pricing is the sequence accessors'
+                    // to serve, and only over a block whose
+                    // stored elements price it (see
+                    // `seq_byte_denom_servable`): a block
+                    // whose positions the typed element paths
+                    // already price -- a memory-resident
+                    // block a wide typed read composes over
+                    // -- keeps the element denomination, as
+                    // does an access carrying no element
+                    // type or over a block with no width on
+                    // record.
+                    if bare_index {
+                        if let Some(access_size) = elem
+                            .and_then(|ty| self.ty_size_full(ty))
+                        {
+                            if access_size > 0 {
+                                if let Some(width) =
+                                    self.elem_block_elem_size(*id)
+                                {
+                                    if access_size != width
+                                        && self.seq_byte_denom_servable(
+                                            *id, width,
+                                        )
+                                    {
+                                        let base = (*a as i128)
+                                            .checked_mul(width as i128);
+                                        let step = (index as i128)
+                                            .checked_mul(
+                                                access_size as i128,
+                                            );
+                                        if let Some(at) = base
+                                            .zip(step)
+                                            .and_then(|(b, s)| {
+                                                b.checked_add(s)
+                                            })
+                                        {
+                                            return Ok(Some(
+                                                Resolved::Alloc {
+                                                    id: *id,
+                                                    projection: vec![
+                                                        RefProj::ByteOffset(
+                                                            at,
+                                                        ),
+                                                    ],
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let element_denominated = bare_index
                         || folded_element
                         || (!folded && self.alloc_ty(*id).is_some());

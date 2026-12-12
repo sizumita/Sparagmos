@@ -959,13 +959,25 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<u128> {
         let (lane, count) = Self::shape_lanes(shape);
         let lane_bits = lane.bits();
-        // A target whose stored units are bytes (a byte string,
-        // a raw block of control bytes) holds the vector as a
-        // byte stream: the lanes are packed from consecutive
-        // bytes, not read one byte per lane. The first unit
-        // decides: a byte-sized scalar (or a one-field wrapper
-        // over one, like a control-byte tag) means byte units.
-        let first = self.read_seq_at(frames, target, 0)?;
+        // A byte-sized lane's type denominates the reads
+        // below (see `read_seq_at_with_elem`), as the lane
+        // type already denominates the lane writes in
+        // `shaped_store`: a byte-lane read that carries no
+        // type leaves the position's denomination to the
+        // block's record alone, and a byte-array load over
+        // a word buffer then composes its steps in the
+        // block's units -- it walks the buffer's slots
+        // instead of its bytes. Wider lanes' reads stay
+        // untyped: their decomposition denominates in the
+        // block's own units already (the block's elements
+        // are the lanes' containers), and typing them
+        // repriced accesses that were already priced
+        // right (a `[u16; 2]` bump over a byte block, a
+        // boxed slice's debug read).
+        let lane_ty = scalar_shape_to_ty(&lane)
+            .filter(|ty| self.ty_size(ty) == Some(1));
+        let first = self
+            .read_seq_at_with_elem(frames, target, 0, lane_ty.as_ref())?;
         let byte_like = |v: &Value| -> bool {
             match v {
                 Value::Uint(b) => *b <= 0xFF,
@@ -1000,7 +1012,12 @@ impl<'a> Interpreter<'a> {
             let element = if i == 0 {
                 first.clone()
             } else {
-                self.read_seq_at(frames, target, i as usize)?
+                self.read_seq_at_with_elem(
+                    frames,
+                    target,
+                    i as usize,
+                    lane_ty.as_ref(),
+                )?
             };
             let bits = self.flatten_lane(&element, &lane)?;
             out |= bits << ((i as u32) * lane_bits);
@@ -1351,7 +1368,20 @@ impl<'a> Interpreter<'a> {
                         (bits >> ((i as u32) * lane_bits)) & mask,
                         &lane,
                     )?;
-                    let stored = match self.read_seq_at(frames, target, i as usize) {
+                    // The rewrap read is typed for byte
+                    // lanes only, as in
+                    // `shaped_bits_from_elements` (the
+                    // writes below keep the lane's type,
+                    // as they always have).
+                    let read_ty = lane_ty
+                        .as_ref()
+                        .filter(|ty| self.ty_size(ty) == Some(1));
+                    let stored = match self.read_seq_at_with_elem(
+                        frames,
+                        target,
+                        i as usize,
+                        read_ty,
+                    ) {
                         Ok(current) => crate::builtins::rewrap_like(&current, lane_value),
                         Err(_) => lane_value,
                     };

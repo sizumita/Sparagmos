@@ -1470,16 +1470,7 @@ impl<'a> Interpreter<'a> {
                     };
                     if let Some((k, d)) = lead {
                         if let Ok(i) = u64::try_from(d) {
-                            let width = self.elem_block_width(id).or_else(|| {
-                                match self.alloc_ty(id) {
-                                    Some(
-                                        Ty::Array(elem, _)
-                                        | Ty::Slice(elem),
-                                    ) => self.ty_size_full(&elem),
-                                    Some(t) => self.ty_size_full(&t),
-                                    None => None,
-                                }
-                            });
+                            let width = self.elem_block_elem_size(id);
                             let folded = match width {
                                 Some(1) => k.checked_add(i),
                                 Some(size) => k
@@ -1608,6 +1599,30 @@ impl<'a> Interpreter<'a> {
     /// block `id`, if any access denominated one.
     pub(crate) fn elem_block_width(&self, id: u64) -> Option<u64> {
         self.alloc_entry(id).and_then(|info| info.elem_width).flatten()
+    }
+
+    /// The element size of element block `id` on the
+    /// block's own evidence: the recorded element width
+    /// (see [`Self::elem_block_width`]), else the element
+    /// size of the recorded type (see [`Self::alloc_ty`])
+    /// -- an array/slice record names its element, any
+    /// other record is itself the element type a typed
+    /// sequence access recorded. This is the width the
+    /// `elem_block_projection` fold prices a displaced
+    /// element step with, and the width a sequence access
+    /// whose element size differs from it cannot compose
+    /// in (see `seq_element_target`).
+    pub(crate) fn elem_block_elem_size(&self, id: u64) -> Option<u64> {
+        if let Some(width) = self.elem_block_width(id) {
+            return Some(width);
+        }
+        match self.alloc_ty(id) {
+            Some(Ty::Array(elem, _) | Ty::Slice(elem)) => {
+                self.ty_size_full(&elem)
+            }
+            Some(t) => self.ty_size_full(&t),
+            None => None,
+        }
     }
 
     /// Whether allocation `id`'s drop glue has completed:
