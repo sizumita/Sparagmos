@@ -10072,6 +10072,257 @@ impl<'a> Interpreter<'a> {
         self.read_seq_at_with_elem(frames, target, index, None)
     }
 
+    /// Whether a sequence access's composed target is the
+    /// byte-denominated composition `seq_element_target`
+    /// makes for a bare element step over an element block
+    /// whose element width differs from the access's element
+    /// size: the original target is the block at its base
+    /// or a lone element index, the composition is the
+    /// same block at the position's byte displacement.
+    /// Only that shape is priced by
+    /// [`Self::seq_byte_denom_read`] and
+    /// [`Self::seq_byte_denom_write`]; every other
+    /// composition keeps the plain paths.
+    fn seq_byte_denom_shape(
+        &self,
+        original: &Resolved,
+        composed: &Resolved,
+    ) -> bool {
+        let (
+            Resolved::Alloc {
+                id: orig_id,
+                projection: orig_proj,
+            },
+            Resolved::Alloc {
+                id,
+                projection: proj,
+            },
+        ) = (original, composed)
+        else {
+            return false;
+        };
+        orig_id == id
+            && self.is_elem_block(*id)
+            && (orig_proj.is_empty()
+                || matches!(orig_proj.as_slice(), [RefProj::Index(_)]))
+            && matches!(proj.as_slice(), [RefProj::ByteOffset(_)])
+    }
+
+    /// The reading of a sequence element at a
+    /// byte-denominated composition (see
+    /// [`Self::seq_byte_denom_shape`]): the block's stored
+    /// elements price the position first (see
+    /// [`Self::seq_byte_denom_storage_read`]), and the
+    /// byte view prices what they do not judge -- a byte
+    /// element as the single byte at the position, a wider
+    /// scalar element composed from the position's bytes.
+    /// An aggregate element has no reading here and the
+    /// plain typed read keeps it. `None` when the
+    /// composition is not the byte-denominated shape or
+    /// neither pricing judges the block.
+    fn seq_byte_denom_read(
+        &self,
+        frames: &[Frame],
+        original: &Resolved,
+        composed: &Resolved,
+        elem: Option<&Ty>,
+    ) -> Option<InterpResult<Value>> {
+        if !self.seq_byte_denom_shape(original, composed) {
+            return None;
+        }
+        let ty = elem?;
+        if let Some(stored) =
+            self.seq_byte_denom_storage_read(composed, ty)
+        {
+            return Some(stored);
+        }
+        match self.ty_size_full(ty) {
+            Some(1) => self.byte_view_read(frames, composed, 0, true),
+            Some(_) => {
+                let shape = scalar_shape_of_ty(ty)?;
+                self.byte_view_compose(frames, composed, &shape)
+            }
+            None => None,
+        }
+    }
+
+    /// The element evidence of a byte-denominated
+    /// composition (see [`Self::seq_byte_denom_read`]): the
+    /// block's id, the position, its stored elements, and
+    /// the shape its elements flatten through. Only a
+    /// scalar element block is priced from its elements:
+    /// a pointer element's bytes are its address, whose
+    /// reconstruction would lose the pointer's identity,
+    /// and an aggregate element has no single flattening.
+    /// The element type is the allocation record's own
+    /// (an array or slice record's element, any other
+    /// record itself) and must agree with the block's
+    /// element width on record.
+    fn seq_byte_denom_storage(
+        &self,
+        composed: &Resolved,
+    ) -> Option<(u64, usize, usize, Vec<Value>, ScalarShape)> {
+        let Resolved::Alloc { id, projection } = composed else {
+            return None;
+        };
+        let [RefProj::ByteOffset(at)] = projection.as_slice()
+        else {
+            return None;
+        };
+        let at = usize::try_from(*at).ok()?;
+        let width =
+            usize::try_from(self.elem_block_elem_size(*id)?).ok()?;
+        if width == 0 {
+            return None;
+        }
+        let elem_ty = match self.alloc_ty(*id)? {
+            Ty::Array(elem, _) | Ty::Slice(elem) => *elem,
+            ty => ty,
+        };
+        if self.ty_size_full(&elem_ty) != Some(width as u64) {
+            return None;
+        }
+        let shape = scalar_shape_of_ty(&elem_ty)?;
+        if !matches!(
+            shape,
+            ScalarShape::Int { .. }
+                | ScalarShape::Float { .. }
+                | ScalarShape::Bool
+                | ScalarShape::Char
+        ) {
+            return None;
+        }
+        let value = self.alloc_value(*id)?;
+        let Value::Tuple(items) = value else {
+            return None;
+        };
+        Some((*id, at, width, items, shape))
+    }
+
+    /// The reading of a byte-denominated sequence element
+    /// from the block's stored elements (see
+    /// [`Self::seq_byte_denom_storage`]): the access's
+    /// bytes are the elements' flattened images at the
+    /// position, constructed through the access's own
+    /// shape. The byte view prices the same position from
+    /// the block's recorded layout instead, which a
+    /// modelled buffer outgrows in place -- its birth
+    /// layout stands while its element list grows -- so
+    /// the view's storage can end before the block's own
+    /// elements do, and its per-slot width can disagree
+    /// with theirs. `None` when the position is outside
+    /// the elements' span or an element does not flatten:
+    /// the byte view or the plain paths then keep their
+    /// verdicts.
+    fn seq_byte_denom_storage_read(
+        &self,
+        composed: &Resolved,
+        ty: &Ty,
+    ) -> Option<InterpResult<Value>> {
+        let (_, at, width, items, shape) =
+            self.seq_byte_denom_storage(composed)?;
+        let size = usize::try_from(self.ty_size_full(ty)?).ok()?;
+        if size == 0 || at.checked_add(size)? > items.len() * width {
+            return None;
+        }
+        let access_shape = scalar_shape_of_ty(ty)?;
+        let mut bits: u128 = 0;
+        for j in 0..size {
+            let pos = at + j;
+            let image =
+                self.flatten_scalar(&items[pos / width], &shape).ok()?;
+            let byte = (image >> (8 * (pos % width))) & 0xFF;
+            bits |= byte << (8 * j);
+        }
+        Some(self.construct_scalar(bits, &access_shape))
+    }
+
+    /// The write matching
+    /// [`Self::seq_byte_denom_storage_read`]: the value's
+    /// byte image is spliced into the elements' flattened
+    /// images at the position, the elements are
+    /// reconstructed through their shape, and the composed
+    /// element list is stored back whole, as the byte
+    /// view's own stores store their composed base.
+    fn seq_byte_denom_storage_write(
+        &self,
+        frames: &mut Vec<Frame>,
+        composed: &Resolved,
+        value: &Value,
+        ty: &Ty,
+    ) -> Option<InterpResult<()>> {
+        let (id, at, width, mut items, shape) =
+            self.seq_byte_denom_storage(composed)?;
+        let size = usize::try_from(self.ty_size_full(ty)?).ok()?;
+        if size == 0 || at.checked_add(size)? > items.len() * width {
+            return None;
+        }
+        let access_shape = scalar_shape_of_ty(ty)?;
+        let bits = self.flatten_scalar(value, &access_shape).ok()?;
+        for j in 0..size {
+            let pos = at + j;
+            let slot = pos / width;
+            let image =
+                self.flatten_scalar(&items[slot], &shape).ok()?;
+            let byte = (bits >> (8 * j)) & 0xFF;
+            let spliced = (image & !(0xFFu128 << (8 * (pos % width))))
+                | (byte << (8 * (pos % width)));
+            items[slot] = self.construct_scalar(spliced, &shape).ok()?;
+        }
+        Some(self.write_resolved(
+            frames,
+            &Resolved::Alloc {
+                id,
+                projection: Vec::new(),
+            },
+            Value::Tuple(items),
+        ))
+    }
+
+    /// The byte-view write matching
+    /// [`Self::seq_byte_denom_read`]: a byte element is
+    /// the single byte at the position, a scalar element
+    /// stores through its shape, and an aggregate element
+    /// splices its byte image at the position. `None`
+    /// when the composition is not the byte-denominated
+    /// shape or the view does not judge the block.
+    fn seq_byte_denom_write(
+        &self,
+        frames: &mut Vec<Frame>,
+        original: &Resolved,
+        composed: &Resolved,
+        value: &Value,
+        elem: Option<&Ty>,
+    ) -> Option<InterpResult<()>> {
+        if !self.seq_byte_denom_shape(original, composed) {
+            return None;
+        }
+        let ty = elem?;
+        if let Some(stored) = self.seq_byte_denom_storage_write(
+            frames, composed, value, ty,
+        ) {
+            return Some(stored);
+        }
+        match self.ty_size_full(ty) {
+            Some(1) => {
+                self.byte_view_write(frames, composed, 0, value, true)
+            }
+            Some(_) => {
+                let shape = scalar_shape_of_ty(ty)?;
+                match shape {
+                    ScalarShape::Array(..) => self
+                        .byte_view_displaced_store(
+                            frames, composed, value, ty,
+                        ),
+                    _ => self.byte_view_shaped_store(
+                        frames, composed, value, &shape,
+                    ),
+                }
+            }
+            None => None,
+        }
+    }
+
     /// [`Self::read_seq_at`] with the sequence's element type,
     /// when the caller knows it (a bulk copy's declared pointee
     /// type): a string element's stored value is the string
@@ -10117,8 +10368,21 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        let orig_target = target;
         match self.seq_element_target(frames, target, index, elem)? {
             Some(target) => {
+                // A byte-denominated composition over an
+                // element block (see `seq_element_target`):
+                // the byte pricing (see
+                // `seq_byte_denom_read`) prices the position
+                // over the block's flat storage, where the
+                // plain typed read below would fold the
+                // displacement back into an element index.
+                if let Some(view) = self.seq_byte_denom_read(
+                    frames, orig_target, &target, elem,
+                ) {
+                    return view;
+                }
                 // The read is typed by the element type, as
                 // `read_bulk_base` types the base read: a
                 // byte-displaced element position over an
@@ -10233,8 +10497,24 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        let orig_target = target;
         match self.seq_element_target(frames, target, index, elem)? {
-            Some(target) => self.write_resolved(frames, &target, value),
+            Some(target) => {
+                // A byte-denominated composition over an
+                // element block (see the read side): the
+                // byte pricing (see
+                // `seq_byte_denom_write`) owns the write,
+                // where the plain write below would fold
+                // the displacement back into an element
+                // index.
+                if let Some(view) = self.seq_byte_denom_write(
+                    frames, orig_target, &target, &value, elem,
+                ) {
+                    view
+                } else {
+                    self.write_resolved(frames, &target, value)
+                }
+            }
             None => {
                 if let Some(scalar) = self.seq_scalar(frames, target)? {
                     let byte = match &value {

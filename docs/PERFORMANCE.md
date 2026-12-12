@@ -11113,3 +11113,119 @@ movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-12 — phase 2, pass 104 (the denomination judgement: a sequence access whose element size differs from its block's width composes in bytes)
+
+No claim retires in this pass. What lands is
+the shared judgement the swap pair's blocked
+retirement measured from the other side: a
+sequence access whose element size differs
+from the element block's own width was
+composed in the block's element units. A bare
+`[Index(a)]` step in `seq_element_target` was
+uniformly judged as block-element units and
+the mismatch was never reconverted, so a
+byte-granularity sequence over a wider block
+walked one block element per step where it
+meant one access element — a `Vec<u64>`
+buffer read via `as_ptr` as `ptr::read::<[u8;
+8]>` printed its first two reads and stopped
+at the third byte step (`read of
+uninitialized place`), which stands at
+element index 2 of a two-element buffer.
+With the claims modelled the defect is
+masked; body-executed swap and the hashbrown
+rehash hit it through the same sequence
+machinery.
+
+The judgement is in `seq_element_target`'s
+single-index arm: when the block's recorded
+width — `elem_block_elem_size`, the recorded
+width else the recorded type's element size,
+the same evidence the `elem_block_projection`
+fold prices with, now factored into one
+helper the fold also calls — differs from
+the access's element size, the position
+composes in bytes outright, the base index by
+the block's width and the step by the
+access's size. It fires only over a block
+whose stored elements can serve the byte
+pricing (`seq_byte_denom_servable`: a
+handle-held element tuple whose recorded
+element type is a scalar at the block's
+width); a block whose positions the typed
+element paths already price — a
+memory-resident block a wide typed read
+composes over — keeps the element
+denomination. The sequence accessors price
+the byte composition from the block's stored
+elements first (the elements' flattened
+images are the position's bytes; scalar
+element blocks only — a pointer element's
+bytes are its address, whose reconstruction
+would lose the pointer's identity), then
+through the byte view; the stored-elements
+pricing leads because the byte view prices
+from the block's recorded layout, which a
+modelled buffer outgrows in place, so the
+view's storage can end before the block's
+own elements do. A shaped load's byte-sized
+lanes now carry their type into the sequence
+reads, as the shaped store's lane writes
+already carried theirs; wider lanes' reads
+stay untyped, and the byte-stream
+decomposition keeps its untyped reads —
+typing either repriced accesses that were
+already priced right (measured below).
+
+Verification in this pass: the new battery
+`driver_denom_pricing` is 5 passed / 0 failed
+against the release sysroot; its pin (the
+`[u8; 8]` read over a `Vec<u64>` buffer)
+fails on pristine main and passes here, and
+the other four are guards that pass on both
+(a byte copy over an i32 buffer, a byte copy
+into a u64 buffer, a wide-chunk copy over an
+i32 buffer, the swap chunk shape). The full
+suites were run on both trees for this pass
+(shared-pricing change): the driver suite is
+3,338 passed / 10 failed of 3,348 here
+against pristine main's 3,333 passed / 10
+failed of 3,343 — the totals reconcile
+(3,348 = 3,343 + the battery's 5) and the
+failure sets are identical (10 failures over
+9 names: the six `dir_entry` tests, one of
+them counted in two binaries, the `fmt`
+fn-def-value pair, and
+`into_iter_partial_consumption_drops`); the
+interp suite is 750 passed /
+0 failed on both trees. An earlier form of
+this pass also typed the wider shaped lanes
+and composed block-base targets through the
+judgement; the A/B caught three regressions
+in it (a `[u16; 2]` bump, a boxed slice's
+debug read, a sparse nested-array store),
+and the landed form is the narrowed one
+above, with the three tests green.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver (the bench
+helper does not build on current main): the
+readings sit in the previous passes' ranges.
+The judgement is a comparison on the
+sequence composition path, off the kernels'
+paths; no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 103 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.15 s | 12.19 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.17 s | 10.45 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.62x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
