@@ -928,6 +928,75 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The payload of a transparent one-field wrapper
+    /// value under the scalar leaf `kind` (see
+    /// `storage_byte`'s scalar arm): `value` is a
+    /// single-variant ADT value (variant 0) whose one
+    /// field is itself a scalar leaf -- a niche
+    /// newtype's stored form, whose storage is the
+    /// leaf's storage byte for byte. The measured
+    /// shapes are the `Cap` word of a `RawVec` header
+    /// (a `Uint` leaf) and the `NonNull` word of a
+    /// `Vec` / `String` header (a pointer leaf, peeled
+    /// only under the `Ptr` kind, whose layout
+    /// denominates that word).
+    ///
+    /// Anything else declines. A variant above 0 or a
+    /// field count other than one is a discriminated or
+    /// composite value, whose storage the scalar layout
+    /// does not denominate: pricing its field as the
+    /// whole storage reads a discriminant or a header
+    /// word as the leaf (a sorted `Vec`'s stored
+    /// elements and a derived equality over an
+    /// `Option` both met that mispricing when the peel
+    /// fired on any one-field `Enum`). A pointer
+    /// payload under a non-pointer kind declines for
+    /// the same reason: the kind does not denominate
+    /// the word it wraps.
+    fn scalar_wrapper_payload<'v>(
+        value: &'v Value,
+        kind: ByteScalar,
+    ) -> Option<&'v Value> {
+        let Value::Enum { variant, fields } = value else {
+            return None;
+        };
+        if *variant != 0 || fields.len() != 1 {
+            return None;
+        }
+        let field = &fields[0];
+        match field {
+            Value::Uninit
+            | Value::Bool(_)
+            | Value::Int(_)
+            | Value::Uint(_)
+            | Value::Float(_)
+            | Value::Float128(_) => Some(field),
+            Value::Ref(_)
+            | Value::FatRef { .. }
+            | Value::DynRef { .. }
+                if kind == ByteScalar::Ptr =>
+            {
+                Some(field)
+            }
+            _ => None,
+        }
+    }
+
+    /// The mutable payload of a transparent one-field
+    /// wrapper slot (see [`Self::scalar_wrapper_payload`]).
+    fn scalar_wrapper_payload_mut<'v>(
+        slot: &'v mut Value,
+        kind: ByteScalar,
+    ) -> Option<&'v mut Value> {
+        if Self::scalar_wrapper_payload(slot, kind).is_none() {
+            return None;
+        }
+        let Value::Enum { fields, .. } = slot else {
+            unreachable!()
+        };
+        Some(&mut fields[0])
+    }
+
     /// Read the byte at flat position `pos` of `value`'s
     /// storage under `layout` (see the byte view above).
     /// `None` when the position's layout is not fully recorded
@@ -949,16 +1018,18 @@ impl<'a> Interpreter<'a> {
                 if pos >= kind.width() {
                     return Some(Err(ByteVerdict::Outside(pos)));
                 }
-                // A one-field wrapper value under a scalar
-                // layout (a niche newtype the field-layout
-                // resolution reduced to its leaf -- see
-                // `field_byte_layout`): the wrapper's storage
-                // is its one field's, whichever of the two
-                // forms the slot holds.
-                if let Value::Enum { fields, .. } = value {
-                    if fields.len() == 1 {
-                        return self.storage_byte(&fields[0], layout, pos);
-                    }
+                // A transparent one-field wrapper value
+                // under a scalar layout (a niche newtype
+                // the field-layout resolution reduced to
+                // its leaf -- see `field_byte_layout`):
+                // the wrapper's storage is its one field's,
+                // whichever of the two forms the slot
+                // holds. Only the wrapper spelling peels
+                // (see `scalar_wrapper_payload`).
+                if let Some(field) =
+                    Self::scalar_wrapper_payload(value, *kind)
+                {
+                    return self.storage_byte(field, layout, pos);
                 }
                 let bits = scalar_bits_of_kind(value, *kind)
                     .or_else(|| self.pointer_scalar_bits(value, *kind))?;
@@ -1154,18 +1225,18 @@ impl<'a> Interpreter<'a> {
                 let splice = |bits: u128| -> u128 {
                     (bits & !(0xffu128 << shift)) | (u128::from(byte) << shift)
                 };
-                // A one-field wrapper slot under a scalar
-                // layout (see `storage_byte`): the splice
-                // lands in the wrapped field.
-                if let Value::Enum { fields, .. } = &mut *slot {
-                    if fields.len() == 1 {
-                        return self.splice_storage_byte(
-                            &mut fields[0],
-                            layout,
-                            pos,
-                            byte,
-                        );
-                    }
+                // A transparent one-field wrapper slot
+                // under a scalar layout (see
+                // `storage_byte`): the splice lands in
+                // the wrapped field. Only the wrapper
+                // spelling peels (see
+                // `scalar_wrapper_payload`).
+                if let Some(field) =
+                    Self::scalar_wrapper_payload_mut(slot, *kind)
+                {
+                    return self.splice_storage_byte(
+                        field, layout, pos, byte,
+                    );
                 }
                 // A pointer slot under the pointer layout
                 // (see `pointer_scalar_bits`): the byte
@@ -6440,6 +6511,17 @@ impl<'a> Interpreter<'a> {
                 Some(Value::Tuple(items))
             }
             Ty::Adt(name) => {
+                // The variant the byte splice below starts
+                // from: variant 0, except for a niche-encoded
+                // enum whose niche window is judged and holds
+                // no niche variant's pattern -- that value is
+                // the untagged variant, and its payload bytes
+                // must splice into that variant's skeleton (a
+                // niche enum has no tag bytes to re-form a
+                // variant-0 skeleton at the untagged variant,
+                // so the payload spliced nowhere and the value
+                // read back as the niche variant).
+                let mut skeleton_variant = 0;
                 if let Some(niche) = self.program().adt_niches.get(name) {
                     let width = usize::try_from(niche.tag_bits / 8).ok()?;
                     let off = usize::try_from(niche.niche_offset).ok()?;
@@ -6472,11 +6554,16 @@ impl<'a> Interpreter<'a> {
                             .unwrap_or_default();
                         return Some(Value::Enum { variant, fields });
                     }
+                    if judged {
+                        skeleton_variant = niche.untagged_variant;
+                    }
                 }
                 let rows = self.program().adt_field_layouts.get(name)?;
-                let row0 = rows.first()?;
+                let row0 = rows
+                    .get(skeleton_variant as usize)
+                    .or_else(|| rows.first())?;
                 let mut skeleton = Value::Enum {
-                    variant: 0,
+                    variant: skeleton_variant,
                     fields: vec![Value::Uninit; row0.len()],
                 };
                 let layout = ByteLayout::Adt(name.clone());
