@@ -4319,6 +4319,15 @@ impl<'a> Interpreter<'a> {
                         )
                         .map(Cow::Owned);
                 }
+                // A typed read at the base of an aggregate
+                // the requested type does not fit denotes
+                // the aggregate's first component (see
+                // `value_base_component`).
+                if let Some(t) = ty {
+                    if let Some(component) = self.value_base_component(&value, t) {
+                        return Ok(Cow::Owned(component));
+                    }
+                }
                 Ok(Cow::Owned(value))
             }
             Resolved::Static { .. } | Resolved::Alloc { .. } => {
@@ -5613,6 +5622,36 @@ impl<'a> Interpreter<'a> {
     /// at a `MaybeUninit` place yields that type's value (see
     /// [`Self::uninit_read_value`]); every other outcome --
     /// values and errors alike -- is the untyped read's.
+    /// The component a typed read at the base of an
+    /// aggregate value denotes: the aggregate's first
+    /// element (a tuple's element 0, an ADT value's field 0),
+    /// when that component fits the requested type and the
+    /// aggregate itself does not. A raw address at an
+    /// aggregate's base -- the address an element pointer
+    /// formed over an interned constant carries once it has
+    /// been flattened to an address, above all -- denotes
+    /// the storage the aggregate occupies, and a typed load
+    /// there loads the component the storage begins with,
+    /// exactly as a dereference of an element block's base
+    /// pointer denotes its first element (see the `Deref`
+    /// arm of place resolution). The component is judged in
+    /// the value model's own order, the order the addresses
+    /// were priced in. `None` for a base that is not an
+    /// aggregate, an aggregate with no first component, or a
+    /// first component the requested type does not fit --
+    /// the stored form stands for those, as before.
+    fn value_base_component(&self, value: &Value, ty: &Ty) -> Option<Value> {
+        if value_fits_ty(value, ty) {
+            return None;
+        }
+        let first = match value {
+            Value::Tuple(items) => items.first()?,
+            Value::Enum { fields, .. } => fields.first()?,
+            _ => return None,
+        };
+        value_fits_ty(first, ty).then(|| first.clone())
+    }
+
     pub(crate) fn read_resolved_typed(
         &self,
         frames: &[Frame],
@@ -6001,6 +6040,15 @@ impl<'a> Interpreter<'a> {
                         "<constant>".to_string(),
                         "constant aggregate".to_string(),
                     );
+                }
+                // A typed read at the base of an aggregate
+                // the requested type does not fit denotes
+                // the aggregate's first component (see
+                // `value_base_component`).
+                if let Some(t) = ty {
+                    if let Some(component) = self.value_base_component(&value, t) {
+                        return Ok(component);
+                    }
                 }
                 Ok(value)
             }

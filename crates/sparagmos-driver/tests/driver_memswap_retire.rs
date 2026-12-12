@@ -396,3 +396,31 @@ fn displaced_pointer_word_roundtrip() {
         "b: hello len: 5\n",
     );
 }
+/// A constant array's element 0, borrowed as a
+/// `Display` argument: the element pointer the
+/// borrow forms is flattened to the interned
+/// aggregate's base address on its way through
+/// the format machinery's raw data pointer, and
+/// the typed read at that address denotes the
+/// aggregate's first component, not the whole
+/// aggregate. On the base commit the MIR half
+/// stops with a type mismatch in assignment
+/// (expected `Int(I32)`, found tuple); the
+/// default half serves the modelled surface.
+/// Element 1 and a by-value read of element 0
+/// passed all along.
+#[test]
+fn const_array_first_element_display() {
+    assert_both(
+        "const_array_first_element_display",
+        r##"fn main() { let s = format!("{}", [3, 1, 4, 0, 2][0]); println!("{}", s); }
+"##,
+        "3\n",
+    );
+    assert_both(
+        "const_array_first_element_println",
+        r##"fn main() { println!("{}", [3, 1, 4, 0, 2][0]); }
+"##,
+        "3\n",
+    );
+}
