@@ -1620,38 +1620,28 @@ pub enum Builtin {
     /// swaps large values byte by byte through
     /// `MaybeUninit<[u8; N]>` chunk buffers; the byte view
     /// denominates those chunk dereferences against the
-    /// element storage, so over scalar-shaped storage (arrays,
-    /// tuples, structs, slice elements) the bodies now
-    /// exchange exactly. One earlier remainder is cured:
-    /// the bodies' non-overlap precondition prices its
-    /// captures through the type-erased `*const ()`
-    /// pointee, and a bare `Vec` place priced with that
-    /// leaf no longer denotes the element storage (the
-    /// erased capture names the header), so distinct
-    /// `Vec` locals pass the precondition. The
-    /// pointer-word remainder is measured one level
-    /// deeper and stays open: the byte view's
-    /// root-layout computation declines on a pointer
-    /// leaf, so no displaced access over a `String`
-    /// header is served; an experimental pointer layout
-    /// priced through the address model opened the
-    /// reads (both built forms of the header, the
-    /// `with_capacity` form's projected allocation
-    /// target included), but a successful displaced
-    /// read over a `String` local leaves a following
-    /// structural `len()` reading an address word, and
-    /// behind that wall a displaced chunk *write* over
-    /// a pointer-carrying local does not reach the
-    /// store the structural reads observe (the same
-    /// write over a plain scalar aggregate lands
-    /// exactly), so the body-served exchange is
-    /// unfaithful past the offset-zero word. A `Vec`
-    /// value's header positions also still denominate
-    /// in the element domain in the byte view, so a
-    /// chunk access at byte displacement over a `Vec`
-    /// local stops with an element index past the end
-    /// of the stored value. The swap itself is a
-    /// whole-value operation, so it is served directly
+    /// element storage, so the bodies exchange exactly over
+    /// scalar-shaped storage (arrays, tuples, structs, slice
+    /// elements) and over pointer-carrying storage alike,
+    /// and under a MIR sysroot the conversion diversion does
+    /// not engage (the claim retires there; see
+    /// `mir_std_mem_leaf_kind` for the full account). The
+    /// bodies' non-overlap precondition prices its captures
+    /// through the type-erased `*const ()` pointee, and a
+    /// bare `Vec` place priced with that leaf no longer
+    /// denotes the element storage (the erased capture names
+    /// the header), so distinct `Vec` locals pass the
+    /// precondition. The pointer word is served by the byte
+    /// view's pointer leaf (its storage is the address word,
+    /// priced through the address model, with the
+    /// identity-intern and place-rooted prices declined);
+    /// a `Vec` header's chunk positions, denominated in the
+    /// root local's recorded element size, are respelled as
+    /// byte displacements in the byte view's position
+    /// walks, and a view span's root layout denominates a
+    /// bare ADT birth by the instance the target's evidence
+    /// names. The builtin serves the default configuration:
+    /// the swap is a whole-value operation, served directly
     /// over the elements the pointers denote.
     SwapNonoverlapping,
     /// `core::slice::rotate::ptr_rotate_gcd(left, mid, right)`

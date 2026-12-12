@@ -1126,14 +1126,19 @@ mod tests {
     /// The leaf tranche: the memory / pointer
     /// leaves, `Default::default`, `hint::must_use`
     /// and the `FnPtr` leaves retire under a MIR
-    /// sysroot; the swap pair, the rotation
-    /// branches stay claimed. The `FromStr` claim
-    /// measured with the tranche retired later
-    /// (pass 101), once the type conversion learned
-    /// to evaluate a named constant as an array
-    /// length; the `dyn Any` leaves measured with
-    /// them retired later still (pass 102; see
-    /// `mir_std_retires_dyn_any_family`).
+    /// sysroot; the rotation branches stay
+    /// claimed. The `FromStr` claim measured with
+    /// the tranche retired later (pass 101), once
+    /// the type conversion learned to evaluate a
+    /// named constant as an array length; the
+    /// `dyn Any` leaves measured with them retired
+    /// later still (pass 102; see
+    /// `mir_std_retires_dyn_any_family`); the swap
+    /// pair retired latest of all (pass 105), once
+    /// pointer leaves had their own byte-layout
+    /// kind and the denomination judgement priced
+    /// byte-granularity accesses over element
+    /// blocks in bytes (pass 104).
     #[test]
     fn mir_std_retires_leaf_tranche() {
         assert!(mir_std_retires_claim("std::mem::drop"));
@@ -1151,8 +1156,8 @@ mod tests {
         assert!(mir_std_retires_claim(
             "std::ops::FnPtr::from_ptr"
         ));
-        assert!(!mir_std_retires_claim("std::mem::swap"));
-        assert!(!mir_std_retires_claim(
+        assert!(mir_std_retires_claim("std::mem::swap"));
+        assert!(mir_std_retires_claim(
             "std::ptr::swap_nonoverlapping"
         ));
         assert!(!mir_std_retires_claim(

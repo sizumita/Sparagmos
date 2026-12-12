@@ -95,6 +95,24 @@ impl<'a> Interpreter<'a> {
                 }
                 ByteLayout::Fields(fields, usize::try_from(total).ok()?)
             }
+            Ty::Ref(pointee) => {
+                // A pointer's storage is its address word,
+                // priced through the address model (see
+                // `pointer_scalar_bits`); a fat pointer's is
+                // the address word and the metadata word in
+                // sequence.
+                let word = ByteLayout::Scalar(ByteScalar::Ptr);
+                let fat = match &**pointee {
+                    Ty::Slice(_) | Ty::Str => true,
+                    Ty::Adt(name) => name.starts_with("dyn "),
+                    _ => false,
+                };
+                if fat {
+                    ByteLayout::Seq(Box::new(word), 8, 2)
+                } else {
+                    word
+                }
+            }
             Ty::Adt(name) => ByteLayout::Adt(
                 // The IR's ADT types carry only the
                 // definition's name, while the layout tables
@@ -261,6 +279,17 @@ impl<'a> Interpreter<'a> {
         if self.program().adt_field_layouts.contains_key(tag) || self.adt_is_union(tag)
         {
             return Some(ByteLayout::Adt(tag.to_string()));
+        }
+        // A pointer tag: the pointer's storage is its
+        // address word (see the `Ty::Ref` arm of
+        // `byte_layout_of_ty`), a fat pointer's the
+        // address and metadata words in sequence.
+        if let Some(pointee) = pointer_tag_pointee(tag) {
+            let word = ByteLayout::Scalar(ByteScalar::Ptr);
+            if pointer_tag_fat(pointee) {
+                return Some(ByteLayout::Seq(Box::new(word), 8, 2));
+            }
+            return Some(word);
         }
         None
     }
@@ -732,13 +761,79 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
+        // A displaced position spelled as a leading element
+        // step followed only by view steps: the pointer
+        // arithmetic that formed the target denominated its
+        // displacement in the root's recorded element size
+        // (a `Vec` local's buffer element size above all),
+        // where the same arithmetic over a root with no such
+        // record spells a byte displacement. The trailing
+        // views denominate the position's own type (a byte
+        // chunk of the root's flat storage), not an element
+        // of the root's sequence, so the step counts elements
+        // of the root's element size across the root's flat
+        // storage -- the denomination the address walk gives
+        // the same spelling (see `target_address`'s place
+        // arm, which prices it off the place's slot once the
+        // buffer reading declines).
+        if !projection
+            .iter()
+            .any(|s| matches!(s, RefProj::ByteOffset(_)))
+        {
+            if let Some((RefProj::Index(k), rest)) =
+                projection.split_first()
+            {
+                if !rest.is_empty()
+                    && rest
+                        .iter()
+                        .all(|s| matches!(s, RefProj::View(_)))
+                {
+                    // Only the header denomination fires
+                    // here: a `Vec`-shaped root, whose
+                    // element tag the conversion recorded.
+                    // An array-shaped root's index step
+                    // denominates the array's own elements,
+                    // which the ordinary paths price (a
+                    // bulk access over an element block
+                    // spells its positions in the sequence's
+                    // elements, not in a header's record).
+                    let elem_size = match base_ty {
+                        Ty::Adt(name) => {
+                            let elem_tag = vec_elem_tag(name)?;
+                            let elem =
+                                crate::builtins::ty_from_tag(&elem_tag)?;
+                            self.ty_size_full(&elem)?
+                        }
+                        _ => return None,
+                    };
+                    let disp = i128::try_from(*k)
+                        .ok()?
+                        .checked_mul(i128::from(elem_size))?;
+                    let flat = disp.checked_add(extra)?;
+                    if flat < 0 {
+                        return Some(Err(flat));
+                    }
+                    return Some(Ok(usize::try_from(flat).ok()?));
+                }
+            }
+            return None;
+        }
         let at = projection
             .iter()
             .position(|s| matches!(s, RefProj::ByteOffset(_)))?;
         let RefProj::ByteOffset(disp) = projection[at] else {
             unreachable!()
         };
-        if !projection[at + 1..].is_empty() {
+        // Steps after the displacement other than views
+        // would move within the displaced storage, which
+        // this flat position does not denominate; a view
+        // step only denominates the position's type (the
+        // chunk a bulk access reads there), so a tail of
+        // views keeps the position.
+        if !projection[at + 1..]
+            .iter()
+            .all(|s| matches!(s, RefProj::View(_)))
+        {
             return None;
         }
         let (off, ..) = self.projection_storage_offset(base_ty, &projection[..at])?;
@@ -747,6 +842,90 @@ impl<'a> Interpreter<'a> {
             return Some(Err(flat));
         }
         Some(Ok(usize::try_from(flat).ok()?))
+    }
+
+    /// The bits of a pointer value under the address-word
+    /// scalar layout (see the pointer arms of
+    /// [`Self::byte_layout_of_ty`] and
+    /// [`Self::byte_layout_of_tag`]): a pointer's storage
+    /// bytes are its address's, priced through the address
+    /// model exactly as a pointer flattening prices them
+    /// (see `flatten_scalar`'s pointer arm, which likewise
+    /// prices with no frames at hand). Only the address-word
+    /// kind prices a pointer value; a pointer under any
+    /// other scalar kind, and any non-pointer value, declines.
+    fn pointer_scalar_bits(&self, value: &Value, kind: ByteScalar) -> Option<u128> {
+        if kind != ByteScalar::Ptr {
+            return None;
+        }
+        // A pointer rooted at a place is not priced either:
+        // its address is a frame slot's, and whether the
+        // value the pointer denotes has a byte image at that
+        // address depends on frame state (the slot promotion
+        // the framed address walk performs when the address
+        // escapes) that this frameless view cannot perform
+        // or verify. A composition built on such a price
+        // replaces a working place reference with an address
+        // whose storage may hold no image of the value, and
+        // the reads that follow it silently read the wrong
+        // storage. The structural paths keep the value.
+        if pointer_root_is_place(value) {
+            return None;
+        }
+        // A pointer into the middle of its root's storage
+        // is not priced either: the frameless walk prices
+        // the projection off the root's recorded shape
+        // alone, and where that shape's denomination of
+        // the steps differs from the framed walk's (a node
+        // handle's interior pointer into a node's key
+        // storage is the measured case) the composed bytes
+        // carry a word that names a neighbouring field,
+        // and a structural read that follows the
+        // composition walks to the wrong storage. A
+        // pointer at its root's base -- the header fields
+        // the swap bodies exchange -- carries no
+        // projection to misprice.
+        if pointer_projection_nonempty(value) {
+            return None;
+        }
+        match value {
+            Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. } => {
+                let addr = self.pointer_address(&[], value, None)?;
+                // A price the address model reached only by
+                // interning the pointer value itself (a target
+                // the structural walk cannot denominate -- a
+                // place in a frame this view cannot see) is an
+                // identity for address-observing machinery:
+                // it resolves back to the pointer value, never
+                // to the pointee, so a byte composition built
+                // on it would replace a working reference with
+                // a pointer to itself. The byte view declines
+                // those bytes and the structural paths keep
+                // the value. An interned *data* value (the
+                // pointee's own bytes pooled as a constant)
+                // never equals the pointer value, so real
+                // carve prices through the const region pass.
+                let identity = {
+                    let ranges = self.const_ranges.borrow();
+                    match ranges.range(..=addr).next_back() {
+                        Some((base, (key, size)))
+                            if addr < base + size =>
+                        {
+                            self.const_values
+                                .borrow()
+                                .get(key)
+                                .is_some_and(|stored| stored == value)
+                        }
+                        _ => false,
+                    }
+                };
+                if identity {
+                    return None;
+                }
+                Some(u128::from(addr))
+            }
+            _ => None,
+        }
     }
 
     /// Read the byte at flat position `pos` of `value`'s
@@ -770,7 +949,19 @@ impl<'a> Interpreter<'a> {
                 if pos >= kind.width() {
                     return Some(Err(ByteVerdict::Outside(pos)));
                 }
-                let bits = scalar_bits_of_kind(value, *kind)?;
+                // A one-field wrapper value under a scalar
+                // layout (a niche newtype the field-layout
+                // resolution reduced to its leaf -- see
+                // `field_byte_layout`): the wrapper's storage
+                // is its one field's, whichever of the two
+                // forms the slot holds.
+                if let Value::Enum { fields, .. } = value {
+                    if fields.len() == 1 {
+                        return self.storage_byte(&fields[0], layout, pos);
+                    }
+                }
+                let bits = scalar_bits_of_kind(value, *kind)
+                    .or_else(|| self.pointer_scalar_bits(value, *kind))?;
                 Some(Ok(StorageByte::Byte((bits >> (8 * pos)) as u8)))
             }
             ByteLayout::Seq(elem, elem_size, count) => {
@@ -963,6 +1154,45 @@ impl<'a> Interpreter<'a> {
                 let splice = |bits: u128| -> u128 {
                     (bits & !(0xffu128 << shift)) | (u128::from(byte) << shift)
                 };
+                // A one-field wrapper slot under a scalar
+                // layout (see `storage_byte`): the splice
+                // lands in the wrapped field.
+                if let Value::Enum { fields, .. } = &mut *slot {
+                    if fields.len() == 1 {
+                        return self.splice_storage_byte(
+                            &mut fields[0],
+                            layout,
+                            pos,
+                            byte,
+                        );
+                    }
+                }
+                // A pointer slot under the pointer layout
+                // (see `pointer_scalar_bits`): the byte
+                // splices into the address word, and the
+                // slot takes the raw-address form of the
+                // spliced word -- the form an
+                // integer-to-pointer cast produces, which
+                // the address model resolves back to the
+                // storage the word names. A slot holding
+                // the address as a bare word (the form a
+                // byte construction leaves) splices the
+                // same way; a fat pointer's slot declines,
+                // as its metadata word is not this layout's
+                // to rewrite.
+                if *kind == ByteScalar::Ptr {
+                    let bits = match &*slot {
+                        Value::Ref(_) => {
+                            self.pointer_scalar_bits(slot, *kind)?
+                        }
+                        Value::Uint(u) => *u,
+                        Value::Uninit => 0,
+                        _ => return None,
+                    };
+                    let next = splice(bits);
+                    *slot = Value::Ref(RefTarget::Address(next as u64));
+                    return Some(Ok(()));
+                }
                 match (kind, &*slot) {
                     (ByteScalar::Int(t), Value::Int(i)) => {
                         let bits = t.bits();
@@ -1798,17 +2028,17 @@ impl<'a> Interpreter<'a> {
     /// record its creation point left in the allocation
     /// table -- the same three sources the `MaybeUninit`
     /// entry gate consults.
-    pub(crate) fn byte_view_base<'t>(
+    pub(crate) fn byte_view_base(
         &self,
         frames: &[Frame],
-        target: &'t Resolved,
-    ) -> Option<(&'t Vec<RefProj>, Value, Ty, String, String)> {
+        target: &Resolved,
+    ) -> Option<(Vec<RefProj>, Value, Ty, String, String)> {
         self.with_byte_view_base(
             frames,
             target,
             |projection, base, base_ty, func, place_desc| {
                 Some((
-                    projection,
+                    projection.clone(),
                     base.clone(),
                     base_ty.clone(),
                     func.to_string(),
@@ -1872,7 +2102,10 @@ impl<'a> Interpreter<'a> {
 
     /// [`Self::byte_view_base`] with the base value borrowed
     /// from its store for the duration of the walk `f`
-    /// performs, instead of cloned out of it. The byte view's
+    /// performs, instead of cloned out of it. (The projection
+    /// the walk sees may be a respelling of the target's own:
+    /// see the element-spelled displacement in the `Place`
+    /// arm.) The byte view's
     /// read walks run on every byte-priced access, and an
     /// owned base clones the whole aggregate or allocation
     /// each time -- a shaped load over a large allocation (a
@@ -1885,11 +2118,11 @@ impl<'a> Interpreter<'a> {
     /// inspections of the base value and the program's layout
     /// tables), exactly as the borrowed root walk of
     /// `pointer_crossed_target` relies on.
-    pub(crate) fn with_byte_view_base<'t, R>(
+    pub(crate) fn with_byte_view_base<R>(
         &self,
         frames: &[Frame],
-        target: &'t Resolved,
-        f: impl FnOnce(&'t Vec<RefProj>, &Value, &Ty, &str, &str) -> Option<R>,
+        target: &Resolved,
+        f: impl FnOnce(&Vec<RefProj>, &Value, &Ty, &str, &str) -> Option<R>,
     ) -> Option<R> {
         match target {
             Resolved::Place {
@@ -1923,6 +2156,33 @@ impl<'a> Interpreter<'a> {
                     declared_ty
                 };
                 let base_ty = self.byte_view_place_base_ty(body, *local, base_ty);
+                // A displaced position over this place spelled
+                // as a leading element step followed only by
+                // view steps: the pointer arithmetic that
+                // formed the target denominated its
+                // displacement in the local's recorded element
+                // size (a `Vec` local's buffer element size
+                // above all), where the same arithmetic over a
+                // local with no such record spells a byte
+                // displacement. The trailing views denominate
+                // the position's own type (a byte chunk of the
+                // place's flat storage), so the step denotes
+                // the flat displacement it counts to, and the
+                // walk below prices the byte spelling -- the
+                // same denomination the address walk gives
+                // this spelling once its buffer reading
+                // declines (see `byte_view_position`).
+                let elem_spelled = displaced_index_projection(
+                    projection,
+                    body.local_elem_sizes
+                        .get(*local)
+                        .copied()
+                        .flatten(),
+                );
+                let projection = match &elem_spelled {
+                    Some(spelled) => spelled,
+                    None => projection,
+                };
                 f(
                     projection,
                     &base,
@@ -2133,7 +2393,7 @@ impl<'a> Interpreter<'a> {
                 {
                     let layout = self.byte_layout_of_ty(&base_ty)?;
                     let pos = match self
-                        .byte_view_position(&base_ty, projection, 0)?
+                        .byte_view_position(&base_ty, &projection, 0)?
                     {
                         Ok(p) => p,
                         Err(_) => return None,
@@ -2272,9 +2532,9 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
-        let (pos, ..) = self.projection_storage_offset(&base_ty, projection)?;
+        let (pos, ..) = self.projection_storage_offset(&base_ty, &projection)?;
         let position_value =
-            project_value(base.clone(), projection, &func, &place_desc).ok()?;
+            project_value(base.clone(), &projection, &func, &place_desc).ok()?;
         // A position value that already IS a value of the
         // shape's own kind is the plain load. One that merely
         // flattens under the shape (an unsigned integer under
@@ -2707,9 +2967,9 @@ impl<'a> Interpreter<'a> {
         let mut nested_vec: Option<(Vec<RefProj>, Value, Ty)> = None;
         let nested_projection: Vec<RefProj>;
         let projection: &[RefProj] = if is_vec_adt_ty(&base_ty) {
-            projection
+            &projection
         } else {
-            match self.nested_vec_rebase(&base, &base_ty, projection) {
+            match self.nested_vec_rebase(&base, &base_ty, &projection) {
                 Some((head, rest, vec_value, array_ty, root_base, root_ty)) => {
                     nested_projection = rest;
                     nested_vec = Some((head, root_base, root_ty));
@@ -2717,7 +2977,7 @@ impl<'a> Interpreter<'a> {
                     base_ty = array_ty;
                     &nested_projection
                 }
-                None => projection,
+                None => &projection,
             }
         };
         // A shaped store over a Vec place whose position the
@@ -2753,7 +3013,7 @@ impl<'a> Interpreter<'a> {
             .iter()
             .any(|s| matches!(s, RefProj::ByteOffset(_)))
         {
-            match self.byte_view_position(&base_ty, projection, 0)? {
+            match self.byte_view_position(&base_ty, &projection, 0)? {
                 Ok(p) => p,
                 Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
@@ -2776,7 +3036,7 @@ impl<'a> Interpreter<'a> {
             // store) keeps the whole-value store.
             let (off, pos_ty, pos_size) = self.projection_storage_offset(&base_ty, projection)?;
             let position_value =
-                project_value(base.clone(), projection, &func, &place_desc).ok()?;
+                project_value(base.clone(), &projection, &func, &place_desc).ok()?;
             let wider_scalar = matches!(
                 (&pos_ty, &position_value),
                 (Some(t), Value::Int(_) | Value::Uint(_) | Value::Float(_) | Value::Float128(_) | Value::Bool(_))
@@ -3142,7 +3402,7 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
-        let pos = match self.byte_view_position(&base_ty, projection, 0)? {
+        let pos = match self.byte_view_position(&base_ty, &projection, 0)? {
             Ok(p) => p,
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
@@ -3370,11 +3630,11 @@ impl<'a> Interpreter<'a> {
     /// stored with a small value is indistinguishable from
     /// a byte, and pricing it as one corrupts the element
     /// paths' storage.
-    fn byte_rule_base<'t>(
+    fn byte_rule_base(
         &self,
         frames: &[Frame],
-        target: &'t Resolved,
-    ) -> Option<(&'t Vec<RefProj>, Value, Ty, String, String)> {
+        target: &Resolved,
+    ) -> Option<(Vec<RefProj>, Value, Ty, String, String)> {
         let Resolved::Alloc { id, projection } = target else {
             return None;
         };
@@ -3388,7 +3648,7 @@ impl<'a> Interpreter<'a> {
             .map(|f| f.func.clone())
             .unwrap_or_else(|| "<allocation>".to_string());
         Some((
-            projection,
+            projection.clone(),
             base,
             base_ty,
             func,
@@ -3420,7 +3680,7 @@ impl<'a> Interpreter<'a> {
         self.byte_view_compose_load(
             frames,
             target,
-            projection,
+            &projection,
             &base,
             &base_ty,
             func,
@@ -3969,7 +4229,7 @@ impl<'a> Interpreter<'a> {
         else {
             return false;
         };
-        if !projection_denotes_root(projection) {
+        if !projection_denotes_root(&projection) {
             return false;
         }
         let root_width = match self.byte_layout_of_ty(&root_ty) {
@@ -4000,7 +4260,7 @@ impl<'a> Interpreter<'a> {
     ) -> Option<Vec<u8>> {
         let (projection, _, root_ty, _, _) =
             self.byte_view_base(frames, target)?;
-        if !projection_denotes_root(projection) {
+        if !projection_denotes_root(&projection) {
             return None;
         }
         let layout = self.byte_layout_of_ty(&root_ty)?;
@@ -4044,7 +4304,7 @@ impl<'a> Interpreter<'a> {
         else {
             return false;
         };
-        if !projection_denotes_root(projection) {
+        if !projection_denotes_root(&projection) {
             return false;
         }
         match self.byte_layout_of_ty(&root_ty) {
@@ -4087,7 +4347,7 @@ impl<'a> Interpreter<'a> {
             else {
                 return false;
             };
-            if projection_denotes_root(projection) {
+            if projection_denotes_root(&projection) {
                 let root_kind = match self.byte_layout_of_ty(&root_ty) {
                     Some(ByteLayout::Scalar(kind)) => kind,
                     _ => return false,
@@ -4128,7 +4388,7 @@ impl<'a> Interpreter<'a> {
         else {
             return false;
         };
-        if !projection_denotes_root(projection) {
+        if !projection_denotes_root(&projection) {
             return false;
         }
         let root_width = match self.byte_layout_of_ty(&root_ty) {
@@ -6689,6 +6949,57 @@ impl<'a> Interpreter<'a> {
     /// type of the value the whole projection denotes, for
     /// the caller's construction (read) and byte extraction
     /// (write).
+    /// The element size conversion recorded for a place
+    /// target's root local (see `ir::Body::local_elem_sizes`):
+    /// the denomination a leading element step over the
+    /// place's storage counts in. `None` for non-place
+    /// targets and locals with no record.
+    fn place_root_elem_size(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> Option<u64> {
+        let Resolved::Place {
+            frame_pos, local, ..
+        } = target
+        else {
+            return None;
+        };
+        let frame = frames.get(*frame_pos)?;
+        let body = self.program().functions.get(&frame.func)?;
+        body.local_elem_sizes.get(*local).copied().flatten()
+    }
+
+    /// The size conversion recorded for a place target's
+    /// root local (see `ir::Body::local_sizes`, with the
+    /// root field-layout entry as its companion source, as
+    /// in `byte_view_place_base_ty`). `None` for non-place
+    /// targets and locals with no record.
+    fn place_root_size(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> Option<u64> {
+        let Resolved::Place {
+            frame_pos, local, ..
+        } = target
+        else {
+            return None;
+        };
+        let frame = frames.get(*frame_pos)?;
+        let body = self.program().functions.get(&frame.func)?;
+        body.local_sizes
+            .get(*local)
+            .copied()
+            .flatten()
+            .or_else(|| {
+                body.local_field_layouts
+                    .get(*local)
+                    .and_then(|m| m.get(&Vec::new()))
+                    .map(|&(size, _)| size)
+            })
+    }
+
     fn view_span(
         &self,
         frames: &[Frame],
@@ -6703,8 +7014,17 @@ impl<'a> Interpreter<'a> {
         }
         // The birth storage's size, by the full walk: a
         // tuple birth's size is its layout's total, which the
-        // direct walk does not size (see `ty_size_full`).
-        let birth_size = usize::try_from(self.ty_size_full(&birth)?).ok()?;
+        // direct walk does not size (see `ty_size_full`). A
+        // bare ADT birth the walk cannot size (a `Vec` birth
+        // above all: the name alone names no instance) takes
+        // the size conversion recorded for the root local,
+        // the same evidence `byte_view_place_base_ty`
+        // consults.
+        let birth_size = usize::try_from(
+            self.ty_size_full(&birth)
+                .or_else(|| self.place_root_size(frames, target))?,
+        )
+        .ok()?;
         let mut ty: Option<Ty> = Some(birth);
         let mut off: usize = 0;
         let mut size: Option<usize> = Some(birth_size);
@@ -6781,6 +7101,35 @@ impl<'a> Interpreter<'a> {
                 }
                 RefProj::Index(k) => {
                     let cur = ty.as_ref()?;
+                    // A leading element step over an ADT
+                    // birth: the pointer arithmetic that
+                    // formed the target denominated its
+                    // displacement in the root local's
+                    // recorded element size (a `Vec` local's
+                    // buffer element size above all), where
+                    // the same arithmetic over a root with
+                    // no such record spells a byte
+                    // displacement. The step denotes the
+                    // flat displacement it counts to across
+                    // the birth's storage -- the steps after
+                    // it (the recorded views) denominate the
+                    // position's own type and span, as after
+                    // a byte displacement -- so the walk
+                    // moves the offset and keeps the
+                    // denomination, exactly as the
+                    // `ByteOffset` arm does. An ADT birth
+                    // whose root records no element size
+                    // declines, as before.
+                    if n == 0 && matches!(cur, Ty::Adt(_)) {
+                        if let Some(es) =
+                            self.place_root_elem_size(frames, target)
+                        {
+                            let es =
+                                usize::try_from(es).ok()?;
+                            off = off.checked_add(k.checked_mul(es)?)?;
+                            continue;
+                        }
+                    }
                     match cur {
                         Ty::Array(elem, _) | Ty::Slice(elem) => {
                             let es =
@@ -6882,6 +7231,234 @@ impl<'a> Interpreter<'a> {
     /// when the view does not judge the target; a judged
     /// uninitialised byte in the span is the read's error,
     /// as on the foreign path.
+    /// The byte layout of a view target's birth storage
+    /// (see `view_read` / `view_write`): the birth type's own
+    /// layout, with a bare ADT birth denominated by the one
+    /// instance the target's evidence names. The IR's ADT
+    /// types carry only the definition's name, and
+    /// `byte_layout_of_ty` denominates the layout by the one
+    /// instance the name denotes program-wide; a name several
+    /// instances share (a program holding both a `Vec<i32>`
+    /// and a `Vec<u8>`) keeps the bare name, whose field rows
+    /// no table records, and the storage walk declines every
+    /// byte of the header. The target's own evidence decides
+    /// the instance, as `byte_view_place_base_ty` decides a
+    /// base type: the root body's recorded instance name for
+    /// the definition first, then the one instance spanning
+    /// the root's recorded size. (The base-type resolution
+    /// keeps `Vec` locals bare because its positions are
+    /// denominated in the buffer and identity domains; a
+    /// view span denominates the header's own storage, whose
+    /// layout is the instance's.)
+    fn view_birth_layout(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        birth: &Ty,
+    ) -> Option<ByteLayout> {
+        let layout = self.byte_layout_of_ty(birth)?;
+        let ByteLayout::Adt(name) = &layout else {
+            return Some(layout);
+        };
+        if self
+            .program()
+            .adt_field_layouts
+            .contains_key(name.as_str())
+        {
+            return Some(layout);
+        }
+        let instance = self.view_root_instance(frames, target, name)?;
+        Some(ByteLayout::Adt(instance))
+    }
+
+    /// The recorded instance a view target's root evidence
+    /// names for the bare ADT definition `name` (see
+    /// `view_birth_layout`): the instance the root local's
+    /// body recorded for the definition; among the instances
+    /// spanning the root's recorded size, the one the root's
+    /// recorded element size names by its first generic
+    /// argument; or one of several still standing when they
+    /// all price the storage's bytes identically. `None`
+    /// when no evidence decides.
+    fn view_root_instance(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        name: &str,
+    ) -> Option<String> {
+        if let Resolved::Place { frame_pos, .. } = target {
+            if let Some(frame) = frames.get(*frame_pos) {
+                if let Some(body) =
+                    self.program().functions.get(&frame.func)
+                {
+                    if let Some(instance) =
+                        body.adt_instance_names.get(name)
+                    {
+                        return Some(instance.clone());
+                    }
+                }
+            }
+        }
+        let size = self
+            .ty_size_full(&Ty::Adt(name.to_string()))
+            .or_else(|| self.place_root_size(frames, target))?;
+        // The instances of the definition spanning the
+        // root's size. The body's record above withholds a
+        // definition the body mentions under two
+        // instantiations, and the size alone can leave
+        // several standing (a `Vec<i32>` and a `Vec<u64>`
+        // header both span 24 bytes), so the candidates
+        // narrow by the root's own evidence before any is
+        // named.
+        let mut candidates: Vec<String> = self
+            .program()
+            .adt_layouts
+            .iter()
+            .filter(|(key, &(total, _))| {
+                total == size
+                    && key.split('<').next().unwrap_or(key.as_str())
+                        == name
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        if candidates.len() == 1 {
+            return candidates.pop();
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        // The root local's recorded element size names the
+        // element type the positions over this root are
+        // denominated in; an instance whose first generic
+        // argument sizes to it is the root's own (a `Vec`
+        // local's record is its buffer element's size).
+        if let Some(elem) = self.place_root_elem_size(frames, target) {
+            let narrowed: Vec<String> = candidates
+                .iter()
+                .filter(|key| {
+                    self.instance_first_arg_size(key) == Some(elem)
+                })
+                .cloned()
+                .collect();
+            if narrowed.len() == 1 {
+                return narrowed.into_iter().next();
+            }
+            if !narrowed.is_empty() {
+                candidates = narrowed;
+            }
+        }
+        // Several candidates still standing decide the
+        // layout only if they price every byte of the
+        // storage identically -- same field rows, and every
+        // field's tag pricing the same byte shape -- in
+        // which case the choice among them cannot change a
+        // byte the walk reads or writes. Anything else
+        // declines, as an ambiguous name did before.
+        let first = candidates[0].clone();
+        let key = self.instance_byte_shape_key(&first)?;
+        if candidates[1..].iter().all(|other| {
+            self.instance_byte_shape_key(other).as_deref()
+                == Some(key.as_str())
+        }) {
+            return Some(first);
+        }
+        None
+    }
+
+    /// The size of an instance key's first generic
+    /// argument (`std::vec::Vec<i32>` -> the size of
+    /// `i32`), priced through the tag conversion.
+    /// `None` when the key carries no argument or the
+    /// argument does not price.
+    fn instance_first_arg_size(&self, key: &str) -> Option<u64> {
+        let args = key.split_once('<')?.1.strip_suffix('>')?;
+        let mut depth = 0i32;
+        let mut end = args.len();
+        for (i, c) in args.char_indices() {
+            match c {
+                '<' => depth += 1,
+                '>' => depth -= 1,
+                ',' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let arg = args[..end].trim();
+        let ty = crate::builtins::ty_from_tag(arg)?;
+        self.ty_size_full(&ty)
+    }
+
+    /// A canonical key for the byte shape an ADT
+    /// instance's storage prices at: its field rows
+    /// (offsets and sizes per variant) with every
+    /// field's tag priced to its byte layout's shape
+    /// key (see `byte_layout_shape_key`). Two instances
+    /// with the same key denominate the same bytes the
+    /// same way. `None` when a field's tag prices no
+    /// layout.
+    fn instance_byte_shape_key(&self, name: &str) -> Option<String> {
+        let rows = self.program().adt_field_layouts.get(name)?;
+        let mut out = String::new();
+        for (variant, row) in rows.iter().enumerate() {
+            out.push('[');
+            for (field, &(off, size)) in row.iter().enumerate() {
+                let tag = self.adt_field_tag(name, variant, field)?;
+                let layout = self.byte_layout_of_tag(&tag)?;
+                out.push_str(&format!(
+                    "{off}:{size}:{};",
+                    self.byte_layout_shape_key(&layout, 0)?
+                ));
+            }
+            out.push(']');
+        }
+        Some(out)
+    }
+
+    /// A canonical key for a byte layout's shape (see
+    /// `instance_byte_shape_key`): scalars by their
+    /// kind key, sequences and field lists recursively,
+    /// an ADT leaf by its instance's own shape key
+    /// (bounded, so recursive types terminate).
+    fn byte_layout_shape_key(
+        &self,
+        layout: &ByteLayout,
+        depth: usize,
+    ) -> Option<String> {
+        Some(match layout {
+            ByteLayout::Scalar(kind) => {
+                let (class, bits) = scalar_kind_key(*kind);
+                format!("s{class}:{bits}")
+            }
+            ByteLayout::Seq(elem, size, count) => format!(
+                "q[{};{size}x{count}]",
+                self.byte_layout_shape_key(elem, depth)?
+            ),
+            ByteLayout::Fields(fields, total) => {
+                let mut out = format!("f{total}[");
+                for (off, size, field) in fields {
+                    out.push_str(&format!(
+                        "{off}:{size}:{};",
+                        self.byte_layout_shape_key(field, depth)?
+                    ));
+                }
+                out.push(']');
+                out
+            }
+            ByteLayout::Adt(name) => {
+                if depth >= 3 {
+                    format!("a{name}")
+                } else {
+                    format!(
+                        "a{{{}}}",
+                        self.instance_byte_shape_key(name)?
+                    )
+                }
+            }
+        })
+    }
+
     pub(crate) fn view_read(
         &self,
         frames: &[Frame],
@@ -6909,7 +7486,7 @@ impl<'a> Interpreter<'a> {
         }
         let size = value_size;
         let root = self.target_root_value(frames, target)?;
-        let layout = self.byte_layout_of_ty(&birth)?;
+        let layout = self.view_birth_layout(frames, target, &birth)?;
         let mut bytes = Vec::with_capacity(size);
         for i in 0..size {
             match self.foreign_byte(&root, &layout, off + i)? {
@@ -6967,7 +7544,7 @@ impl<'a> Interpreter<'a> {
         let size = value_size;
         let bytes = self.written_value_bytes(value, &leaf, size)?;
         let root = self.target_root_value(frames, target)?;
-        let layout = self.byte_layout_of_ty(&birth)?;
+        let layout = self.view_birth_layout(frames, target, &birth)?;
         let mut composed = root;
         for (i, b) in bytes.iter().enumerate() {
             let Some(b) = b else { continue };
@@ -7608,6 +8185,99 @@ pub(crate) fn scalar_shape_of_tag(tag: &str) -> Option<ScalarShape> {
     }
 }
 
+/// A displaced projection spelled as a leading element
+/// step followed only by view steps, respelled as the byte
+/// displacement it denotes under the root's recorded
+/// element size (see the `Place` arm of
+/// `Interpreter::with_byte_view_base`). `None` when the
+/// projection is not of that form, already carries a byte
+/// displacement, or no element size denominates the step.
+fn displaced_index_projection(
+    projection: &[RefProj],
+    elem_size: Option<u64>,
+) -> Option<Vec<RefProj>> {
+    if projection
+        .iter()
+        .any(|s| matches!(s, RefProj::ByteOffset(_)))
+    {
+        return None;
+    }
+    let (RefProj::Index(k), rest) = projection.split_first()? else {
+        return None;
+    };
+    if rest.is_empty()
+        || !rest.iter().all(|s| matches!(s, RefProj::View(_)))
+    {
+        return None;
+    }
+    let width = elem_size.filter(|w| *w > 0)?;
+    let disp = i128::try_from(*k).ok()?.checked_mul(i128::from(width))?;
+    let mut out = Vec::with_capacity(rest.len() + 1);
+    out.push(RefProj::ByteOffset(disp));
+    out.extend_from_slice(rest);
+    Some(out)
+}
+
+/// Whether the pointer `value` (under any one-field
+/// wrappers) denotes a position inside its root's
+/// storage rather than the root's base: its target
+/// carries a non-empty projection.
+fn pointer_projection_nonempty(value: &Value) -> bool {
+    fn walk(value: &Value, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match value {
+            Value::Ref(target) => match target {
+                RefTarget::Place { projection, .. }
+                | RefTarget::Static { projection, .. }
+                | RefTarget::Alloc { projection, .. }
+                | RefTarget::Value(_, projection) => !projection.is_empty(),
+                _ => false,
+            },
+            Value::FatRef { base, .. } | Value::DynRef { base, .. } => {
+                walk(base, depth + 1)
+            }
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                walk(&fields[0], depth + 1)
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                walk(&items[0], depth + 1)
+            }
+            _ => false,
+        }
+    }
+    walk(value, 0)
+}
+
+/// Whether a pointer value's root target is a place: the
+/// value itself, the base of a fat or dynamic reference, or
+/// the field of a one-field wrapper, recursively
+/// (see `pointer_scalar_bits`).
+fn pointer_root_is_place(value: &Value) -> bool {
+    fn walk(value: &Value, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match value {
+            Value::Ref(target) => {
+                matches!(target, RefTarget::Place { .. })
+            }
+            Value::FatRef { base, .. } | Value::DynRef { base, .. } => {
+                walk(base, depth + 1)
+            }
+            Value::Enum { fields, .. } if fields.len() == 1 => {
+                walk(&fields[0], depth + 1)
+            }
+            Value::Tuple(items) if items.len() == 1 => {
+                walk(&items[0], depth + 1)
+            }
+            _ => false,
+        }
+    }
+    walk(value, 0)
+}
+
 /// The (kind class, bit width) a byte-view scalar kind is
 /// compared by: two scalar readings of one storage agree
 /// exactly when their keys do.
@@ -7618,6 +8288,7 @@ fn scalar_kind_key(kind: ByteScalar) -> (u8, u32) {
         ByteScalar::Float(t) => (3, t.bits()),
         ByteScalar::Bool => (4, 8),
         ByteScalar::Char => (5, 32),
+        ByteScalar::Ptr => (6, 64),
     }
 }
 
@@ -7675,6 +8346,14 @@ pub(crate) enum ByteScalar {
     /// (`char` locals ride as `u32` in the IR type model; the
     /// shape arises from ADT field tags.)
     Char,
+    /// A pointer leaf's storage: its address word. The kind
+    /// is distinct from the unsigned word of the same width
+    /// because the two leaves' values are built differently
+    /// from bytes: a byte-spliced integer is the integer,
+    /// but a byte-spliced pointer is the raw-address
+    /// reference the address model resolves (see
+    /// `Interpreter::pointer_scalar_bits`).
+    Ptr,
 }
 
 impl ByteScalar {
@@ -7686,6 +8365,7 @@ impl ByteScalar {
             ByteScalar::Float(t) => (t.bits() / 8) as usize,
             ByteScalar::Bool => 1,
             ByteScalar::Char => 4,
+            ByteScalar::Ptr => 8,
         }
     }
 }
@@ -8082,6 +8762,27 @@ pub(crate) fn zst_value_of_ty(interp: &Interpreter, ty: &Ty) -> Option<Value> {
 /// The byte view's scalar arm (`Interpreter::storage_byte`)
 /// and the projectors' declared-width byte arms (see
 /// [`scalar_storage_byte_as`]) share this extraction.
+/// The pointee spelling of a pointer tag (`*const T`,
+/// `*mut T`, `&T`, `&mut T`, with an optional lifetime
+/// after the `&`), when the tag names a pointer at all.
+fn pointer_tag_pointee(tag: &str) -> Option<&str> {
+    let mut rest = tag
+        .strip_prefix("*const ")
+        .or_else(|| tag.strip_prefix("*mut "))
+        .or_else(|| tag.strip_prefix('&'))?;
+    if let Some(after) = rest.strip_prefix('\'') {
+        rest = after.split_once(' ')?.1;
+    }
+    let rest = rest.strip_prefix("mut ").unwrap_or(rest);
+    Some(rest.trim())
+}
+
+/// Whether a pointer tag's pointee makes the pointer fat:
+/// a slice, a `str`, or a trait object.
+fn pointer_tag_fat(pointee: &str) -> bool {
+    pointee.starts_with('[') || pointee == "str" || pointee.starts_with("dyn ")
+}
+
 fn scalar_bits_of_kind(value: &Value, kind: ByteScalar) -> Option<u128> {
     Some(match (kind, value) {
         (ByteScalar::Int(_), Value::Int(i)) => *i as u128,

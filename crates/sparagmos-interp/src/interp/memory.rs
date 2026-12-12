@@ -249,7 +249,7 @@ impl<'a> Interpreter<'a> {
         let kind = self
             .byte_view_base(frames, &base_target)
             .and_then(|(head, _, root_ty, _, _)| {
-                step_ty_across(Some(self.program()), Some(root_ty), head)
+                step_ty_across(Some(self.program()), Some(root_ty), &head)
             })
             .and_then(|ty| byte_scalar_of_ty(Some(&ty)));
         Ok(scalar_storage_byte_as(&base, kind, disp).map(|byte| Value::Uint(u128::from(byte))))
