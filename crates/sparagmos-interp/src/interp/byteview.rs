@@ -2649,6 +2649,29 @@ impl<'a> Interpreter<'a> {
         let (pos, ..) = self.projection_storage_offset(&base_ty, &projection)?;
         let position_value =
             project_value(base.clone(), &projection, &func, &place_desc).ok()?;
+        // A position holding a pointer value is not an
+        // aggregate whose bytes the shape reinterprets: a
+        // scalar load aimed at the position denotes the
+        // pointee, which the plain and shaped paths resolve
+        // through the pointer itself. Composing here would
+        // read the pointer word's own bytes -- priced through
+        // the address model, an interned address's low bytes
+        // above all -- as the scalar, which is how a scalar
+        // format argument captured as a reference to a value
+        // (a downcast payload's `&i32`, whose pointee lives
+        // only as a value) came to print the low word of the
+        // value's interned address instead of the value.
+        // The pointer layout the swap bodies price (see the
+        // `Ty::Ref` arm of `byte_layout_of_ty`) serves
+        // positions inside aggregates -- a header's pointer
+        // field reached by projection -- not a bare pointer
+        // at the composed position itself.
+        if matches!(
+            position_value,
+            Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. }
+        ) {
+            return None;
+        }
         // A position value that already IS a value of the
         // shape's own kind is the plain load. One that merely
         // flattens under the shape (an unsigned integer under
