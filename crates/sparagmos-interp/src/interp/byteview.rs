@@ -7271,10 +7271,19 @@ impl<'a> Interpreter<'a> {
                         .ok()?;
                         (0u64, fs as u64)
                     } else {
+                        // The field rows are recorded under
+                        // the rendered instance name; the
+                        // walk's type can name the definition
+                        // alone (a scope-guard birth above
+                        // all), so the key resolves exactly
+                        // as in `projection_storage_offset`.
+                        let key = self
+                            .adt_instance_key(name)
+                            .unwrap_or_else(|| name.clone());
                         let layouts = self
                             .program()
                             .adt_field_layouts
-                            .get(name)?;
+                            .get(&key)?;
                         let rows = layouts.get(variant)?;
                         let row = rows.get(*i)?;
                         (row.0, row.1)
@@ -7348,6 +7357,76 @@ impl<'a> Interpreter<'a> {
                                 off.checked_add(usize::try_from(fo).ok()?)?;
                             size = Some(usize::try_from(fs).ok()?);
                             ty = Some(ts.get(*k)?.clone());
+                            variant = 0;
+                        }
+                        Ty::Adt(name) => {
+                            // A word-index step over a struct
+                            // value mid-projection: the pointer
+                            // arithmetic that formed the target
+                            // denominated its displacement in
+                            // whole fields of the struct's
+                            // storage (the swap bodies' chunk
+                            // walk over a table header is the
+                            // standing case), so the step
+                            // denotes the field the recorded
+                            // layout places at that word --
+                            // which is not necessarily the
+                            // field the declaration order
+                            // names there (a niche-bearing
+                            // field moves first in the
+                            // recorded layout, ahead of the
+                            // plain words it precedes in the
+                            // source). The judgement only
+                            // stands for a dense uniform row:
+                            // every field the same size, the
+                            // offsets exactly the word
+                            // positions in some order, so the
+                            // word index names one field
+                            // whole. Anything else declines.
+                            let key = self
+                                .adt_instance_key(name)
+                                .unwrap_or_else(|| name.clone());
+                            let rows =
+                                self.program().adt_field_layouts.get(&key)?;
+                            let row = rows.get(variant)?;
+                            let &(_, field_size) = row.first()?;
+                            if field_size == 0 {
+                                return None;
+                            }
+                            let mut by_word: Vec<Option<usize>> =
+                                vec![None; row.len()];
+                            for (f, &(fo, fs)) in row.iter().enumerate() {
+                                if fs != field_size
+                                    || fo % field_size != 0
+                                {
+                                    return None;
+                                }
+                                let word = usize::try_from(
+                                    fo / field_size,
+                                )
+                                .ok()?;
+                                if word >= row.len()
+                                    || by_word[word].is_some()
+                                {
+                                    return None;
+                                }
+                                by_word[word] = Some(f);
+                            }
+                            if by_word.iter().any(|w| w.is_none()) {
+                                return None;
+                            }
+                            let f = by_word.get(*k).copied().flatten()?;
+                            let fty = self.instance_field_ty(
+                                name, cur, variant, f,
+                            )?;
+                            off = off.checked_add(
+                                k.checked_mul(
+                                    usize::try_from(field_size).ok()?,
+                                )?,
+                            )?;
+                            size =
+                                Some(usize::try_from(field_size).ok()?);
+                            ty = Some(fty);
                             variant = 0;
                         }
                         _ => return None,

@@ -5015,6 +5015,32 @@ impl<'a> Interpreter<'a> {
     /// recorded instance can only denote that instance. Two or
     /// more recorded instances make the name ambiguous here and
     /// resolve to `None`, as does an unrecorded name.
+    ///
+    /// The spelling a recorded ADT key and a body's instance
+    /// name share once the function-type ABI qualifiers are
+    /// dropped: the layout recording renders a closure's
+    /// function type with its `extern "RustCall"` qualifier,
+    /// the body's own rendering drops it, and the two
+    /// spellings name one instance.
+    fn adt_key_spelling(name: &str) -> String {
+        let mut out = String::with_capacity(name.len());
+        let mut rest = name;
+        while let Some(at) = rest.find("extern \"") {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + "extern \"".len()..];
+            match after.find("\" ") {
+                Some(end) => {
+                    rest = &after[end + 2..];
+                }
+                None => {
+                    rest = "";
+                    break;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
     pub(crate) fn adt_instance_key(&self, name: &str) -> Option<String> {
         if let Some(hit) = self.adt_instance_keys.borrow().get(name) {
             return hit.clone();
@@ -5043,8 +5069,38 @@ impl<'a> Interpreter<'a> {
             }
             if ambiguous {
                 None
+            } else if let Some(found) = found {
+                Some(found)
             } else {
-                found
+                // The recorded keys and a body's own
+                // instance names render one type through
+                // two spellings: a closure's function type
+                // carries its `extern "RustCall"` qualifier
+                // in the layout recording and drops it in
+                // the body's rendering. A unique match
+                // under the qualifier-free spelling resolves
+                // the recorded key.
+                let want = Self::adt_key_spelling(name);
+                let mut found: Option<String> = None;
+                let mut ambiguous = false;
+                for key in program
+                    .adt_layouts
+                    .keys()
+                    .chain(program.adt_debug_shapes.keys())
+                {
+                    if Self::adt_key_spelling(key) == want {
+                        match &found {
+                            None => found = Some(key.clone()),
+                            Some(prev) if *prev != *key => ambiguous = true,
+                            _ => {}
+                        }
+                    }
+                }
+                if ambiguous {
+                    None
+                } else {
+                    found
+                }
             }
         };
         self.adt_instance_keys
