@@ -10751,6 +10751,38 @@ fn truncate_to_declared_array(
                 let elem_block = matches!(&target, Resolved::Alloc { id, .. }
                     if self.is_elem_block(*id));
                 if displaced && !elem_block {
+                    // A `MaybeUninit` chunk at a displaced
+                    // position is the byte view's displaced
+                    // store, not the shaped store: the chunk
+                    // is an aggregate byte image (the generic
+                    // swap bodies' exchange unit), and the
+                    // shaped store's structural fallback
+                    // cannot price a byte displacement inside
+                    // an aggregate value. The displaced store
+                    // declining keeps the shaped store.
+                    if matches!(ty, Ty::Adt(name)
+                        if name == "std::mem::MaybeUninit"
+                            || name.starts_with("std::mem::MaybeUninit<"))
+                    {
+                        let instanced = projection
+                            .iter()
+                            .find_map(|step| match step {
+                                RefProj::View(Ty::Adt(name)) if name
+                                    .starts_with(
+                                        "std::mem::MaybeUninit<",
+                                    ) =>
+                                {
+                                    Some(Ty::Adt(name.clone()))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| ty.clone());
+                        if let Some(view) = self.byte_view_displaced_store(
+                            frames, &target, &value, &instanced,
+                        ) {
+                            return view;
+                        }
+                    }
                     let root_ty = self.resolved_root_ty(body, place);
                     return self.shaped_store(
                         frames,
@@ -10772,7 +10804,44 @@ fn truncate_to_declared_array(
         // `byte_view_displaced_store`). A target the byte view
         // cannot judge falls through to the ordinary path.
         if let Some(ty) = &place_ty {
-            if matches!(ty, Ty::Array(..)) {
+            // A `MaybeUninit` chunk type denominates the
+            // same displaced byte storage an array type
+            // does: the generic swap bodies spell their
+            // chunks as `MaybeUninit<[u8; N]>`, and a chunk
+            // write at a byte displacement inside an
+            // aggregate value (a wider struct exchanged
+            // chunk by chunk) is the byte view's judgement
+            // exactly as an array write there is. The
+            // declared type names the union bare; the
+            // instanced spelling rides the target's view
+            // steps.
+            let view_ty: Option<Ty> = if matches!(ty, Ty::Array(..)) {
+                Some(ty.clone())
+            } else if matches!(ty, Ty::Adt(name)
+                if name == "std::mem::MaybeUninit"
+                    || name.starts_with("std::mem::MaybeUninit<"))
+            {
+                let projection = match &target {
+                    Resolved::Place { projection, .. }
+                    | Resolved::Static { projection, .. }
+                    | Resolved::Alloc { projection, .. }
+                    | Resolved::Value(_, projection) => projection,
+                };
+                projection
+                    .iter()
+                    .find_map(|step| match step {
+                        RefProj::View(Ty::Adt(name)) if name
+                            .starts_with("std::mem::MaybeUninit<") =>
+                        {
+                            Some(Ty::Adt(name.clone()))
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| Some(ty.clone()))
+            } else {
+                None
+            };
+            if let Some(ty) = &view_ty {
                 let projection = match &target {
                     Resolved::Place { projection, .. }
                     | Resolved::Static { projection, .. }

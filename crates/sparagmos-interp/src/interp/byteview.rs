@@ -6410,6 +6410,47 @@ impl<'a> Interpreter<'a> {
         ty: &Ty,
         size: usize,
     ) -> Option<Vec<Option<u8>>> {
+        // A pointer value written as a whole word of bytes
+        // (a MaybeUninit chunk read out of a pointer field
+        // and written into another value's storage by the
+        // generic swap bodies): the chunk's declared type
+        // denominates the word as bytes, but the value the
+        // chunk carries is the field's pointer, whose bytes
+        // are its address's -- the same price the pointer
+        // arms of the byte layouts give it. The guards in
+        // pointer_scalar_bits (no place roots, no interior
+        // projections, no identity prices) keep every
+        // pointer whose address does not denote its
+        // pointee out of this arm.
+        if size == 8 {
+            if let Some(bits) = self.pointer_scalar_bits(value, ByteScalar::Ptr) {
+                return Some(
+                    bits.to_le_bytes()[..size]
+                        .iter()
+                        .map(|b| Some(*b))
+                        .collect(),
+                );
+            }
+            // The same verbatim-word case for the word
+            // scalars: a chunk read out of a word field
+            // (a table's counters, say) carries the field's
+            // integer or float value, and its bytes are the
+            // value's bits in the word the chunk spans.
+            let word_bits: Option<u128> = match value {
+                Value::Uint(bits) => Some(*bits),
+                Value::Int(bits) => Some(*bits as u128),
+                Value::Float(f) => Some(u128::from(f.to_bits())),
+                _ => None,
+            };
+            if let Some(bits) = word_bits {
+                return Some(
+                    bits.to_le_bytes()[..size]
+                        .iter()
+                        .map(|b| Some(*b))
+                        .collect(),
+                );
+            }
+        }
         if let Ty::Adt(name) = ty {
             if let Some(niche) = self.program().adt_niches.get(name) {
                 let scalar = match value {

@@ -1417,6 +1417,51 @@ impl<'a> Interpreter<'a> {
         if let Some(view) = self.union_displaced_shaped_store(frames, target, &value, shape) {
             return view;
         }
+        // A `MaybeUninit` chunk store at a byte displacement
+        // inside an aggregate value (the generic swap bodies
+        // exchanging a wider value chunk by chunk -- a hash
+        // table's inner struct, say): the position crosses
+        // no union field, so the stores above decline, and
+        // the projected assignment cannot price a byte
+        // displacement inside a value at all. The byte
+        // view's displaced store splices the chunk's byte
+        // image at the flat position the projection prices.
+        // The chunk's instanced type rides the target's
+        // view steps. An element block keeps the paths
+        // above: its positions denominate its elements, not
+        // the base value's storage.
+        if !matches!(target, Resolved::Alloc { id, .. }
+            if self.is_elem_block(*id))
+        {
+            let projection = match target {
+                Resolved::Place { projection, .. }
+                | Resolved::Static { projection, .. }
+                | Resolved::Alloc { projection, .. }
+                | Resolved::Value(_, projection) => projection,
+            };
+            let displaced = projection
+                .iter()
+                .any(|s| matches!(s, RefProj::ByteOffset(d) if *d != 0));
+            if displaced {
+                let chunk_ty = projection.iter().find_map(|step| {
+                    match step {
+                        RefProj::View(Ty::Adt(name)) if name
+                            .starts_with("std::mem::MaybeUninit<") =>
+                        {
+                            Some(Ty::Adt(name.clone()))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(chunk_ty) = chunk_ty {
+                    if let Some(view) = self.byte_view_displaced_store(
+                        frames, target, &value, &chunk_ty,
+                    ) {
+                        return view;
+                    }
+                }
+            }
+        }
         self.write_resolved_typed(frames, target, value, root_ty)
     }
 
