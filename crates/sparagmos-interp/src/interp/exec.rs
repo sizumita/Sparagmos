@@ -944,6 +944,7 @@ impl<'a> Interpreter<'a> {
                     for arg in args {
                         arg_values.push(self.eval_operand(frames, body, arg)?);
                     }
+                    self.denominate_call_pointer_args(body, args, &arg_values);
                     // The values the call's `move` operands
                     // consumed out of plain locals, snapshotted
                     // before the call: if the call ends in a
@@ -2514,6 +2515,123 @@ impl<'a> Interpreter<'a> {
     /// the body's own drop schedule has already run by the time
     /// this terminator executes, and the callee's return value
     /// becomes this frame's.
+    /// Denominate the element blocks a call's pointer
+    /// arguments name, by the arguments' declared pointee
+    /// types. A raw pointer (or slice pointer) argument is
+    /// the one crossing where the pointer still carries the
+    /// type its pointee was declared with: the callee's own
+    /// accesses are denominated by the algorithm it runs
+    /// (a byte-level exchange's chunk loads denominate
+    /// nothing), and a block born whole -- a modelled
+    /// collection's fabricated buffer, whose creation
+    /// recorded no type -- is otherwise left with no
+    /// denomination for the callee's accesses to price by.
+    /// The declared pointee is the same evidence a typed
+    /// element access records (see `read_seq_at_with_elem`),
+    /// and the record keeps that discipline: the type
+    /// stands only when it prices at the width on record,
+    /// and a one-byte pointee denominates nothing, as at
+    /// every other recording site. Only a pointer at the
+    /// block's base denominates it: a pointer into the
+    /// block's interior may name a field, whose type is not
+    /// the block's element type. A sequence pointee (an
+    /// array) names no single element type and records
+    /// nothing; a slice pointee denominates by its element.
+    /// The record is kept only for a pointee two or more of
+    /// the call's pointer arguments declare (see the body).
+    fn denominate_call_pointer_args(
+        &self,
+        body: &Body,
+        args: &[Operand],
+        arg_values: &[Value],
+    ) {
+        // The denomination is recorded only for a pointee
+        // type at least two of the call's pointer arguments
+        // declare. A lone typed pointer denominates
+        // nothing: it may be a displaced pointer into a
+        // block of narrower elements, spelled at the block's
+        // base by the value form (a byte pointer widened by
+        // a cast and passed to a word read is the canonical
+        // case), and its pointee type is then the access's
+        // width, not the block's element type. Two pointers
+        // of the same declared pointee in one call are the
+        // signature of the array-crossing operations (an
+        // exchange, a copy, a comparison): each names an
+        // array of that pointee in its own block, which is
+        // the denomination the callee's accesses need.
+        let mut candidates: Vec<(u64, Ty)> = Vec::new();
+        for (arg, value) in args.iter().zip(arg_values.iter()) {
+            let (Operand::Copy(place) | Operand::Move(place)) = arg
+            else {
+                continue;
+            };
+            let Some(arg_ty) = self.place_result_ty(body, place) else {
+                continue;
+            };
+            // The IR spells references and raw pointers alike:
+            // the argument's own type is the pointer, and its
+            // pointee is the denomination it declares.
+            let pointee = match &arg_ty {
+                Ty::Ref(inner) => match &**inner {
+                    Ty::Slice(elem) => (**elem).clone(),
+                    Ty::Array(..) => continue,
+                    other => other.clone(),
+                },
+                _ => continue,
+            };
+            let base = match value {
+                Value::Ref(target) => Some(target),
+                Value::FatRef { base, .. } => match &**base {
+                    Value::Ref(target) => Some(target),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let Some(RefTarget::Alloc { id, projection }) = base else {
+                continue;
+            };
+            let at_base = projection.is_empty()
+                || matches!(
+                    projection.as_slice(),
+                    [RefProj::Index(0)] | [RefProj::ByteOffset(0)]
+                );
+            if !at_base || !self.is_elem_block(*id) {
+                continue;
+            }
+            let Some(size) = self.ty_size_full(&pointee) else {
+                continue;
+            };
+            if size <= 1 {
+                continue;
+            }
+            candidates.push((*id, pointee));
+        }
+        let mut recorded: Vec<u64> = Vec::new();
+        for (id, pointee) in &candidates {
+            if recorded.contains(id) {
+                continue;
+            }
+            if candidates
+                .iter()
+                .filter(|(_, other)| other == pointee)
+                .count()
+                < 2
+            {
+                continue;
+            }
+            recorded.push(*id);
+            let size = self.ty_size_full(pointee).unwrap_or(0);
+            let width_ok = match self.elem_block_width(*id) {
+                Some(w) => w == size,
+                None => true,
+            };
+            self.record_elem_block_width(*id, size);
+            if width_ok && self.alloc_ty(*id).is_none() {
+                self.record_alloc_ty(*id, pointee.clone());
+            }
+        }
+    }
+
     fn tail_call_shape(body: &Body, destination: &Place, target: Option<BasicBlock>) -> bool {
         if destination.local != Local::RETURN || !destination.projection.is_empty() {
             return false;

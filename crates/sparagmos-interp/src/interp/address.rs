@@ -3988,6 +3988,18 @@ impl<'a> Interpreter<'a> {
         Some((self.ty_size_full(&ty)?, self.ty_align(&ty)?))
     }
 
+    /// The (size, align) an allocation was created with, from
+    /// the creation records only: the raw layout the allocator
+    /// builtins recorded, or the box builtins' pointee layout.
+    /// Unlike [`Self::alloc_layout`] this never falls back to
+    /// the recorded type: a creation layout spans the whole
+    /// block, while a recorded type may name only its element
+    /// (see `elem_block_byte_view_ty`).
+    pub(crate) fn alloc_creation_layout(&self, id: u64) -> Option<(u64, u64)> {
+        let info = self.alloc_entry(id)?;
+        info.layout.or(info.box_layout)
+    }
+
     /// Record the layout a raw allocation was created with,
     /// in its GuestMemory table entry. The record is the
     /// creation's own size truth: when it exceeds the carve
@@ -6129,6 +6141,60 @@ impl<'a> Interpreter<'a> {
             return Some(Ok(vec![RefProj::ByteOffset(total)]));
         }
         let size_i = i128::from(size);
+        // An offset whose pointee is a byte chunk (a
+        // `MaybeUninit` byte array, or a byte array itself)
+        // denominates its positions in bytes whatever the
+        // block's element denomination is: the chunk is an
+        // access unit over the block's bytes, not an element
+        // of it, so absorbing the offset into an index would
+        // price the position in the block's element units
+        // (a byte-chunk exchange's chunk stride over a word
+        // buffer lands one element per chunk instead of one
+        // chunk per chunk). The position stays in bytes,
+        // which the byte-denominated paths price exactly,
+        // and the block's denomination stands for its own
+        // element accesses. An offset carrying a concrete
+        // element type of another shape denominates as
+        // before: its unit is the element unit it names,
+        // which may be the denomination the block's record
+        // is missing or holds wrongly.
+        if size_i != 0 {
+            let byte_chunk = matches!(elem_ty, Some(t) if matches!(t,
+                Ty::Adt(name) if name == "std::mem::MaybeUninit"
+            ) || matches!(t,
+                Ty::Array(elem, _) if matches!(&**elem,
+                    Ty::Int(crate::ir::IntTy::I8)
+                        | Ty::Uint(crate::ir::UintTy::U8))
+            ));
+            if byte_chunk {
+                let recorded = self
+                    .elem_block_elem_size(id)
+                    .or_else(|| self.elem_block_width(id));
+                if let Some(w) = recorded {
+                    if w != size {
+                        let base_bytes = match base {
+                            [] => Some(0),
+                            [RefProj::Index(j)] => {
+                                i128::try_from(*j).ok().and_then(|j| {
+                                    j.checked_mul(i128::from(w))
+                                })
+                            }
+                            _ => None,
+                        };
+                        match base_bytes
+                            .and_then(|head| head.checked_add(total))
+                        {
+                            Some(at) => {
+                                return Some(Ok(vec![
+                                    RefProj::ByteOffset(at),
+                                ]));
+                            }
+                            None => return None,
+                        }
+                    }
+                }
+            }
+        }
         // A zero-sized element type denominates its positions
         // in elements alone: the byte displacement is always
         // zero, so the offset's element count is the step

@@ -2038,12 +2038,15 @@ impl<'a> Interpreter<'a> {
     /// stored tuple's items, and their width is priced only
     /// when the records that denominate it agree -- the width
     /// undisplaced shaped and element-typed accesses recorded
-    /// for the block (see `record_elem_block_width`), and the
-    /// width the allocation's recorded layout size divides
-    /// into over the stored element count. Either record
-    /// alone prices the block when the other is absent; both
-    /// present and disagreeing, a width outside the scalar
-    /// widths, a span the layout's size does not cover, or a
+    /// for the block (see `record_elem_block_width`), the
+    /// width the allocation's creation layout size divides
+    /// into over the stored element count, and the element
+    /// width the block's recorded type names (see the width
+    /// derivation below for why the two size records
+    /// denominate differently). Any record alone prices the
+    /// block when the others are absent; records present and
+    /// disagreeing, a width outside the scalar widths, a
+    /// span the stated whole-block size does not cover, or a
     /// stored element that does not fit the width (or is not
     /// a scalar of one consistent form) leaves the block
     /// unpriced, and its accesses keep the element paths. An
@@ -2057,29 +2060,69 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let count = items.len() as u64;
-        let layout = self.alloc_layout(id);
-        let layout_width = layout.and_then(|(size, _)| {
+        // The width witnesses are records of two different
+        // kinds, and they denominate differently. A creation
+        // layout (the allocator's own record, or a box's
+        // pointee layout) spans the whole block, so the width
+        // it corroborates is its size over the stored element
+        // count. The recorded type is an element record: an
+        // array/slice record names its element, and any other
+        // record is itself the element type a typed sequence
+        // access recorded (the reading `elem_block_elem_size`
+        // gives it), so the width it corroborates is the
+        // element's own size. Reading the type's size as the
+        // block's span divides one element's size by the
+        // count -- a block of four `i32` elements recorded
+        // only by their element type priced as four bytes in
+        // all, and a byte position inside the later elements
+        // judged outside the storage.
+        let creation = self.alloc_creation_layout(id);
+        let layout_width = creation.and_then(|(size, _)| {
             if size == 0 || size % count != 0 {
                 None
             } else {
                 Some(size / count)
             }
         });
-        let width = match (self.elem_block_width(id), layout_width) {
-            (Some(recorded), Some(from_layout)) => {
-                if recorded != from_layout {
-                    return None;
-                }
-                recorded
+        let recorded_ty = self.alloc_ty(id);
+        let ty_width = match &recorded_ty {
+            Some(Ty::Array(elem, _) | Ty::Slice(elem)) => {
+                self.ty_size_full(elem)
             }
-            (Some(recorded), None) => recorded,
-            (None, Some(from_layout)) => from_layout,
-            (None, None) => return None,
+            Some(t) => self.ty_size_full(t),
+            None => None,
         };
+        // The recorded width is the weakest witness: it is
+        // the unit of whatever access denominated the block
+        // first, and a byte-level algorithm over a typed
+        // block records units that are not the block's
+        // element width (a byte exchange's byte strides and
+        // chunk strides over a word buffer), so a width that
+        // disagrees with the block's own evidence does not
+        // veto it. The block's own evidence outranks the
+        // accesses': the recorded type first, then the
+        // creation layout, and the recorded width only when
+        // neither speaks (a byte block no typed access ever
+        // denominated, whose byte accesses are its only
+        // record).
+        let width = ty_width
+            .or(layout_width)
+            .or_else(|| self.elem_block_width(id))?;
         if !matches!(width, 1 | 2 | 4 | 8 | 16) {
             return None;
         }
-        if let Some((size, _)) = layout {
+        // The span the priced elements cover must fit the
+        // whole-block span a record states: the creation
+        // layout's size, or a recorded array type's size.
+        let span = creation.map(|(size, _)| size).or_else(|| {
+            match &recorded_ty {
+                Some(Ty::Array(..)) => recorded_ty
+                    .as_ref()
+                    .and_then(|t| self.ty_size_full(t)),
+                _ => None,
+            }
+        });
+        if let Some(size) = span {
             if width * count > size {
                 return None;
             }
