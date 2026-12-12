@@ -2813,8 +2813,11 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
 ///   (`swap_chunk` loads and stores of
 ///   `MaybeUninit<[u8; N]>` at displacements
 ///   inside the elements' storage), and the
-///   exchange is exact over scalar-shaped storage
-///   and over pointer-carrying storage alike.
+///   exchange is exact over the battery's
+///   measured scalar-shaped and pointer-carrying
+///   shapes (see the correction at the end of
+///   this entry for the shapes it does not yet
+///   cover).
 ///   The bodies' non-overlap precondition prices
 ///   its captures through the type-erased
 ///   `*const ()` pointee, and a bare `Vec` place
@@ -2893,25 +2896,37 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
 ///   offset's own denomination, while the block's
 ///   readers denominate the index by the block's
 ///   element shape -- byte 1 of an `i32` buffer
-///   reads as element 1 (byte 4). The defect is
-///   on main without this retirement (the same
-///   walk misreads under a MIR sysroot with the
-///   claims active, wherever a body forms it);
-///   the swap bodies form it in their byte loop,
-///   so a body-served `swap_nonoverlapping` over
-///   buffer elements exchanges at element-strided
-///   byte positions (the neighbouring battery
-///   `driver_swap_retire`'s MIR half pins the
-///   shape: a 100-element buffer exchange).
-///   Element-denominated arithmetic
-///   over the same blocks is exact, as are the
-///   copy intrinsics in both denominations; the
-///   cure belongs to the offset absorption's
-///   denomination (a byte total that is no
-///   element position must stay a byte position),
-///   not to the swap bodies. The tranche's
-///   battery (`driver_memswap_retire`) pins the
-///   pair's surface in both configurations.
+///   reads as element 1 (byte 4). Two distinct
+///   defects stood under this description, and
+///   the record is corrected here: the
+///   `seq_element_target` denomination defect (a
+///   sequence access whose element size differs
+///   from its block's recorded width) WAS
+///   pre-existing on main and is fixed there by
+///   the denomination judgement (pass 104); the
+///   place-access absorption shape described
+///   here (`*p.add(i)` over a mismatched block,
+///   denominated in the offset's units) remains
+///   open, as pass 104 recorded. Neither was ever
+///   a failure of the two modelled pins
+///   `swap_handle_surface_modelled` and
+///   `swap_nonoverlapping_stays_modelled`: both
+///   pass on the base in both configurations.
+///   On this branch they fail in the MIR half
+///   only, through the swap bodies' own chunk
+///   reads (a `Vec<i32>` `reverse()` stops at a
+///   byte-pointer read at position 12, outside
+///   the value's storage), and the same
+///   body-served surface stops hash-table growth
+///   and clone (a write through a pointer
+///   displaced 8 bytes from a value boundary)
+///   and an inline constant array read as a
+///   `format!` argument (the whole aggregate
+///   where an element was asked). The pair does
+///   not retire until those three shapes are
+///   cured; the tranche's battery
+///   (`driver_memswap_retire`) pins the pair's
+///   own surface in both configurations.
 ///
 fn mir_std_mem_leaf_kind(kind: Builtin) -> bool {
     matches!(
