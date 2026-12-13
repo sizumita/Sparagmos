@@ -2825,6 +2825,18 @@ impl<'a> Interpreter<'a> {
                 Ok(Value::Uint(b)) => bits |= (b & 0xff) << (8 * k),
                 Ok(Value::Uninit) => indet += 1,
                 Ok(_) => return None,
+                // A byte the storage never determined -- the
+                // bytes of a field the base value's current
+                // form does not occupy (an enum variant's dead
+                // payload, above all) -- is indeterminate to
+                // a reinterpretation load exactly as a padding
+                // byte is: the plain byte read keeps its
+                // uninitialised verdict, and the composition
+                // below judges the load's indeterminacy as a
+                // whole (wholly indeterminate is the
+                // uninitialised value; partly indeterminate
+                // declines to the other paths).
+                Err(InterpError::UninitializedRead { .. }) => indet += 1,
                 Err(e) => return Some(Err(e)),
             }
         }
@@ -3846,7 +3858,20 @@ impl<'a> Interpreter<'a> {
                 }))
             }
         };
-        let bytes = self.written_value_bytes(value, place_ty, size)?;
+        // A chunk value the storage never determined -- the
+        // uninitialised union form a dead field's chunk read
+        // answers -- extracts as the all-indeterminate image:
+        // the splice below skips indeterminate bytes, so the
+        // store writes no definite byte, exactly what
+        // exchanging dead storage means. A partly determined
+        // value whose extraction declines stays a decline.
+        let bytes = match self.written_value_bytes(value, place_ty, size) {
+            Some(bytes) => bytes,
+            None if super::alloc::value_wholly_uninit(value) => {
+                vec![None; size]
+            }
+            None => return None,
+        };
         let layout = self.byte_layout_of_ty(&base_ty)?;
         for (i, b) in bytes.iter().enumerate() {
             let Some(b) = b else { continue };

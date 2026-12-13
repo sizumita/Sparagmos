@@ -1439,9 +1439,23 @@ impl<'a> Interpreter<'a> {
                 | Resolved::Alloc { projection, .. }
                 | Resolved::Value(_, projection) => projection,
             };
+            // The displacement reaches the store in either
+            // of the spellings the pointer arithmetic keeps:
+            // a byte offset, or a leading element step over
+            // the chunk type followed only by view steps --
+            // the spelling the byte view's own base walk
+            // re-spells as the byte displacement it denotes
+            // (see `displaced_index_projection`), which the
+            // projected assignment below cannot price over
+            // the base value at all.
             let displaced = projection
                 .iter()
-                .any(|s| matches!(s, RefProj::ByteOffset(d) if *d != 0));
+                .any(|s| matches!(s, RefProj::ByteOffset(d) if *d != 0))
+                || (projection.len() > 1
+                    && matches!(projection[0], RefProj::Index(_))
+                    && projection[1..]
+                        .iter()
+                        .all(|s| matches!(s, RefProj::View(_))));
             if displaced {
                 let chunk_ty = projection.iter().find_map(|step| {
                     match step {
