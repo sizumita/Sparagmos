@@ -6695,6 +6695,36 @@ impl<'a> Interpreter<'a> {
     /// extract: its image is the niche scalar's own pattern
     /// at the recorded offset, padding elsewhere; the same
     /// holds for the scalar form such a value flattens to.
+    /// The address word of an allocation-rooted pointer
+    /// value, peeling one-field wrappers: the target's
+    /// address from the allocation registry walk alone
+    /// (see the caller in `written_value_bytes` for why
+    /// this price is sound for allocation roots while
+    /// the frameless pricing declines it). `None` for
+    /// any other root, or a target the walk cannot
+    /// denominate.
+    fn alloc_pointer_bits(&self, value: &Value) -> Option<u128> {
+        let mut cur = value;
+        loop {
+            match cur {
+                Value::Ref(target) => {
+                    if !matches!(target, RefTarget::Alloc { .. }) {
+                        return None;
+                    }
+                    let addr = self.target_address(&[], target, None)?;
+                    return Some(u128::from(addr));
+                }
+                Value::Enum { fields, .. } if fields.len() == 1 => {
+                    cur = &fields[0];
+                }
+                Value::Tuple(items) if items.len() == 1 => {
+                    cur = &items[0];
+                }
+                _ => return None,
+            }
+        }
+    }
+
     fn written_value_bytes(
         &self,
         value: &Value,
@@ -6715,6 +6745,26 @@ impl<'a> Interpreter<'a> {
         // pointee out of this arm.
         if size == 8 {
             if let Some(bits) = self.pointer_scalar_bits(value, ByteScalar::Ptr) {
+                return Some(
+                    bits.to_le_bytes()[..size]
+                        .iter()
+                        .map(|b| Some(*b))
+                        .collect(),
+                );
+            }
+            // An allocation-rooted pointer whose interior
+            // projection the frameless pricing above
+            // declines: an allocation is not frame state,
+            // and the registry walk denominates the
+            // projection in the allocation's own storage
+            // shape -- the same price the framed address
+            // resolution gives the pointer (a table's
+            // control pointer into its bucket allocation
+            // is the measured shape). The interned-identity
+            // fallback is not used: the word must name the
+            // allocation's storage, never the pointer
+            // itself.
+            if let Some(bits) = self.alloc_pointer_bits(value) {
                 return Some(
                     bits.to_le_bytes()[..size]
                         .iter()
