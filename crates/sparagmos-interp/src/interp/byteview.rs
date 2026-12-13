@@ -7524,6 +7524,58 @@ impl<'a> Interpreter<'a> {
         {
             return None;
         }
+        // A bare ADT birth the recorded layouts do not
+        // name under the key the definition resolves to
+        // (a definition several instances share -- a
+        // scope-guard birth above all): the walk's field
+        // steps price by the instance the target's own
+        // evidence names, exactly as the birth layout's
+        // resolution denominates it (see
+        // `view_birth_layout`): the root body's recorded
+        // instance name first, then the guarded narrowing
+        // over the root's size. The substitution stands
+        // only when the stored form agrees with the named
+        // instance -- an ADT value's field count is its
+        // variant's row count there. A birth no evidence
+        // decides, or whose stored form disagrees, keeps
+        // the bare name and the decline it met.
+        let birth = if let Ty::Adt(name) = &birth {
+            let key = self
+                .adt_instance_key(name)
+                .unwrap_or_else(|| name.clone());
+            if self.program().adt_field_layouts.contains_key(&key) {
+                birth
+            } else {
+                match self.view_root_instance(frames, target, name) {
+                    Some(instance) => {
+                        let agrees = match self
+                            .target_root_value(frames, target)
+                        {
+                            Some(Value::Enum { variant, fields }) => {
+                                self.program()
+                                    .adt_field_layouts
+                                    .get(&instance)
+                                    .and_then(|layouts| {
+                                        layouts.get(variant as usize)
+                                    })
+                                    .is_some_and(|rows| {
+                                        rows.len() == fields.len()
+                                    })
+                            }
+                            _ => true,
+                        };
+                        if agrees {
+                            Ty::Adt(instance)
+                        } else {
+                            birth
+                        }
+                    }
+                    None => birth,
+                }
+            }
+        } else {
+            birth
+        };
         // The birth storage's size, by the full walk: a
         // tuple birth's size is its layout's total, which the
         // direct walk does not size (see `ty_size_full`). A
