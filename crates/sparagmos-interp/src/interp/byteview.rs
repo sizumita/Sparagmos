@@ -2472,7 +2472,7 @@ impl<'a> Interpreter<'a> {
     /// are denominated in the buffer and identity domains,
     /// not in the value's own layout (see
     /// `compute_slot_layout`).
-    fn byte_view_place_base_ty(&self, body: &Body, local: usize, ty: Ty) -> Ty {
+    pub(crate) fn byte_view_place_base_ty(&self, body: &Body, local: usize, ty: Ty) -> Ty {
         let Ty::Adt(name) = &ty else {
             return ty;
         };
@@ -3440,7 +3440,7 @@ impl<'a> Interpreter<'a> {
                 Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
                         kind: format!(
-                            "write through a pointer displaced {neg} bytes from a value boundary"
+                            "write through a pointer displaced {neg} bytes from a value boundary [W3443]"
                         ),
                     }))
                 }
@@ -3713,7 +3713,7 @@ impl<'a> Interpreter<'a> {
             if extra < 0 {
                 return Some(Err(InterpError::UnsupportedProjection {
                     kind: format!(
-                        "read through a pointer displaced {extra} bytes from a value boundary"
+                        "read through a pointer displaced {extra} bytes from a value boundary [R3716]"
                     ),
                 }));
             }
@@ -3738,7 +3738,7 @@ impl<'a> Interpreter<'a> {
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
                     kind: format!(
-                        "read through a pointer displaced {neg} bytes from a value boundary"
+                        "read through a pointer displaced {neg} bytes from a value boundary [R3741]"
                     ),
                 }))
             }
@@ -3812,6 +3812,18 @@ impl<'a> Interpreter<'a> {
         value: &Value,
         place_ty: &Ty,
     ) -> Option<InterpResult<()>> {
+        let r = self.byte_view_displaced_store_inner(frames, target, value, place_ty);
+
+        r
+    }
+
+    fn byte_view_displaced_store_inner(
+        &self,
+        frames: &mut Vec<Frame>,
+        target: &Resolved,
+        value: &Value,
+        place_ty: &Ty,
+    ) -> Option<InterpResult<()>> {
         let size = usize::try_from(self.ty_size(place_ty)?).ok()?;
         if size == 0 {
             return None;
@@ -3829,7 +3841,7 @@ impl<'a> Interpreter<'a> {
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
                     kind: format!(
-                        "write through a pointer displaced {neg} bytes from a value boundary"
+                        "write through a pointer displaced {neg} bytes from a value boundary [W3832]"
                     ),
                 }))
             }
@@ -4293,7 +4305,7 @@ impl<'a> Interpreter<'a> {
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
                     kind: format!(
-                        "read through a pointer displaced {neg} bytes from a value boundary"
+                        "read through a pointer displaced {neg} bytes from a value boundary [R4296]"
                     ),
                 }))
             }
@@ -4395,7 +4407,7 @@ impl<'a> Interpreter<'a> {
             Err(neg) => {
                 return Some(Err(InterpError::UnsupportedProjection {
                     kind: format!(
-                        "write through a pointer displaced {neg} bytes from a value boundary"
+                        "write through a pointer displaced {neg} bytes from a value boundary [W4398]"
                     ),
                 }))
             }
@@ -7611,6 +7623,18 @@ impl<'a> Interpreter<'a> {
         variant: usize,
         field: usize,
     ) -> Option<Ty> {
+        let r = self.span_field_ty_inner(parent_name, parent, variant, field);
+
+        r
+    }
+
+    fn span_field_ty_inner(
+        &self,
+        parent_name: &str,
+        parent: &Ty,
+        variant: usize,
+        field: usize,
+    ) -> Option<Ty> {
         if let Some(ty) =
             self.instance_field_ty(parent_name, parent, variant, field)
         {
@@ -7619,17 +7643,34 @@ impl<'a> Interpreter<'a> {
         let Ty::Adt(name) = parent else {
             return None;
         };
-        let tag = self.adt_field_tag(parent_name, variant, field)?;
-        let ty = self.ty_of_field_tag(tag.trim())?;
+        let tag = self.adt_field_tag(parent_name, variant, field);
+
+        let tag = tag?;
+        let ty = self.ty_of_field_tag(tag.trim());
+
+        let ty = ty?;
         let definition = name.split('<').next().unwrap_or(name);
+        // The layout rows are recorded under the rendered
+        // instance name; a parent the walk names by its
+        // definition alone (a generic wrapper's birth above
+        // all) resolves through the same instance key the
+        // span walk's own field pricing uses, so the size
+        // check stands on the rows that priced the field.
+        let instance_key = self.adt_instance_key(parent_name);
         let row_size = self
             .program()
             .adt_field_layouts
             .get(parent_name)
-            .or_else(|| self.program().adt_field_layouts.get(definition))?
+            .or_else(|| self.program().adt_field_layouts.get(definition))
+            .or_else(|| {
+                instance_key
+                    .as_ref()
+                    .and_then(|key| self.program().adt_field_layouts.get(key))
+            })?
             .get(variant)?
             .get(field)?
             .1;
+
         if self.ty_size(&ty) == Some(row_size) {
             Some(ty)
         } else {
@@ -8253,6 +8294,16 @@ impl<'a> Interpreter<'a> {
         frames: &[Frame],
         target: &Resolved,
     ) -> Option<InterpResult<Value>> {
+        let r = self.view_read_inner(frames, target);
+
+        r
+    }
+
+    fn view_read_inner(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> Option<InterpResult<Value>> {
         let (birth, _) = self.target_birth(frames, target)?;
         let (off, size, leaf) = self.view_span(frames, target)?;
         // The span a step sequence prices can be wider than
@@ -8313,6 +8364,17 @@ impl<'a> Interpreter<'a> {
     /// crossing machinery composes such writes with the held
     /// field's bytes, as on the ordinary path.
     pub(crate) fn view_write(
+        &self,
+        frames: &mut Vec<Frame>,
+        target: &Resolved,
+        value: &Value,
+    ) -> Option<InterpResult<()>> {
+        let r = self.view_write_inner(frames, target, value);
+
+        r
+    }
+
+    fn view_write_inner(
         &self,
         frames: &mut Vec<Frame>,
         target: &Resolved,

@@ -2583,6 +2583,7 @@ impl<'a> Interpreter<'a> {
                         Err(InterpError::Segfault { address: 0 })
                     }
                     None => {
+
                         Err(InterpError::type_mismatch(
                             "dereference",
                             "reference",
@@ -4403,8 +4404,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&frame.func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 let value = match project_value_ref_ev(
                     Some(self.program()),
                     root_ty,
@@ -4563,6 +4567,7 @@ impl<'a> Interpreter<'a> {
                 _ => false,
             };
         let root_ty = self.alloc_ty(id);
+
         // An element block's held value can be the flat
         // element tuple: the block's elements are the
         // tuple's fields. A projection formed in the block's
@@ -5994,6 +5999,7 @@ impl<'a> Interpreter<'a> {
         // and a judged uninitialised span all keep the
         // ordinary path's outcome handling below.
         if !matches!(target, Resolved::Value(..)) {
+
             if let Some(view) = self.view_read(frames, target) {
                 match view {
                     Ok(value) if value != Value::Uninit => {
@@ -6221,8 +6227,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&frame.func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 // A reference-typed local holding a reference
                 // value, addressed by a structural step (a field
                 // or downcast step): the step addresses the
@@ -7726,7 +7735,15 @@ impl<'a> Interpreter<'a> {
             if *d as u64 + size > extent {
                 return None;
             }
-            if self.alloc_ty(id).is_none() {
+            // A one-byte element denominates nothing its
+            // width does not already say, and letting it
+            // claim the block is what breaks mixed blocks:
+            // a raw table's control-byte store would
+            // otherwise denominate the whole table in bytes
+            // ahead of its bucket accesses (the same
+            // discipline `alloc_offset_absorb` keeps for
+            // pointer offsets).
+            if size > 1 && self.alloc_ty(id).is_none() {
                 self.record_alloc_ty(id, t.clone());
             }
             let denominated = self.denominate_value(frames, &value, None)?;
@@ -8711,6 +8728,7 @@ impl<'a> Interpreter<'a> {
         // `Interpreter::view_write`); a declined view falls to
         // the paths below unchanged.
         if !matches!(target, Resolved::Value(..)) {
+
             if let Some(written) = self.view_write(frames, target, &value) {
                 return written;
             }
@@ -9597,8 +9615,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 let place_desc = describe_resolved(*local, projection);
                 let frame = &frames[*frame_pos];
                 self.modify_local(frames, frame, *local, |slot| {
@@ -9931,8 +9952,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 let place_desc = describe_resolved(*local, projection);
                 let frame = &frames[*frame_pos];
                 self.modify_local(frames, frame, *local, |slot| {
