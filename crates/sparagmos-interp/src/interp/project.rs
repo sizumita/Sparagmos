@@ -3083,6 +3083,37 @@ fn chunk_view_field(
     let chunk = byte_chunk_view_size(view)?;
 
     let rows = layout_rows(program, base_ty, variant, field_count)?;
+    // The chunk grid is the value's own denomination only
+    // where the recorded rows tile the storage in
+    // chunk-sized fields: every field exactly one chunk,
+    // at exactly the chunk positions, so a chunk position
+    // names one whole field at every offset of the value
+    // (the displaced steps then select the remaining
+    // chunks' fields the same way). A variant carrying a
+    // field of any other size -- a wider payload field, or
+    // a zero-sized marker field, which carries no storage
+    // at all -- is not stored on the chunk grid: the
+    // position the view names is a byte position of a
+    // structurally-held value, and substituting its first
+    // field for the chunk would hand the caller a field
+    // where the value's storage was asked for (a
+    // `slice::Iter`'s pointer word, read through the chunk
+    // denomination a dereference recorded, is the
+    // canonical case: the iterator's remaining fields are
+    // its caller's to read whole, not the chunk's).
+    let mut offsets: Vec<u64> = Vec::with_capacity(rows.len());
+    for &(off, size) in &rows {
+        if usize::try_from(size).ok()? != chunk {
+            return None;
+        }
+        offsets.push(off);
+    }
+    offsets.sort_unstable();
+    for (i, off) in offsets.iter().enumerate() {
+        if *off != u64::try_from(i).ok()?.checked_mul(u64::try_from(chunk).ok()?)? {
+            return None;
+        }
+    }
     let mut total = 0u64;
     for &(off, size) in &rows {
         total = total.max(off.checked_add(size)?);
