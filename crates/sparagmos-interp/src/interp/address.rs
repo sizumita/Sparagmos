@@ -5041,6 +5041,41 @@ impl<'a> Interpreter<'a> {
         out.push_str(rest);
         out
     }
+    /// The recorded layout key for an instance name the
+    /// evidence spells differently: a body's own instance
+    /// names and the layout recording render one type
+    /// through two spellings (a closure's function type
+    /// carries its `extern "RustCall"` qualifier in the
+    /// layout recording and drops it in the body's
+    /// rendering). The name itself when a layout table
+    /// already records it; else the one recorded key the
+    /// qualifier-free spelling names uniquely; `None`
+    /// when no key, or more than one, matches.
+    pub(crate) fn adt_canonical_key(&self, name: &str) -> Option<String> {
+        let program = self.program();
+        if program.adt_field_layouts.contains_key(name)
+            || program.adt_layouts.contains_key(name)
+        {
+            return Some(name.to_string());
+        }
+        let want = Self::adt_key_spelling(name);
+        let mut found: Option<String> = None;
+        for key in program
+            .adt_field_layouts
+            .keys()
+            .chain(program.adt_layouts.keys())
+        {
+            if Self::adt_key_spelling(key) == want {
+                match &found {
+                    None => found = Some(key.clone()),
+                    Some(prev) if *prev != *key => return None,
+                    _ => {}
+                }
+            }
+        }
+        found
+    }
+
     pub(crate) fn adt_instance_key(&self, name: &str) -> Option<String> {
         if let Some(hit) = self.adt_instance_keys.borrow().get(name) {
             return hit.clone();

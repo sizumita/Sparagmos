@@ -7559,6 +7559,27 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         name: &str,
     ) -> Option<String> {
+        let instance = self.view_root_instance_evidence(frames, target, name)?;
+        // The evidence names the instance in the spelling
+        // the recording body used; the layout tables can
+        // record the same instance under the canonical
+        // spelling (see `adt_canonical_key`). The
+        // consumers price through the layout tables, so
+        // the name they receive is the recorded key; a
+        // name no canonical key matches keeps the
+        // evidence's spelling, as before.
+        match self.adt_canonical_key(&instance) {
+            Some(key) => Some(key),
+            None => Some(instance),
+        }
+    }
+
+    fn view_root_instance_evidence(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        name: &str,
+    ) -> Option<String> {
         if let Resolved::Place { frame_pos, .. } = target {
             if let Some(frame) = frames.get(*frame_pos) {
                 if let Some(body) =
