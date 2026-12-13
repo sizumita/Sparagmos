@@ -7573,6 +7573,53 @@ impl<'a> Interpreter<'a> {
             })
     }
 
+    /// The field type for the span walk's own steps
+    /// ([`Self::view_span`]): the shared
+    /// [`Self::instance_field_ty`] first; where it
+    /// declines, the field's debug tag, accepted when
+    /// the type it names has a size and the size is
+    /// the field's recorded row size. The tag stands
+    /// only on evidence that cannot name a different
+    /// field, but a tag-named type is also a path
+    /// selection: fed through the shared function it
+    /// reroutes that function's other consumers away
+    /// from the structural machinery that serves
+    /// them today, so the recovery is the walk's
+    /// alone -- no other consumer sees a type the
+    /// shared record does not name.
+    fn span_field_ty(
+        &self,
+        parent_name: &str,
+        parent: &Ty,
+        variant: usize,
+        field: usize,
+    ) -> Option<Ty> {
+        if let Some(ty) =
+            self.instance_field_ty(parent_name, parent, variant, field)
+        {
+            return Some(ty);
+        }
+        let Ty::Adt(name) = parent else {
+            return None;
+        };
+        let tag = self.adt_field_tag(parent_name, variant, field)?;
+        let ty = self.ty_of_field_tag(tag.trim())?;
+        let definition = name.split('<').next().unwrap_or(name);
+        let row_size = self
+            .program()
+            .adt_field_layouts
+            .get(parent_name)
+            .or_else(|| self.program().adt_field_layouts.get(definition))?
+            .get(variant)?
+            .get(field)?
+            .1;
+        if self.ty_size(&ty) == Some(row_size) {
+            Some(ty)
+        } else {
+            None
+        }
+    }
+
     fn view_span(
         &self,
         frames: &[Frame],
@@ -7690,7 +7737,7 @@ impl<'a> Interpreter<'a> {
                     }
                     let Ty::Adt(name) = cur else { return None };
                     let (fo, fs) = if union {
-                        let field_ty = self.instance_field_ty(
+                        let field_ty = self.span_field_ty(
                             name,
                             cur,
                             0,
@@ -7719,7 +7766,7 @@ impl<'a> Interpreter<'a> {
                         let row = rows.get(*i)?;
                         (row.0, row.1)
                     };
-                    let fty = self.instance_field_ty(
+                    let fty = self.span_field_ty(
                         name,
                         cur,
                         if union { 0 } else { variant },
@@ -7847,7 +7894,7 @@ impl<'a> Interpreter<'a> {
                                 return None;
                             }
                             let f = by_word.get(*k).copied().flatten()?;
-                            let fty = self.instance_field_ty(
+                            let fty = self.span_field_ty(
                                 name, cur, variant, f,
                             )?;
                             off = off.checked_add(
