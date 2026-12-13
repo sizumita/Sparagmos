@@ -1172,6 +1172,44 @@ impl<'a> Interpreter<'a> {
                             return Some(Ok(StorageByte::Byte(byte)));
                         }
                     }
+                    // A niche-encoded enum's discriminant
+                    // window: a variant the niche encodes has
+                    // no field covering the window, but its
+                    // bytes are the variant's own encoding,
+                    // as a tag span's are above.
+                    if let Some(niche) = self.program().adt_niches.get(name) {
+                        let width = (niche.tag_bits / 8) as usize;
+                        let off = niche.niche_offset as usize;
+                        if width > 0
+                            && pos >= off
+                            && pos < off + width
+                            && *variant >= niche.niche_variants.0
+                            && *variant <= niche.niche_variants.1
+                        {
+                            let bits = niche.niche_start
+                                + u128::from(
+                                    *variant - niche.niche_variants.0,
+                                );
+                            let byte = (bits >> (8 * (pos - off))) as u8;
+                            return Some(Ok(StorageByte::Byte(byte)));
+                        }
+                    }
+                    // Bytes the value retains past its
+                    // variant's fields (see
+                    // `enum_retained_image`): a retained
+                    // definite byte answers; an indeterminate
+                    // one is padding, as an uncovered byte
+                    // without an image is below.
+                    if let Some(image) =
+                        Self::enum_retained_image(fields, row.len())
+                    {
+                        if let Some(entry) = image.get(pos) {
+                            return Some(match entry {
+                                Some(b) => Ok(StorageByte::Byte(*b)),
+                                None => Ok(StorageByte::Padding),
+                            });
+                        }
+                    }
                     if let Some(total) = self.byte_layout_size(layout) {
                         if pos >= total {
                             return Some(Err(ByteVerdict::Outside(pos)));
@@ -1964,7 +2002,37 @@ impl<'a> Interpreter<'a> {
                             );
                         }
                     }
-                    return Some(Err(ByteVerdict::Padding(pos)));
+                    // The byte is neither a field byte nor
+                    // a tag byte: it falls outside the
+                    // current variant's fields. The byte
+                    // view retains it in the value's trailing
+                    // byte image (see `enum_retained_image`)
+                    // instead of dropping it: a
+                    // byte-denominated exchange writes a
+                    // payload before the discriminant that
+                    // makes it the current variant's own has
+                    // landed, and reads a payload back after
+                    // the discriminant has moved on, so the
+                    // bytes must survive in the value while
+                    // no variant's fields hold them.
+                    let total = self.byte_layout_size(layout)?;
+                    if pos >= total {
+                        return Some(Err(ByteVerdict::Outside(pos)));
+                    }
+                    let vref: &Value = &*slot;
+                    let mut image: Vec<Option<u8>> = (0..total)
+                        .map(|p| match self.storage_byte(vref, layout, p) {
+                            Some(Ok(StorageByte::Byte(b))) => Some(b),
+                            _ => None,
+                        })
+                        .collect();
+                    image[pos] = Some(byte);
+                    Self::enum_attach_retained_image(
+                        slot,
+                        row.len(),
+                        image,
+                    );
+                    return Some(Ok(()));
                 };
                 let field_layout = {
                     let Value::Enum { fields, .. } = &*slot else {
@@ -1992,6 +2060,239 @@ impl<'a> Interpreter<'a> {
                 self.splice_storage_byte(field, &field_layout, pos - field_off, byte)
             }
         }
+    }
+
+    /// The retained byte image an enum value carries past
+    /// its current variant's fields: when `fields` holds one
+    /// entry more than the variant's layout row and that
+    /// entry is a `UnionBytes`, it is the storage image of
+    /// definite bytes no field of the current variant covers
+    /// (see `splice_storage_byte`'s ADT arm). Byte accesses
+    /// consult it where the variant's own form has no byte;
+    /// typed accesses, which read only the variant's own
+    /// fields, never see it.
+    fn enum_retained_image<'v>(
+        fields: &'v [Value],
+        row_len: usize,
+    ) -> Option<&'v [Option<u8>]> {
+        if fields.len() != row_len + 1 {
+            return None;
+        }
+        match fields.get(row_len) {
+            Some(Value::UnionBytes { bytes }) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Attach `image` as `value`'s retained byte image (see
+    /// [`Self::enum_retained_image`]), replacing any image
+    /// already carried.
+    fn enum_attach_retained_image(
+        value: &mut Value,
+        row_len: usize,
+        image: Vec<Option<u8>>,
+    ) {
+        let Value::Enum { fields, .. } = value else {
+            return;
+        };
+        let retained = Value::UnionBytes { bytes: image };
+        if fields.len() == row_len + 1 {
+            fields[row_len] = retained;
+        } else if fields.len() == row_len {
+            fields.push(retained);
+        }
+    }
+
+    /// Re-judge an enum value's variant from its byte image
+    /// after a byte-denominated write: the write may have
+    /// landed on the discriminant's own span (a tag word, or
+    /// a niche window inside a payload field) with no typed
+    /// write naming the new variant, leaving the value's
+    /// variant stale beside its storage. When the image's
+    /// discriminant names another variant, the value is
+    /// rebuilt from the image and the definite bytes the new
+    /// variant's fields do not cover are retained (see
+    /// [`Self::enum_retained_image`]). Any step that cannot
+    /// be judged leaves the value as composed.
+    fn reform_enum_discriminant(&self, value: &mut Value, ty: &Ty) {
+        let Ty::Adt(name) = ty else { return };
+        let Value::Enum { variant, fields } = &*value else {
+            return;
+        };
+        let current = *variant;
+        let Some(rows) = self.program().adt_field_layouts.get(name) else {
+            return;
+        };
+        let Some(row) = rows.get(current as usize) else {
+            return;
+        };
+        let row_len = row.len();
+        let row: Vec<(u64, u64)> = row.to_vec();
+        let layout = ByteLayout::Adt(name.clone());
+        let Some(total) = self.byte_layout_size(&layout) else {
+            return;
+        };
+        if total == 0 {
+            return;
+        }
+        // The effective image: at a position the current
+        // variant's fields and tag do not cover, the retained
+        // image is the truth (a byte write there landed in
+        // the image, not the form); everywhere else the form
+        // answers for itself.
+        let retained =
+            Self::enum_retained_image(fields, row_len).map(|img| img.to_vec());
+        let tag_span = self
+            .program()
+            .adt_tag_layouts
+            .get(name)
+            .map(|t| (t.offset as usize, t.size as usize));
+        let covered = |p: usize| {
+            row.iter().any(|&(o, s)| {
+                s > 0 && p >= o as usize && p < o as usize + s as usize
+            }) || matches!(tag_span, Some((o, s)) if p >= o && p < o + s)
+        };
+        let mut image: Vec<Option<u8>> = Vec::with_capacity(total);
+        for p in 0..total {
+            if !covered(p) {
+                if let Some(img) = &retained {
+                    image.push(img.get(p).copied().flatten());
+                    continue;
+                }
+            }
+            match self.storage_byte(value, &layout, p) {
+                Some(Ok(StorageByte::Byte(b))) => image.push(Some(b)),
+                Some(Ok(StorageByte::Padding)) => image.push(None),
+                Some(Err(ByteVerdict::Uninit)) => image.push(None),
+                _ => return,
+            }
+        }
+        // The variant the image's discriminant names. A
+        // tagged enum's tag span is unambiguous. A niche
+        // enum's window is NOT judged from the record here:
+        // the byte image of a live payload can itself
+        // satisfy the niche encoding (a handle-held
+        // string's capacity word in the byte view holds
+        // the niche value), so the record cannot arbitrate
+        // between the variants for values this model
+        // produced. The one sound niche judgement is
+        // structural: a value sitting at a niche-encoded
+        // variant holds no payload storage, so definite
+        // bytes retained outside the discriminant window
+        // are bytes only the untagged variant's storage
+        // can hold, and the value is re-formed as that
+        // variant.
+        let target = if let Some(tag) = self.program().adt_tag_layouts.get(name)
+        {
+            let (off, size) = (tag.offset as usize, tag.size as usize);
+            let mut bits: u128 = 0;
+            for i in 0..size {
+                match image.get(off + i).copied().flatten() {
+                    Some(b) => bits |= u128::from(b) << (8 * i),
+                    None => return,
+                }
+            }
+            match tag.discriminants.iter().position(|d| *d == bits) {
+                Some(v) => v as u32,
+                None => return,
+            }
+        } else if let Some(niche) = self.program().adt_niches.get(name) {
+            if current < niche.niche_variants.0
+                || current > niche.niche_variants.1
+                || current == niche.untagged_variant
+            {
+                return;
+            }
+            let width = (niche.tag_bits / 8) as usize;
+            let off = niche.niche_offset as usize;
+            let Some(img) = &retained else { return };
+            let outside = (0..total).any(|p| {
+                !(p >= off && p < off + width)
+                    && img.get(p).copied().flatten().is_some()
+            });
+            if !outside {
+                return;
+            }
+            niche.untagged_variant
+        } else {
+            return;
+        };
+        if target == current {
+            return;
+        }
+        // Rebuild the value from the image. A tagged
+        // target goes through the byte construction (its
+        // tag judgement is the record's own). A niche
+        // target is built as the untagged variant's
+        // skeleton with the image spliced in, because the
+        // byte construction would judge the window by the
+        // record and hand back the niche variant again.
+        let niche_target = self.program().adt_tag_layouts.get(name).is_none()
+            && self.program().adt_niches.contains_key(name);
+        let mut reformed = None;
+        if niche_target {
+            if let Some(new_row) = rows.get(target as usize) {
+                let mut skeleton = Value::Enum {
+                    variant: target,
+                    fields: vec![Value::Uninit; new_row.len()],
+                };
+                let mut ok = true;
+                for (pos, b) in image.iter().enumerate() {
+                    let Some(b) = b else { continue };
+                    match self.splice_storage_byte(
+                        &mut skeleton,
+                        &layout,
+                        pos,
+                        *b,
+                    ) {
+                        Some(Ok(())) | Some(Err(ByteVerdict::Padding(_))) => {}
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    reformed = Some(skeleton);
+                }
+            }
+        } else {
+            reformed =
+                self.construct_from_bytes(&Ty::Adt(name.clone()), &image);
+        }
+        let Some(mut reformed) = reformed else {
+            return;
+        };
+        // Retain the definite bytes the rebuilt form does
+        // not answer for (its own construction may already
+        // carry a retained image; it is replaced by the one
+        // computed here).
+        let Some(new_row) = rows.get(target as usize) else {
+            return;
+        };
+        let new_row_len = new_row.len();
+        if let Value::Enum { fields, .. } = &mut reformed {
+            if fields.len() == new_row_len + 1 {
+                fields.pop();
+            }
+        }
+        let mut kept: Vec<Option<u8>> = vec![None; total];
+        let mut any = false;
+        for p in 0..total {
+            if image[p].is_some()
+                && !matches!(
+                    self.storage_byte(&reformed, &layout, p),
+                    Some(Ok(StorageByte::Byte(_)))
+                )
+            {
+                kept[p] = image[p];
+                any = true;
+            }
+        }
+        if any {
+            Self::enum_attach_retained_image(&mut reformed, new_row_len, kept);
+        }
+        *value = reformed;
     }
 
     /// Splice `byte` into the stored discriminant tag of
@@ -3630,6 +3931,8 @@ impl<'a> Interpreter<'a> {
             },
             _ => return None,
         };
+        let mut base = base;
+        self.reform_enum_discriminant(&mut base, &base_ty);
         Some(self.write_resolved(frames, &base_target, base))
     }
 
@@ -3924,6 +4227,7 @@ impl<'a> Interpreter<'a> {
             },
             _ => return None,
         };
+        self.reform_enum_discriminant(&mut base, &base_ty);
         Some(self.write_resolved(frames, &base_target, base))
     }
 
@@ -4067,6 +4371,7 @@ impl<'a> Interpreter<'a> {
             },
             _ => return None,
         };
+        self.reform_enum_discriminant(&mut base, &base_ty);
         Some(self.write_resolved(frames, &base_target, base))
     }
 
@@ -8526,6 +8831,7 @@ impl<'a> Interpreter<'a> {
             }
         }
         }
+        self.reform_enum_discriminant(&mut composed, &birth);
         self.store_target_root(frames, target, composed)
     }
 
@@ -9059,6 +9365,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        self.reform_enum_discriminant(&mut composed, &birth);
         self.store_target_root(frames, target, composed)
     }
 }
