@@ -3761,7 +3761,29 @@ impl<'a> Interpreter<'a> {
                 // is what a stem-end-minus-start
                 // subtraction in `set_extension` reads as
                 // the buffer's full length (or worse).
+                // A lone byte offset over an element block
+                // denotes the block's byte position of that
+                // offset (see `elem_block_projection`): the
+                // translation below folds it into an element
+                // index for the sequence walks, but priced
+                // against the block's recorded element type
+                // the fold re-denominates a byte position in
+                // the block's elements -- a raw table's
+                // control pointer, byte arithmetic over the
+                // table's base, priced in bucket elements
+                // once the bucket copy recorded the bucket
+                // type as the block's own, lands outside the
+                // allocation altogether. The address walk
+                // prices the form as spelled: in bytes.
                 if self.is_elem_block(*id) {
+                    if let [RefProj::ByteOffset(d)] =
+                        projection.as_slice()
+                    {
+                        return displaced(
+                            self.alloc_address(*id)?,
+                            *d,
+                        );
+                    }
                     let block_root = root_ty.clone().or_else(|| {
                         self.elem_block_width(*id).and_then(|width| {
                             let elem = match width {
@@ -6225,9 +6247,85 @@ impl<'a> Interpreter<'a> {
         // the byte-denominated bucket pointers of a raw table
         // versus its element-denominated ones. Byte offsets
         // resolve against the block's byte slots directly.
+        // A base whose every step denotes position zero (an
+        // element-0 step is byte zero under every
+        // denomination) leaves a byte-unit offset's position
+        // denomination-free as well: the allocator's base
+        // pointer reaches its first offset already carrying
+        // an element-0 step, and absorbing a byte count over
+        // it into an element index would hand the position
+        // to whichever denomination the block's record
+        // happens to hold -- a raw table's control pointer,
+        // formed by byte arithmetic over the table's base,
+        // read back through the block's bucket denomination
+        // when the word was extracted as bytes for a swap
+        // chunk, is the measured case.
         if base.is_empty()
             && (matches!(projection.last(), Some(RefProj::ByteOffset(_)))
                 || (size == 1 && projection.is_empty()))
+        {
+            return Some(Ok(vec![RefProj::ByteOffset(total)]));
+        }
+        // The allocator's returned pointer reaches its first
+        // offset already carrying an element-0 step (the
+        // projection the allocation's own base value is
+        // spelled with), and a byte-unit offset over that
+        // base -- a raw table's control pointer, formed by
+        // byte arithmetic over the table's base -- absorbed
+        // into an element index would hand the position to
+        // whichever denomination the block's record happens
+        // to hold (the bucket type a growth copy recorded),
+        // pricing the byte position in bucket elements when
+        // the word is later extracted as bytes for a swap
+        // chunk. The element-0 base denotes byte zero under
+        // every denomination, so the byte position survives
+        // as spelled. The shape is exact: a lone element-0
+        // base step, no carried byte offset (a carried one
+        // has its own denomination history), and a byte-sized
+        // offset unit. One held form is excepted: a block
+        // held as an aggregate value, whose storage its
+        // element tree denominates -- a byte offset over
+        // it prices against the elements' extents, and a
+        // position between them (a `CString` buffer's
+        // appended NUL, over a buffer held as its element
+        // tuple) is outside the value's storage, where
+        // the element form the generic path returns
+        // prices it by the block's declared length
+        // instead. A block whose storage is bytes --
+        // guest memory, or a held flat byte string --
+        // prices the byte form exactly, which is the
+        // evidence the formation has: a memory block's
+        // record at this moment says nothing either way
+        // (the growth block carries none yet, and the
+        // denomination that would poison the element
+        // form is recorded later, by the growth copy
+        // itself). The branch therefore also requires
+        // that the block carry no denomination evidence
+        // of its own yet (no recorded element width and
+        // no recorded type): a block an earlier access
+        // already denominated -- a string buffer read
+        // back element-wise, say -- keeps the element
+        // spelling its contents are stored under, and
+        // an offset whose pointee is a byte chunk is
+        // left to the byte-chunk arm below, which
+        // exists for exactly that unit.
+        if size == 1
+            && matches!(base, [RefProj::Index(0)])
+            && !matches!(
+                projection.last(),
+                Some(RefProj::ByteOffset(_))
+            )
+            && !matches!(
+                self.alloc_handles.borrow().get(&id),
+                Some(v) if !matches!(v, Value::Bytes(_))
+            )
+            && !matches!(elem_ty, Some(t) if matches!(t,
+                Ty::Adt(name) if name == "std::mem::MaybeUninit"
+            ) || matches!(t,
+                Ty::Array(elem, _) if matches!(&**elem,
+                    Ty::Int(crate::ir::IntTy::I8)
+                        | Ty::Uint(crate::ir::UintTy::U8))))
+            && self.elem_block_elem_size(id).is_none()
         {
             return Some(Ok(vec![RefProj::ByteOffset(total)]));
         }
