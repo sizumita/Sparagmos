@@ -57,8 +57,17 @@ impl<'a> Interpreter<'a> {
         // The control position, in whichever form the
         // control pointer travels: the allocation form
         // (an allocation reference whose projection's
-        // last index step names the control slot), or the
-        // address form -- the bare guest address the
+        // last index step names the control slot), the
+        // allocation form's byte spelling (a byte-offset
+        // step over position-zero steps names the control
+        // region's byte position outright -- the spelling
+        // byte arithmetic over the table's base keeps when
+        // the block carries no denomination of its own; it
+        // denominates a memory-resident block's slots,
+        // whose positions are byte offsets, while a
+        // handle-held block's slots are its tuple items,
+        // which only the index spelling denominates), or
+        // the address form -- the bare guest address the
         // pointer field holds when the collection
         // aggregate was loaded out of memory bytes (a
         // frame slot's codec load, which can only spell
@@ -77,6 +86,27 @@ impl<'a> Interpreter<'a> {
                     _ => None,
                 })
                 .map(|index| (id, index))
+                .or_else(|| {
+                    if self.alloc_is_handle_held(id) {
+                        return None;
+                    }
+                    let (last, head) = projection.split_last()?;
+                    let RefProj::ByteOffset(d) = last else {
+                        return None;
+                    };
+                    let zero = |step: &RefProj| match step {
+                        RefProj::Index(0) => true,
+                        RefProj::ByteOffset(0) => true,
+                        _ => false,
+                    };
+                    if head.iter().all(zero) {
+                        usize::try_from(*d)
+                            .ok()
+                            .map(|index| (id, index))
+                    } else {
+                        None
+                    }
+                })
         }) {
             Some(pair) => pair,
             None => self.hash_ctrl_address(inner_fields.get(1)?)?,
