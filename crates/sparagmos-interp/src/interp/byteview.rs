@@ -7164,7 +7164,15 @@ impl<'a> Interpreter<'a> {
         variant: usize,
         field: usize,
     ) -> Option<Ty> {
-        let ty = self.adt_field_ty(parent, variant, field)?;
+        let ty = match self.adt_field_ty(parent, variant, field) {
+            Some(ty) => ty,
+            None => self.instance_field_ty_fallback(
+                parent_name,
+                parent,
+                variant,
+                field,
+            )?,
+        };
         if let Ty::Adt(name) = &ty {
             if !self.program().adt_layouts.contains_key(name) {
                 if let Some(tag) = self.adt_field_tag(parent_name, variant, field) {
@@ -7176,6 +7184,59 @@ impl<'a> Interpreter<'a> {
             }
         }
         Some(ty)
+    }
+
+    /// The field type the primary record does not name
+    /// for `instance_field_ty`: the converter records an
+    /// instantiated ADT's generic fields under the
+    /// definition alone, and a field whose type is a
+    /// generic parameter under neither key. One guarded
+    /// recovery, standing only on evidence that cannot
+    /// name a different field: the definition's recorded
+    /// field type, accepted when it is concrete (a
+    /// non-ADT type, or an ADT with recorded layouts -- a
+    /// bare generic ADT name is not accepted, as it names
+    /// the definition where an instance is meant).
+    /// Anything else keeps the decline. (The field's
+    /// debug tag is deliberately NOT consulted here: a
+    /// tag-named type reroutes this function's other
+    /// consumers away from the structural machinery that
+    /// serves them today; the span walk consults the tag
+    /// through its own private source instead -- see
+    /// `span_field_ty`.)
+    fn instance_field_ty_fallback(
+        &self,
+        parent_name: &str,
+        parent: &Ty,
+        variant: usize,
+        field: usize,
+    ) -> Option<Ty> {
+        let Ty::Adt(name) = parent else {
+            return None;
+        };
+        let definition = name.split('<').next().unwrap_or(name);
+        if definition != name {
+            if let Some(ty) = self.adt_field_ty(
+                &Ty::Adt(definition.to_string()),
+                variant,
+                field,
+            ) {
+                match &ty {
+                    Ty::Adt(field_name)
+                        if !self
+                            .program()
+                            .adt_layouts
+                            .contains_key(field_name) =>
+                    {
+                        // A bare generic ADT name: the tag
+                        // path below is the only evidence
+                        // that can instantiate it.
+                    }
+                    _ => return Some(ty),
+                }
+            }
+        }
+        None
     }
 
     fn foreign_place_walk(
