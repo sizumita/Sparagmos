@@ -6605,6 +6605,23 @@ impl<'a> Interpreter<'a> {
         if items.is_empty() || !items.iter().all(Self::byte_like_unit) {
             return None;
         }
+        // The byte-like reading of the stored units is a
+        // value judgement, not a type judgement: a wider
+        // element whose payload happens to fit in a byte (a
+        // one-field struct over a u32 holding a small
+        // number, stored in its one-field aggregate form)
+        // passes the same shape check as a stored byte. The
+        // accounted size of the block is the corroboration
+        // that decides: the byte array birth stands only
+        // when the stored units tile the allocation exactly
+        // at one byte each. A block of wider elements (a
+        // collected Vec buffer of small-valued structs)
+        // accounts several bytes per unit and declines, so
+        // its loads keep the typed read that serves them.
+        let size = self.alloc_entry(id)?.size;
+        if size != items.len() as u64 {
+            return None;
+        }
         Some(Ty::Array(
             Box::new(Ty::Uint(UintTy::U8)),
             items.len() as u64,
