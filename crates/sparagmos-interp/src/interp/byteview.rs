@@ -2372,10 +2372,27 @@ impl<'a> Interpreter<'a> {
         // creation layout, and the recorded width only when
         // neither speaks (a byte block no typed access ever
         // denominated, whose byte accesses are its only
-        // record).
-        let width = ty_width
-            .or(layout_width)
-            .or_else(|| self.elem_block_width(id))?;
+        // record). One disagreement still vetoes: a
+        // creation layout spans the whole allocation,
+        // which may hold more than the stored elements
+        // (a box's header word before its data), so its
+        // per-element quotient can denominate a
+        // non-element region as an element; when no
+        // recorded type speaks and the accesses' own
+        // recorded width disagrees with that quotient,
+        // the block stays unpriced and its accesses
+        // keep the element paths.
+        let recorded_width = self.elem_block_width(id);
+        if ty_width.is_none() {
+            if let (Some(from_layout), Some(recorded)) =
+                (layout_width, recorded_width)
+            {
+                if from_layout != recorded {
+                    return None;
+                }
+            }
+        }
+        let width = ty_width.or(layout_width).or(recorded_width)?;
         if !matches!(width, 1 | 2 | 4 | 8 | 16) {
             return None;
         }
