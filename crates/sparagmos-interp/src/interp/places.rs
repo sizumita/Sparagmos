@@ -2544,7 +2544,7 @@ impl<'a> Interpreter<'a> {
     /// [`Self::plausible_adt_enum`] for the conservatism rule).
     /// An uninitialized slot is plausible for every type: it
     /// is the state of any field not yet written.
-    fn value_plausible_for_tag(&self, value: &Value, tag: &str, depth: usize) -> bool {
+    pub(crate) fn value_plausible_for_tag(&self, value: &Value, tag: &str, depth: usize) -> bool {
         if matches!(value, Value::Uninit) || depth > 4 {
             return true;
         }

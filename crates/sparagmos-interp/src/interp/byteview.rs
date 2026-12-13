@@ -8177,6 +8177,60 @@ impl<'a> Interpreter<'a> {
                 candidates = narrowed;
             }
         }
+        // The root value's own form is evidence of the
+        // instance as well: a candidate whose recorded
+        // rows for the value's variant count fields the
+        // value does not carry, or whose recorded field
+        // type the value's field form cannot be, is not
+        // the instance this root holds -- a guest's
+        // `Option<String>` root among the several
+        // same-size `Option` instances a program records
+        // is the measured case. A filter that empties
+        // the set contradicts the root's own evidence
+        // and declines; one that leaves a single
+        // candidate names it; several still standing
+        // fall through to the byte-shape agreement.
+        if let Some(Value::Enum { variant, fields }) =
+            self.target_root_value(frames, target)
+        {
+            let fitting: Vec<String> = candidates
+                .iter()
+                .filter(|key| {
+                    let Some(rows) = self
+                        .program()
+                        .adt_field_layouts
+                        .get(key.as_str())
+                        .and_then(|layouts| {
+                            layouts.get(variant as usize)
+                        })
+                    else {
+                        return false;
+                    };
+                    if rows.len() != fields.len() {
+                        return false;
+                    }
+                    fields.iter().enumerate().all(|(i, field)| {
+                        match self.adt_field_tag(
+                            key,
+                            variant as usize,
+                            i,
+                        ) {
+                            Some(tag) => self
+                                .value_plausible_for_tag(field, &tag, 0),
+                            None => true,
+                        }
+                    })
+                })
+                .cloned()
+                .collect();
+            if fitting.len() == 1 {
+                return fitting.into_iter().next();
+            }
+            if fitting.is_empty() {
+                return None;
+            }
+            candidates = fitting;
+        }
         // Several candidates still standing decide the
         // layout only if they price every byte of the
         // storage identically -- same field rows, and every

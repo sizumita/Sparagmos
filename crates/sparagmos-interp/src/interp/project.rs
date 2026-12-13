@@ -2902,30 +2902,41 @@ fn layout_rows(
     let Ty::Adt(name) = base_ty? else {
         return None;
     };
-    let layouts = match program.adt_field_layouts.get(name) {
-        Some(layouts) => layouts,
+    let rows = match program.adt_field_layouts.get(name) {
+        Some(layouts) => layouts.get(variant)?.clone(),
         None => {
             // The rows are recorded under the rendered
             // instance name; the walk's type can name the
-            // definition alone. A unique base-name match
-            // resolves it, as in `adt_instance_key`.
-            let mut found = None;
+            // definition alone. Base-name matches resolve
+            // it, as in `adt_instance_key` -- by agreement
+            // where uniqueness fails: instances of one
+            // definition whose recorded rows for this
+            // variant coincide (a `Vec` of any element
+            // type lays its header fields out in the same
+            // words, so a guest holding two instantiations
+            // records the same rows twice) denominate the
+            // walk's position exactly as one record
+            // would, while a disagreement between
+            // candidates, or a candidate with no rows for
+            // the variant, keeps the ambiguity a decline.
+            let mut agreed: Option<Vec<(u64, u64)>> = None;
             for (key, layouts) in program.adt_field_layouts.iter() {
                 if key.split('<').next() == Some(name.as_str()) {
-                    if found.is_some() {
-                        return None;
+                    let rows = layouts.get(variant)?;
+                    match &agreed {
+                        None => agreed = Some(rows.clone()),
+                        Some(prev) if *prev == *rows => {}
+                        Some(_) => return None,
                     }
-                    found = Some(layouts);
                 }
             }
-            found?
+            agreed?
         }
     };
-    let rows = layouts.get(variant)?;
     if rows.is_empty() || rows.len() != field_count {
         return None;
     }
-    Some(rows.clone())
+    Some(rows)
 }
 
 fn layout_word_field(
@@ -3953,6 +3964,22 @@ pub(crate) fn project_value_ev(
                         fields.get(at).cloned()
                     })() {
                         field_value
+                    } else if matches!(
+                        projection.get(step_idx),
+                        Some(RefProj::View(_))
+                    ) && matches!(
+                        effective_enum_fields(&value),
+                        Some((_, fields)) if fields.is_empty()
+                    ) {
+                        // A chunk-shaped displacement into
+                        // storage the value's current variant
+                        // does not carry at all (see the
+                        // matching case in
+                        // `project_value_ref_ev`): the
+                        // variant's own form is the evidence,
+                        // and the storage there is the
+                        // value's uninitialised remainder.
+                        Value::Uninit
                     } else {
                         let kind = byte_scalar_of_ty(step_base_ty.as_ref());
                         let Some(len) = scalar_storage_len_as(&value, kind) else {
@@ -5901,6 +5928,36 @@ pub(crate) fn project_value_ref_ev<'a>(
                                     let field = field.clone();
                                     return Ok(Cow::Owned(project_value(
                                         field, rest, func, place,
+                                    )?));
+                                }
+                            }
+                        }
+                        // A chunk-shaped displacement into
+                        // storage the value's current variant
+                        // does not carry at all -- a
+                        // niche-encoded enum's dead words
+                        // beyond its tag, which a chunk
+                        // exchange reads through the view
+                        // that follows: the variant's own
+                        // form is the evidence (it holds no
+                        // field the position could denote),
+                        // and the storage there is the
+                        // value's uninitialised remainder,
+                        // which the exchange writes on to
+                        // the other side's dead storage in
+                        // turn. The uninitialised answer
+                        // keeps the caller's uninitialised
+                        // handling in charge of the result.
+                        if matches!(rest.first(), Some(RefProj::View(_))) {
+                            if let Some((_, fields)) =
+                                effective_enum_fields(cur)
+                            {
+                                if fields.is_empty() {
+                                    return Ok(Cow::Owned(project_value(
+                                        Value::Uninit,
+                                        rest,
+                                        func,
+                                        place,
                                     )?));
                                 }
                             }
