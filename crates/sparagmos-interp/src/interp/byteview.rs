@@ -1199,6 +1199,274 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Replace the storage leaf at flat position `pos`
+    /// of `slot`'s storage under `layout` whose span is
+    /// exactly `bytes`' length with the value those bytes
+    /// denominate (the whole-leaf companion of
+    /// [`Self::splice_storage_byte`]): the descent follows
+    /// the same field and element hits as the splice, and
+    /// at the leaf the new value is constructed from the
+    /// bytes alone, so a leaf whose current value the
+    /// byte view cannot price byte by byte (an interior
+    /// pointer's address word, whose current bits the
+    /// frameless pricing declines) is still replaced
+    /// whole -- a whole-leaf overwrite needs no byte of
+    /// the old value. `None` when the span is not exactly
+    /// one leaf's span under the layout, leaving the
+    /// per-byte splice to judge the write.
+    fn replace_storage_span(
+        &self,
+        slot: &mut Value,
+        layout: &ByteLayout,
+        pos: usize,
+        bytes: &[u8],
+    ) -> Option<Result<(), ByteVerdict>> {
+        match layout {
+            ByteLayout::Scalar(kind) => {
+                if pos != 0 || bytes.len() != kind.width() {
+                    return None;
+                }
+                if let Some(field) =
+                    Self::scalar_wrapper_payload_mut(slot, *kind)
+                {
+                    return self.replace_storage_span(
+                        field, layout, 0, bytes,
+                    );
+                }
+                let form_ok = matches!(slot, Value::Uninit)
+                    || (*kind == ByteScalar::Ptr
+                        && matches!(slot, Value::Ref(_) | Value::Uint(_)))
+                    || matches!(
+                        (kind, &*slot),
+                        (ByteScalar::Int(_), Value::Int(_))
+                            | (ByteScalar::Uint(_), Value::Uint(_))
+                            | (ByteScalar::Char, Value::Uint(_))
+                            | (ByteScalar::Bool, Value::Bool(_))
+                            | (
+                                ByteScalar::Float(FloatTy::F16),
+                                Value::Float(_)
+                            )
+                            | (
+                                ByteScalar::Float(FloatTy::F32),
+                                Value::Float(_)
+                            )
+                            | (
+                                ByteScalar::Float(FloatTy::F64),
+                                Value::Float(_)
+                            )
+                            | (
+                                ByteScalar::Float(FloatTy::F128),
+                                Value::Float128(_)
+                            )
+                    );
+                if !form_ok {
+                    return None;
+                }
+                let mut bits: u128 = 0;
+                for (i, b) in bytes.iter().enumerate() {
+                    bits |= u128::from(*b) << (8 * i);
+                }
+                match kind {
+                    ByteScalar::Ptr => {
+                        *slot = Value::Ref(RefTarget::Address(
+                            bits as u64,
+                        ));
+                    }
+                    ByteScalar::Int(t) => {
+                        let width = t.bits();
+                        let mask: u128 = if width >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << width) - 1
+                        };
+                        let mut next = bits & mask;
+                        if width < 128
+                            && (next >> (width - 1)) & 1 == 1
+                        {
+                            next |= !mask;
+                        }
+                        *slot = Value::Int(next as i128);
+                    }
+                    ByteScalar::Uint(t) => {
+                        *slot = Value::Uint(bits & t.max());
+                    }
+                    ByteScalar::Char => {
+                        let v = bits as u32;
+                        if char::from_u32(v).is_none() {
+                            return Some(Err(
+                                ByteVerdict::InvalidChar(v),
+                            ));
+                        }
+                        *slot = Value::Uint(u128::from(v));
+                    }
+                    ByteScalar::Bool => {
+                        *slot = Value::Bool(bits != 0);
+                    }
+                    ByteScalar::Float(FloatTy::F16) => {
+                        *slot = Value::Float(
+                            crate::f128::f16_bits_to_f64(bits as u16),
+                        );
+                    }
+                    ByteScalar::Float(FloatTy::F32) => {
+                        *slot = Value::Float(
+                            crate::f128::f32_bits_to_f64_exact(
+                                bits as u32,
+                            ),
+                        );
+                    }
+                    ByteScalar::Float(FloatTy::F64) => {
+                        *slot =
+                            Value::Float(f64::from_bits(bits as u64));
+                    }
+                    ByteScalar::Float(FloatTy::F128) => {
+                        *slot = Value::Float128(bits);
+                    }
+                }
+                Some(Ok(()))
+            }
+            ByteLayout::Seq(elem, elem_size, count) => {
+                if *elem_size == 0 {
+                    return None;
+                }
+                let i = pos / elem_size;
+                if i >= *count {
+                    return Some(Err(ByteVerdict::Outside(pos)));
+                }
+                let sub = pos % elem_size;
+                if sub + bytes.len() > *elem_size {
+                    return None;
+                }
+                match slot {
+                    Value::Tuple(items) => {
+                        let item = items.get_mut(i)?;
+                        self.replace_storage_span(item, elem, sub, bytes)
+                    }
+                    Value::SparseVec { elems, .. } => {
+                        let item = elems.get_mut(i)?;
+                        self.replace_storage_span(item, elem, sub, bytes)
+                    }
+                    Value::Enum { fields, .. } => {
+                        let item = fields.get_mut(i)?;
+                        self.replace_storage_span(item, elem, sub, bytes)
+                    }
+                    _ => None,
+                }
+            }
+            ByteLayout::Fields(fields, _) => {
+                let Value::Tuple(items) = slot else {
+                    return None;
+                };
+                for (idx, &(off, size, ref field_layout)) in
+                    fields.iter().enumerate()
+                {
+                    if size > 0
+                        && pos >= off
+                        && pos + bytes.len() <= off + size
+                    {
+                        let item = items.get_mut(idx)?;
+                        return self.replace_storage_span(
+                            item,
+                            field_layout,
+                            pos - off,
+                            bytes,
+                        );
+                    }
+                }
+                None
+            }
+            ByteLayout::Adt(name) => {
+                if self.adt_is_union(name) {
+                    return None;
+                }
+                if matches!(slot, Value::Uninit) {
+                    return None;
+                }
+                if matches!(
+                    slot,
+                    Value::Tuple(_) | Value::Bytes(_) | Value::Str(_)
+                ) {
+                    let rows =
+                        self.program().adt_field_layouts.get(name)?;
+                    let row = rows.first()?;
+                    if row.len() != 1 {
+                        return None;
+                    }
+                    let (field_off, field_size) =
+                        (row[0].0 as usize, row[0].1 as usize);
+                    if pos < field_off
+                        || pos + bytes.len() > field_off + field_size
+                    {
+                        return None;
+                    }
+                    let layout = self.field_byte_layout(
+                        name, 0, 0, field_size, slot,
+                    )?;
+                    if self.byte_layout_size(&layout)? > field_size {
+                        return None;
+                    }
+                    return self.replace_storage_span(
+                        slot,
+                        &layout,
+                        pos - field_off,
+                        bytes,
+                    );
+                }
+                let (variant, row) = {
+                    let Value::Enum { variant, .. } = &*slot else {
+                        return None;
+                    };
+                    let rows =
+                        self.program().adt_field_layouts.get(name)?;
+                    let row =
+                        rows.get(*variant as usize)?.clone();
+                    (*variant, row)
+                };
+                for (f, &(field_off, field_size)) in
+                    row.iter().enumerate()
+                {
+                    let (field_off, field_size) =
+                        (field_off as usize, field_size as usize);
+                    if field_size == 0
+                        || pos < field_off
+                        || pos + bytes.len() > field_off + field_size
+                    {
+                        continue;
+                    }
+                    let field_layout = {
+                        let Value::Enum { fields, .. } = &*slot
+                        else {
+                            return None;
+                        };
+                        let field = fields.get(f)?;
+                        self.field_byte_layout(
+                            name,
+                            variant as usize,
+                            f,
+                            field_size,
+                            field,
+                        )?
+                    };
+                    if self.byte_layout_size(&field_layout)?
+                        < pos - field_off + bytes.len()
+                    {
+                        return None;
+                    }
+                    let Value::Enum { fields, .. } = slot else {
+                        return None;
+                    };
+                    let field = fields.get_mut(f)?;
+                    return self.replace_storage_span(
+                        field,
+                        &field_layout,
+                        pos - field_off,
+                        bytes,
+                    );
+                }
+                None
+            }
+        }
+    }
+
     /// Splice `byte` into the byte at flat position `pos` of
     /// `slot`'s storage under `layout`, in place (the write
     /// side of the byte view; see [`Self::storage_byte`] for the
@@ -7836,18 +8104,47 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let size = value_size;
-        let bytes = self.written_value_bytes(value, &leaf, size)?;
-        let root = self.target_root_value(frames, target)?;
-        let layout = self.view_birth_layout(frames, target, &birth)?;
+        let bytes = self.written_value_bytes(value, &leaf, size);
+        let bytes = bytes?;
+        let root = self.target_root_value(frames, target);
+        let root = root?;
+        let layout = self.view_birth_layout(frames, target, &birth);
+        let layout = layout?;
         let mut composed = root;
+        // A write whose every byte is definite first
+        // tries the whole-leaf replacement (see
+        // `replace_storage_span`): a span that is exactly
+        // one storage leaf's span is replaced from the
+        // written bytes alone, where the per-byte splice
+        // below would have to price the leaf's current
+        // value and can decline it (an interior pointer's
+        // address word). Any other span keeps the splice.
+        let whole_leaf = bytes.iter().all(|b| b.is_some())
+            && bytes.iter().all(|b| b.is_some())
+            && {
+            let flat: Vec<u8> =
+                bytes.iter().map(|b| b.unwrap()).collect();
+            let mut trial = composed.clone();
+            match self.replace_storage_span(
+                &mut trial, &layout, off, &flat,
+            ) {
+                Some(Ok(())) => {
+                    composed = trial;
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !whole_leaf {
         for (i, b) in bytes.iter().enumerate() {
             let Some(b) = b else { continue };
-            match self.splice_storage_byte(
+            let verdict = self.splice_storage_byte(
                 &mut composed,
                 &layout,
                 off + i,
                 *b,
-            ) {
+            );
+            match verdict {
                 Some(Ok(())) => {}
                 Some(Err(ByteVerdict::Padding(_))) => {}
                 Some(Err(verdict)) => {
@@ -7859,6 +8156,7 @@ impl<'a> Interpreter<'a> {
                 }
                 None => return None,
             }
+        }
         }
         self.store_target_root(frames, target, composed)
     }
