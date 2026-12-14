@@ -341,6 +341,42 @@ fn main() {
 }
 "#;
 
+/// A collect-built vector of one-field structs read back
+/// through the raw element pointer (`ptr::read` over
+/// `as_ptr`): with four or more elements the buffer is an
+/// element block with no denomination record, and the
+/// shaped load the pointer read lowers to must be served
+/// by the typed read over the stored elements -- the byte
+/// view's byte-like birth heuristic once priced the block
+/// as a byte array from the small payload values alone
+/// and composed the load from unrelated storage.
+const PTR_READ_GUEST: &str = r#"struct D(u32);
+fn main() {
+    let v: Vec<D> = (0..4).map(|i| D(100 + i)).collect();
+    let p = v.as_ptr();
+    unsafe {
+        let a = std::ptr::read(p);
+        println!("a {}", a.0);
+        let b = std::ptr::read(p.add(2));
+        println!("b {}", b.0);
+        std::mem::forget(a);
+        std::mem::forget(b);
+    }
+    println!("idx {}", v[1].0);
+}
+"#;
+
+#[test]
+fn collect_built_struct_ptr_reads() {
+    assert_mir_run(
+        "ptrread",
+        PTR_READ_GUEST,
+        0,
+        "a 100\nb 102\nidx 101\n",
+        "",
+    );
+}
+
 #[test]
 fn iterator_drop_accounting() {
     assert_both(

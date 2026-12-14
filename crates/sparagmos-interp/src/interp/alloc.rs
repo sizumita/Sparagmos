@@ -256,7 +256,7 @@ impl<'a> Interpreter<'a> {
 /// every leaf: the lenient load of a position nothing
 /// was stored at. Aggregates are uninitialised when all
 /// their fields are; every other form is a stored value.
-fn value_wholly_uninit(value: &Value) -> bool {
+pub(crate) fn value_wholly_uninit(value: &Value) -> bool {
     match value {
         Value::Uninit => true,
         Value::Tuple(items) => items.iter().all(value_wholly_uninit),

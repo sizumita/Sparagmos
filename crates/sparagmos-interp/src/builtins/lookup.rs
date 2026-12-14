@@ -2778,8 +2778,9 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
 /// The [`Builtin`] kinds of the memory / pointer
 /// leaf family (see [`mir_std_retires_claim`]):
 /// `std::mem::drop`, the `std::ptr::null` /
-/// `null_mut` constructors, and the
-/// `ManuallyDrop::new` constructor.
+/// `null_mut` constructors, the
+/// `ManuallyDrop::new` constructor, and the
+/// `mem::swap` / `ptr::swap_nonoverlapping` pair.
 ///
 /// - `mem::drop`'s body only runs the argument's
 ///   drop glue, which the collected body performs
@@ -2806,79 +2807,135 @@ fn mir_std_range_kind(kind: Builtin) -> bool {
 ///   the `DerefMut` family's composition, not on
 ///   this constructor; the tranche's battery pins
 ///   it at exactly that shape.)
-///
-/// The family's siblings stay claimed, each for a
-/// measured reason:
-///
 /// - `mem::swap` and `ptr::swap_nonoverlapping`:
 ///   the bodies exchange the two regions through
 ///   `swap_nonoverlapping_bytes`' chunk loop
 ///   (`swap_chunk` loads and stores of
-///   `MaybeUninit<[u8; N]>` at byte displacements
-///   inside the elements' storage). The byte view
-///   now denominates those chunk dereferences
-///   against the element storage, and measured
-///   against the native compiler the body-served
-///   exchange is exact over scalar-shaped storage
-///   (arrays, tuples, structs and slice elements
-///   of any width, chunk tails included). One
-///   earlier remainder is cured: the bodies'
-///   non-overlap precondition prices its captures
-///   through the type-erased `*const ()` pointee,
-///   and a bare `Vec` place priced with that leaf
-///   no longer denotes the element storage -- the
-///   erased capture names the pointer's own
-///   target object (the vector header), so two
-///   distinct `Vec` locals' header ranges price
-///   at header spacing and the precondition
-///   passes (measured with the claims lifted
-///   experimentally; the guest in the tranche's
-///   battery spells the same pricing out). The
-///   pointer-word remainder is measured one level
-///   deeper than before and stays open: the
-///   first wall is the byte view's root-layout
-///   computation, which declines on a pointer
-///   leaf, so no displaced access over a
-///   `String` header is served at all. An
-///   experimental pointer layout (the leaf's
-///   bytes priced through the address model)
-///   opened the reads -- displaced reads over a
-///   `String` header then price in both built
-///   forms, including the `with_capacity` form
-///   whose buffer pointer is an allocation
-///   target under a non-empty projection -- but
-///   a successful displaced read over a `String`
-///   local leaves the local disturbed: a
-///   following structural `len()` reads an
-///   address word where the length stood, in
-///   both built forms, so the read path's
-///   interaction with the local's stored form
-///   has to be understood before the layout can
-///   land. Behind that wall the exchange is
-///   unfaithful as well: with the reads open the
-///   bodies run to completion over `String`
-///   values, but only the offset-zero word
-///   exchanges -- a displaced chunk *write* over
-///   a pointer-carrying local does not reach the
-///   store the structural reads observe (one
-///   measured probe left address bytes in the
-///   length word), while the same displaced
-///   write over a plain scalar aggregate lands
-///   exactly. And a `Vec` value's header
-///   positions still denominate in the element
-///   domain in the byte view, so a chunk access
-///   at byte displacement 8 over a `Vec` local
-///   stops with an element index past the end of
-///   the stored value, where the denomination
-///   must distinguish the header (the pointee is
-///   the `Vec` itself) from the elements. The
-///   models exchange the whole values and agree
-///   everywhere.
+///   `MaybeUninit<[u8; N]>` at displacements
+///   inside the elements' storage), and the
+///   exchange is exact over the battery's
+///   measured scalar-shaped and pointer-carrying
+///   shapes (see the correction at the end of
+///   this entry for the shapes it does not yet
+///   cover).
+///   The bodies' non-overlap precondition prices
+///   its captures through the type-erased
+///   `*const ()` pointee, and a bare `Vec` place
+///   priced with that leaf no longer denotes the
+///   element storage -- the erased capture names
+///   the pointer's own target object (the vector
+///   header), so two distinct `Vec` locals'
+///   header ranges price at header spacing and
+///   the precondition passes. The pointer word
+///   itself is served by the byte view's pointer
+///   leaf: a pointer's storage is its address
+///   word under its own byte kind, priced
+///   through the address model, and a byte
+///   splice into a pointer slot rebuilds the
+///   reference in its raw-address form (an
+///   integer leaf of the same width cannot stand
+///   in -- a value constructed under it holds an
+///   integer where the pointer belongs). The
+///   field-layout reduction and the stored form
+///   agree through the one-field wrapper the
+///   body-built values carry (the niche
+///   newtypes), which the byte walks peel on
+///   read and write. Three frameless prices
+///   decline, by design: a pointer the address
+///   model can only price by interning the
+///   pointer value itself (the identity slot,
+///   which resolves back to the pointer, never
+///   to the pointee), and a place-rooted pointer,
+///   whose denoted value's byte image depends on
+///   the slot promotion the framed address walk
+///   performs on escape -- pricing one framelessly
+///   is what disturbed a `String` local's length
+///   word in the earlier experiment, the
+///   composition replacing a working place
+///   reference with an address whose storage
+///   held no image of the value (the `usize`
+///   `Display` path, which reconstructs a
+///   `NonNull` from bytes inside `fmt`'s
+///   argument machinery, was the sensitive
+///   reproducer); and a pointer into the middle
+///   of its root's storage, whose projection the
+///   frameless walk denominates off the root's
+///   recorded shape alone -- a node handle's
+///   interior pointer into a tree node's key
+///   storage, priced that way, composed a word
+///   naming a neighbouring field and the search
+///   that followed the composition walked to the
+///   wrong storage (a `BTreeSet` membership test
+///   answering false was the measured case). A
+///   `Vec` header's chunk
+///   positions, denominated by the pointer
+///   arithmetic in the root local's recorded
+///   element size, are respelled as the byte
+///   displacements they count to in the byte
+///   view's position walks, and a view span's
+///   root layout denominates a bare ADT birth by
+///   the instance the target's evidence names
+///   (the root body's recorded instance name,
+///   else the one instance spanning the recorded
+///   size). Recorded, not cured: the header's
+///   stored buffer pointer and `Vec::as_ptr`'s
+///   claimed answer are two spellings of one
+///   buffer -- an allocation-rooted and a
+///   place-rooted reference -- and price
+///   differently; the contents are cross-visible
+///   in both directions and the body-served swap
+///   preserves pointer-identity relationships
+///   exactly, so the byte view prices the stored
+///   spelling. One measured remainder stands
+///   outside this pair's own surface, on ground it
+///   shares with every body-served byte walk: an
+///   offset denominated in bytes over an element
+///   block (a `*mut u8` formed by casting a typed
+///   buffer pointer, then `add`ed) is absorbed
+///   into the block's element index at the
+///   offset's own denomination, while the block's
+///   readers denominate the index by the block's
+///   element shape -- byte 1 of an `i32` buffer
+///   reads as element 1 (byte 4). Two distinct
+///   defects stood under this description, and
+///   the record is corrected here: the
+///   `seq_element_target` denomination defect (a
+///   sequence access whose element size differs
+///   from its block's recorded width) WAS
+///   pre-existing on main and is fixed there by
+///   the denomination judgement (pass 104); the
+///   place-access absorption shape described
+///   here (`*p.add(i)` over a mismatched block,
+///   denominated in the offset's units) remains
+///   open, as pass 104 recorded. Neither was ever
+///   a failure of the two modelled pins
+///   `swap_handle_surface_modelled` and
+///   `swap_nonoverlapping_stays_modelled`: both
+///   pass on the base in both configurations.
+///   On this branch they fail in the MIR half
+///   only, through the swap bodies' own chunk
+///   reads (a `Vec<i32>` `reverse()` stops at a
+///   byte-pointer read at position 12, outside
+///   the value's storage), and the same
+///   body-served surface stops hash-table growth
+///   and clone (a write through a pointer
+///   displaced 8 bytes from a value boundary)
+///   and an inline constant array read as a
+///   `format!` argument (the whole aggregate
+///   where an element was asked). The pair does
+///   not retire until those three shapes are
+///   cured; the tranche's battery
+///   (`driver_memswap_retire`) pins the pair's
+///   own surface in both configurations.
 ///
 fn mir_std_mem_leaf_kind(kind: Builtin) -> bool {
     matches!(
         kind,
-        Builtin::MemDrop | Builtin::PtrNull | Builtin::ManuallyDropNew
+        Builtin::MemDrop
+            | Builtin::PtrNull
+            | Builtin::ManuallyDropNew
+            | Builtin::MemSwap
+            | Builtin::SwapNonoverlapping
     )
 }
 

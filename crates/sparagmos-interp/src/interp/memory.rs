@@ -249,7 +249,7 @@ impl<'a> Interpreter<'a> {
         let kind = self
             .byte_view_base(frames, &base_target)
             .and_then(|(head, _, root_ty, _, _)| {
-                step_ty_across(Some(self.program()), Some(root_ty), head)
+                step_ty_across(Some(self.program()), Some(root_ty), &head)
             })
             .and_then(|ty| byte_scalar_of_ty(Some(&ty)));
         Ok(scalar_storage_byte_as(&base, kind, disp).map(|byte| Value::Uint(u128::from(byte))))
@@ -2583,6 +2583,7 @@ impl<'a> Interpreter<'a> {
                         Err(InterpError::Segfault { address: 0 })
                     }
                     None => {
+
                         Err(InterpError::type_mismatch(
                             "dereference",
                             "reference",
@@ -4319,6 +4320,15 @@ impl<'a> Interpreter<'a> {
                         )
                         .map(Cow::Owned);
                 }
+                // A typed read at the base of an aggregate
+                // the requested type does not fit denotes
+                // the aggregate's first component (see
+                // `value_base_component`).
+                if let Some(t) = ty {
+                    if let Some(component) = self.value_base_component(&value, t) {
+                        return Ok(Cow::Owned(component));
+                    }
+                }
                 Ok(Cow::Owned(value))
             }
             Resolved::Static { .. } | Resolved::Alloc { .. } => {
@@ -4394,8 +4404,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&frame.func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 let value = match project_value_ref_ev(
                     Some(self.program()),
                     root_ty,
@@ -4554,6 +4567,7 @@ impl<'a> Interpreter<'a> {
                 _ => false,
             };
         let root_ty = self.alloc_ty(id);
+
         // An element block's held value can be the flat
         // element tuple: the block's elements are the
         // tuple's fields. A projection formed in the block's
@@ -5613,6 +5627,59 @@ impl<'a> Interpreter<'a> {
     /// at a `MaybeUninit` place yields that type's value (see
     /// [`Self::uninit_read_value`]); every other outcome --
     /// values and errors alike -- is the untyped read's.
+    /// The component a typed read at the base of an
+    /// aggregate value denotes: the component the storage
+    /// begins with -- the first element (a tuple's element
+    /// 0, an ADT value's field 0), descended through while
+    /// the component at hand does not fit the requested
+    /// type, until a component that fits is reached. A raw
+    /// address at an aggregate's base -- the address an
+    /// element pointer formed over an interned constant
+    /// carries once it has been flattened to an address,
+    /// above all -- denotes the storage the aggregate
+    /// occupies, and a typed load there loads the component
+    /// the storage begins with, exactly as a dereference of
+    /// an element block's base pointer denotes its first
+    /// element (see the `Deref` arm of place resolution).
+    /// The descent matters where the storage's first
+    /// component is itself an aggregate: the element
+    /// pointer into a collect-built buffer of one-field
+    /// structs, flattened to the buffer's interned address,
+    /// denotes the first element's field, two descents down
+    /// (the element tuple, then the struct's field 0), and
+    /// a one-descent judgement hands the load the whole
+    /// buffer value instead. The components are judged in
+    /// the value model's own order, the order the addresses
+    /// were priced in. `None` for a base that is not an
+    /// aggregate, an aggregate with no first component, or
+    /// a descent that reaches no component the requested
+    /// type fits -- the stored form stands for those, as
+    /// before.
+    fn value_base_component(&self, value: &Value, ty: &Ty) -> Option<Value> {
+        if value_fits_ty(value, ty) {
+            return None;
+        }
+        let mut cur = value.clone();
+        loop {
+            let first = match &cur {
+                Value::Tuple(items) => items.first()?.clone(),
+                Value::Enum { fields, .. } => fields.first()?.clone(),
+                // A vector value in its sparse form begins
+                // with its first stored element, and a
+                // repeated array with the element its first
+                // slot holds: the same first component, in
+                // the sequence forms the value model keeps.
+                Value::SparseVec { elems, .. } => elems.first()?.clone(),
+                Value::Repeated { .. } => cur.repeated_at(0)?,
+                _ => return None,
+            };
+            if value_fits_ty(&first, ty) {
+                return Some(first);
+            }
+            cur = first;
+        }
+    }
+
     pub(crate) fn read_resolved_typed(
         &self,
         frames: &[Frame],
@@ -5955,6 +6022,7 @@ impl<'a> Interpreter<'a> {
         // and a judged uninitialised span all keep the
         // ordinary path's outcome handling below.
         if !matches!(target, Resolved::Value(..)) {
+
             if let Some(view) = self.view_read(frames, target) {
                 match view {
                     Ok(value) if value != Value::Uninit => {
@@ -6001,6 +6069,15 @@ impl<'a> Interpreter<'a> {
                         "<constant>".to_string(),
                         "constant aggregate".to_string(),
                     );
+                }
+                // A typed read at the base of an aggregate
+                // the requested type does not fit denotes
+                // the aggregate's first component (see
+                // `value_base_component`).
+                if let Some(t) = ty {
+                    if let Some(component) = self.value_base_component(&value, t) {
+                        return Ok(component);
+                    }
                 }
                 Ok(value)
             }
@@ -6173,8 +6250,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&frame.func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 // A reference-typed local holding a reference
                 // value, addressed by a structural step (a field
                 // or downcast step): the step addresses the
@@ -7678,7 +7758,15 @@ impl<'a> Interpreter<'a> {
             if *d as u64 + size > extent {
                 return None;
             }
-            if self.alloc_ty(id).is_none() {
+            // A one-byte element denominates nothing its
+            // width does not already say, and letting it
+            // claim the block is what breaks mixed blocks:
+            // a raw table's control-byte store would
+            // otherwise denominate the whole table in bytes
+            // ahead of its bucket accesses (the same
+            // discipline `alloc_offset_absorb` keeps for
+            // pointer offsets).
+            if size > 1 && self.alloc_ty(id).is_none() {
                 self.record_alloc_ty(id, t.clone());
             }
             let denominated = self.denominate_value(frames, &value, None)?;
@@ -8663,6 +8751,7 @@ impl<'a> Interpreter<'a> {
         // `Interpreter::view_write`); a declined view falls to
         // the paths below unchanged.
         if !matches!(target, Resolved::Value(..)) {
+
             if let Some(written) = self.view_write(frames, target, &value) {
                 return written;
             }
@@ -9549,8 +9638,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 let place_desc = describe_resolved(*local, projection);
                 let frame = &frames[*frame_pos];
                 self.modify_local(frames, frame, *local, |slot| {
@@ -9883,8 +9975,11 @@ impl<'a> Interpreter<'a> {
                 let root_ty = self
                     .program()
                     .get(&func)
-                    .and_then(|body| body.local_ty(Local(*local)))
-                    .cloned();
+                    .and_then(|body| {
+                        body.local_ty(Local(*local)).map(|ty| {
+                            self.byte_view_place_base_ty(body, *local, ty.clone())
+                        })
+                    });
                 let place_desc = describe_resolved(*local, projection);
                 let frame = &frames[*frame_pos];
                 self.modify_local(frames, frame, *local, |slot| {
@@ -10751,6 +10846,38 @@ fn truncate_to_declared_array(
                 let elem_block = matches!(&target, Resolved::Alloc { id, .. }
                     if self.is_elem_block(*id));
                 if displaced && !elem_block {
+                    // A `MaybeUninit` chunk at a displaced
+                    // position is the byte view's displaced
+                    // store, not the shaped store: the chunk
+                    // is an aggregate byte image (the generic
+                    // swap bodies' exchange unit), and the
+                    // shaped store's structural fallback
+                    // cannot price a byte displacement inside
+                    // an aggregate value. The displaced store
+                    // declining keeps the shaped store.
+                    if matches!(ty, Ty::Adt(name)
+                        if name == "std::mem::MaybeUninit"
+                            || name.starts_with("std::mem::MaybeUninit<"))
+                    {
+                        let instanced = projection
+                            .iter()
+                            .find_map(|step| match step {
+                                RefProj::View(Ty::Adt(name)) if name
+                                    .starts_with(
+                                        "std::mem::MaybeUninit<",
+                                    ) =>
+                                {
+                                    Some(Ty::Adt(name.clone()))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| ty.clone());
+                        if let Some(view) = self.byte_view_displaced_store(
+                            frames, &target, &value, &instanced,
+                        ) {
+                            return view;
+                        }
+                    }
                     let root_ty = self.resolved_root_ty(body, place);
                     return self.shaped_store(
                         frames,
@@ -10772,7 +10899,44 @@ fn truncate_to_declared_array(
         // `byte_view_displaced_store`). A target the byte view
         // cannot judge falls through to the ordinary path.
         if let Some(ty) = &place_ty {
-            if matches!(ty, Ty::Array(..)) {
+            // A `MaybeUninit` chunk type denominates the
+            // same displaced byte storage an array type
+            // does: the generic swap bodies spell their
+            // chunks as `MaybeUninit<[u8; N]>`, and a chunk
+            // write at a byte displacement inside an
+            // aggregate value (a wider struct exchanged
+            // chunk by chunk) is the byte view's judgement
+            // exactly as an array write there is. The
+            // declared type names the union bare; the
+            // instanced spelling rides the target's view
+            // steps.
+            let view_ty: Option<Ty> = if matches!(ty, Ty::Array(..)) {
+                Some(ty.clone())
+            } else if matches!(ty, Ty::Adt(name)
+                if name == "std::mem::MaybeUninit"
+                    || name.starts_with("std::mem::MaybeUninit<"))
+            {
+                let projection = match &target {
+                    Resolved::Place { projection, .. }
+                    | Resolved::Static { projection, .. }
+                    | Resolved::Alloc { projection, .. }
+                    | Resolved::Value(_, projection) => projection,
+                };
+                projection
+                    .iter()
+                    .find_map(|step| match step {
+                        RefProj::View(Ty::Adt(name)) if name
+                            .starts_with("std::mem::MaybeUninit<") =>
+                        {
+                            Some(Ty::Adt(name.clone()))
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| Some(ty.clone()))
+            } else {
+                None
+            };
+            if let Some(ty) = &view_ty {
                 let projection = match &target {
                     Resolved::Place { projection, .. }
                     | Resolved::Static { projection, .. }

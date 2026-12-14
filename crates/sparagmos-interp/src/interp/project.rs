@@ -1417,6 +1417,65 @@ impl<'a> Interpreter<'a> {
         if let Some(view) = self.union_displaced_shaped_store(frames, target, &value, shape) {
             return view;
         }
+        // A `MaybeUninit` chunk store at a byte displacement
+        // inside an aggregate value (the generic swap bodies
+        // exchanging a wider value chunk by chunk -- a hash
+        // table's inner struct, say): the position crosses
+        // no union field, so the stores above decline, and
+        // the projected assignment cannot price a byte
+        // displacement inside a value at all. The byte
+        // view's displaced store splices the chunk's byte
+        // image at the flat position the projection prices.
+        // The chunk's instanced type rides the target's
+        // view steps. An element block keeps the paths
+        // above: its positions denominate its elements, not
+        // the base value's storage.
+        if !matches!(target, Resolved::Alloc { id, .. }
+            if self.is_elem_block(*id))
+        {
+            let projection = match target {
+                Resolved::Place { projection, .. }
+                | Resolved::Static { projection, .. }
+                | Resolved::Alloc { projection, .. }
+                | Resolved::Value(_, projection) => projection,
+            };
+            // The displacement reaches the store in either
+            // of the spellings the pointer arithmetic keeps:
+            // a byte offset, or a leading element step over
+            // the chunk type followed only by view steps --
+            // the spelling the byte view's own base walk
+            // re-spells as the byte displacement it denotes
+            // (see `displaced_index_projection`), which the
+            // projected assignment below cannot price over
+            // the base value at all.
+            let displaced = projection
+                .iter()
+                .any(|s| matches!(s, RefProj::ByteOffset(d) if *d != 0))
+                || (projection.len() > 1
+                    && matches!(projection[0], RefProj::Index(_))
+                    && projection[1..]
+                        .iter()
+                        .all(|s| matches!(s, RefProj::View(_))));
+            if displaced {
+                let chunk_ty = projection.iter().find_map(|step| {
+                    match step {
+                        RefProj::View(Ty::Adt(name)) if name
+                            .starts_with("std::mem::MaybeUninit<") =>
+                        {
+                            Some(Ty::Adt(name.clone()))
+                        }
+                        _ => None,
+                    }
+                });
+                if let Some(chunk_ty) = chunk_ty {
+                    if let Some(view) = self.byte_view_displaced_store(
+                        frames, target, &value, &chunk_ty,
+                    ) {
+                        return view;
+                    }
+                }
+            }
+        }
         self.write_resolved_typed(frames, target, value, root_ty)
     }
 
@@ -2836,6 +2895,259 @@ pub(crate) fn project_value(
 /// (see `wrapper_descent_sanctioned`). Callers without
 /// evidence use `project_value`, whose descent judgments are
 /// the shape-only ones.
+/// The field a word-index step over an ADT value denotes.
+/// Pointer absorption mints index steps denominated in
+/// storage words over a value's own storage, and rustc's
+/// recorded layout — not the declaration order — says
+/// which field occupies a word (a niche-bearing field is
+/// reordered ahead of plain scalars). The reading stands
+/// only where the recorded row for the value's variant is
+/// a dense uniform row: every field the same size, offsets
+/// exactly the word positions, so word `idx` is
+/// unambiguous. Anything else returns None and the caller
+/// keeps the declared index.
+fn layout_rows(
+    program: Option<&Program>,
+    base_ty: Option<&Ty>,
+    variant: usize,
+    field_count: usize,
+) -> Option<Vec<(u64, u64)>> {
+    let program = program?;
+    let Ty::Adt(name) = base_ty? else {
+        return None;
+    };
+    let rows = match program.adt_field_layouts.get(name) {
+        Some(layouts) => layouts.get(variant)?.clone(),
+        None => {
+            // The rows are recorded under the rendered
+            // instance name; the walk's type can name the
+            // definition alone. Base-name matches resolve
+            // it, as in `adt_instance_key` -- by agreement
+            // where uniqueness fails: instances of one
+            // definition whose recorded rows for this
+            // variant coincide (a `Vec` of any element
+            // type lays its header fields out in the same
+            // words, so a guest holding two instantiations
+            // records the same rows twice) denominate the
+            // walk's position exactly as one record
+            // would, while a disagreement between
+            // candidates, or a candidate with no rows for
+            // the variant, keeps the ambiguity a decline.
+            let mut agreed: Option<Vec<(u64, u64)>> = None;
+            for (key, layouts) in program.adt_field_layouts.iter() {
+                if key.split('<').next() == Some(name.as_str()) {
+                    let rows = layouts.get(variant)?;
+                    match &agreed {
+                        None => agreed = Some(rows.clone()),
+                        Some(prev) if *prev == *rows => {}
+                        Some(_) => return None,
+                    }
+                }
+            }
+            agreed?
+        }
+    };
+    if rows.is_empty() || rows.len() != field_count {
+        return None;
+    }
+    Some(rows)
+}
+
+fn layout_word_field(
+    program: Option<&Program>,
+    base_ty: Option<&Ty>,
+    variant: usize,
+    field_count: usize,
+    idx: usize,
+) -> Option<usize> {
+    let rows = layout_rows(program, base_ty, variant, field_count)?;
+    let word = rows[0].1;
+    if word == 0 {
+        return None;
+    }
+    let mut by_word: Vec<Option<usize>> = vec![None; field_count];
+    for (field, &(off, size)) in rows.iter().enumerate() {
+        if size != word || off % word != 0 {
+            return None;
+        }
+        let w = usize::try_from(off / word).ok()?;
+        if w >= field_count || by_word[w].is_some() {
+            return None;
+        }
+        by_word[w] = Some(field);
+    }
+    by_word.get(idx).copied().flatten()
+}
+
+/// The field a byte-displaced step over an ADT value
+/// denotes: the field whose recorded offset is exactly the
+/// displacement. A displacement landing mid-field or on
+/// padding denotes no field and returns None.
+fn layout_byte_field(
+    program: Option<&Program>,
+    base_ty: Option<&Ty>,
+    variant: usize,
+    field_count: usize,
+    disp: usize,
+) -> Option<usize> {
+    let rows = layout_rows(program, base_ty, variant, field_count)?;
+    rows.iter()
+        .position(|&(off, _)| usize::try_from(off).ok() == Some(disp))
+}
+
+/// The field a byte-displaced step over an ADT value falls
+/// inside: the field whose recorded span contains the
+/// displacement, with the residual displacement inside the
+/// field. A displacement on a field boundary is that
+/// field with residual zero (the case `layout_byte_field`
+/// names); a displacement in padding, past the last field,
+/// or inside a zero-sized field denotes no field and
+/// returns None. The chunked byte exchanges price their
+/// positions this way: a chunk at a mid-field position of
+/// a niche-encoded enum's payload (the capacity word of
+/// the `String` an `Option<String>` carries is the
+/// canonical case) is a write into that field at the
+/// residual displacement, not a boundary violation.
+fn layout_byte_field_containing(
+    program: Option<&Program>,
+    base_ty: Option<&Ty>,
+    variant: usize,
+    field_count: usize,
+    disp: usize,
+) -> Option<(usize, usize)> {
+    let rows = layout_rows(program, base_ty, variant, field_count)?;
+    for (field, &(off, size)) in rows.iter().enumerate() {
+        let off = usize::try_from(off).ok()?;
+        let size = usize::try_from(size).ok()?;
+        if size > 0 && disp >= off && disp < off + size {
+            return Some((field, disp - off));
+        }
+    }
+    None
+}
+
+/// The byte size of a byte-chunk view type: a byte array
+/// or a `MaybeUninit` of one -- the shapes the chunked
+/// swap machinery (`core::ptr::swap_nonoverlapping_bytes`
+/// above all) casts a pointee into. `None` for any other
+/// view type.
+fn byte_chunk_view_size(view: &Ty) -> Option<usize> {
+    match view {
+        Ty::Array(elem, n) => match &**elem {
+            Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8) => {
+                usize::try_from(*n).ok()
+            }
+            _ => None,
+        },
+        Ty::Adt(name) => {
+            let inner = name
+                .split("MaybeUninit<")
+                .nth(1)
+                .and_then(|rest| rest.strip_suffix('>'))?
+                .trim();
+            let inner = inner.strip_prefix('[')?.strip_suffix(']')?;
+            let (elem, count) = inner.rsplit_once(';')?;
+            if !matches!(elem.trim(), "u8" | "i8") {
+                return None;
+            }
+            count.trim().parse().ok()
+        }
+        _ => None,
+    }
+}
+
+/// The field a byte-chunk view at the walk's current
+/// position denotes over an aggregate value: the field
+/// the recorded layout places at byte 0, when the chunk
+/// is exactly that field's size and a proper part of the
+/// whole value. A chunk access at the value's start
+/// carries no displacement step (a zero offset records
+/// none), so where the displaced steps select their
+/// field through the layout (see `layout_byte_field`),
+/// the view step itself must: the structural projector
+/// keeps the birth reading for a view (see the `View`
+/// arms), and a chunk the byte view declined (a
+/// pointer-carrying chunk above all) would otherwise
+/// read or replace the whole value where its first
+/// field was meant. Any other shape -- no layout
+/// record, a chunk spanning several fields, a chunk
+/// the size of the whole value -- keeps the
+/// whole-value reading.
+fn chunk_view_field(
+    program: Option<&Program>,
+    base_ty: Option<&Ty>,
+    variant: usize,
+    field_count: usize,
+    view: &Ty,
+) -> Option<usize> {
+    let chunk = byte_chunk_view_size(view)?;
+
+    let rows = layout_rows(program, base_ty, variant, field_count)?;
+    // The chunk grid is the value's own denomination only
+    // where the recorded rows tile the storage in
+    // chunk-sized fields: every field exactly one chunk,
+    // at exactly the chunk positions, so a chunk position
+    // names one whole field at every offset of the value
+    // (the displaced steps then select the remaining
+    // chunks' fields the same way). A variant carrying a
+    // field of any other size -- a wider payload field, or
+    // a zero-sized marker field, which carries no storage
+    // at all -- is not stored on the chunk grid: the
+    // position the view names is a byte position of a
+    // structurally-held value, and substituting its first
+    // field for the chunk would hand the caller a field
+    // where the value's storage was asked for (a
+    // `slice::Iter`'s pointer word, read through the chunk
+    // denomination a dereference recorded, is the
+    // canonical case: the iterator's remaining fields are
+    // its caller's to read whole, not the chunk's).
+    let mut offsets: Vec<u64> = Vec::with_capacity(rows.len());
+    for &(off, size) in &rows {
+        if usize::try_from(size).ok()? != chunk {
+            return None;
+        }
+        offsets.push(off);
+    }
+    offsets.sort_unstable();
+    for (i, off) in offsets.iter().enumerate() {
+        if *off != u64::try_from(i).ok()?.checked_mul(u64::try_from(chunk).ok()?)? {
+            return None;
+        }
+    }
+    let mut total = 0u64;
+    for &(off, size) in &rows {
+        total = total.max(off.checked_add(size)?);
+    }
+    if usize::try_from(total).ok()? <= chunk {
+        return None;
+    }
+    let field = layout_byte_field(program, base_ty, variant, field_count, 0)?;
+    let (_, size) = rows.get(field)?;
+    if usize::try_from(*size).ok()? != chunk {
+        return None;
+    }
+
+    Some(field)
+}
+
+/// The (variant, fields) an index or byte-displaced step
+/// over an aggregate value addresses: the value's own.
+/// (An earlier form of this judgement answered through a
+/// one-field wrapper to the wrapped aggregate; that
+/// reading misidentified the elements of genuine
+/// one-element aggregates on deref walks and was removed
+/// — the layout arms it feeds stand on the value itself.)
+fn effective_enum_fields(value: &Value) -> Option<(u32, &Vec<Value>)> {
+    match value {
+        Value::Enum {
+            variant,
+            fields,
+            ..
+        } => Some((*variant, fields)),
+        _ => None,
+    }
+}
+
 pub(crate) fn project_value_ev(
     program: Option<&Program>,
     root_ty: Option<Ty>,
@@ -2923,11 +3235,11 @@ pub(crate) fn project_value_ev(
                     Value::Enum { variant, .. } => *variant as usize,
                     _ => 0,
                 };
-                stepped_field_ty(program, cur_ty.as_ref(), variant, *idx)
+                stepped_field_ty_tagged(program, cur_ty.as_ref(), variant, *idx)
             }
             RefProj::Index(_) => stepped_index_ty(cur_ty.as_ref()),
             RefProj::UnionField { idx, .. } => {
-                stepped_field_ty(program, cur_ty.as_ref(), 0, *idx)
+                stepped_field_ty_tagged(program, cur_ty.as_ref(), 0, *idx)
             }
             RefProj::Downcast(_) => cur_ty,
             _ => None,
@@ -3250,8 +3562,7 @@ pub(crate) fn project_value_ev(
                     }
                 },
                 ref other => {
-                    if place.contains("allocation #1") {
-                    }
+
                     return Err(InterpError::type_mismatch(
                         format!("field projection on {place}"),
                         "tuple or ADT value",
@@ -3384,10 +3695,35 @@ pub(crate) fn project_value_ev(
                 // indexing the vector's own place reads the
                 // element field. No other ADT value can be the
                 // base of an index projection in valid MIR.
-                Value::Enum { ref fields, .. } => fields
-                    .get(*idx)
-                    .cloned()
-                    .ok_or_else(|| index_oob(fields.len(), *idx))?,
+                Value::Enum { .. } => {
+                    let (variant, fields) = effective_enum_fields(&value)
+                        .expect("the arm matches an aggregate value");
+                    // The layout reading stands only for the
+                    // absorption-minted shape, whose next step
+                    // enters the chunk view; an element
+                    // aggregate's own index steps (a vector's
+                    // elements above all) keep the declared
+                    // order, as their type evidence names the
+                    // container, not the storage.
+                    let placed = if matches!(
+                        projection.get(step_idx),
+                        Some(RefProj::View(_))
+                    ) {
+                        layout_word_field(
+                            program,
+                            step_base_ty.as_ref(),
+                            variant as usize,
+                            fields.len(),
+                            *idx,
+                        )
+                    } else {
+                        None
+                    };
+                    fields
+                        .get(placed.unwrap_or(*idx))
+                        .cloned()
+                        .ok_or_else(|| index_oob(fields.len(), *idx))?
+                }
                 ref other => {
                     // A scalar's storage is byte-addressable
                     // through a raw byte pointer (see
@@ -3646,6 +3982,49 @@ pub(crate) fn project_value_ev(
                         v
                     } else if let Some(elem) = elem_block_value {
                         elem
+                    } else if let Some(field_value) = (|| {
+                        // A byte displacement over an ADT
+                        // value that lands exactly on a
+                        // recorded field boundary denotes
+                        // that field, as a word index over
+                        // the storage does (see
+                        // `layout_word_field`). The shape is
+                        // the absorption-minted one, whose
+                        // next step enters the chunk view.
+                        if !matches!(
+                            projection.get(step_idx),
+                            Some(RefProj::View(_))
+                        ) {
+                            return None;
+                        }
+                        let (variant, fields) =
+                            effective_enum_fields(&value)?;
+                        let at = layout_byte_field(
+                            program,
+                            step_base_ty.as_ref(),
+                            variant as usize,
+                            fields.len(),
+                            usize::try_from(*disp).ok()?,
+                        )?;
+                        fields.get(at).cloned()
+                    })() {
+                        field_value
+                    } else if matches!(
+                        projection.get(step_idx),
+                        Some(RefProj::View(_))
+                    ) && matches!(
+                        effective_enum_fields(&value),
+                        Some((_, fields)) if fields.is_empty()
+                    ) {
+                        // A chunk-shaped displacement into
+                        // storage the value's current variant
+                        // does not carry at all (see the
+                        // matching case in
+                        // `project_value_ref_ev`): the
+                        // variant's own form is the evidence,
+                        // and the storage there is the
+                        // value's uninitialised remainder.
+                        Value::Uninit
                     } else {
                         let kind = byte_scalar_of_ty(step_base_ty.as_ref());
                         let Some(len) = scalar_storage_len_as(&value, kind) else {
@@ -3699,14 +4078,54 @@ pub(crate) fn project_value_ev(
                 })?;
                 Value::Uint(len)
             }
-            RefProj::View(_) => {
+            RefProj::View(view) => {
                 // The recorded denomination (see
                 // `RefProj::View`) does not move the
                 // position: the structural projector keeps
                 // the birth reading, and the byte view
                 // prices the marked steps (see
-                // `Interpreter::view_read`).
-                value
+                // `Interpreter::view_read`). A byte-chunk
+                // view over a wider aggregate is the one
+                // exception: the chunk the view denotes
+                // is selected here, as the displaced
+                // steps select theirs (see
+                // `chunk_view_field`).
+                let chunk_field = match &value {
+                    Value::Enum { variant, fields, .. } => {
+                        chunk_view_field(
+                            program,
+                            step_base_ty.as_ref(),
+                            *variant as usize,
+                            fields.len(),
+                            view,
+                        )
+                    }
+                    _ => None,
+                };
+
+                match chunk_field {
+                    Some(field) => {
+                        let variant = match &value {
+                            Value::Enum { variant, .. } => {
+                                *variant as usize
+                            }
+                            _ => 0,
+                        };
+                        cur_ty = stepped_field_ty(
+                            program,
+                            step_base_ty.as_ref(),
+                            variant,
+                            field,
+                        );
+                        match value {
+                            Value::Enum { mut fields, .. } => {
+                                fields.swap_remove(field)
+                            }
+                            _ => unreachable!("chunk field checked"),
+                        }
+                    }
+                    None => value,
+                }
             }
         };
     }
@@ -3972,6 +4391,194 @@ pub(crate) fn step_ty_across(
 /// the program's field-type table and the current type are
 /// known; the type walk in `navigate_mut_grow` uses it to keep
 /// each slot's declared type attached to the slot.
+/// The recorded type tag of a field, in free-function
+/// form (see `Interpreter::adt_field_tag`): the tag the
+/// field's own instance records, else the tag every
+/// recorded instance of the definition agrees on; a
+/// field whose tag differs across instances -- a
+/// generic payload field above all -- keeps the
+/// decline, as does a field some instance's shape does
+/// not record.
+fn adt_field_tag_in(
+    program: &Program,
+    name: &str,
+    variant: usize,
+    field: usize,
+) -> Option<String> {
+    if let Some(tag) = program
+        .adt_debug_shapes
+        .get(name)
+        .and_then(|shape| shape.variants.get(variant))
+        .and_then(|v| v.fields.get(field))
+        .map(|f| f.ty.clone())
+    {
+        return Some(tag);
+    }
+    let mut found: Option<String> = None;
+    for (key, shape) in &program.adt_debug_shapes {
+        if key.split('<').next() != Some(name) {
+            continue;
+        }
+
+        let Some(tag) = shape
+            .variants
+            .get(variant)
+            .and_then(|v| v.fields.get(field))
+            .map(|f| f.ty.clone())
+        else {
+            return None;
+        };
+        match &found {
+            None => found = Some(tag),
+            Some(prev) if *prev != tag => return None,
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The type a field tag names, in free-function form
+/// (see `Interpreter::ty_of_field_tag`): an ADT tag the
+/// recorded shapes or layouts name, else a scalar or
+/// array tag in the form the tag grammar prices.
+fn ty_of_tag_in(program: &Program, tag: &str) -> Option<Ty> {
+    let tag = tag.trim();
+    if program.adt_debug_shapes.contains_key(tag)
+        || program.adt_layouts.contains_key(tag)
+    {
+        return Some(Ty::Adt(tag.to_string()));
+    }
+    if tag.starts_with('[') && tag.ends_with(']') {
+        let inner = &tag[1..tag.len() - 1];
+        let (elem, count) = inner.rsplit_once(';')?;
+        let count: u64 = count.trim().parse().ok()?;
+        return Some(Ty::Array(
+            Box::new(ty_of_tag_in(program, elem)?),
+            count,
+        ));
+    }
+    scalar_shape_to_ty(&crate::interp::byteview::scalar_shape_of_tag(tag)?)
+}
+
+/// [`stepped_field_ty`] with the field's recorded tag
+/// as evidence where the field-type table's slot
+/// stands empty: a field whose declared type is a
+/// generic parameter of the definition has no table
+/// type under any key, so the structural walks' type
+/// evidence ended at such a field (a scope guard's
+/// guarded value above all), and the steps after it
+/// -- a chunk view's field selection above all --
+/// lost the denomination the value's own layout
+/// prices. The tag is the conversion's record of the
+/// field's instantiated type, accepted under the
+/// all-instances-agree discipline of
+/// `adt_field_tag_in`; only a slot the table records
+/// but leaves empty is filled, never a type the table
+/// does not record at all. The structural walks
+/// consult this form for their field steps; the byte
+/// view's field typing (`instance_field_ty`) and the
+/// type-only walk (`step_ty_across`) keep the plain
+/// table walk, whose consumers price positions the
+/// tag was not recorded for.
+/// The spelling a recorded ADT key and a body's instance
+/// name share once the function-type ABI qualifiers are
+/// dropped (the free-function form of
+/// `Interpreter::adt_key_spelling`): the layout recording
+/// renders a closure's function type with its
+/// `extern "RustCall"` qualifier, the body's own rendering
+/// drops it, and the two spellings name one instance.
+fn adt_key_spelling(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(at) = rest.find("extern \"") {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + "extern \"".len()..];
+        match after.find("\" ") {
+            Some(end) => {
+                rest = &after[end + 2..];
+            }
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The recorded key for an instance name the evidence
+/// spells differently (the free-function form of
+/// `Interpreter::adt_canonical_key`, over the tables the
+/// structural walks consult): the name itself when a
+/// table already records it; else the one recorded key
+/// the qualifier-free spelling names uniquely; `None`
+/// when no key, or more than one, matches.
+fn adt_canonical_key_in(program: &Program, name: &str) -> Option<String> {
+    if program.adt_debug_shapes.contains_key(name)
+        || program.adt_field_layouts.contains_key(name)
+    {
+        return Some(name.to_string());
+    }
+    let want = adt_key_spelling(name);
+    let mut found: Option<String> = None;
+    for key in program
+        .adt_debug_shapes
+        .keys()
+        .chain(program.adt_field_layouts.keys())
+    {
+        if adt_key_spelling(key) == want {
+            match &found {
+                None => found = Some(key.clone()),
+                Some(prev) if *prev != *key => return None,
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn stepped_field_ty_tagged(
+    program: Option<&Program>,
+    ty: Option<&Ty>,
+    variant: usize,
+    idx: usize,
+) -> Option<Ty> {
+    if let Some(ty) = stepped_field_ty(program, ty, variant, idx) {
+        return Some(ty);
+    }
+    let program = program?;
+    let Ty::Adt(name) = ty? else {
+        return None;
+    };
+    // The name a body spells for an instance and the name the
+    // recorded tables key can differ in a function-pointer
+    // argument's spelling; the canonical key is the recorded
+    // form the table lookups expect.
+    let canonical = adt_canonical_key_in(program, name);
+    let name = canonical.as_deref().unwrap_or(name.as_str());
+    // The field-type table keys a generic field's slot under
+    // the definition alone (see the doc above); an instance
+    // key with no entry of its own falls back to the
+    // definition's entry for the empty-slot discipline.
+    let table = adt_field_tys_of(program, name).or_else(|| {
+        let base = name.split('<').next().unwrap_or(name);
+        if base != name {
+            adt_field_tys_of(program, base)
+        } else {
+            None
+        }
+    });
+
+    let slot = table?.get(variant)?.get(idx)?;
+    if slot.is_some() {
+        return None;
+    }
+    let tag = adt_field_tag_in(program, name, variant, idx)?;
+
+    ty_of_tag_in(program, &tag)
+}
+
 fn stepped_field_ty(
     program: Option<&Program>,
     ty: Option<&Ty>,
@@ -4314,6 +4921,7 @@ pub(crate) fn assign_projected(
     } else {
         (projection, ty)
     };
+
     // The pre-passes' head navigations carry the type evidence
     // the caller supplied (when the projection was not
     // composed): a shape-only head walk can take the wrapper
@@ -4564,6 +5172,7 @@ pub(crate) fn project_value_ref_ev<'a>(
     } else {
         projection
     };
+
     let mut cur: &'a Value = value;
     let mut cur_ty = root_ty;
     let mut rest = projection;
@@ -4870,8 +5479,7 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     }
                     other => {
-                        if place.contains("allocation #1") {
-                        }
+
                         return Err(InterpError::type_mismatch(
                             format!("field projection on {place}"),
                             "tuple or ADT value",
@@ -4879,7 +5487,8 @@ pub(crate) fn project_value_ref_ev<'a>(
                         ))
                     }
                 };
-                cur_ty = stepped_field_ty(program, cur_ty.as_ref(), variant, *idx);
+                cur_ty =
+                    stepped_field_ty_tagged(program, cur_ty.as_ref(), variant, *idx);
             }
             RefProj::Index(idx) => match cur {
                 Value::FatRef { base, len } => {
@@ -4982,8 +5591,26 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     }
                 }
-                Value::Enum { fields, .. } => {
-                    cur = fields.get(*idx).ok_or_else(|| index_oob(fields.len(), *idx))?;
+                Value::Enum { .. } => {
+                    let (variant, fields) = effective_enum_fields(cur)
+                        .expect("the arm matches an aggregate value");
+                    // The layout reading stands only for the
+                    // absorption-minted shape, whose next step
+                    // enters the chunk view (see
+                    // `project_value_ev`).
+                    let placed = if matches!(rest.first(), Some(RefProj::View(_))) {
+                        layout_word_field(
+                            program,
+                            step_base_ty.as_ref(),
+                            variant as usize,
+                            fields.len(),
+                            *idx,
+                        )
+                    } else {
+                        None
+                    };
+                    let at = placed.unwrap_or(*idx);
+                    cur = fields.get(at).ok_or_else(|| index_oob(fields.len(), *idx))?;
                 }
                 Value::Bytes(b) => {
                     let byte =
@@ -5196,13 +5823,36 @@ pub(crate) fn project_value_ref_ev<'a>(
                     "the untyped value projector",
                 ));
             }
-            RefProj::View(_) => {
+            RefProj::View(view) => {
                 // The recorded denomination (see
                 // `RefProj::View`) does not move the
                 // position: the structural projector keeps
                 // the birth reading, and the byte view
                 // prices the marked steps (see
-                // `Interpreter::view_read`).
+                // `Interpreter::view_read`). A byte-chunk
+                // view over a wider aggregate is the one
+                // exception: the chunk the view denotes
+                // is selected here, as the displaced
+                // steps select theirs (see
+                // `chunk_view_field`).
+                if let Value::Enum { variant, fields, .. } = cur {
+                    if let Some(field) = chunk_view_field(
+                        program,
+                        step_base_ty.as_ref(),
+                        *variant as usize,
+                        fields.len(),
+                        view,
+                    ) {
+
+                        cur_ty = stepped_field_ty(
+                            program,
+                            step_base_ty.as_ref(),
+                            *variant as usize,
+                            field,
+                        );
+                        cur = &fields[field];
+                    }
+                }
             }
             RefProj::VecLen => {
                 // The length slot is not storage inside the
@@ -5224,6 +5874,7 @@ pub(crate) fn project_value_ref_ev<'a>(
                 )?));
             }
             RefProj::ByteOffset(disp) => {
+
                 if *disp != 0 {
                     // A byte read through a pointer displaced into
                     // a scalar's storage, as in `project_value`:
@@ -5295,6 +5946,63 @@ pub(crate) fn project_value_ref_ev<'a>(
                                 {
                                     return Ok(Cow::Owned(project_value(
                                         elem, rest, func, place,
+                                    )?));
+                                }
+                            }
+                        }
+                        // A byte displacement over an ADT value
+                        // that lands exactly on a recorded
+                        // field boundary denotes that field, as
+                        // a word index over the storage does
+                        // (see `layout_word_field`).
+                        if !matches!(rest.first(), Some(RefProj::View(_))) {
+                            // Not the absorption-minted shape:
+                            // the displacement keeps the
+                            // boundary verdict below.
+                        } else if let Some((variant, fields)) =
+                            effective_enum_fields(cur)
+                        {
+                            if let Some(at) = layout_byte_field(
+                                program,
+                                step_base_ty.as_ref(),
+                                variant as usize,
+                                fields.len(),
+                                usize::try_from(*disp).ok().unwrap_or(usize::MAX),
+                            ) {
+                                if let Some(field) = fields.get(at) {
+                                    let field = field.clone();
+                                    return Ok(Cow::Owned(project_value(
+                                        field, rest, func, place,
+                                    )?));
+                                }
+                            }
+                        }
+                        // A chunk-shaped displacement into
+                        // storage the value's current variant
+                        // does not carry at all -- a
+                        // niche-encoded enum's dead words
+                        // beyond its tag, which a chunk
+                        // exchange reads through the view
+                        // that follows: the variant's own
+                        // form is the evidence (it holds no
+                        // field the position could denote),
+                        // and the storage there is the
+                        // value's uninitialised remainder,
+                        // which the exchange writes on to
+                        // the other side's dead storage in
+                        // turn. The uninitialised answer
+                        // keeps the caller's uninitialised
+                        // handling in charge of the result.
+                        if matches!(rest.first(), Some(RefProj::View(_))) {
+                            if let Some((_, fields)) =
+                                effective_enum_fields(cur)
+                            {
+                                if fields.is_empty() {
+                                    return Ok(Cow::Owned(project_value(
+                                        Value::Uninit,
+                                        rest,
+                                        func,
+                                        place,
                                     )?));
                                 }
                             }
@@ -5391,6 +6099,7 @@ pub(crate) fn navigate_mut_grow<'x>(
     program: Option<&Program>,
     ty: Option<Ty>,
 ) -> InterpResult<&'x mut Value> {
+
     if projection.is_empty() {
         return Ok(slot);
     }
@@ -5604,21 +6313,124 @@ pub(crate) fn navigate_mut_grow<'x>(
                 stepped_field_ty(program, ty.as_ref(), 0, *idx),
             )
         }
-        RefProj::View(_) => {
+        RefProj::View(view) => {
             // The recorded denomination (see `RefProj::View`)
             // does not move the position: the write continues
             // into the same slot, as a zero displacement does.
-            navigate_mut_grow(slot, rest, func, place, grow, program, ty)
+            // A byte-chunk view over a wider aggregate is
+            // the one exception: the write continues into
+            // the field the chunk denotes, as the displaced
+            // steps select theirs (see `chunk_view_field`).
+            let chunk_field = match &*slot {
+                Value::Enum { variant, fields, .. } => chunk_view_field(
+                    program,
+                    ty.as_ref(),
+                    *variant as usize,
+                    fields.len(),
+                    view,
+                ),
+                _ => None,
+            };
+
+            match chunk_field {
+                Some(field) => {
+                    let variant = match &*slot {
+                        Value::Enum { variant, .. } => *variant as usize,
+                        _ => 0,
+                    };
+                    let field_ty =
+                        stepped_field_ty(program, ty.as_ref(), variant, field);
+                    match slot {
+                        Value::Enum { fields, .. } => navigate_mut_grow(
+                            &mut fields[field],
+                            rest,
+                            func,
+                            place,
+                            grow,
+                            program,
+                            field_ty,
+                        ),
+                        _ => unreachable!("chunk field checked"),
+                    }
+                }
+                None => {
+                    navigate_mut_grow(slot, rest, func, place, grow, program, ty)
+                }
+            }
         }
         RefProj::ByteOffset(disp) => {
             if *disp == 0 {
                 navigate_mut_grow(slot, rest, func, place, grow, program, ty)
             } else {
-                Err(InterpError::UnsupportedProjection {
-                    kind: format!(
-                        "write through a pointer displaced {disp} bytes from a value boundary"
-                    ),
-                })
+                // A displacement landing mid-field over an
+                // aggregate value denotes the field whose
+                // recorded span contains it, at the residual
+                // displacement inside the field (see
+                // `layout_byte_field_containing`): the
+                // chunked exchanges write their chunks at
+                // exactly such positions over a payload
+                // field of a niche-encoded enum. Descend
+                // into that field and let the recursion
+                // price the residual (a zero residual is
+                // the field itself; a nonzero one descends
+                // further or declines there as before).
+                let descent = match &*slot {
+                    Value::Enum {
+                        variant, fields, ..
+                    } => usize::try_from(*disp).ok().and_then(|disp| {
+                        layout_byte_field_containing(
+                            program,
+                            ty.as_ref(),
+                            *variant as usize,
+                            fields.len(),
+                            disp,
+                        )
+                        .map(|(field, residual)| (field, residual, *variant as usize))
+                    }),
+                    _ => None,
+                };
+                match descent {
+                    Some((field, residual, variant)) => {
+                        let field_ty = stepped_field_ty_tagged(
+                            program,
+                            ty.as_ref(),
+                            variant,
+                            field,
+                        );
+                        let Value::Enum { fields, .. } = slot else {
+                            unreachable!("descent checked the shape")
+                        };
+                        if residual == 0 {
+                            navigate_mut_grow(
+                                &mut fields[field],
+                                rest,
+                                func,
+                                place,
+                                grow,
+                                program,
+                                field_ty,
+                            )
+                        } else {
+                            let mut projection =
+                                vec![RefProj::ByteOffset(residual as i128)];
+                            projection.extend_from_slice(rest);
+                            navigate_mut_grow(
+                                &mut fields[field],
+                                &projection,
+                                func,
+                                place,
+                                grow,
+                                program,
+                                field_ty,
+                            )
+                        }
+                    }
+                    None => Err(InterpError::UnsupportedProjection {
+                        kind: format!(
+                            "write through a pointer displaced {disp} bytes from a value boundary"
+                        ),
+                    }),
+                }
             }
         }
         RefProj::Field(idx) => {
@@ -5786,7 +6598,7 @@ pub(crate) fn navigate_mut_grow<'x>(
                     place,
                     grow,
                     program,
-                    stepped_field_ty(program, ty.as_ref(), variant, *idx),
+                    stepped_field_ty_tagged(program, ty.as_ref(), variant, *idx),
                 );
             }
             let sub_ty = if matches!(&*slot, Value::Tuple(_)) {
