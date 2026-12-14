@@ -18,6 +18,50 @@ fn projection_denotes_root(projection: &[RefProj]) -> bool {
         .all(|s| matches!(s, RefProj::View(_)))
 }
 
+thread_local! {
+    /// Whether the byte store currently running may retain
+    /// an enum value's uncovered bytes in its trailing byte
+    /// image (see `enum_retained_image`). The target store
+    /// entries arm it for the duration of one store (see
+    /// `RetentionGuard`): a store into a guest storage
+    /// position, denominated in the storage's own type, is
+    /// one half of a byte-denominated exchange whose other
+    /// half reads the bytes back through the same view, so
+    /// the bytes must survive in the value while no
+    /// variant's fields hold them. A composition over a
+    /// value through a foreign view (a transmuted struct or
+    /// union written field by field) does not arm it: there
+    /// a byte no variant covers is padding by the view's
+    /// own judgement, and retaining it would leave the
+    /// composed value carrying an image its typed readers
+    /// never wrote.
+    static ENUM_RETENTION_ARMED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+/// Whether byte retention is armed for the store running
+/// on this thread (see `ENUM_RETENTION_ARMED`).
+fn enum_retention_armed() -> bool {
+    ENUM_RETENTION_ARMED.with(|c| c.get())
+}
+
+/// Arm byte retention for the duration of one target
+/// store (see `ENUM_RETENTION_ARMED`); the previous state
+/// is restored on drop, so nested stores compose.
+struct RetentionGuard(bool);
+
+impl RetentionGuard {
+    fn arm() -> Self {
+        RetentionGuard(ENUM_RETENTION_ARMED.with(|c| c.replace(true)))
+    }
+}
+
+impl Drop for RetentionGuard {
+    fn drop(&mut self) {
+        ENUM_RETENTION_ARMED.with(|c| c.set(self.0));
+    }
+}
+
 impl<'a> Interpreter<'a> {
     // ----- byte view of a value's storage ----------------------
     //
@@ -2019,6 +2063,9 @@ impl<'a> Interpreter<'a> {
                     if pos >= total {
                         return Some(Err(ByteVerdict::Outside(pos)));
                     }
+                    if !enum_retention_armed() {
+                        return Some(Err(ByteVerdict::Padding(pos)));
+                    }
                     let vref: &Value = &*slot;
                     let mut image: Vec<Option<u8>> = (0..total)
                         .map(|p| match self.storage_byte(vref, layout, p) {
@@ -3675,6 +3722,7 @@ impl<'a> Interpreter<'a> {
         value: &Value,
         shape: &ScalarShape,
     ) -> Option<InterpResult<()>> {
+        let _retention = RetentionGuard::arm();
         let bits = self.flatten_scalar(value, shape).ok()?;
         let width = (shape.bits() / 8) as usize;
         if width == 0 || width > 16 {
@@ -4139,6 +4187,7 @@ impl<'a> Interpreter<'a> {
         value: &Value,
         place_ty: &Ty,
     ) -> Option<InterpResult<()>> {
+        let _retention = RetentionGuard::arm();
         let size = usize::try_from(self.ty_size(place_ty)?).ok()?;
         if size == 0 {
             return None;
@@ -6605,23 +6654,37 @@ impl<'a> Interpreter<'a> {
         if items.is_empty() || !items.iter().all(Self::byte_like_unit) {
             return None;
         }
-        // The byte-like reading of the stored units is a
-        // value judgement, not a type judgement: a wider
-        // element whose payload happens to fit in a byte (a
-        // one-field struct over a u32 holding a small
-        // number, stored in its one-field aggregate form)
-        // passes the same shape check as a stored byte. The
-        // accounted size of the block is the corroboration
-        // that decides: the byte array birth stands only
-        // when the stored units tile the allocation exactly
-        // at one byte each. A block of wider elements (a
-        // collected Vec buffer of small-valued structs)
-        // accounts several bytes per unit and declines, so
-        // its loads keep the typed read that serves them.
-        let size = self.alloc_entry(id)?.size;
-        if size != items.len() as u64 {
+        if !items.iter().all(|item| {
+            matches!(
+                item,
+                Value::Uint(_) | Value::Int(_) | Value::Bool(_)
+            )
+        }) {
             return None;
-        }
+        }        // The byte-like reading of the stored units is a
+        // value judgement, not a type judgement: a wider
+        // element whose payload happens to fit in a byte
+        // passes the same shape check as a stored byte when
+        // the element is stored in its one-field aggregate
+        // form (a collect-built Vec buffer of one-field
+        // structs over u32, payloads all small: the shaped
+        // load a raw-pointer element read lowers to then
+        // composed its scalar from the neighbouring
+        // elements priced as bytes). No record on the block
+        // corroborates either reading -- the allocation
+        // record carries the allocator's carve, not the
+        // element layout -- so the units' own forms are the
+        // evidence that decides: the birth stands only for
+        // units stored as plain scalars, the form byte
+        // storage's elements take. An aggregate-wrapped
+        // unit is an element in its own right, however small
+        // its payload, and the block declines, so its loads
+        // keep the typed read that serves them. (A block of
+        // plain wider scalars -- a collected Vec<u32> --
+        // is indistinguishable in form from byte storage
+        // and keeps the birth: a recorded remainder, priced
+        // as the byte stream its form names.)
+
         Some(Ty::Array(
             Box::new(Ty::Uint(UintTy::U8)),
             items.len() as u64,
@@ -8781,6 +8844,7 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         value: &Value,
     ) -> Option<InterpResult<()>> {
+        let _retention = RetentionGuard::arm();
         let (birth, projection) = self.target_birth(frames, target)?;
         if projection
             .iter()
@@ -9382,7 +9446,18 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        self.reform_enum_discriminant(&mut composed, &birth);
+        // No discriminant re-formation here (see
+        // `reform_enum_discriminant`): the foreign
+        // composition above already re-forms the value at
+        // the written tag with exactly the written payload
+        // (the cross-field view machinery), and a second
+        // judgement from the byte image rebuilds through
+        // `construct_from_bytes`, whose layout walk does
+        // not reproduce every composed field (a repr(C)
+        // struct-variant's padded fields read back
+        // uninitialised). The swap-path stores hook the
+        // re-formation instead: their compositions carry
+        // no re-formation of their own.
         self.store_target_root(frames, target, composed)
     }
 }
