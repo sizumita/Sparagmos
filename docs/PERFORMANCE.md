@@ -11656,3 +11656,153 @@ movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-15 — phase 3, pass 108 (P3-3: named libraries — real dlopen/dlsym/dlerror, opt-in)
+
+The third phase-3 increment (design on
+issue #1164, §3.2–§3.3): under the same
+opt-in as P3-2, a guest `dlopen` of a named
+library opens the real library, `dlsym` on
+the handle resolves real symbols, and calls
+through them are served by the P3-2 libffi
+scalar path with the signature of the
+guest's own declaration of the symbol from
+the P3-1 inventory (a `dlsym` answer carries
+no signature; a symbol with no recorded
+declaration declines with a named error).
+Declaration-driven calls into a
+`#[link(name = ...)]` library, which P3-2
+declined, resolve through the same
+machinery: the library loads lazily, once
+per run, at `RTLD_NOW | RTLD_LOCAL`, and a
+load or resolution failure answers with the
+standing unknown-function error at call
+time.
+
+How it is served:
+
+- Loading is the host `dlopen`/`dlsym`
+  from the `libc` crate the interpreter
+  already depends on — no new dependency.
+  The guest's flag word passes through to
+  the host `dlopen`. A named library is
+  located as the name given, then
+  `lib{name}.so`, then the conventional
+  library directories for the first
+  `lib{name}.so.*` (a bare `libm.so` on
+  this platform is a linker script the
+  host loader refuses, so the versioned
+  name is what a real load needs).
+- Handles keep the model's existing
+  allocation-shaped discipline: a real
+  `dlopen` answers a fresh guest allocation
+  whose id keys a side table holding the
+  host handle, and `dlsym` consults that
+  table first. Host function addresses are
+  registered in a host-function table
+  (address → symbol) that the indirect,
+  trait-object and synchronous-completion
+  call paths consult, and the transmute
+  reconstruction rebuilds a bit pattern
+  carrying a registered host address as
+  the function value it denotes, as it
+  already did for a guest code address.
+- A main-program `dlsym` lookup that
+  misses the program's link exports falls
+  through, under the flag, to the process
+  global table — the native search order —
+  and a handle denoting `RTLD_NEXT`
+  resolves there directly (the guest
+  program is not a host object, so the
+  next object in the host search order is
+  the global scope itself).
+- `dlerror` is a new leaf in the libc
+  builtin family: a failed real
+  `dlopen`/`dlsym` records the host's
+  error text (or the never-real refusal's
+  own wording) in a per-run cell, and the
+  leaf materialises it into guest memory
+  as bytes plus the NUL terminator and
+  clears the cell. The never-real list is
+  consulted for `dlsym` answers too: a
+  refused symbol answers a null pointer
+  and records the refusal, so the guest
+  never obtains the pointer. `dlclose`
+  stays refused even for handles opened
+  under the flag (the standing disposition
+  of design question Q4). With the flag
+  off, every behaviour above is absent:
+  the modelled `dlopen(NULL)` lookup, the
+  named-library unsupported error and the
+  always-null `dlerror` are unchanged.
+
+Verification (host A/B against pristine
+611a3a49, suites with `--no-fail-fast`,
+totals from the raw `test result` lines):
+root workspace this tree 981 passed /
+0 failed, pristine 980 passed / 0 failed —
+981 = 980 + the one new unit test (the
+library candidate order). Driver
+workspace this tree 3,360 passed /
+12 failed, pristine 3,356 passed /
+11 failed; the `driver_stdout_memory`
+binary's three tests are accounted
+separately (its result line never
+printed: two pass on both trees, and
+`collected_large_child_stdout_stays_bounded`
+hung on both and was killed under the
+standing hang protocol, a skip on both
+sides), giving totals 3,373 = 3,368 + the
+five new driver tests, all passing. The
+failure sets are identical except
+`hashmap_pair_clone_consumption`, which
+failed only on this tree in the suite run
+and, resampled on this tree, passed
+3 of 6 — the nondeterministic random-key
+HashMap family. The shared remainder is
+this host's known pristine set (the
+`dir_entry` family, the `fmt_fn_def_value`
+pair, `into_iter_partial_consumption_drops`)
+and `to_string_generic_bound_and_growth`,
+whose MIR-sysroot guest was still
+computing at full CPU when killed at
+about thirteen minutes on both trees
+(the standalone rerun guests were killed
+at 792 seconds on both) — a slowness
+artifact of this contended host, treated
+identically on both sides. The sixteen
+flag-on driver tests are the positive
+evidence: the eleven from P3-2 plus a
+`dlopen` of libm by name with a `dlsym`
+`cos` call matching the native run, the
+`dlerror` lifecycle (a missing library, a
+missing symbol, take-and-clear), the
+global-namespace fall-through and the
+refused-symbol `dlsym` pin, a fixture
+cdylib the test itself builds whose
+scalar results are obtainable only from
+that library, the flag-off standing
+error, and the no-declaration decline.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the
+readings sit in the previous passes'
+ranges (taken with two long-running
+MIR-sysroot guests still on the host).
+The real path is behind the opt-in flag
+and off the kernels' paths; no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 107 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.28 s | 12.47 s | 2.08x |
+| matmul_kernel | 5.350 s | 10.39 s | 10.63 s | 1.99x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.34 s | 1.79x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.35 s | 1.73x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.82 s | 2.94x |
+| string_concat_s | 0.267 s | 0.30 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

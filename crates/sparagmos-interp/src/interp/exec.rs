@@ -1126,6 +1126,26 @@ impl<'a> Interpreter<'a> {
                             } else {
                                 None
                             };
+                            // A function value that is a host
+                            // function this run resolved out
+                            // of a named library (a `dlsym`
+                            // answer, increment P3-3) is the
+                            // real call at that address: the
+                            // address table is its identity —
+                            // its name here is only the
+                            // address's display form, which
+                            // none of the name-based checks
+                            // above can serve.
+                            let host_ffi = if vt.is_none()
+                                && fallback.is_none()
+                                && dyn_io.is_none()
+                            {
+                                self.exec_real_ffi_address_call(
+                                    frames, addr, &arg_values,
+                                )
+                            } else {
+                                None
+                            };
                             if let Some((io_name, generic_args, receiver)) = dyn_io {
                                 self.complete_dyn_file_io(
                                     frames,
@@ -1149,6 +1169,28 @@ impl<'a> Interpreter<'a> {
                                     destination,
                                     *target,
                                 )?;
+                            } else if let Some(result) = host_ffi {
+                                match result {
+                                    Ok(value) => match target {
+                                        Some(bb) => {
+                                            self.write_place(
+                                                frames,
+                                                body,
+                                                destination,
+                                                value,
+                                            )?;
+                                            Self::jump(frames, body, *bb)?;
+                                        }
+                                        None => {
+                                            return Err(
+                                                InterpError::MissingContinuation {
+                                                    func: name.clone(),
+                                                },
+                                            );
+                                        }
+                                    },
+                                    Err(e) => return Err(e),
+                                }
                             } else if let Some(result) = real_ffi {
                                 match result {
                                     Ok(value) => match target {
@@ -1870,6 +1912,38 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                         Value::FnPtr(addr) => {
+                            // A host function this run
+                            // resolved out of a named library
+                            // (a `dlsym` answer, phase 3
+                            // increment P3-3) is the real
+                            // call at that address, completed
+                            // as in the indirect-call arm.
+                            if let Some(result) = self.exec_real_ffi_address_call(
+                                frames, addr, &arg_values,
+                            ) {
+                                match result {
+                                    Ok(value) => match target {
+                                        Some(bb) => {
+                                            self.write_place(
+                                                frames,
+                                                body,
+                                                destination,
+                                                value,
+                                            )?;
+                                            Self::jump(frames, body, *bb)?;
+                                        }
+                                        None => {
+                                            return Err(
+                                                InterpError::MissingContinuation {
+                                                    func: self
+                                                        .fn_name_or_display(addr),
+                                                },
+                                            );
+                                        }
+                                    },
+                                    Err(e) => return Err(e),
+                                }
+                            }
                             let name = self.fn_name_or_display(addr);
                             // As in the indirect-call arm: a
                             // trait method named by its plain

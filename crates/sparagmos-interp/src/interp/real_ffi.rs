@@ -2,13 +2,18 @@
 //! foreign declaration the builtin registry does not claim is
 //! served by a real call into a host library, through libffi,
 //! when the run enables it (`InterpConfig::real_ffi`, the
-//! driver's `--real-ffi`). This module is increment P3-2 of
-//! the phase-3 design: scalar calls resolved from the process
-//! global symbol table. Named libraries (P3-3), aggregates
-//! and foreign memory (P3-4), variadics (P3-5) and callback
-//! trampolines (P3-6) are later increments; a declaration
-//! needing one of them fails here with a named error, never
-//! with a fabricated answer.
+//! driver's `--real-ffi`). This module is increments P3-2
+//! and P3-3 of the phase-3 design: scalar calls resolved
+//! from the process global symbol table (P3-2), and named
+//! libraries (P3-3) — a declaration naming a library
+//! resolves out of a real `dlopen` of that library, and the
+//! dynamic-loading leaves in `builtins::libc_sys` serve a
+//! guest's own `dlopen` / `dlsym` / `dlerror` over the
+//! same machinery. Aggregates and foreign memory (P3-4),
+//! variadics (P3-5) and callback trampolines (P3-6) are
+//! later increments; a declaration needing one of them
+//! fails here with a named error, never with a fabricated
+//! answer.
 //!
 //! The rules the design fixes, and where they live here:
 //!
@@ -237,6 +242,138 @@ fn global_symbol(symbol: &str) -> Option<usize> {
     }
 }
 
+#[cfg(not(unix))]
+fn global_symbol(_symbol: &str) -> Option<usize> {
+    None
+}
+
+/// The dynamic linker's current error text, read (and so
+/// cleared) immediately after a failed host `dlopen` /
+/// `dlsym`: the text a later guest `dlerror` answers.
+/// Only reached on unix, the only platform with the
+/// loader calls below.
+#[cfg(unix)]
+fn host_dlerror_string() -> String {
+    let ptr = unsafe { libc::dlerror() };
+    if ptr.is_null() {
+        "unknown dynamic linking error".to_string()
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// A real host `dlopen` of `path` with the given flag
+/// word: the host handle on success, the linker's error
+/// text on failure. The handle is deliberately never
+/// closed (the design's `dlclose` disposition, §3.2):
+/// guest function pointers into the library must outlive
+/// any single call, so libraries stay loaded for the
+/// run's duration.
+#[cfg(unix)]
+fn host_dlopen(path: &str, flags: i32) -> Result<usize, String> {
+    let c_path = std::ffi::CString::new(path)
+        .map_err(|_| format!("dlopen: the path {path:?} contains a NUL byte"))?;
+    let handle = unsafe { libc::dlopen(c_path.as_ptr(), flags) };
+    if handle.is_null() {
+        Err(host_dlerror_string())
+    } else {
+        Ok(handle as usize)
+    }
+}
+
+#[cfg(not(unix))]
+fn host_dlopen(_path: &str, _flags: i32) -> Result<usize, String> {
+    Err("dlopen is not available on this platform".to_string())
+}
+
+/// The flag word a declaration-driven library load
+/// uses: resolve everything now (`RTLD_NOW`, so a
+/// library that cannot fully load fails at the load,
+/// not midway through a call), and keep its symbols
+/// local to it (`RTLD_LOCAL`: a declaration's library
+/// is its own namespace, not the program's global one).
+#[cfg(unix)]
+fn load_flags() -> i32 {
+    libc::RTLD_NOW | libc::RTLD_LOCAL
+}
+
+#[cfg(not(unix))]
+fn load_flags() -> i32 {
+    0
+}
+
+/// A real host `dlsym` on a handle [`host_dlopen`]
+/// returned: the symbol's address, or the linker's error
+/// text. Follows the `dlsym` error protocol (clear the
+/// pending error first, then read it after the call), so
+/// a symbol whose value is legitimately null is not
+/// mistaken for a failure by a stale error.
+#[cfg(unix)]
+fn host_dlsym(handle: usize, symbol: &str) -> Result<usize, String> {
+    let c_name = std::ffi::CString::new(symbol)
+        .map_err(|_| format!("dlsym: the symbol {symbol:?} contains a NUL byte"))?;
+    unsafe { libc::dlerror() };
+    let addr = unsafe {
+        libc::dlsym(handle as *mut std::ffi::c_void, c_name.as_ptr())
+    };
+    if addr.is_null() {
+        Err(host_dlerror_string())
+    } else {
+        Ok(addr as usize)
+    }
+}
+
+#[cfg(not(unix))]
+fn host_dlsym(_handle: usize, _symbol: &str) -> Result<usize, String> {
+    Err("dlsym is not available on this platform".to_string())
+}
+
+/// The file names to try for a declaration's recorded
+/// library name (`#[link(name = "m")]` records `m`, not a
+/// file name): the name itself first (it may already be a
+/// path or a full file name), then the conventional
+/// `lib<name>.so`, then the versioned shared objects the
+/// loader directories hold (`lib<name>.so.6` and kin —
+/// the unversioned `lib<name>.so` on a glibc host is a
+/// linker script the loader cannot open, so the
+/// versioned files are the ones that actually load).
+/// Candidates are tried in order; the first that opens
+/// is the library.
+fn library_file_candidates(name: &str) -> Vec<String> {
+    if name.contains('/') || name.contains(".so") {
+        return vec![name.to_string()];
+    }
+    let mut out = vec![name.to_string(), format!("lib{name}.so")];
+    let prefix = format!("lib{name}.so.");
+    let mut versioned: Vec<String> = Vec::new();
+    for dir in [
+        "/usr/lib/x86_64-linux-gnu",
+        "/lib/x86_64-linux-gnu",
+        "/usr/local/lib",
+        "/usr/lib",
+        "/lib",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if file_name.starts_with(&prefix) {
+                versioned.push(entry.path().to_string_lossy().into_owned());
+            }
+        }
+    }
+    versioned.sort();
+    versioned.dedup();
+    out.extend(versioned);
+    out
+}
+
 impl<'a> Interpreter<'a> {
     /// Serve a body-less call to `func` by a real FFI call,
     /// when the run enables the real path and the call is
@@ -283,8 +420,10 @@ impl<'a> Interpreter<'a> {
 
     /// The real call for one recorded declaration, once
     /// [`Self::exec_real_ffi_call`] has established that the
-    /// path claims it: eligibility, resolution, the libffi
-    /// call, the errno rule, and the return value's shape.
+    /// path claims it: eligibility, resolution (the process
+    /// global table, or the declaration's named library,
+    /// loaded real), the libffi call, the errno rule, and
+    /// the return value's shape.
     fn exec_real_ffi_decl(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -293,23 +432,323 @@ impl<'a> Interpreter<'a> {
         arg_values: &[Value],
     ) -> InterpResult<Value> {
         let symbol = decl.symbol.as_str();
-        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
-        if let Some(library) = &decl.link_library {
-            return Err(named(format!(
-                "real FFI call to {symbol}: declarations naming a library \
-                 ({library}) are served by named-library loading (phase 3, \
-                 increment P3-3), not by the global-table path"
-            )));
-        }
         if real_ffi_refused_symbol(symbol) {
-            return Err(named(format!(
-                "real FFI call to {symbol}: the symbol is on the phase-3 \
-                 boundary (never real: process, signal, allocator and \
-                 errno-cell surface); it resolves to its boundary model \
-                 or this error, never to the host symbol"
-            )));
+            return Err(InterpError::UnsupportedTerminator {
+                kind: format!(
+                    "real FFI call to {symbol}: the symbol is on the phase-3 \
+                     boundary (never real: process, signal, allocator and \
+                     errno-cell surface); it resolves to its boundary model \
+                     or this error, never to the host symbol"
+                ),
+            });
         }
-        let sig = &decl.sig;
+        self.ffi_invoke(frames, func, decl, arg_values)
+    }
+
+    /// Serve a call through a host function address the
+    /// run has resolved out of a named library (a guest
+    /// `dlsym` answer, or a declaration's library symbol
+    /// reified as a value), when the run enables the real
+    /// path. `None` declines to the standing dispatch: the
+    /// path is off, or the address is not one this run
+    /// resolved (a guest body address, a forged word).
+    /// `Some(Err(_))` is an address the path issued but
+    /// cannot call — the symbol is on the boundary, or no
+    /// declaration records its signature.
+    pub(crate) fn exec_real_ffi_address_call(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        addr: u64,
+        arg_values: &[Value],
+    ) -> Option<InterpResult<Value>> {
+        if !self.config.real_ffi {
+            return None;
+        }
+        let symbol = self
+            .ffi_host_fns
+            .borrow()
+            .get(&(addr as usize))
+            .cloned()?;
+        Some(self.exec_real_ffi_host_fn(frames, &symbol, addr as usize, arg_values))
+    }
+
+    /// The real call for one resolved host function, once
+    /// its address is known to be this run's: the boundary
+    /// check, the signature (the declaration inventory's
+    /// record of the symbol — a `dlsym` result has no
+    /// other honest source, design section 3.2), then the
+    /// shared call.
+    fn exec_real_ffi_host_fn(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        symbol: &str,
+        addr: usize,
+        arg_values: &[Value],
+    ) -> InterpResult<Value> {
+        if real_ffi_refused_symbol(symbol) {
+            return Err(InterpError::UnsupportedTerminator {
+                kind: format!(
+                    "real FFI call to {symbol}: the symbol is on the phase-3 \
+                     boundary (never real: process, signal, allocator and \
+                     errno-cell surface); it resolves to its boundary model \
+                     or this error, never to the host symbol"
+                ),
+            });
+        }
+        let sig = self
+            .program
+            .foreign_decls
+            .values()
+            .find(|decl| {
+                decl.symbol.split('@').next().unwrap_or(&decl.symbol) == symbol
+            })
+            .map(|decl| decl.sig.clone())
+            .ok_or_else(|| InterpError::UnsupportedTerminator {
+                kind: format!(
+                    "real FFI call to {symbol} through a resolved host \
+                     address: no declaration of {symbol} is recorded in \
+                     the program, and a dlsym result carries no signature \
+                     of its own (phase-3 design, section 3.2); the address \
+                     is an identity and comparison value only"
+                ),
+            })?;
+        self.ffi_invoke_resolved(frames, symbol, &sig, addr, arg_values)
+    }
+
+    /// The shared call for a resolved host function,
+    /// once its signature is known: the signature check
+    /// and the libffi call itself. Unix only — the real
+    /// path serves unix hosts, where libffi is linked.
+    #[cfg(unix)]
+    fn ffi_invoke_resolved(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        symbol: &str,
+        sig: &crate::ir::ForeignSig,
+        addr: usize,
+        arg_values: &[Value],
+    ) -> InterpResult<Value> {
+        let (arg_types, ret_type) =
+            self.check_real_ffi_sig(symbol, sig, arg_values)?;
+        self.exec_real_ffi_resolved(
+            frames, symbol, sig, addr, arg_types, ret_type, arg_values,
+        )
+    }
+
+    /// The resolved call on a platform the real path
+    /// does not serve: declines with the named platform
+    /// error, as [`Self::ffi_invoke`] does.
+    #[cfg(not(unix))]
+    fn ffi_invoke_resolved(
+        &mut self,
+        _frames: &mut Vec<Frame>,
+        symbol: &str,
+        _sig: &crate::ir::ForeignSig,
+        _addr: usize,
+        _arg_values: &[Value],
+    ) -> InterpResult<Value> {
+        Err(InterpError::UnsupportedTerminator {
+            kind: format!(
+                "real FFI call to {symbol}: the real FFI path is not \
+                 available on this platform (it serves unix hosts, \
+                 where libffi is linked); the declaration resolves \
+                 to its boundary model or this error, never to the \
+                 host symbol"
+            ),
+        })
+    }
+
+    /// Resolve `symbol` out of the library a declaration
+    /// names, loading the library real on first use: the
+    /// recorded name is tried as file-name candidates
+    /// (see [`library_file_candidates`]), the library
+    /// loads once per run, and the symbol's address is
+    /// cached and registered as a host function, so a
+    /// call through the address (the declaration reified
+    /// as a value) reaches the same call as the direct
+    /// one. `None` when the library does not load or the
+    /// symbol is absent — the caller reports the standing
+    /// unknown-function error, the design's lazy
+    /// resolution failure.
+    #[cfg(unix)]
+    fn ffi_named_symbol(&self, library: &str, symbol: &str) -> Option<usize> {
+        let key = format!("{library}\0{symbol}");
+        if let Some(addr) = self.ffi_lib_symbols.borrow().get(&key).copied() {
+            return Some(addr);
+        }
+        let cached_handle = self.ffi_named_libs.borrow().get(library).copied();
+        let handle = match cached_handle {
+            Some(handle) => handle,
+            None => {
+                let mut loaded = None;
+                for candidate in library_file_candidates(library) {
+                    if let Ok(handle) = host_dlopen(&candidate, load_flags()) {
+                        loaded = Some(handle);
+                        break;
+                    }
+                }
+                let handle = loaded?;
+                self.ffi_named_libs
+                    .borrow_mut()
+                    .insert(library.to_string(), handle);
+                handle
+            }
+        };
+        let addr = host_dlsym(handle, symbol).ok()?;
+        self.ffi_lib_symbols.borrow_mut().insert(key, addr);
+        self.ffi_host_fns
+            .borrow_mut()
+            .insert(addr, symbol.to_string());
+        Some(addr)
+    }
+
+    /// Whether `addr` is a host function address this
+    /// run has resolved out of a named library (see the
+    /// `ffi_host_fns` field): the transmute reconstruction
+    /// consults it so a bit pattern carrying a host
+    /// function's address rebuilds as the function value
+    /// it denotes, exactly as a guest code address does
+    /// through `exposed_callable`.
+    pub(crate) fn is_host_fn_addr(&self, addr: u64) -> bool {
+        self.ffi_host_fns.borrow().contains_key(&(addr as usize))
+    }
+
+    /// Whether the run enables the real FFI path: the
+    /// dynamic-loading leaves consult it for their named
+    /// path — the modelled answers are the flag-off
+    /// behaviour, bit-identical.
+    pub(crate) fn real_ffi_enabled(&self) -> bool {
+        self.config.real_ffi
+    }
+
+    /// A real `dlopen` for the dynamic-loading leaf (see
+    /// `exec_libc_dlopen` in `builtins::libc_sys`): the
+    /// guest handle value's allocation id on success, its
+    /// host handle recorded in the handle table; on
+    /// failure `None`, with the linker's error text
+    /// recorded for the `dlerror` leaf.
+    pub(crate) fn real_dlopen(&self, path: &str, flags: i32) -> Option<u64> {
+        match host_dlopen(path, flags) {
+            Ok(handle) => {
+                let id = self.alloc_insert(Value::Bytes(vec![0; 8]));
+                self.ffi_libraries.borrow_mut().insert(id, handle);
+                Some(id)
+            }
+            Err(text) => {
+                self.record_dlerror(text);
+                None
+            }
+        }
+    }
+
+    /// The host library handle a guest handle value
+    /// denotes, when the value is one [`Self::real_dlopen`]
+    /// issued this run.
+    pub(crate) fn real_library_handle(&self, value: &Value) -> Option<usize> {
+        match value {
+            Value::Ref(RefTarget::Alloc { id, .. }) => {
+                self.ffi_libraries.borrow().get(id).copied()
+            }
+            _ => None,
+        }
+    }
+
+    /// A real `dlsym` on a host library handle, for the
+    /// dynamic-loading leaf: the symbol's address,
+    /// registered as a host function so a call through it
+    /// reaches [`Self::exec_real_ffi_address_call`]. The
+    /// never-real set applies here exactly as on the
+    /// direct path: a refused symbol answers as a failed
+    /// lookup (with the reason recorded for `dlerror`),
+    /// never as a callable host address.
+    pub(crate) fn real_dlsym(&self, handle: usize, symbol: &str) -> Option<usize> {
+        if real_ffi_refused_symbol(symbol) {
+            self.record_dlerror(format!(
+                "dlsym: the symbol {symbol} is on the phase-3 boundary \
+                 (never real: process, signal, allocator and errno-cell \
+                 surface) and is not served out of a named library either"
+            ));
+            return None;
+        }
+        match host_dlsym(handle, symbol) {
+            Ok(addr) => {
+                self.ffi_host_fns
+                    .borrow_mut()
+                    .insert(addr, symbol.to_string());
+                Some(addr)
+            }
+            Err(text) => {
+                self.record_dlerror(text);
+                None
+            }
+        }
+    }
+
+    /// A real `dlsym` in the process global table, for a
+    /// guest `dlsym` in the global namespace (a
+    /// main-program lookup's fall-through, or a handle
+    /// denoting `RTLD_NEXT`): the same registration and
+    /// the same never-real refusal as
+    /// [`Self::real_dlsym`], resolved in the one namespace
+    /// the global table is.
+    pub(crate) fn real_dlsym_global(&self, symbol: &str) -> Option<usize> {
+        if real_ffi_refused_symbol(symbol) {
+            self.record_dlerror(format!(
+                "dlsym: the symbol {symbol} is on the phase-3 boundary \
+                 (never real: process, signal, allocator and errno-cell \
+                 surface) and is not served out of the global table either"
+            ));
+            return None;
+        }
+        match global_symbol(symbol) {
+            Some(addr) => {
+                self.ffi_host_fns
+                    .borrow_mut()
+                    .insert(addr, symbol.to_string());
+                Some(addr)
+            }
+            None => {
+                self.record_dlerror(format!(
+                    "dlsym: the symbol {symbol} is not in the process \
+                     global symbol table"
+                ));
+                None
+            }
+        }
+    }
+
+    /// Record the dynamic linker's error text for the
+    /// guest's `dlerror` leaf (see the `ffi_dlerror`
+    /// field): a later error replaces an unread earlier
+    /// one, the native queue of one.
+    pub(crate) fn record_dlerror(&self, text: String) {
+        *self.ffi_dlerror.borrow_mut() = Some(text);
+    }
+
+    /// Take the recorded `dlerror` text, clearing it:
+    /// the native `dlerror` answers a pending error once.
+    pub(crate) fn take_dlerror(&self) -> Option<String> {
+        self.ffi_dlerror.borrow_mut().take()
+    }
+
+    /// The eligibility of one recorded signature for the
+    /// scalar path, shared by the declaration call and
+    /// the host-address call: variadics are a later
+    /// increment, only the C and system ABIs are served,
+    /// the arity must match the record, and every type
+    /// must have a scalar libffi type. Returns the
+    /// libffi types the call is prepared from.
+    #[cfg(unix)]
+    fn check_real_ffi_sig(
+        &self,
+        symbol: &str,
+        sig: &crate::ir::ForeignSig,
+        arg_values: &[Value],
+    ) -> InterpResult<(
+        Vec<libffi::middle::Type>,
+        libffi::middle::Type,
+    )> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
         if sig.c_variadic {
             return Err(named(format!(
                 "real FFI call to {symbol}: variadic calls are phase 3, \
@@ -319,7 +758,7 @@ impl<'a> Interpreter<'a> {
         if sig.abi != "C" && sig.abi != "system" {
             return Err(named(format!(
                 "real FFI call to {symbol}: ABI \"{}\" is not served; \
-                 the global-table path serves the C ABI",
+                 the real path serves the C ABI",
                 sig.abi
             )));
         }
@@ -330,7 +769,25 @@ impl<'a> Interpreter<'a> {
                 format!("{} arguments", arg_values.len()),
             ));
         }
-        self.ffi_invoke(frames, func, decl, arg_values)
+        let mut arg_types = Vec::with_capacity(sig.inputs.len());
+        for ty in &sig.inputs {
+            arg_types.push(ffi_type_of(ty).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: argument type {ty:?} is \
+                     not a scalar the real path serves (phase 3, \
+                     increments P3-4/P3-6)"
+                ))
+            })?);
+        }
+        let ret_ty = &sig.output;
+        let ret_type = ffi_type_of(ret_ty).ok_or_else(|| {
+            named(format!(
+                "real FFI call to {symbol}: return type {ret_ty:?} is \
+                 not a scalar the real path serves (phase 3, \
+                 increments P3-4/P3-6)"
+            ))
+        })?;
+        Ok((arg_types, ret_type))
     }
 
     /// The invocation itself, reached once
@@ -348,48 +805,62 @@ impl<'a> Interpreter<'a> {
         arg_values: &[Value],
     ) -> InterpResult<Value> {
         let symbol = decl.symbol.as_str();
-        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
         let sig = &decl.sig;
-        // The signature's libffi types: a shape with no
-        // scalar type is a later increment's, named here.
-        let mut arg_types = Vec::with_capacity(sig.inputs.len());
-        for ty in &sig.inputs {
-            arg_types.push(ffi_type_of(ty).ok_or_else(|| {
-                named(format!(
-                    "real FFI call to {symbol}: argument type {ty:?} is \
-                     not a scalar the global-table path serves (phase 3, \
-                     increments P3-4/P3-6)"
-                ))
-            })?);
-        }
-        let ret_ty = &sig.output;
-        let ret_type = ffi_type_of(ret_ty).ok_or_else(|| {
-            named(format!(
-                "real FFI call to {symbol}: return type {ret_ty:?} is \
-                 not a scalar the global-table path serves (phase 3, \
-                 increments P3-4/P3-6)"
-            ))
-        })?;
-        // Resolution, lazy and cached (§3.2): the recorded
-        // symbol may carry a version suffix
-        // (`nftw@GLIBC_2.2.5`); the global table answers the
-        // plain name with its default version.
+        let (arg_types, ret_type) =
+            self.check_real_ffi_sig(symbol, sig, arg_values)?;
+        // Resolution, lazy and cached (section 3.2 of the
+        // design): the recorded symbol may carry a version
+        // suffix (`nftw@GLIBC_2.2.5`); a library answers
+        // the plain name with its default version.
         let plain_symbol = symbol.split('@').next().unwrap_or(symbol);
-        let cached = self.ffi_symbols.borrow().get(plain_symbol).copied();
-        let addr = match cached {
-            Some(addr) => addr,
-            None => {
-                let addr = global_symbol(plain_symbol).ok_or_else(|| {
-                    InterpError::UnknownFunction {
-                        name: func.to_string(),
-                    }
-                })?;
-                self.ffi_symbols
-                    .borrow_mut()
-                    .insert(plain_symbol.to_string(), addr);
-                addr
+        let addr = if let Some(library) = &decl.link_library {
+            // A declaration naming a library resolves out
+            // of that library, really loaded (increment
+            // P3-3): the same lazy, cached resolution as
+            // the global table, one namespace per library.
+            self.ffi_named_symbol(library, plain_symbol)
+                .ok_or_else(|| InterpError::UnknownFunction {
+                    name: func.to_string(),
+                })?
+        } else {
+            let cached = self.ffi_symbols.borrow().get(plain_symbol).copied();
+            match cached {
+                Some(addr) => addr,
+                None => {
+                    let addr = global_symbol(plain_symbol).ok_or_else(|| {
+                        InterpError::UnknownFunction {
+                            name: func.to_string(),
+                        }
+                    })?;
+                    self.ffi_symbols
+                        .borrow_mut()
+                        .insert(plain_symbol.to_string(), addr);
+                    addr
+                }
             }
         };
+        self.exec_real_ffi_resolved(
+            frames, symbol, sig, addr, arg_types, ret_type, arg_values,
+        )
+    }
+
+    /// The libffi call itself, once the symbol is
+    /// resolved and the signature checked: marshal the
+    /// arguments into their slots, call, apply the errno
+    /// rule, and shape the return value.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_real_ffi_resolved(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        symbol: &str,
+        sig: &crate::ir::ForeignSig,
+        addr: usize,
+        arg_types: Vec<libffi::middle::Type>,
+        ret_type: libffi::middle::Type,
+        arg_values: &[Value],
+    ) -> InterpResult<Value> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
         // Marshal the arguments into their slots.
         let mut slots: Vec<FfiSlot> = Vec::with_capacity(arg_values.len());
         for (i, (ty, value)) in sig.inputs.iter().zip(arg_values.iter()).enumerate() {
@@ -415,15 +886,16 @@ impl<'a> Interpreter<'a> {
                 libffi::middle::Ret::new(&mut retbuf),
             );
         }
-        // The errno rule (§3.4): read the host errno before
-        // anything else can overwrite it, and record it in
-        // the guest's errno cell — after every real call,
-        // not only failing ones, so the cell holds the real
-        // call's errno state exactly as a native run's
-        // thread-local cell would.
+        // The errno rule (design section 3.4): read the
+        // host errno before anything else can overwrite
+        // it, and record it in the guest's errno cell —
+        // after every real call, not only failing ones, so
+        // the cell holds the real call's errno state
+        // exactly as a native run's thread-local cell
+        // would.
         let errno = host_errno();
         self.set_errno(frames, errno)?;
-        ffi_return_value(ret_ty, retbuf)
+        ffi_return_value(&sig.output, retbuf)
     }
 
     /// The invocation on a platform the real path does not
@@ -655,6 +1127,33 @@ mod tests {
         }
         for symbol in ["cos", "abs", "labs", "strcpy", "toupper", "pow", "strlen", "dlopen"] {
             assert!(!real_ffi_refused_symbol(symbol), "{symbol} must not be refused");
+        }
+    }
+
+    #[test]
+    fn library_candidates_try_the_name_then_the_conventional_files() {
+        // A name that is already a path or a file name is
+        // the only candidate.
+        assert_eq!(
+            library_file_candidates("libm.so.6"),
+            vec!["libm.so.6".to_string()]
+        );
+        assert_eq!(
+            library_file_candidates("some/dir/libx.so"),
+            vec!["some/dir/libx.so".to_string()]
+        );
+        // A bare link name (`#[link(name = "m")]`) tries
+        // the name, then `lib<name>.so`, then any
+        // versioned files the loader directories hold.
+        let candidates = library_file_candidates("m");
+        assert_eq!(candidates[0], "m");
+        assert_eq!(candidates[1], "libm.so");
+        for candidate in &candidates[2..] {
+            assert!(
+                candidate.ends_with(".so.6")
+                    || candidate.contains("libm.so."),
+                "unexpected candidate {candidate}"
+            );
         }
     }
 

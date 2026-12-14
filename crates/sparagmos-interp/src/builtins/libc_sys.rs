@@ -3,7 +3,9 @@
 //! configuration calls (`sysconf`, `getuid`, `getgid`,
 //! `getpid`, `prctl`), the environment clear (`clearenv`),
 //! dynamic loading against the program's own exports
-//! (`dlopen` / `dlsym`), the descriptor calls that run on
+//! (`dlopen` / `dlsym`) — real named libraries and the
+//! `dlerror` leaf under the real FFI path (phase 3,
+//! increment P3-3) — the descriptor calls that run on
 //! the interpreter's descriptor routing (`dup`, `dup2`,
 //! `close`, `pipe`, `fcntl`; see `desc_route` in
 //! `interp::state`), the filesystem leaves std's own
@@ -182,6 +184,22 @@ fn is_null_pointer(value: &Value) -> bool {
         || matches!(value, Value::Int(0) | Value::Uint(0))
 }
 
+/// Whether a handle value denotes `RTLD_NEXT` (the
+/// object after the caller in the linker's search
+/// order): the all-ones word, in whichever value form
+/// the guest's cast produced. (`RTLD_DEFAULT` in the
+/// platform headers is the null handle, which the
+/// main-program arm of `exec_libc_dlsym` already
+/// covers.)
+fn is_rtld_next(value: &Value) -> bool {
+    match value {
+        Value::Ref(RefTarget::Address(addr)) => *addr == u64::MAX,
+        Value::Int(v) => *v == -1,
+        Value::Uint(v) => *v == u128::from(u64::MAX),
+        _ => false,
+    }
+}
+
 impl<'a> Interpreter<'a> {
     /// `long sysconf(int)`: the host call itself — the
     /// guest observes the host process's configuration.
@@ -340,14 +358,20 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Int(result as i128))
     }
 
-    /// `void *dlopen(const char *, int)`: only the main
+    /// `void *dlopen(const char *, int)`: the main
     /// program handle (`NULL` filename) is modelled —
     /// the one handle whose symbol table this run knows
-    /// (the program's own exports). Loading a named
-    /// library has no equivalent here and is declined.
+    /// (the program's own exports). A named library is
+    /// declined in the default configuration; under the
+    /// real FFI path (phase 3, increment P3-3) it is a
+    /// real host `dlopen` with the guest's own flag word,
+    /// answering a handle-table handle (see
+    /// `real_dlopen` in `interp::real_ffi`), or null with
+    /// the linker's error recorded for `dlerror` when
+    /// the load fails.
     pub(super) fn exec_libc_dlopen(
         &mut self,
-        _frames: &mut Vec<Frame>,
+        frames: &mut Vec<Frame>,
         name: &str,
         vals: &[Value],
     ) -> InterpResult<Value> {
@@ -361,35 +385,110 @@ impl<'a> Interpreter<'a> {
                 projection: Vec::new(),
             }));
         }
-        Err(unsupported(format!(
-            "call to {name}: dlopen of a named library is not modelled; \
-             only the main program handle (a NULL filename) is"
-        )))
+        if !self.real_ffi_enabled() {
+            return Err(unsupported(format!(
+                "call to {name}: dlopen of a named library is not modelled; \
+                 only the main program handle (a NULL filename) is"
+            )));
+        }
+        let path = self.c_str_arg(frames, &vals[0])?;
+        let path = path.to_string_lossy().into_owned();
+        let flags = as_i128(&vals[1], name)? as i32;
+        match self.real_dlopen(&path, flags) {
+            Some(id) => Ok(Value::Ref(RefTarget::Alloc {
+                id,
+                projection: Vec::new(),
+            })),
+            None => Ok(Value::Ref(RefTarget::Null)),
+        }
     }
 
     /// `void *dlsym(void *, const char *)`: a lookup in
     /// the program's own link exports for the main
-    /// program handle (and for `RTLD_DEFAULT`, a null
-    /// handle). A found symbol answers the converted
-    /// body's function pointer; a missing one answers a
-    /// null pointer, the native not-found answer.
+    /// program handle (and a null handle, which is what
+    /// the platform headers define `RTLD_DEFAULT` as). A
+    /// found symbol answers the converted body's
+    /// function pointer; a missing one answers a null
+    /// pointer, the native not-found answer. On a handle
+    /// a real `dlopen` issued (phase 3, increment P3-3)
+    /// the lookup is the host's own, answering the host
+    /// function address — a value a call can go through,
+    /// served by the real FFI path with the signature of
+    /// the guest's own declaration of the symbol. Under
+    /// the real path, a main-program lookup that misses
+    /// falls through to the process global table — the
+    /// native `dlsym` search order, in which the global
+    /// scope the main program stands in follows the
+    /// program itself — and a handle denoting `RTLD_NEXT`
+    /// resolves there directly (the guest program is not
+    /// a host object, so the next object in the host
+    /// search order is the global scope itself). A failed
+    /// real lookup answers null and records the error
+    /// for `dlerror`.
     pub(super) fn exec_libc_dlsym(
         &mut self,
         frames: &mut Vec<Frame>,
         name: &str,
         vals: &[Value],
     ) -> InterpResult<Value> {
+        if let Some(handle) = self.real_library_handle(&vals[0]) {
+            let symbol = self.c_str_arg(frames, &vals[1])?;
+            let symbol = symbol.to_string_lossy().into_owned();
+            return Ok(match self.real_dlsym(handle, &symbol) {
+                Some(addr) => Value::FnPtr(addr as u64),
+                None => Value::Ref(RefTarget::Null),
+            });
+        }
         let main = is_null_pointer(&vals[0])
             || matches!(&vals[0], Value::Ref(RefTarget::Alloc { id, .. }) if *id == self.dlopen_main_handle_id());
-        if !main {
-            return Err(unsupported(format!(
-                "call to {name}: dlsym on a handle this run did not issue"
-            )));
+        if main {
+            let symbol = self.c_str_arg(frames, &vals[1])?;
+            let symbol = symbol.to_string_lossy().into_owned();
+            if let Some(body) = self.program().link_exports.get(&symbol) {
+                return Ok(Value::FnPtr(self.fn_address(body)));
+            }
+            if self.real_ffi_enabled() {
+                return Ok(match self.real_dlsym_global(&symbol) {
+                    Some(addr) => Value::FnPtr(addr as u64),
+                    None => Value::Ref(RefTarget::Null),
+                });
+            }
+            return Ok(Value::Ref(RefTarget::Null));
         }
-        let symbol = self.c_str_arg(frames, &vals[1])?;
-        let symbol = symbol.to_string_lossy().into_owned();
-        match self.program().link_exports.get(&symbol) {
-            Some(body) => Ok(Value::FnPtr(self.fn_address(body))),
+        if self.real_ffi_enabled() && is_rtld_next(&vals[0]) {
+            let symbol = self.c_str_arg(frames, &vals[1])?;
+            let symbol = symbol.to_string_lossy().into_owned();
+            return Ok(match self.real_dlsym_global(&symbol) {
+                Some(addr) => Value::FnPtr(addr as u64),
+                None => Value::Ref(RefTarget::Null),
+            });
+        }
+        Err(unsupported(format!(
+            "call to {name}: dlsym on a handle this run did not issue"
+        )))
+    }
+
+    /// `char *dlerror(void)`: the dynamic linker's last
+    /// error under the real FFI path (phase 3, increment
+    /// P3-3) — the text a failed real `dlopen` / `dlsym`
+    /// recorded — materialised into guest memory as a
+    /// NUL-terminated byte string. Answering takes the
+    /// record, so a second call answers null until
+    /// another failure records one, the native contract.
+    /// In the default configuration no error is ever
+    /// recorded (the modelled loads cannot fail), so the
+    /// answer is always null.
+    pub(super) fn exec_libc_dlerror(&mut self, _name: &str) -> InterpResult<Value> {
+        match self.take_dlerror() {
+            Some(text) => {
+                let mut bytes = text.into_bytes();
+                bytes.push(0);
+                let id = self.alloc_insert(Value::Bytes(bytes));
+                Ok(Value::Ref(RefTarget::Alloc {
+                    id,
+                    projection: Vec::new(),
+                }))
+            }
             None => Ok(Value::Ref(RefTarget::Null)),
         }
     }
@@ -1153,6 +1252,7 @@ pub(crate) fn libc_sys_lookup(canonical: &str) -> Option<Builtin> {
         }
         "libc::dlopen" | "libc::unix::dlopen" => Builtin::LibcDlopen,
         "libc::dlsym" | "libc::unix::dlsym" => Builtin::LibcDlsym,
+        "libc::dlerror" | "libc::unix::dlerror" => Builtin::LibcDlerror,
         "libc::dup" | "libc::unix::dup" => Builtin::LibcDup,
         "libc::dup2" | "libc::unix::dup2" => Builtin::LibcDup2,
         "libc::close" | "libc::unix::close" => Builtin::LibcClose,

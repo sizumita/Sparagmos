@@ -1487,6 +1487,15 @@ impl<'a> Interpreter<'a> {
         }
         match callable {
             Value::FnPtr(addr) => {
+                // A host function this run resolved out of
+                // a named library (a `dlsym` answer, phase 3
+                // increment P3-3) is the real call at that
+                // address, not a body this run holds.
+                if let Some(result) =
+                    self.exec_real_ffi_address_call(frames, *addr, &args)
+                {
+                    return result;
+                }
                 let name = self.fn_name_or_display(*addr);
                 self.call_sync(frames, &name, args)
             }

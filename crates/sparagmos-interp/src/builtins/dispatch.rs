@@ -12603,6 +12603,10 @@ impl<'a> Interpreter<'a> {
                 arity(2)?;
                 self.exec_libc_dlsym(frames, name, &vals)
             }
+            Builtin::LibcDlerror => {
+                arity(0)?;
+                self.exec_libc_dlerror(name)
+            }
             Builtin::LibcDup => {
                 arity(1)?;
                 self.exec_libc_dup(frames, name, &vals)

@@ -761,6 +761,47 @@ pub struct Interpreter<'a> {
     /// path.
     #[cfg(unix)]
     ffi_symbols: std::cell::RefCell<sparagmos_mir::FastMap<String, usize>>,
+    /// Host library handles the real FFI path (phase 3,
+    /// issue #1164, increment P3-3) has opened with a real
+    /// `dlopen`, keyed by the allocation id inside the
+    /// handle value the guest holds: the handle the guest
+    /// sees is an opaque guest allocation, and this table
+    /// is what that allocation denotes on the host side —
+    /// the handle-table pattern of the descriptor routes,
+    /// keyed by the id inside the handle value. Empty in
+    /// every run that does not enable the path.
+    ffi_libraries: std::cell::RefCell<sparagmos_mir::FastMap<u64, usize>>,
+    /// Host handles of the libraries the real FFI path
+    /// has loaded for declarations naming a library (the
+    /// `#[link(name = "…")]` the declaration inventory
+    /// records), by the recorded library name: a library
+    /// loads once per run, however many declarations
+    /// name it.
+    ffi_named_libs: std::cell::RefCell<sparagmos_mir::FastMap<String, usize>>,
+    /// Host function addresses the real FFI path has
+    /// resolved out of a named library, keyed by the
+    /// library and symbol together, cached for the run
+    /// (the global table's cache above is keyed by the
+    /// symbol alone because the global table is one
+    /// namespace; a named library is its own).
+    ffi_lib_symbols: std::cell::RefCell<sparagmos_mir::FastMap<String, usize>>,
+    /// The reverse record for a call through a function
+    /// value: a host function address the run has
+    /// resolved out of a named library, and the link
+    /// symbol it answers to. A call through the address
+    /// takes its signature from the declaration
+    /// inventory's record of that symbol (phase-3 design
+    /// §3.2: a `dlsym` result has no other honest source
+    /// of a signature).
+    ffi_host_fns: std::cell::RefCell<sparagmos_mir::FastMap<usize, String>>,
+    /// The dynamic linker's last error text the real FFI
+    /// path recorded (a failed real `dlopen` / `dlsym`),
+    /// held for the guest's `dlerror` leaf: the leaf
+    /// answers the text once and clears it, the native
+    /// `dlerror` contract. `None` while no error is
+    /// pending — always, in a run that does not enable
+    /// the path.
+    ffi_dlerror: std::cell::RefCell<Option<String>>,
     /// Vtable addresses in the const region, by the vtable
     /// identity number the conversion assigned, and the
     /// reverse map. The identity record itself lives in
@@ -2011,6 +2052,11 @@ impl<'a> Interpreter<'a> {
             fn_by_addr: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             #[cfg(unix)]
             ffi_symbols: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            ffi_libraries: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            ffi_named_libs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            ffi_lib_symbols: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            ffi_host_fns: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            ffi_dlerror: std::cell::RefCell::new(None),
             vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_ids: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_templates: std::cell::RefCell::new(
