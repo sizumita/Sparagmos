@@ -42,10 +42,18 @@
 //! A pointer whose target has no address (a handle-held form
 //! with no byte image) declines with a named error —
 //! materialising it is P3-4's work, not a silent copy here.
+//!
+//! The path serves unix hosts: libffi is linked only there,
+//! and on any other platform every call the path claims
+//! declines with a named platform error (the declaration
+//! still resolves to its boundary model or that error,
+//! never to a fabricated answer).
 
 use super::*;
 use crate::error::{InterpError, InterpResult};
-use crate::value::{RefTarget, Value};
+use crate::value::Value;
+#[cfg(unix)]
+use crate::value::RefTarget;
 
 /// Whether `symbol` must never be served by a real call,
 /// however it is declared (phase-3 design §5, plus the errno
@@ -133,6 +141,7 @@ pub(crate) fn real_ffi_refused_symbol(symbol: &str) -> bool {
 /// (libffi has no scalar type for them), and fat-pointer
 /// pointees (a slice, `str` or `dyn` pointee makes the
 /// pointer itself two words, not one scalar).
+#[cfg(unix)]
 fn ffi_type_of(ty: &Ty) -> Option<libffi::middle::Type> {
     use libffi::middle::Type;
     Some(match ty {
@@ -169,6 +178,7 @@ fn ffi_type_of(ty: &Ty) -> Option<libffi::middle::Type> {
 /// a vector whose addresses the call's argument array points
 /// into (the vector is not mutated after the array is built,
 /// so the addresses are stable for the call's duration).
+#[cfg(unix)]
 enum FfiSlot {
     I8(i8),
     I16(i16),
@@ -183,6 +193,7 @@ enum FfiSlot {
     Ptr(*mut std::ffi::c_void),
 }
 
+#[cfg(unix)]
 impl FfiSlot {
     fn as_arg(&self) -> libffi::middle::Arg<'_> {
         use libffi::middle::arg;
@@ -211,17 +222,10 @@ fn host_errno() -> i32 {
     unsafe { *libc::__errno_location() }
 }
 
-#[cfg(not(unix))]
-fn host_errno() -> i32 {
-    0
-}
-
 /// Resolve `symbol` in the process's global symbol table
 /// (the `dlsym(RTLD_DEFAULT)` of the design's §3.2: libc,
 /// libm and anything already loaded into the driver
-/// process). `None` when the symbol is absent — or on a
-/// platform with no global-table resolution, where the
-/// real path therefore serves nothing.
+/// process). `None` when the symbol is absent.
 #[cfg(unix)]
 fn global_symbol(symbol: &str) -> Option<usize> {
     let c_name = std::ffi::CString::new(symbol).ok()?;
@@ -231,11 +235,6 @@ fn global_symbol(symbol: &str) -> Option<usize> {
     } else {
         Some(addr as usize)
     }
-}
-
-#[cfg(not(unix))]
-fn global_symbol(_symbol: &str) -> Option<usize> {
-    None
 }
 
 impl<'a> Interpreter<'a> {
@@ -331,6 +330,26 @@ impl<'a> Interpreter<'a> {
                 format!("{} arguments", arg_values.len()),
             ));
         }
+        self.ffi_invoke(frames, func, decl, arg_values)
+    }
+
+    /// The invocation itself, reached once
+    /// [`Self::exec_real_ffi_decl`] has established that the
+    /// path claims the call: the signature's libffi types,
+    /// lazy resolution, marshalling, the call, the errno
+    /// rule and the return value's shape. Unix only — the
+    /// real path serves unix hosts, where libffi is linked.
+    #[cfg(unix)]
+    fn ffi_invoke(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        func: &str,
+        decl: &crate::ir::ForeignDecl,
+        arg_values: &[Value],
+    ) -> InterpResult<Value> {
+        let symbol = decl.symbol.as_str();
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        let sig = &decl.sig;
         // The signature's libffi types: a shape with no
         // scalar type is a later increment's, named here.
         let mut arg_types = Vec::with_capacity(sig.inputs.len());
@@ -407,6 +426,31 @@ impl<'a> Interpreter<'a> {
         ffi_return_value(ret_ty, retbuf)
     }
 
+    /// The invocation on a platform the real path does not
+    /// serve: libffi is linked only on unix, so a call the
+    /// path has claimed declines with this named platform
+    /// error — the declaration resolves to its boundary
+    /// model or this error, never to the host symbol.
+    #[cfg(not(unix))]
+    fn ffi_invoke(
+        &mut self,
+        _frames: &mut Vec<Frame>,
+        _func: &str,
+        decl: &crate::ir::ForeignDecl,
+        _arg_values: &[Value],
+    ) -> InterpResult<Value> {
+        Err(InterpError::UnsupportedTerminator {
+            kind: format!(
+                "real FFI call to {}: the real FFI path is not \
+                 available on this platform (it serves unix hosts, \
+                 where libffi is linked); the declaration resolves \
+                 to its boundary model or this error, never to the \
+                 host symbol",
+                decl.symbol
+            ),
+        })
+    }
+
     /// One argument's slot: the guest value in the shape
     /// its declared type's libffi type reads. Integers and
     /// floats convert from the value's scalar forms (the
@@ -416,6 +460,7 @@ impl<'a> Interpreter<'a> {
     /// address through the address machinery — the guest
     /// address is the host address, so the callee sees the
     /// guest's actual bytes.
+    #[cfg(unix)]
     fn ffi_slot(
         &self,
         frames: &[Frame],
@@ -463,6 +508,7 @@ impl<'a> Interpreter<'a> {
     /// value root — is the materialisation case (P3-4) and
     /// fails with a named error; a function pointer value
     /// is a callback (P3-6).
+    #[cfg(unix)]
     fn ffi_pointer(
         &self,
         frames: &[Frame],
@@ -503,6 +549,7 @@ impl<'a> Interpreter<'a> {
 /// The signed scalar bits of an integer argument value:
 /// either integer form carries them (the declared type
 /// gives the width at the slot).
+#[cfg(unix)]
 fn int_bits(value: &Value) -> Option<i128> {
     match value {
         Value::Int(v) => Some(*v),
@@ -513,6 +560,7 @@ fn int_bits(value: &Value) -> Option<i128> {
 
 /// The unsigned scalar bits of an integer argument value
 /// (see [`int_bits`]).
+#[cfg(unix)]
 fn uint_bits(value: &Value) -> Option<u128> {
     match value {
         Value::Uint(v) => Some(*v),
@@ -529,6 +577,7 @@ fn uint_bits(value: &Value) -> Option<u128> {
 /// null or an address-class reference (foreign-extent
 /// registration is P3-4; the address itself is already the
 /// host address the guest's later accesses resolve).
+#[cfg(unix)]
 fn ffi_return_value(ty: &Ty, retbuf: [u64; 2]) -> InterpResult<Value> {
     let word = retbuf[0];
     Ok(match ty {
@@ -610,6 +659,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn ffi_types_cover_scalars_and_decline_the_rest() {
         assert!(ffi_type_of(&Ty::i32()).is_some());
         assert!(ffi_type_of(&Ty::Uint(UintTy::Usize)).is_some());
@@ -629,6 +679,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn return_values_read_at_their_width() {
         // A -1 in an i8 return occupies the low byte; the
         // register's upper bits are not the value.

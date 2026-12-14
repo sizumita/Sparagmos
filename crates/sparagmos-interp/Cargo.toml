@@ -17,5 +17,11 @@ libc = "0.2"
 # the x86_64 SysV argument classification is libffi's, not a
 # hand-rolled trampoline's. The default feature set builds the
 # bundled libffi from source, so no system libffi is required
-# on any build host.
+# on any build host. The path serves unix hosts only — the
+# bundled autotools build does not run on a windows-gnu host
+# (official-measure run 49313261467) — so the dependency is
+# unix-gated, and the real FFI module declines every call it
+# claims on other platforms with a named error.
+
+[target.'cfg(unix)'.dependencies]
 libffi = "5"

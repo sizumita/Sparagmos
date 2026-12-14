@@ -759,6 +759,7 @@ pub struct Interpreter<'a> {
     /// run, so a declaration that is never called never
     /// resolves. Empty in every run that does not enable the
     /// path.
+    #[cfg(unix)]
     ffi_symbols: std::cell::RefCell<sparagmos_mir::FastMap<String, usize>>,
     /// Vtable addresses in the const region, by the vtable
     /// identity number the conversion assigned, and the
@@ -2008,6 +2009,7 @@ impl<'a> Interpreter<'a> {
             erased_value_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             fn_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             fn_by_addr: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            #[cfg(unix)]
             ffi_symbols: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_ids: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
