@@ -6,6 +6,9 @@ pub(crate) struct Collected {
     /// Whether the conversion ran against a MIR sysroot (see
     /// `MirProgram::mir_std`).
     pub(crate) mir_std: bool,
+    /// Whether the conversion ran for a run with the real
+    /// FFI path enabled (see `MirProgram::real_ffi`).
+    pub(crate) real_ffi: bool,
     pub(crate) report: ConversionReport,
     pub(crate) bodies: Vec<(String, Body)>,
     /// `DefId` of each entry of `bodies` (same order), as assigned by

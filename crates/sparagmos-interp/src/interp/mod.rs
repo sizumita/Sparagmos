@@ -58,6 +58,7 @@ mod memory;
 mod panics;
 mod places;
 mod project;
+mod real_ffi;
 mod signals;
 mod state;
 mod threads;
@@ -320,6 +321,20 @@ pub struct InterpConfig {
     /// may already have closed the pipe (the guest then
     /// observes the broken pipe, as it would natively).
     pub stdout_sink: Option<StdoutSink>,
+    /// Whether the real FFI path is enabled for this run
+    /// (phase 3, issue #1164): a body-less foreign declaration
+    /// the builtin registry does not claim may then be served
+    /// by a real call into the host process's global symbol
+    /// table, marshalled by libffi from the declaration
+    /// inventory (see `interp::real_ffi`). Opt-in, default
+    /// `false`: with it off, such a call fails with the
+    /// standing unknown-function error and no host symbol is
+    /// ever resolved, so the default configuration's behaviour
+    /// is unchanged (the design's open question 2 recommends
+    /// opt-in until the MIR-mode verification decision is
+    /// made). The driver sets it from its `--real-ffi` option,
+    /// which also gates the conversion of such calls.
+    pub real_ffi: bool,
 }
 
 impl Default for InterpConfig {
@@ -341,6 +356,7 @@ impl Default for InterpConfig {
             tool_interception: None,
             process_host: None,
             stdout_sink: None,
+            real_ffi: false,
         }
     }
 }
@@ -736,6 +752,14 @@ pub struct Interpreter<'a> {
     /// sanctions (design section 2).
     fn_addrs: std::cell::RefCell<sparagmos_mir::FastMap<String, u64>>,
     fn_by_addr: std::cell::RefCell<std::collections::BTreeMap<u64, String>>,
+    /// Host function addresses the real FFI path (phase 3,
+    /// issue #1164) has resolved from the process's global
+    /// symbol table, by link symbol: resolution is lazy (at
+    /// first call, like the design's §3.2) and cached for the
+    /// run, so a declaration that is never called never
+    /// resolves. Empty in every run that does not enable the
+    /// path.
+    ffi_symbols: std::cell::RefCell<sparagmos_mir::FastMap<String, usize>>,
     /// Vtable addresses in the const region, by the vtable
     /// identity number the conversion assigned, and the
     /// reverse map. The identity record itself lives in
@@ -1984,6 +2008,7 @@ impl<'a> Interpreter<'a> {
             erased_value_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             fn_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             fn_by_addr: std::cell::RefCell::new(std::collections::BTreeMap::new()),
+            ffi_symbols: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_ids: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_templates: std::cell::RefCell::new(

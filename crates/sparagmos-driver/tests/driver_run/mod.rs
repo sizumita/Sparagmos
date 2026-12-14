@@ -43,6 +43,7 @@ mod premain_ctors;
 mod process;
 mod random;
 mod range_contains;
+mod real_ffi;
 mod run_basics;
 mod rustdoc_path;
 mod stack_overflow;

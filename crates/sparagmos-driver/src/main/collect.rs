@@ -220,6 +220,7 @@ fn collect() -> ControlFlow<()> {
     note_library_conversion();
     let mut conv = Converter::new();
     conv.mir_std = MIR_STD_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    conv.real_ffi = REAL_FFI_MODE.load(std::sync::atomic::Ordering::Relaxed);
     let mut report = ConversionReport::default();
     let mut bodies: Vec<(String, Body)> = Vec::new();
     let mut body_def_ids: Vec<sparagmos_mir::DefId> = Vec::new();
@@ -2117,6 +2118,7 @@ fn collect() -> ControlFlow<()> {
 
     stash(Collected {
         mir_std: conv.mir_std,
+        real_ffi: conv.real_ffi,
         report,
         bodies,
         body_def_ids,

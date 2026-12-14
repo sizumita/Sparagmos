@@ -10,6 +10,7 @@ impl Converter {
         crate::reach::clear_expanded_size_cache();
         Self {
             mir_std: false,
+            real_ffi: false,
             def_ids: sparagmos_mir::FastMap::default(),
             instance_ids: sparagmos_mir::FastMap::default(),
             def_names: Vec::new(),

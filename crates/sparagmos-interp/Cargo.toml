@@ -11,3 +11,11 @@ sparagmos-mir = { path = "../sparagmos-mir" }
 # the corresponding primitives are declared directly there,
 # as libc's Windows bindings do not carry them.
 libc = "0.2"
+# libffi is the call mechanism of the real FFI path (phase 3,
+# issue #1164): it prepares the call interface (ffi_cif) for a
+# recorded foreign signature and invokes the host function, so
+# the x86_64 SysV argument classification is libffi's, not a
+# hand-rolled trampoline's. The default feature set builds the
+# bundled libffi from source, so no system libffi is required
+# on any build host.
+libffi = "5"

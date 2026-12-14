@@ -96,6 +96,16 @@ pub struct Converter {
     /// bodies from std's own MIR like any other body. False in
     /// every other configuration.
     pub mir_std: bool,
+    /// Whether this conversion runs for a run with the real
+    /// FFI path enabled (the driver's `--real-ffi`
+    /// configuration; phase 3, issue #1164): handed to the
+    /// interpreter with the converted program (see
+    /// `MirProgram::real_ffi`), whose conversion lets a call
+    /// to an inventoried body-less foreign declaration the
+    /// registry does not claim convert to a plain call for
+    /// the run-time real path. False in every other
+    /// configuration.
+    pub real_ffi: bool,
     def_ids: sparagmos_mir::FastMap<rustc_public::DefId, u32>,
     /// Sparagmos ids of resolved function *instances*, keyed by the
     /// referenced definition together with the instance it resolves

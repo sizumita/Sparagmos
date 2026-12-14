@@ -60,8 +60,12 @@ impl<'a> Interpreter<'a> {
 
     /// Record `code` in the guest's errno cell: the write
     /// a failing descriptor operation leaves for
-    /// `std::io::Error::last_os_error` to read back.
-    pub(super) fn set_errno(
+    /// `std::io::Error::last_os_error` to read back. The
+    /// real FFI path (`interp::real_ffi`) records through
+    /// the same write: its single errno rule (§3.4 of the
+    /// phase-3 design) is this cell write, at its one call
+    /// site.
+    pub(crate) fn set_errno(
         &mut self,
         frames: &mut Vec<Frame>,
         code: i32,
