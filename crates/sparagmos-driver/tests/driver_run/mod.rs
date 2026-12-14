@@ -25,6 +25,7 @@ mod env_values;
 mod extern_types;
 mod feature_detect;
 mod ffi;
+mod foreign_decls;
 mod fmt_body_place;
 mod fs_paths;
 mod generics;

@@ -55,6 +55,7 @@ impl Converter {
             coroutine_shim_location: None,
             track_caller_coroutines: Vec::new(),
             link_symbols: sparagmos_mir::FastMap::default(),
+            foreign_decls: sparagmos_mir::FastMap::default(),
             noting_track_caller: false,
             errors: Vec::new(),
             const_closure_mentions: Vec::new(),
@@ -226,6 +227,7 @@ impl Converter {
         self.note_link_symbol(id, inst);
         self.note_track_caller_instance(id, inst);
         self.note_fn_abi(id, inst);
+        self.note_foreign_decl(id, inst);
         id
     }
 
@@ -373,15 +375,104 @@ impl Converter {
         if self.link_symbols.contains_key(&id) {
             return;
         }
-        let symbol = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let inst = resolve_instance_guarded(FnDef(def), &GenericArgs(Vec::new()))?;
-            self.link_symbol_of(&inst)
+            let symbol = self.link_symbol_of(&inst)?;
+            Some((inst, symbol))
         }))
         .ok()
         .flatten();
-        if let Some(symbol) = symbol {
+        if let Some((inst, symbol)) = resolved {
             self.link_symbols.insert(id, symbol);
+            self.note_foreign_decl(id, &inst);
         }
+    }
+
+    /// Record the declaration inventory entry of the
+    /// instance registered as `id`, when the instance is a
+    /// body-less foreign declaration (see `foreign_decls`).
+    /// Runs once per registered instance, beside
+    /// `note_link_symbol`: every instance resolution flows
+    /// through `instance_def_id`, so every foreign
+    /// declaration the program can name is inventoried, and
+    /// the auxiliary-crate loop's direct registrations are
+    /// inventoried through `note_link_symbol_for_def`.
+    ///
+    /// The record is speculative in the same way the link
+    /// symbol is: asking the compiler for a generic foreign
+    /// declaration's signature can fail, and a signature type
+    /// can fail to convert; either failure leaves the
+    /// declaration uninventoried (and the conversion errors
+    /// the attempt recorded are rolled back), never a
+    /// half-converted record. A declaration that got no link
+    /// symbol keeps no record either: the symbol is the
+    /// identity a real call would resolve.
+    fn note_foreign_decl(&mut self, id: sm::DefId, inst: &Instance) {
+        if !inst.is_foreign_item() {
+            return;
+        }
+        let Some(symbol) = self.link_symbols.get(&id).cloned() else {
+            return;
+        };
+        let errors_before = self.errors.len();
+        let decl = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.foreign_decl_of(inst, symbol)
+        }))
+        .ok()
+        .flatten();
+        match decl {
+            Some(decl) => {
+                self.foreign_decls.insert(id, decl);
+            }
+            None => {
+                self.errors.truncate(errors_before);
+            }
+        }
+    }
+
+    /// The inventory record of one foreign declaration: its
+    /// link symbol, the library its extern block names (see
+    /// `foreign_link_library`), and its signature, converted
+    /// from the instance's MIR fn type with the same type
+    /// machinery as body signatures. `None` when the
+    /// signature cannot be had or a type in it does not
+    /// convert (the caller rolls the conversion errors
+    /// back).
+    fn foreign_decl_of(&mut self, inst: &Instance, symbol: String) -> Option<sm::ForeignDecl> {
+        let poly = inst.ty().kind().fn_sig()?;
+        let sig = &poly.value;
+        let errors_before = self.errors.len();
+        let mut ios = sig.inputs_and_output.clone();
+        let output = ios.pop()?;
+        let output = self.ty(&output);
+        let inputs: Vec<sm::Ty> = ios.iter().map(|t| self.ty(t)).collect();
+        if self.errors.len() != errors_before {
+            return None;
+        }
+        let mut converted = sm::FnSig::new(inputs, output);
+        converted.c_variadic = sig.c_variadic;
+        converted.safety = match sig.safety {
+            mir::Safety::Safe => sm::Safety::Safe,
+            mir::Safety::Unsafe => sm::Safety::Unsafe,
+        };
+        converted.abi = abi_of(&sig.abi);
+        // The library lookup walks the definition tree of a
+        // declaration the compiler generated or imported,
+        // and a step of that walk can panic for items with
+        // no ordinary parent (the allocator's own
+        // declarations, measured); the lookup is speculative,
+        // so a panic there costs the library name, never the
+        // record.
+        let link_library = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            foreign_link_library(inst)
+        }))
+        .ok()
+        .flatten();
+        Some(sm::ForeignDecl {
+            symbol,
+            link_library,
+            sig: converted,
+        })
     }
 
     /// The link symbol the compiler assigns to `inst`, when a
@@ -1658,6 +1749,108 @@ impl Converter {
         let public: rustc_public::ty::Span = rustc_public::rustc_internal::stable(collapsed);
         Some((public.get_filename(), public.get_lines()))
     }
+}
+
+/// The library a foreign declaration's extern block names
+/// with `#[link(name = "...")]`, when it names one (see
+/// `Converter::foreign_decls`). The attribute sits on the
+/// extern block item, not on the declaration, and three
+/// routes look for it, in order:
+///
+/// - The compiler's own map of the declaration's crate's
+///   extern blocks (`tcx.foreign_modules`) names the block
+///   the declaration belongs to, and the block's own
+///   attribute answers — the route of the local crate,
+///   whose items' attributes the compiler holds.
+/// - The declaration's definition-tree parents, for a
+///   declaration the block map does not hold.
+/// - A crate the compiler loaded from metadata stores no
+///   attributes for its extern block items (asking panics:
+///   "did not have any attributes stored"), so neither
+///   route above can answer for an upstream declaration.
+///   But the crate's metadata does record the library names
+///   the crate's blocks named (`tcx.native_libraries`), and
+///   when the crate has the one extern block and the one
+///   named library, the attribution admits no other answer.
+///
+/// Outside a compilation context there is no compiler to
+/// ask, and a question the compiler cannot answer (a
+/// screened diagnostic, a panic) answers the same way: no
+/// named library, which is also the honest answer for the
+/// declarations whose blocks name none.
+fn foreign_link_library(inst: &Instance) -> Option<String> {
+    screen_question(|| {
+        let tcx = compiler_tcx()?;
+        let internal = rustc_public::rustc_internal::internal(tcx, inst);
+        let item = internal.def_id();
+        let modules = tcx.foreign_modules(item.krate);
+        let module = modules
+            .values()
+            .find(|module| module.foreign_items.contains(&item));
+        if let Some(module) = module {
+            if let Some(name) = link_attr_name(tcx, module.def_id) {
+                return Some(name);
+            }
+        }
+        let mut cur = item;
+        for _ in 0..3 {
+            if let Some(name) = link_attr_name(tcx, cur) {
+                return Some(name);
+            }
+            match tcx.opt_parent(cur) {
+                Some(parent) => cur = parent,
+                None => break,
+            }
+        }
+        if module.is_some() && modules.len() == 1 {
+            let mut names = tcx
+                .native_libraries(item.krate)
+                .iter()
+                .map(|lib| lib.name.as_str())
+                .filter(|name| !name.is_empty());
+            if let Some(name) = names.next() {
+                if names.all(|other| other == name) {
+                    return Some(name.to_string());
+                }
+            }
+        }
+        None
+    })
+}
+
+/// The library name of the `#[link(name = "...")]` on one
+/// item, when the item carries one with a name. `#[link]` is
+/// a parsed attribute in this compiler, and a parsed
+/// attribute reports no name to the by-name attribute
+/// lookup, so scan the item's attributes and match the
+/// parsed form directly. Asking for the attributes of an
+/// item the compiler stored none for (an upstream extern
+/// block) panics rather than answering empty; the scan is
+/// speculative, so the panic is contained here and reads as
+/// no attribute.
+fn link_attr_name(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    did: rustc_hir::def_id::DefId,
+) -> Option<String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        for attr in tcx.get_all_attrs(did) {
+            if let rustc_attr_ir::Attribute::Parsed(rustc_attr_ir::AttributeKind::Link(
+                entries,
+                _,
+            )) = attr
+            {
+                for entry in entries.iter() {
+                    let name = entry.name.as_str();
+                    if !name.is_empty() {
+                        return Some(name.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }))
+    .ok()
+    .flatten()
 }
 
 /// The definition span of a body-less `#[track_caller]`

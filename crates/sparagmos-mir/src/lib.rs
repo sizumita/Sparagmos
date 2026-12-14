@@ -50,5 +50,5 @@ pub use ty::{
     AdtDiscriminants, AdtDstLayout, AdtDstLayouts, AdtFieldLayouts, AdtInstanceShapes, AdtLayouts, AdtNiches, AdtTagLayouts, CoroutineLayouts, CoroutineSlots, AdtShape, AdtShapeKind, TupleLayouts,
     AdtShapes, AliasKind, ArrayLen, DefId, DiscriminantValues, EnumNiche, EnumTag, FloatTy,
     ExtraStaticSeeds, StaticAligns, StaticSeedDef, StaticTys, ThreadLocalDef, ThreadLocals,
-    FnSig, IntTy, Mutability, Region, Safety, Ty, UintTy,
+    FnSig, ForeignDecl, IntTy, Mutability, Region, Safety, Ty, UintTy,
 };

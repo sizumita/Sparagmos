@@ -2869,6 +2869,38 @@ pub enum AsyncCapture {
     FanOut(Vec<u32>),
 }
 
+/// The converted signature of a body-less foreign
+/// declaration (see [`ForeignDecl`]): argument and return
+/// types in the interpreter's own type model, the C-variadic
+/// flag, and the ABI's source spelling (`"C"`, `"system"`,
+/// ...). This is the form a real FFI call marshals from
+/// (phase 3, issue #1164): scalar argument and return types
+/// carry their exact widths, and aggregate types are
+/// recorded as faithfully as the type model records them
+/// anywhere.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignSig {
+    pub inputs: Vec<Ty>,
+    pub output: Box<Ty>,
+    pub c_variadic: bool,
+    pub abi: String,
+}
+
+/// One body-less foreign function declaration of the
+/// program, as recorded by the driver (see
+/// `sparagmos_mir::ForeignDecl`) and converted with the
+/// program: the link symbol the declaration imports, the
+/// library its extern block's `#[link(name = "...")]` names
+/// when it names one, and its converted signature. The
+/// inventory is additive: no resolution or dispatch consults
+/// it yet (phase 3's real-call path will, P3-2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForeignDecl {
+    pub symbol: String,
+    pub link_library: Option<String>,
+    pub sig: ForeignSig,
+}
+
 /// A whole program: a set of named function bodies in one module.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Program {
@@ -3204,6 +3236,20 @@ pub struct Program {
     /// converted body are absent: their calls run the
     /// body, never a model.
     pub link_symbol_names: sparagmos_mir::FastMap<String, String>,
+    /// The program's body-less foreign function
+    /// declarations, keyed by the name a call names the
+    /// declaration under (the keying of
+    /// `link_symbol_names`): each declaration's link symbol,
+    /// named link library, and converted signature, recorded
+    /// by the driver for the phase-3 FFI inventory (issue
+    /// #1164, §3.1; see [`ForeignDecl`]). A declaration with
+    /// a converted body under its own name is absent, as in
+    /// `link_symbol_names`, and a declaration whose
+    /// signature a type in it could not convert is absent
+    /// too: the inventory never carries a signature it
+    /// could not convert faithfully. Nothing consumes the
+    /// table yet.
+    pub foreign_decls: sparagmos_mir::FastMap<String, ForeignDecl>,
     /// Converted impl-method bodies keyed by the rendered
     /// tag of their `Self` type: `(Self tag, trait path,
     /// method) -> program key`, holding only the triples

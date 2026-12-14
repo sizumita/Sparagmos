@@ -81,6 +81,7 @@ pub(crate) fn build_program(
     program.coroutine_shim_location = c.coroutine_shim_location.clone();
     program.track_caller_coroutines = c.track_caller_coroutines.clone();
     program.link_symbols = c.link_symbols.clone();
+    program.foreign_decls = c.foreign_decls.clone();
     program.source_files = c.source_files.clone();
     program.coverage = c.coverage.clone();
     program.fn_display_names = c.fn_display_names.clone();

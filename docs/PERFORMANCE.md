@@ -11368,3 +11368,158 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-14 — phase 3, pass 106 (P3-1: the declaration inventory)
+
+The first phase-3 increment (design on
+issue #1164, §3.1): conversion now records,
+for every body-less foreign declaration it
+registers, the triple a real call will need
+— the link symbol, the library the
+declaration's extern block names with
+`#[link(name = "...")]` when it names one,
+and the declaration's signature — into a
+new program table nothing consumes yet.
+Dispatch, conversion routes, and execution
+are unchanged; P3-2 will read the table.
+
+Where the records live:
+
+- The driver notes a record beside the link
+  symbol, at both registration sites
+  (`instance_def_id`, and the auxiliary
+  loop's `note_link_symbol_for_def`):
+  `Converter::note_foreign_decl` runs for
+  foreign instances only, takes the symbol
+  the link-symbol note just recorded, and
+  converts the signature from the instance's
+  MIR fn type with the same type machinery
+  as the `FnPtr` arm (arguments, return
+  type, variadic flag, safety, ABI). The
+  note is speculative like the symbol note:
+  a signature that cannot be had, or a type
+  in it that does not convert, leaves the
+  declaration uninventoried and rolls the
+  attempt's conversion errors back — never
+  a half-converted record.
+- The record type is
+  `sparagmos_mir::ForeignDecl`; the tables
+  are `MirProgram::foreign_decls` (by
+  `DefId`) and, after conversion,
+  `ir::Program::foreign_decls`, keyed by the
+  name a call names the declaration under
+  with the same body-less filter as
+  `link_symbol_names` (a declaration with a
+  converted body under its own name is
+  absent; so is one whose signature's types
+  do not all convert). The interpreter's
+  signature form is `ir::ForeignSig`:
+  argument and return types in the
+  interpreter's type model, the variadic
+  flag, and the ABI's source spelling.
+
+The library name took three routes, each
+forced by a measured fact about this
+compiler:
+
+- `#[link]` is a parsed attribute, and a
+  parsed attribute reports no name to the
+  by-name attribute lookup (`get_attrs`
+  silently matches nothing), so the lookup
+  scans the item's attributes and matches
+  the parsed form. The block a declaration
+  belongs to comes from the compiler's own
+  extern-block map (`tcx.foreign_modules`),
+  with the definition-tree parents as the
+  fallback for a declaration the map does
+  not hold.
+- A crate loaded from metadata stores no
+  attributes for its extern block items —
+  asking panics ("did not have any
+  attributes stored") — so an upstream
+  declaration's block cannot answer. Its
+  crate's metadata does record the library
+  names the crate's blocks named
+  (`tcx.native_libraries`); when the crate
+  has the one extern block and the one
+  named library, that name is the block's.
+- The parent walk itself panics for items
+  with no ordinary parent (the allocator's
+  `__rust_dealloc`, measured), so the
+  library lookup is contained on its own:
+  a panic there costs the library name,
+  never the record.
+
+Measured population, with the table's
+contents read back during development: a
+guest `#[link(name = "rust_test_helpers")]`
+block records that library, a plain block
+records none, an auxiliary crate's
+single-block `#[link(name = "m")]`
+declaration records `m` through the
+metadata route, and under the MIR sysroot
+an I/O program inventories std's own libc
+declarations (read, write, open64, fcntl,
+syscall, …) with their variadic flags.
+Tests: six conversion tests in the
+interpreter pin the table's contents (a
+named-library declaration, one without, a
+variadic one, an aggregate-signature one,
+duplicate declarations deduping to one
+record, a bodied declaration absent), and
+four driver tests pin that one declaration
+of each shape runs end to end with its
+output unchanged.
+
+Suite A/B (fresh, this session, both
+`cargo test --no-fail-fast` with
+`SPARAGMOS_MIR_SYSROOT` unset, totals from
+the raw `test result` lines): driver, this
+tree 3,344 passed / 13 failed of 3,357;
+pristine main 88015aba 3,341 passed / 12
+failed of 3,353. Reconciliation: 3,357 =
+3,353 + the four driver tests this pass
+adds, and the passed delta is those four
+minus the one failure-set movement below.
+The deterministic failure sets are
+identical — the six `dir_entry` tests (one
+counted in two binaries), the
+`fmt_fn_def_value_opt_level` pair, and
+`into_iter_partial_consumption_drops`, the
+host-only set CI does not run. Around that
+set the random-key HashMap guests moved as
+they do: `hashmap_pair_clone_consumption`
+failed on both sides;
+`hashmap_large_clone_consumption` and
+`collections::run_mode_hash_map_debug_format`
+failed on this side's full run (the first
+passes and fails in isolation on pristine
+and on this tree alike, the second passed
+on an isolation re-run), and the
+`tool_interception` dylib test failed only
+on pristine. Interp suite: this tree 756
+passed / 0 failed; pristine 750 passed /
+0 failed — 756 = 750 + the six conversion
+tests above.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver (the bench
+helper does not build on current main): the
+readings sit in the previous passes'
+ranges. The inventory is conversion-time
+bookkeeping off the kernels' paths; no
+kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 105 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.22 s | 12.28 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.37 s | 10.50 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.67x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.76 s | 2.73x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

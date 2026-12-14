@@ -2159,6 +2159,7 @@ fn collect() -> ControlFlow<()> {
         coroutine_shim_location: conv.coroutine_shim_location.clone(),
         track_caller_coroutines: conv.track_caller_coroutines.clone(),
         link_symbols: conv.link_symbols.clone(),
+        foreign_decls: conv.foreign_decls.clone(),
         source_files: conv.source_files.clone(),
         coverage,
         fn_display_names: sparagmos_driver::convert::drain_fn_display_names(),

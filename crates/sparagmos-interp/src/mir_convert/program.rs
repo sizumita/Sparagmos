@@ -230,6 +230,14 @@ pub struct MirProgram {
     /// converted body exporting the same symbol (see
     /// `Converter::link_symbol_route`).
     pub link_symbols: sparagmos_mir::FastMap<mir::DefId, String>,
+    /// Declaration inventory of the program's body-less
+    /// foreign function declarations, keyed by the
+    /// declaration's `DefId`, as recorded by the driver (see
+    /// `sparagmos_mir::ForeignDecl`): symbol, named link
+    /// library, converted signature, for the phase-3 FFI
+    /// design (issue #1164, §3.1). Converted into the
+    /// interpreter's table (see `ir::Program::foreign_decls`).
+    pub foreign_decls: sparagmos_mir::FastMap<mir::DefId, mir::ForeignDecl>,
     /// Sparagmos ids of the definitions the compiler classifies
     /// as compiler intrinsics, as recorded by the driver (see
     /// `Converter::note_intrinsic` in the driver crate). The
