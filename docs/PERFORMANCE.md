@@ -11523,3 +11523,136 @@ kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-14 — phase 3, pass 107 (P3-2: scalar real FFI calls via libffi, opt-in)
+
+The second phase-3 increment (design on
+issue #1164, §3.2–§3.4): a body-less foreign
+declaration the builtin registry does not
+claim can be served by a real call into the
+host process's global symbol table,
+marshalled by libffi from the declaration
+inventory P3-1 recorded. The path is opt-in
+— `InterpConfig::real_ffi`, the driver's
+`--real-ffi` option and the
+`SPARAGMOS_REAL_FFI` environment variable —
+and with it off, conversion and dispatch are
+unchanged.
+
+How the call is served:
+
+- Conversion admits the call when the run
+  enables the path and the callee is in the
+  inventory: an inventoried, unclaimed
+  declaration converts to a plain call
+  instead of the unsupported-terminator
+  failure. At run time the interpreter
+  consults the real path only after the
+  callee's body, the registry, the name
+  fallback and the dynamic file-io model
+  have left the call unserved — in the
+  direct-call arm, the function-value arm,
+  and the synchronous-completion path — and
+  declines any name the registry claims at
+  all, so claims keep precedence (§3.1).
+- Eligibility is scalar-only, each refusal a
+  named error: no named library (P3-3), not
+  variadic (P3-5), ABI `C` or `system`, and
+  every argument and the return an integer,
+  float or pointer scalar of the recorded
+  signature; aggregates and function
+  pointers decline (P3-4 / P3-6), as do
+  128-bit integers and `f16` / `f128`.
+  Resolution is lazy (§3.2): `dlsym` over
+  the global table at first call, cached; a
+  called-but-absent symbol fails at call
+  time with the standing unknown-function
+  error, and a declared-but-uncalled one
+  never resolves.
+- Pointers pass as the guest address itself
+  (phase 1: a guest address is the host
+  address), so byte-image pointees cross
+  zero-copy and the callee writes the
+  guest's actual bytes; a target with no
+  address is a named P3-4 error. The errno
+  rule (§3.4) lands at the one call site:
+  the host errno is read immediately after
+  the call and written into the guest errno
+  cell through the existing `set_errno`.
+- The never-real list (§5) is consulted
+  before any resolution, flag or not: the
+  fork/execve/exit/signal surface,
+  `pthread_create`, the malloc family,
+  setjmp/longjmp, `dlclose` and
+  `__errno_location` — and, by an audit
+  addition with the execve reasoning, the
+  process-spawn entry points `system`,
+  `popen`, `posix_spawn` and `posix_spawnp`
+  (before the addition, `system("true")`
+  demonstrably executed on the host under
+  the flag). New dependency: the `libffi`
+  crate (5.3.0 / libffi-sys 4.2.5), bundled
+  build via `cc` — no system libffi, no
+  extra apt step on this host or on
+  ubuntu-latest CI.
+
+Verification (host A/B against pristine
+c9161386, suites with `--no-fail-fast`,
+totals from the raw `test result` lines):
+root workspace this tree 980 passed /
+0 failed, pristine 977 passed / 0 failed —
+980 = 977 + the three `interp::real_ffi`
+unit tests (the refusal list, the scalar
+type coverage, the return-width reads).
+Driver workspace this tree 3,354 passed /
+13 failed, pristine 3,345 passed /
+12 failed; totals 3,367 = 3,357 + 10 new
+driver tests at the time of the run (an
+eleventh, the process-spawn boundary pin,
+came with the audit fix and passes). The
+failure sets are identical except inside
+the nondeterministic random-key HashMap
+family — `hashmap_pair_clone_consumption`
+failed only on pristine,
+`run_mode_hash_map_debug_format` and
+`run_mode_hashmap_resize_rehashes_entries`
+only on this tree; resampling the debug
+format test flipped it on both trees
+(3 of 6 against 5 of 6 passing). The shared
+remainder is this host's known pristine
+set: the `dir_entry` family, the
+`fmt_fn_def_value` pair,
+`into_iter_partial_consumption_drops`, and
+`collected_large_child_stdout_stays_bounded`,
+whose guest was killed under the standing
+hang protocol in both runs. The eleven
+flag-on driver tests serve as the positive
+evidence: real libm/libc scalar calls,
+pointer calls writing through guest
+buffers, the errno rule end to end
+(`pow` overflow → ERANGE, matching the
+native run), a function-value call, the
+flag-off standing failure, the never-real
+pins, and the P3-3 / P3-4 / P3-5 declines.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver (the bench
+helper does not build on current main): the
+readings sit in the previous passes'
+ranges. The real path is behind the opt-in
+flag and off the kernels' paths; no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 106 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.28 s | 12.28 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.50 s | 10.39 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

@@ -282,6 +282,18 @@ pub struct MirProgram {
     /// fmt engine. Set only by the driver's `--mir-sysroot`
     /// configuration; false for every other program.
     pub mir_std: bool,
+    /// Whether this program is converted for a run with the
+    /// real FFI path enabled (phase 3, issue #1164): a call to
+    /// a body-less foreign declaration the registry does not
+    /// claim then converts to a plain call, which the run-time
+    /// real path (`interp::real_ffi`) serves from the recorded
+    /// declaration inventory when the run's own configuration
+    /// (`InterpConfig::real_ffi`) also enables it. With this
+    /// false — every program the driver builds without
+    /// `--real-ffi` — such a call keeps its recorded
+    /// unsupported-terminator failure, exactly as before the
+    /// real path existed.
+    pub real_ffi: bool,
 }
 
 /// Widen an `f16` bit pattern to `f64`. The conversion is exact:

@@ -1392,6 +1392,15 @@ impl<'a> Interpreter<'a> {
                 );
             }
         }
+        // The real FFI path (phase 3, issue #1164) serves a
+        // body-less foreign declaration the name fallback
+        // left unserved, when the run enables it: a foreign
+        // declaration reified as a function value and called
+        // through one reaches the host symbol the same way
+        // a direct call does (see `exec_real_ffi_call`).
+        if let Some(result) = self.exec_real_ffi_call(frames, func, &arg_values) {
+            return result;
+        }
         self.call_to_completion(frames, func, arg_values)
     }
 

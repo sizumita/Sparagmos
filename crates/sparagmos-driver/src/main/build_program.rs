@@ -33,6 +33,7 @@ pub(crate) fn build_program(
 ) -> Result<BuiltProgram, i32> {
     let mut program = sparagmos_interp::MirProgram::new();
     program.mir_std = c.mir_std;
+    program.real_ffi = c.real_ffi;
     for ((name, body), def_id) in c.bodies.iter().zip(c.body_def_ids.iter()) {
         program.functions.push(sparagmos_interp::MirFunction {
             name: name.clone(),

@@ -993,6 +993,21 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => None,
                     };
+                    // The real FFI path (phase 3, issue
+                    // #1164) serves a body-less foreign
+                    // declaration nothing else serves, when
+                    // the run enables it: it is consulted
+                    // only where the vtable check, the name
+                    // fallback and the file-io model all
+                    // leave the call unserved, and it
+                    // declines (None) on the same terms, so
+                    // an unenabled or unserved call reaches
+                    // `start_call` exactly as before.
+                    let real_ffi = if vt.is_none() && fallback.is_none() && dyn_io.is_none() {
+                        self.exec_real_ffi_call(frames, func, &arg_values)
+                    } else {
+                        None
+                    };
                     let outcome = if let Some((name, generic_args, receiver)) = dyn_io {
                         self.complete_dyn_file_io(
                             frames,
@@ -1016,6 +1031,23 @@ impl<'a> Interpreter<'a> {
                             destination,
                             *target,
                         )
+                    } else if let Some(result) = real_ffi {
+                        // A call the real FFI path claimed:
+                        // complete it exactly as a
+                        // `CallBuiltin` completes — the
+                        // result to the destination, then
+                        // the jump to the continuation.
+                        match result {
+                            Ok(value) => match target {
+                                Some(bb) => self
+                                    .write_place(frames, body, destination, value)
+                                    .and_then(|()| Self::jump(frames, body, *bb)),
+                                None => Err(InterpError::MissingContinuation {
+                                    func: func.to_string(),
+                                }),
+                            },
+                            Err(e) => Err(e),
+                        }
                     } else if Self::tail_call_shape(body, destination, *target) {
                         self.start_tail_call(frames, func, arg_values, destination, *target)
                     } else {
@@ -1080,6 +1112,20 @@ impl<'a> Interpreter<'a> {
                                 )) => self.dyn_file_io_target(&name, &arg_values),
                                 _ => None,
                             };
+                            // The real FFI path (phase 3,
+                            // issue #1164), on the same terms
+                            // as the direct-call arm: a
+                            // function value naming a body-less
+                            // foreign declaration nothing else
+                            // serves is the host symbol's call.
+                            let real_ffi = if vt.is_none()
+                                && fallback.is_none()
+                                && dyn_io.is_none()
+                            {
+                                self.exec_real_ffi_call(frames, &name, &arg_values)
+                            } else {
+                                None
+                            };
                             if let Some((io_name, generic_args, receiver)) = dyn_io {
                                 self.complete_dyn_file_io(
                                     frames,
@@ -1103,6 +1149,28 @@ impl<'a> Interpreter<'a> {
                                     destination,
                                     *target,
                                 )?;
+                            } else if let Some(result) = real_ffi {
+                                match result {
+                                    Ok(value) => match target {
+                                        Some(bb) => {
+                                            self.write_place(
+                                                frames,
+                                                body,
+                                                destination,
+                                                value,
+                                            )?;
+                                            Self::jump(frames, body, *bb)?;
+                                        }
+                                        None => {
+                                            return Err(
+                                                InterpError::MissingContinuation {
+                                                    func: name.clone(),
+                                                },
+                                            );
+                                        }
+                                    },
+                                    Err(e) => return Err(e),
+                                }
                             } else {
                                 self.start_call(
                                     frames,

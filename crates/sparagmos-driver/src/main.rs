@@ -653,6 +653,19 @@ static COMPILE_VERDICT_MODE: std::sync::atomic::AtomicBool =
 static MIR_STD_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Whether this process runs with the real FFI path enabled
+/// (the `--real-ffi` option or the `SPARAGMOS_REAL_FFI`
+/// environment variable), set once from the parsed arguments
+/// before the compiler runs and read by `collect` (for the
+/// conversion gate, see `MirProgram::real_ffi`) and by
+/// `execute` (for the run's `InterpConfig::real_ffi`).
+/// Phase 3 (issue #1164) is opt-in per run — the design's
+/// open question 2 — so the default stays off and the
+/// official measurement keeps measuring the modelled
+/// configuration.
+static REAL_FFI_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// The doctest presentation of this process's compilation, when
 /// the caller named one (`--doc-test-path` / `--doc-test-line`):
 /// the input file's source is handed to the compiler as a
@@ -1039,6 +1052,7 @@ fn driver_main_inner() {
     let mut aux_env_scrub: Vec<String> = Vec::new();
     let mut tool_programs: Vec<String> = Vec::new();
     let mut guest_process_host = false;
+    let mut real_ffi = false;
     let mut compiletest_check_mode = false;
     let mut dep_info_verdict = false;
     let mut coverage_color = false;
@@ -1222,6 +1236,9 @@ fn driver_main_inner() {
             "--guest-process-host" => {
                 guest_process_host = true;
             }
+            "--real-ffi" => {
+                real_ffi = true;
+            }
             "--compiletest-check-mode" => {
                 compiletest_check_mode = true;
             }
@@ -1278,7 +1295,7 @@ fn driver_main_inner() {
                 }));
             }
             "-h" | "--help" => {
-    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
+    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--real-ffi] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
                 return;
             }
             other if input.is_none() && !other.starts_with('-') => {
@@ -1314,6 +1331,15 @@ fn driver_main_inner() {
         mir_sysroot.or_else(|| std::env::var("SPARAGMOS_MIR_SYSROOT").ok());
     MIR_STD_MODE.store(
         mir_sysroot.is_some(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    // The real FFI path (phase 3, issue #1164) is enabled
+    // per run: the `--real-ffi` option, or the
+    // `SPARAGMOS_REAL_FFI` environment variable (the form a
+    // reconstructed child run inherits, as with the MIR
+    // sysroot above). See `REAL_FFI_MODE`.
+    REAL_FFI_MODE.store(
+        real_ffi || std::env::var_os("SPARAGMOS_REAL_FFI").is_some(),
         std::sync::atomic::Ordering::Relaxed,
     );
     let sysroot = mir_sysroot

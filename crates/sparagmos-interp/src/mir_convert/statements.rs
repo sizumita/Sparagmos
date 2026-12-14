@@ -3866,6 +3866,36 @@ impl<'a> Converter<'a> {
                             destination: self.convert_place(body, destination)?,
                             target: target.map(|b| ir::BasicBlock(b.index())),
                         }
+                    } else if self.real_ffi
+                        && self
+                            .callee_def_id(func)
+                            .is_some_and(|def| self.foreign_decls.contains_key(&def))
+                    {
+                        // A call to a body-less foreign
+                        // declaration the registry does not
+                        // claim, in a program converted for a
+                        // run with the real FFI path enabled
+                        // (phase 3, issue #1164): the call
+                        // converts to a plain call under the
+                        // declaration's name, and the run-time
+                        // real path serves it from the
+                        // declaration inventory (see
+                        // `interp::real_ffi`), failing there
+                        // with the named error for a shape it
+                        // does not serve. With the path not
+                        // enabled the call keeps the
+                        // unsupported-terminator failure below,
+                        // exactly as before the path existed.
+                        let mut ir_args = Vec::with_capacity(args.len());
+                        for arg in args.iter() {
+                            ir_args.push(self.convert_operand(body, arg, None)?);
+                        }
+                        ir::TerminatorKind::Call {
+                            func: name,
+                            args: ir_args,
+                            destination: self.convert_place(body, destination)?,
+                            target: target.map(|b| ir::BasicBlock(b.index())),
+                        }
                     } else {
                         ir::TerminatorKind::Unsupported(format!(
                             "Call to {name} (no converted body)"

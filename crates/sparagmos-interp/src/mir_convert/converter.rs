@@ -30,6 +30,18 @@ pub(super) struct Converter<'a> {
     /// Whether the source program was converted against a MIR
     /// sysroot (see `MirProgram::mir_std`).
     pub(super) mir_std: bool,
+    /// Whether the run this program is converted for enables
+    /// the real FFI path (see `MirProgram::real_ffi`): a call
+    /// to an inventoried body-less foreign declaration the
+    /// registry does not claim converts to a plain call for
+    /// the run-time real path instead of an unsupported
+    /// terminator.
+    pub(super) real_ffi: bool,
+    /// Declaration inventory of the program's body-less
+    /// foreign declarations, keyed by the declaration's
+    /// `DefId` (see `MirProgram::foreign_decls`): the
+    /// conversion gate for the real FFI path reads it.
+    pub(super) foreign_decls: &'a sparagmos_mir::FastMap<mir::DefId, mir::ForeignDecl>,
     /// The code-address table of the source program's instance
     /// names (see `ir::Program::fn_addrs`): the addresses the
     /// function-pointer values conversion synthesises carry.
@@ -263,6 +275,8 @@ impl<'a> Converter<'a> {
             .collect();
         let mut conv = Converter {
             mir_std: program.mir_std,
+            real_ffi: program.real_ffi,
+            foreign_decls: &program.foreign_decls,
             bodies,
             def_names,
             names: &program.fn_names,

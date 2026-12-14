@@ -180,6 +180,9 @@ pub(crate) fn execute(
         } else {
             None
         },
+        // The real FFI path (phase 3, issue #1164), enabled
+        // for this process's runs (see `REAL_FFI_MODE`).
+        real_ffi: REAL_FFI_MODE.load(std::sync::atomic::Ordering::Relaxed),
         ..sparagmos_interp::InterpConfig::default()
     };
     // A `Result` entry's `Termination` report renders its `Err`
@@ -554,6 +557,7 @@ pub(crate) fn execute_debug(
         stack_protector,
         sigpipe,
         entry_shim_visible,
+        real_ffi: REAL_FFI_MODE.load(std::sync::atomic::Ordering::Relaxed),
         ..sparagmos_interp::InterpConfig::default()
     };
     let mut session = match sparagmos_interp::debug_mir(
