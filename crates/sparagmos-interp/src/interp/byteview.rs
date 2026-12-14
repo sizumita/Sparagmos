@@ -1216,6 +1216,25 @@ impl<'a> Interpreter<'a> {
                             return Some(Ok(StorageByte::Byte(byte)));
                         }
                     }
+                    // A definite byte the value retains at
+                    // this position was written there by a
+                    // byte-denominated store; it is the
+                    // storage's actual content and answers
+                    // ahead of the niche encoding derived
+                    // below, which otherwise re-spells the
+                    // variant's encoding over bytes a store
+                    // already replaced (and, through the
+                    // splice side's image seeding, erases
+                    // them from the retained image itself).
+                    // An indeterminate retained entry does
+                    // not shadow the encoding.
+                    if let Some(image) =
+                        Self::enum_retained_image(fields, row.len())
+                    {
+                        if let Some(Some(b)) = image.get(pos) {
+                            return Some(Ok(StorageByte::Byte(*b)));
+                        }
+                    }
                     // A niche-encoded enum's discriminant
                     // window: a variant the niche encodes has
                     // no field covering the window, but its
@@ -2150,6 +2169,69 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// The niche tag field's scalar in a value's own form:
+    /// descend from the value through the recorded field
+    /// rows to the scalar leaf the niche window covers,
+    /// following each field's recorded type tag to the next
+    /// level's rows. `None` when any level's form does not
+    /// denominate the window structurally -- an abstract
+    /// payload (a bare string, a byte string, a sparse
+    /// vector) holds no tag field as a scalar leaf, and a
+    /// pointer leaf whose address the frameless pricing
+    /// declines is likewise unjudged -- leaving the value's
+    /// variant as it stands.
+    fn niche_tag_form_bits(
+        &self,
+        value: &Value,
+        name: &str,
+        niche: &sparagmos_mir::EnumNiche,
+    ) -> Option<u128> {
+        let mut cur = value;
+        let mut cur_name = name.to_string();
+        let mut offset = niche.niche_offset as usize;
+        loop {
+            match cur {
+                Value::Enum { variant, fields } => {
+                    let rows =
+                        self.program().adt_field_layouts.get(&cur_name)?;
+                    let row = rows.get(*variant as usize)?;
+                    let (f, field_off) = row
+                        .iter()
+                        .enumerate()
+                        .find_map(|(f, &(o, s))| {
+                            let (o, s) = (o as usize, s as usize);
+                            (s > 0 && offset >= o && offset < o + s)
+                                .then_some((f, o))
+                        })?;
+                    let tag = self.adt_field_tag(
+                        &cur_name,
+                        *variant as usize,
+                        f,
+                    )?;
+                    cur = fields.get(f)?;
+                    offset -= field_off;
+                    cur_name = tag.trim().to_string();
+                }
+                Value::Uint(u) => {
+                    return (offset == 0).then_some(*u);
+                }
+                Value::Int(i) => {
+                    return (offset == 0).then_some(*i as u128);
+                }
+                Value::Bool(b) => {
+                    return (offset == 0).then_some(u128::from(*b));
+                }
+                Value::Ref(_) => {
+                    if offset != 0 {
+                        return None;
+                    }
+                    return self.pointer_scalar_bits(cur, ByteScalar::Ptr);
+                }
+                _ => return None,
+            }
+        }
+    }
+
     /// Re-judge an enum value's variant from its byte image
     /// after a byte-denominated write: the write may have
     /// landed on the discriminant's own span (a tag word, or
@@ -2244,15 +2326,94 @@ impl<'a> Interpreter<'a> {
                 None => return,
             }
         } else if let Some(niche) = self.program().adt_niches.get(name) {
-            if current < niche.niche_variants.0
+            if current == niche.untagged_variant {
+                // The untagged-to-niche direction, judged
+                // on the value's own form rather than its
+                // image: the tag field's scalar in form.
+                // A niche-carrying field's type excludes
+                // the niche encodings from its valid
+                // values by definition (that exclusion is
+                // what makes the field a niche), so a
+                // typed construction can never leave the
+                // encoding in the field -- the form holds
+                // it only when a byte-denominated write
+                // put it there, which is exactly the
+                // event this re-formation exists to
+                // judge. (The image cannot arbitrate
+                // this direction: the byte view's
+                // synthesis of an abstract payload can
+                // spell the encoding at the window with
+                // no write having landed, as the R1 note
+                // below records. The form has no such
+                // synthesis: an abstract payload's form
+                // does not denominate the tag field
+                // structurally, and the judgement
+                // declines it.)
+                let Some(bits) =
+                    self.niche_tag_form_bits(value, name, niche)
+                else {
+                    return;
+                };
+                let span = u128::from(
+                    niche.niche_variants.1 - niche.niche_variants.0,
+                );
+                if bits < niche.niche_start
+                    || bits - niche.niche_start > span
+                {
+                    return;
+                }
+                niche.niche_variants.0
+                    + (bits - niche.niche_start) as u32
+            } else if current < niche.niche_variants.0
                 || current > niche.niche_variants.1
-                || current == niche.untagged_variant
             {
                 return;
-            }
+            } else {
             let width = (niche.tag_bits / 8) as usize;
             let off = niche.niche_offset as usize;
             let Some(img) = &retained else { return };
+            // A window that itself holds the niche
+            // encoding is decisive the other way: the
+            // storage encodes the niche variant, and
+            // definite bytes outside the window are that
+            // variant's dead storage -- above all the
+            // payload a byte exchange just overwrote
+            // with the encoding, retained across the
+            // re-formation that judged it. Judging the
+            // outside bytes as the untagged variant's
+            // own would undo that re-formation on the
+            // next write to the same root. The window is
+            // read through the byte view itself, not
+            // from the retained image alone: after a
+            // re-formation into the niche variant the
+            // window's bytes are answered by the niche
+            // derivation and are never retained, so a
+            // retained-only window would read
+            // indeterminate exactly where the encoding
+            // is in force.
+            let mut window_bits: u128 = 0;
+            let mut window_definite = true;
+            for i in 0..width {
+                match self.storage_byte(value, &layout, off + i) {
+                    Some(Ok(StorageByte::Byte(b))) => {
+                        window_bits |= u128::from(b) << (8 * i);
+                    }
+                    _ => {
+                        window_definite = false;
+                        break;
+                    }
+                }
+            }
+            if window_definite {
+                let span = u128::from(
+                    niche.niche_variants.1 - niche.niche_variants.0,
+                );
+                if window_bits >= niche.niche_start
+                    && window_bits - niche.niche_start <= span
+                {
+                    return;
+                }
+            }
             let outside = (0..total).any(|p| {
                 !(p >= off && p < off + width)
                     && img.get(p).copied().flatten().is_some()
@@ -2261,6 +2422,7 @@ impl<'a> Interpreter<'a> {
                 return;
             }
             niche.untagged_variant
+            }
         } else {
             return;
         };
@@ -2277,7 +2439,36 @@ impl<'a> Interpreter<'a> {
         let niche_target = self.program().adt_tag_layouts.get(name).is_none()
             && self.program().adt_niches.contains_key(name);
         let mut reformed = None;
-        if niche_target {
+        // An untagged target over a fully definite image:
+        // the byte construction materialises the payload
+        // completely (pointer leaves, lengths, capacities),
+        // where the skeleton splice below can leave fields
+        // the image denominates only in layout order
+        // unmaterialised. The construction judges the
+        // variant from the image's window, which is safe
+        // here: a fully definite window spelling the niche
+        // encoding never reaches this rebuild (the R1
+        // guard above keeps the niche variant), and a
+        // window spelling anything else constructs the
+        // untagged variant, agreeing with the target. A
+        // construction that declines, or that answers a
+        // different variant, falls back to the skeleton.
+        if niche_target
+            && self.program().adt_niches.get(name).is_some_and(|n| {
+                target == n.untagged_variant
+            })
+            && image.iter().all(|b| b.is_some())
+        {
+            if let Some(built) =
+                self.construct_from_bytes(&Ty::Adt(name.clone()), &image)
+            {
+                if matches!(&built, Value::Enum { variant, .. } if *variant == target)
+                {
+                    reformed = Some(built);
+                }
+            }
+        }
+        if niche_target && reformed.is_none() {
             if let Some(new_row) = rows.get(target as usize) {
                 let mut skeleton = Value::Enum {
                     variant: target,
@@ -2336,6 +2527,19 @@ impl<'a> Interpreter<'a> {
                 any = true;
             }
         }
+        // A niche variant's storage outside the window is
+        // dead, but it is still storage: a byte exchange
+        // that re-forms the value mid-exchange (a swap
+        // whose first chunk flips the discriminant) reads
+        // the remaining chunks from that storage, and real
+        // memory keeps them. The retained image therefore
+        // carries the dead bytes for a niche target too.
+        // The flip-back this could feed -- the R1 judgement
+        // reading definite outside bytes as the untagged
+        // variant's own -- is guarded where it is judged:
+        // a retained window that itself spells the niche
+        // encoding is decisive for the niche variant (see
+        // the R1 window guard above).
         if any {
             Self::enum_attach_retained_image(&mut reformed, new_row_len, kept);
         }
