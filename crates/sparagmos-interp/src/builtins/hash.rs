@@ -54,6 +54,61 @@ impl<'a> Interpreter<'a> {
         if size == 0 {
             return Some(Vec::new());
         }
+        // A handle-held table in the entry-tuple form: the
+        // fiction holds the table as the tuple of its
+        // pairs, with no control region at all (the form a
+        // modelled growth out of the empty singleton
+        // leaves). Its pairs are the entries when their
+        // count is the table's own item count. This reading
+        // stands before the control-position resolution
+        // below: a handle-held block has no control position
+        // to resolve -- its control pointer can travel in
+        // the byte-offset spelling the resolution refuses
+        // for handle-held blocks (their slots are tuple
+        // items, not byte positions), and whether the
+        // block still sits in the handle table at all
+        // depends on whether the insert execution promoted
+        // it into memory, which the entry's hash selects.
+        // The stored pairs are the entries either way, so
+        // the walk reads them here, ahead of the position
+        // work only a memory-resident (or slot-tuple) table
+        // needs.
+        if let Some((held_id, _)) =
+            hash_wrapped_alloc_ref(inner_fields.get(1)?)
+        {
+            if self.alloc_is_handle_held(held_id) {
+                if let Ok(stored) = self.alloc_base(held_id) {
+                    if let Value::Tuple(items) = &stored {
+                        if items.len() as u128 == size
+                            && items.iter().all(|item| {
+                                matches!(
+                                    item,
+                                    Value::Tuple(pair)
+                                        if pair.len() == 2
+                                )
+                            })
+                        {
+                            return Some(
+                                items
+                                    .iter()
+                                    .map(|item| {
+                                        let Value::Tuple(pair) =
+                                            item
+                                        else {
+                                            unreachable!()
+                                        };
+                                        (
+                                            pair[0].clone(),
+                                            pair[1].clone(),
+                                        )
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         // The control position, in whichever form the
         // control pointer travels: the allocation form
         // (an allocation reference whose projection's
@@ -121,39 +176,10 @@ impl<'a> Interpreter<'a> {
         // element values at their byte positions, the
         // control region as raw bytes), the same sequence
         // over the block's real contents.
-        // A handle-held table in the entry-tuple form: the
-        // fiction holds the table as the tuple of its
-        // pairs, with no control region at all (the form a
-        // modelled growth out of the empty singleton
-        // leaves). Its pairs are the entries when their
-        // count is the table's own item count.
-        if self.alloc_is_handle_held(id) {
-            if let Ok(stored) = self.alloc_base(id) {
-                if let Value::Tuple(items) = &stored {
-                    if items.len() as u128 == size
-                        && items.iter().all(|item| {
-                            matches!(
-                                item,
-                                Value::Tuple(pair) if pair.len() == 2
-                            )
-                        })
-                    {
-                        return Some(
-                            items
-                                .iter()
-                                .map(|item| {
-                                    let Value::Tuple(pair) = item
-                                    else {
-                                        unreachable!()
-                                    };
-                                    (pair[0].clone(), pair[1].clone())
-                                })
-                                .collect(),
-                        );
-                    }
-                }
-            }
-        }
+        // (The handle-held entry-tuple form was served
+        // above, before the control position was resolved;
+        // a handle-held block that reaches here holds the
+        // slot sequence as a tuple.)
         let memory_slots;
         let stored;
         let slots: &[Value] = if self.alloc_is_handle_held(id) {
