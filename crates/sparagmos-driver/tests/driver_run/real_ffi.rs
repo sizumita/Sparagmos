@@ -1,4 +1,4 @@
-use super::{fixture, run_driver, run_driver_extra, temp_dir};
+use super::{fixture, run_driver, run_driver_extra, temp_dir, Command};
 
 // The real FFI path (phase 3, issue #1164, increment P3-2):
 // with the driver's `--real-ffi` option, a body-less foreign
@@ -284,20 +284,22 @@ fn main() {
 "#;
 
 #[test]
-fn run_mode_real_ffi_named_library_is_p3_3() {
+fn run_mode_real_ffi_named_library_declaration() {
     if !cfg!(unix) {
         return;
     }
-    // A declaration naming a library is named-library
-    // loading (increment P3-3), not the global-table path:
-    // the run fails with that named error.
+    // A declaration naming a library resolves out of that
+    // library, really loaded (increment P3-3): `cos` comes
+    // from the host's libm, not from the global table —
+    // the answer is the real library's.
     let out = run_real_ffi("real-ffi-named-library", NAMED_LIBRARY_SRC);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
-    assert!(
-        stderr.contains("increment P3-3"),
-        "the P3-3 error must be reported; stderr={stderr}"
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "named-library declaration must run; stderr={stderr}"
     );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "cos=1\n");
 }
 
 const VARIADIC_SRC: &str = r#"
@@ -356,7 +358,7 @@ fn run_mode_real_ffi_aggregate_is_p3_4() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
     assert!(
-        stderr.contains("is not a scalar the global-table path serves"),
+        stderr.contains("is not a scalar the real path serves"),
         "the not-a-scalar error must be reported; stderr={stderr}"
     );
 }
@@ -406,5 +408,363 @@ fn run_mode_real_ffi_absent_symbol_is_lazy() {
     assert!(
         stderr.contains("unknown function"),
         "the unknown-function error must be reported; stderr={stderr}"
+    );
+}
+
+/// Run a guest that loads libraries through an aux
+/// crate's `libc` wrappers (the dynamic-loading leaves'
+/// route), with the given extra driver arguments.
+fn run_dl_aux(
+    tag: &str,
+    aux_src: &str,
+    main_src: &str,
+    extra: &[&str],
+) -> std::process::Output {
+    let dir = temp_dir(tag);
+    let aux = fixture(&dir, "dlaux.rs", aux_src);
+    let src = fixture(&dir, "case.rs", main_src);
+    Command::new(env!("CARGO_BIN_EXE_sparagmos-driver"))
+        .arg("run")
+        .arg(&src)
+        .arg("--edition")
+        .arg("2021")
+        .arg("--aux")
+        .arg(format!("dlaux={}", aux.display()))
+        .args(extra)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .output()
+        .expect("failed to run sparagmos-driver")
+}
+
+/// The aux crate for the dynamic-loading probes: the
+/// guest's `dlopen` / `dlsym` / `dlerror` calls, through
+/// the `libc` crate the leaves are registered for.
+const DLAUX_SRC: &str = r#"
+#![feature(rustc_private)]
+extern crate libc;
+
+use std::ffi::{c_char, c_void};
+
+pub fn open(path: &str) -> *mut c_void {
+    let c = std::ffi::CString::new(path).unwrap();
+    unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW) }
+}
+
+pub fn sym(handle: *mut c_void, name: &str) -> *mut c_void {
+    let c = std::ffi::CString::new(name).unwrap();
+    unsafe { libc::dlsym(handle, c.as_ptr()) }
+}
+
+pub fn error() -> *mut c_char {
+    unsafe { libc::dlerror() }
+}
+
+pub fn default_handle() -> *mut c_void {
+    libc::RTLD_DEFAULT
+}
+"#;
+
+const DLOPEN_LIBM_SRC: &str = r#"
+extern crate dlaux;
+
+use std::ffi::{c_char, CStr};
+
+extern "C" {
+    fn cos(x: f64) -> f64;
+}
+
+fn main() {
+    unsafe {
+        // The declaration is the signature a call
+        // through the `dlsym` answer uses (phase-3
+        // design, section 3.2): reifying it records it
+        // in the program's inventory, without a direct
+        // call.
+        let _decl: unsafe extern "C" fn(f64) -> f64 = cos;
+
+        let handle = dlaux::open("libm.so.6");
+        assert!(!handle.is_null(), "dlopen of libm.so.6 failed");
+        let p = dlaux::sym(handle, "cos");
+        assert!(!p.is_null(), "dlsym of cos failed");
+        let f: extern "C" fn(f64) -> f64 = std::mem::transmute(p);
+        println!("cos={}", f(0.0));
+
+        // A missing symbol answers null, and `dlerror`
+        // answers the linker's text once, then null.
+        let missing = dlaux::sym(handle, "sparagmos_no_such_symbol");
+        assert!(missing.is_null());
+        let e1 = dlaux::error();
+        assert!(!e1.is_null());
+        let text = CStr::from_ptr(e1 as *const c_char)
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert!(text.contains("undefined symbol"), "dlerror text: {text}");
+        assert!(dlaux::error().is_null());
+        println!("dlerror ok");
+    }
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_dlopen_named_library() {
+    if !cfg!(unix) {
+        return;
+    }
+    // A named library really loads (increment P3-3): the
+    // guest opens libm by name, resolves `cos` out of it,
+    // and calls the host function through the answered
+    // pointer; a failed lookup answers null and leaves
+    // its error for `dlerror`. Expected output is the
+    // native run's.
+    let out = run_dl_aux(
+        "real-ffi-dlopen-libm",
+        DLAUX_SRC,
+        DLOPEN_LIBM_SRC,
+        &["--real-ffi"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dlopen/dlsym probe must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "cos=1\ndlerror ok\n"
+    );
+}
+
+#[test]
+fn run_mode_real_ffi_dlopen_flag_off_keeps_model() {
+    if !cfg!(unix) {
+        return;
+    }
+    // Without `--real-ffi` the named path stays the
+    // standing model verdict: dlopen of a named library
+    // is not modelled, exactly as before this increment.
+    let out = run_dl_aux("real-ffi-dlopen-off", DLAUX_SRC, DLOPEN_LIBM_SRC, &[]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("dlopen of a named library is not modelled"),
+        "the standing model error must be reported; stderr={stderr}"
+    );
+}
+
+const DLOPEN_ERRORS_SRC: &str = r#"
+extern crate dlaux;
+
+use std::ffi::{c_char, CStr};
+
+extern "C" {
+    fn cos(x: f64) -> f64;
+}
+
+fn error_text() -> String {
+    let e = dlaux::error();
+    assert!(!e.is_null(), "a dlerror text must be pending");
+    unsafe {
+        CStr::from_ptr(e as *const c_char)
+            .to_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+fn main() {
+    unsafe {
+        // A library that does not exist: null handle,
+        // and `dlerror` carries the linker's text.
+        let bad = dlaux::open("libsparagmos_no_such_library.so");
+        assert!(bad.is_null());
+        let text = error_text();
+        assert!(
+            text.contains("cannot open shared object"),
+            "dlerror text: {text}"
+        );
+        println!("open error ok");
+
+        // `RTLD_DEFAULT` resolves in the process global
+        // table, the namespace the direct calls use.
+        let _decl: unsafe extern "C" fn(f64) -> f64 = cos;
+        let p = dlaux::sym(dlaux::default_handle(), "cos");
+        assert!(!p.is_null(), "dlsym RTLD_DEFAULT cos failed");
+        let f: extern "C" fn(f64) -> f64 = std::mem::transmute(p);
+        println!("cos={}", f(0.0));
+
+        // A refused symbol is not served out of the
+        // global table either: the lookup answers null
+        // — no callable host pointer is obtained — and
+        // the recorded error names the boundary.
+        let s = dlaux::sym(dlaux::default_handle(), "system");
+        assert!(s.is_null());
+        let text = error_text();
+        assert!(text.contains("never real"), "refusal text: {text}");
+        println!("refused ok");
+    }
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_dlopen_errors_and_refusals() {
+    if !cfg!(unix) {
+        return;
+    }
+    // The failure shapes of the named path: a missing
+    // library (null + the linker's `dlerror` text), the
+    // `RTLD_DEFAULT` namespace, and the never-real set
+    // applied to `dlsym` results.
+    let out = run_dl_aux(
+        "real-ffi-dlopen-errors",
+        DLAUX_SRC,
+        DLOPEN_ERRORS_SRC,
+        &["--real-ffi"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "dlopen error probe must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "open error ok\ncos=1\nrefused ok\n"
+    );
+}
+
+const FIXTURE_LIB_SRC: &str = r#"
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_mix(a: i32, b: i32) -> i32 {
+    a * 100 + b + 7
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_scale(x: f64) -> f64 {
+    x * 2.5 + 1.0
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_dlopen_fixture_library() {
+    if !cfg!(unix) {
+        return;
+    }
+    // A fixture library the test itself builds: its
+    // exports exist in no system library, so the values
+    // below can only come from the real load. The
+    // library is a Rust cdylib built by the `rustc` on
+    // PATH; where that cannot run, the test is inert.
+    let dir = temp_dir("real-ffi-dlopen-fixture");
+    let lib_src = fixture(&dir, "fixturelib.rs", FIXTURE_LIB_SRC);
+    let lib_path = dir.join("libsparagmosfixture.so");
+    let built = Command::new("rustc")
+        .arg("--crate-type")
+        .arg("cdylib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-o")
+        .arg(&lib_path)
+        .arg(&lib_src)
+        .output();
+    let built = match built {
+        Ok(out) => out,
+        Err(_) => return,
+    };
+    assert!(
+        built.status.success(),
+        "fixture library must build: {}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let main_src = format!(
+        r#"
+extern crate dlaux;
+
+extern "C" {{
+    fn sparagmos_fixture_mix(a: i32, b: i32) -> i32;
+    fn sparagmos_fixture_scale(x: f64) -> f64;
+}}
+
+fn main() {{
+    unsafe {{
+        // The declarations are the signatures the calls
+        // through the `dlsym` answers use; reifying them
+        // records them in the inventory.
+        let _m: unsafe extern "C" fn(i32, i32) -> i32 = sparagmos_fixture_mix;
+        let _s: unsafe extern "C" fn(f64) -> f64 = sparagmos_fixture_scale;
+
+        let handle = dlaux::open({path:?});
+        assert!(!handle.is_null(), "dlopen of the fixture library failed");
+        let p1 = dlaux::sym(handle, "sparagmos_fixture_mix");
+        assert!(!p1.is_null(), "dlsym of the fixture mix failed");
+        let mix: extern "C" fn(i32, i32) -> i32 = std::mem::transmute(p1);
+        println!("mix={{}}", mix(3, 4));
+        let p2 = dlaux::sym(handle, "sparagmos_fixture_scale");
+        assert!(!p2.is_null(), "dlsym of the fixture scale failed");
+        let scale: extern "C" fn(f64) -> f64 = std::mem::transmute(p2);
+        println!("scale={{}}", scale(4.0));
+        println!("fixture ok");
+    }}
+}}
+"#,
+        path = lib_path.display().to_string()
+    );
+    let out = run_dl_aux(
+        "real-ffi-dlopen-fixture-run",
+        DLAUX_SRC,
+        &main_src,
+        &["--real-ffi"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fixture library probe must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "mix=311\nscale=11\nfixture ok\n"
+    );
+}
+
+const DLSYM_NO_DECL_SRC: &str = r#"
+extern crate dlaux;
+
+fn main() {
+    unsafe {
+        let handle = dlaux::open("libm.so.6");
+        assert!(!handle.is_null());
+        let p = dlaux::sym(handle, "cos");
+        assert!(!p.is_null());
+        // No declaration of `cos` is recorded in this
+        // program, so the answered address has no
+        // signature to call with: the call is declined.
+        let f: extern "C" fn(f64) -> f64 = std::mem::transmute(p);
+        println!("cos={}", f(0.0));
+    }
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_dlsym_without_declaration_declines() {
+    if !cfg!(unix) {
+        return;
+    }
+    // A `dlsym` result carries no signature of its own
+    // (phase-3 design, section 3.2): with no declaration
+    // of the symbol recorded in the program, a call
+    // through the address fails with that named error —
+    // the address stays an identity/comparison value.
+    let out = run_dl_aux(
+        "real-ffi-dlsym-no-decl",
+        DLAUX_SRC,
+        DLSYM_NO_DECL_SRC,
+        &["--real-ffi"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("no declaration of cos is recorded"),
+        "the no-signature error must be reported; stderr={stderr}"
     );
 }

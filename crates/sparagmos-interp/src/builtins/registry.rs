@@ -2290,20 +2290,33 @@ pub enum Builtin {
     /// `exec_libc_prctl` in `builtins::libc_sys`).
     LibcPrctl,
     /// `libc::dlopen(filename, flags) -> *mut c_void`:
-    /// only the null filename (the main program) is
-    /// modelled, answering a sentinel handle `dlsym`
-    /// resolves against the program's own exported
-    /// symbols (see `exec_libc_dlopen` in
-    /// `builtins::libc_sys`); a named library is an
-    /// explicit unsupported call.
+    /// the null filename (the main program) is modelled,
+    /// answering a sentinel handle `dlsym` resolves
+    /// against the program's own exported symbols; a
+    /// named library is an explicit unsupported call —
+    /// except under the real FFI path (phase 3, increment
+    /// P3-3), where it is a real host `dlopen` answering
+    /// a handle-table handle (see `exec_libc_dlopen` in
+    /// `builtins::libc_sys`).
     LibcDlopen,
     /// `libc::dlsym(handle, symbol) -> *mut c_void`: a
     /// lookup in the program's link exports for the
-    /// main-program handle (or `RTLD_DEFAULT`), answering
-    /// the exported body's function pointer, or null when
-    /// the program exports no such symbol (see
-    /// `exec_libc_dlsym` in `builtins::libc_sys`).
+    /// main-program handle, answering the exported body's
+    /// function pointer, or null when the program exports
+    /// no such symbol; on a real handle the host lookup,
+    /// answering the host function address, and under
+    /// the real FFI path (increment P3-3) a main-program
+    /// miss falls through to the process global table
+    /// (see `exec_libc_dlsym` in `builtins::libc_sys`).
     LibcDlsym,
+    /// `libc::dlerror() -> *mut c_char`: the dynamic
+    /// linker's last error, materialised into guest
+    /// memory (see `exec_libc_dlerror` in
+    /// `builtins::libc_sys`): the error text a failed
+    /// real `dlopen` / `dlsym` recorded under the real
+    /// FFI path (phase 3, increment P3-3), answered once
+    /// and cleared; null when no error is pending.
+    LibcDlerror,
     /// `libc::dup(oldfd) -> c_int`: duplicate a guest
     /// descriptor in the interpreter's descriptor routing
     /// (see `exec_libc_dup` in `builtins::libc_sys`): the

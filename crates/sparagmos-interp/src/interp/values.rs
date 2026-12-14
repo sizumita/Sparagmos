@@ -1614,12 +1614,21 @@ impl<'a> Interpreter<'a> {
             ScalarShape::FnPtr => {
                 // A pattern that is a function's code address
                 // reconstructs that function value (see
-                // `exposed_callable`); any other pattern is an
-                // address-only pointer as usual.
+                // `exposed_callable`); a pattern that is a
+                // host function address the real FFI path
+                // resolved out of a named library (a `dlsym`
+                // answer, phase 3 increment P3-3)
+                // reconstructs that function value too — the
+                // call site routes it to the real call. Any
+                // other pattern is an address-only pointer
+                // as usual.
                 if let Some(v) =
                     self.exposed_callable(&Value::Uint(u128::from(bits as u64)))
                 {
                     return Ok(v);
+                }
+                if self.is_host_fn_addr(bits as u64) {
+                    return Ok(Value::FnPtr(bits as u64));
                 }
                 Ok(self.ptr_from_address(&[], bits as u64))
             }
