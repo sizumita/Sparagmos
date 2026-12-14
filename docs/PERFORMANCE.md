@@ -11229,3 +11229,142 @@ paths; no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-14 — phase 2, pass 105 (MemSwap and SwapNonoverlapping retire: the swap bodies execute under the MIR sysroot)
+
+The last two retireable claims retire.
+`mir_std_mem_leaf_kind` no longer names
+`MemSwap` or `SwapNonoverlapping`, so under
+the MIR sysroot configuration `mem::swap`
+and `ptr::swap_nonoverlapping` run as the
+std bodies the sysroot carries. What the
+bodies needed from the shared machinery,
+measured shape by shape over the parked
+branch's ten continuations:
+
+- Pointer words price as bytes. A pointer
+  leaf is a byte-view scalar kind
+  (`ByteScalar::Ptr`), so chunk exchanges
+  over storage holding pointers compose and
+  splice word by word; the one-field Enum
+  peeling that serves it is narrowed to a
+  variant-0 single scalar field, and three
+  frameless-pricing declines keep the
+  composition from inventing addresses.
+- The denomination family the exchange
+  exposed, each a shared judgement: call
+  boundaries denominate paired pointer
+  arguments' base blocks in the pointee's
+  units; a byte-unit offset over a lone
+  element-0 base stays byte-denominated
+  where the block carries no denomination
+  of its own; a lone byte offset over an
+  element block prices in bytes before the
+  element translation fold; sequence and
+  span walks take their field types from
+  the recorded layout rows (span-locally,
+  through `span_field_ty`, where the shared
+  field-type judgement's consumers cannot
+  follow); an element block's declared
+  type is recorded only by a write that
+  denominates the whole element.
+- Layout order, not declaration order,
+  denominates displaced positions:
+  `layout_word_field` / `layout_byte_field`
+  answer the field a word or byte position
+  occupies in the recorded row, and a
+  `chunk_view_field` reading stands only
+  where the variant's rows tile the
+  storage in chunk-sized fields.
+- `construct_from_bytes` no longer splices
+  a niche-encoded Enum's payload into the
+  untagged variant's skeleton when the
+  value is not the niche pattern; the
+  skeleton starts from the untagged
+  variant.
+- An Enum value retains the definite bytes
+  its current variant's fields do not
+  cover, in a trailing byte image the
+  splice side seeds and the read side
+  consults (armed only for the duration of
+  a target store); a shaped load's element
+  block is born only from plain-scalar
+  stored units, never from a payload's
+  incidental byte-like values.
+- A typed read at an aggregate's base
+  descends first components until one fits
+  the requested type (`value_base_component`
+  iterates; the drop glue's element reads
+  and the const-array first-element read
+  are the same judgement at different
+  depths).
+- The niche receiving side of an
+  `Option<String>` exchange: a definite
+  retained byte answers ahead of the niche
+  encoding `storage_byte` derives from the
+  variant; the untagged-to-niche direction
+  is judged on the value's own form (the
+  tag field's scalar leaf, reached through
+  the recorded rows — a niche field's type
+  excludes the encodings, so only a byte
+  write can leave one in form); the
+  niche-to-untagged judgement first reads
+  its window through the byte view, where
+  a window spelling the encoding is
+  decisive for the niche variant and the
+  bytes outside it are its dead storage;
+  and a re-formed niche variant keeps that
+  dead storage, because an exchange whose
+  first chunk flips the discriminant reads
+  the remaining chunks from it.
+
+Suite A/B (fresh, this session, both
+`cargo test --no-fail-fast` with
+`SPARAGMOS_MIR_SYSROOT` unset, totals from
+the raw `test result` lines): driver, this
+tree 3,342 passed / 11 failed of 3,353;
+pristine main 5a919fbd 3,338 passed / 10
+failed of 3,348. Reconciliation: 3,353 =
+3,348 + the five tests the branch's
+earlier passes added, and the passed delta
+is exactly those five. The failure sets
+are identical — the six `dir_entry` tests
+(one counted in two binaries), the
+`fmt_fn_def_value_opt_level` pair, and
+`into_iter_partial_consumption_drops`, the
+host-only set CI does not run — plus, in
+this tree's in-suite run, the
+`collected_large_child_stdout_stays_bounded`
+guest, killed under the host's standing
+hang protocol at 7:52 and passed on a
+natural-completion re-run in isolation
+(552.6 s; the pristine copy completed its
+own in-suite run in the same window).
+Interp suite: 750 passed / 0 failed.
+`hashmap_large_clone_consumption` passed
+in the full run; it is a random-key guest
+whose isolation verdicts vary, and the
+deterministic FxHasher probes for the
+same paths pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver (the bench
+helper does not build on current main): the
+readings sit in the previous passes' ranges.
+The judgements are in the byte view and the
+address machinery, off the kernels' paths;
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 104 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.19 s | 12.22 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.45 s | 10.37 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
