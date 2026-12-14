@@ -398,6 +398,16 @@ pub struct Converter {
     /// them by this name, and the interpreter's call conversion
     /// does the same.
     pub link_symbols: sparagmos_mir::FastMap<sm::DefId, String>,
+    /// Declaration inventory of the body-less foreign
+    /// function declarations registered so far, keyed by the
+    /// declaration's Sparagmos `DefId` (see
+    /// `note_foreign_decl`): symbol, named link library, and
+    /// converted signature, for the phase-3 FFI design (issue
+    /// #1164, §3.1). Handed to the interpreter with the
+    /// converted program. Nothing consumes the inventory
+    /// yet; recording it changes no conversion or execution
+    /// behaviour.
+    pub foreign_decls: sparagmos_mir::FastMap<sm::DefId, sm::ForeignDecl>,
     /// Reentrancy guard for `note_track_caller_instance`: the
     /// stamp decode itself resolves (and registers) instances.
     noting_track_caller: bool,

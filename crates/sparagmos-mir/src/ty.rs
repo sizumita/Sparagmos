@@ -598,6 +598,32 @@ impl FnSig {
     }
 }
 
+/// A body-less foreign function declaration, as recorded by
+/// the driver for the phase-3 FFI inventory (see issue #1164,
+/// design §3.1): the link symbol the declaration imports, the
+/// library its extern block's `#[link(name = "...")]` names
+/// when it names one, and the declaration's converted
+/// signature. The record is the whole of what a real call
+/// needs to find and marshal the callee; nothing consumes it
+/// yet (P3-2 will).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignDecl {
+    /// The link symbol the declaration imports: a
+    /// `#[link_name]` name when the declaration carries one,
+    /// the compiler's own symbol name otherwise (the same
+    /// symbol `Program::link_symbol_names` records).
+    pub symbol: String,
+    /// The library the declaration's extern block names with
+    /// `#[link(name = "...")]`, when it names one. `None` is
+    /// the common case (system libraries included): such a
+    /// declaration resolves from the process-global table.
+    pub link_library: Option<String>,
+    /// The declaration's signature, converted from its MIR
+    /// fn type with the same machinery as body signatures:
+    /// argument types, return type, variadic flag, ABI.
+    pub sig: FnSig,
+}
+
 /// Length of a `[T; N]` array type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ArrayLen {

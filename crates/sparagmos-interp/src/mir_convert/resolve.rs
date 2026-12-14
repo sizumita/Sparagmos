@@ -643,6 +643,45 @@ pub(super) fn convert_all_lazy(
     convert_all_with(program, true)
 }
 
+/// Convert one recorded foreign declaration signature
+/// (see `ir::Program::foreign_decls`): every type through
+/// the same `convert_ty` body signatures use. `None` when
+/// any type does not convert — the caller drops the whole
+/// record rather than keep a partial signature.
+fn convert_foreign_sig(conv: &Converter, sig: &mir::FnSig) -> Option<ir::ForeignSig> {
+    let mut inputs = Vec::with_capacity(sig.inputs.len());
+    for ty in &sig.inputs {
+        inputs.push(conv.convert_ty(ty, "foreign declaration signature").ok()?);
+    }
+    let output = conv
+        .convert_ty(&sig.output, "foreign declaration signature")
+        .ok()?;
+    Some(ir::ForeignSig {
+        inputs,
+        output: Box::new(output),
+        c_variadic: sig.c_variadic,
+        abi: abi_spelling(&sig.abi),
+    })
+}
+
+/// The source spelling of a converted ABI, as a guest
+/// program writes it (`extern "C"`, `extern "system"`,
+/// ...): the string the declaration inventory records
+/// (see `ir::ForeignSig::abi`).
+fn abi_spelling(abi: &mir::Abi) -> String {
+    match abi {
+        mir::Abi::Rust => "Rust".to_string(),
+        mir::Abi::C => "C".to_string(),
+        mir::Abi::System => "system".to_string(),
+        mir::Abi::Stdcall => "stdcall".to_string(),
+        mir::Abi::Fastcall => "fastcall".to_string(),
+        mir::Abi::RustCall => "rust-call".to_string(),
+        mir::Abi::RustIntrinsic => "rust-intrinsic".to_string(),
+        mir::Abi::Unadjusted => "unadjusted".to_string(),
+        mir::Abi::Other(spelling) => spelling.clone(),
+    }
+}
+
 fn convert_all_with(
     program: &MirProgram,
     lazy: bool,
@@ -923,6 +962,31 @@ fn convert_all_with(
                 return None;
             }
             Some((name, symbol.clone()))
+        })
+        .collect();
+    // The declaration inventory of the declarations that
+    // stayed body-less, keyed like `link_symbol_names`
+    // (see `ir::Program::foreign_decls`): a record whose
+    // signature's types do not all convert is dropped
+    // whole, so the table never carries a signature the
+    // conversion could not state faithfully.
+    out.foreign_decls = program
+        .foreign_decls
+        .iter()
+        .filter_map(|(def, decl)| {
+            let name = conv.body_key(def);
+            if out.functions.contains_key(&name) {
+                return None;
+            }
+            let sig = convert_foreign_sig(&conv, &decl.sig)?;
+            Some((
+                name,
+                ir::ForeignDecl {
+                    symbol: decl.symbol.clone(),
+                    link_library: decl.link_library.clone(),
+                    sig,
+                },
+            ))
         })
         .collect();
     out.fn_shim_locations = [

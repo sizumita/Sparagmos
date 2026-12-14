@@ -163,6 +163,11 @@ pub(crate) struct Collected {
     /// Link symbols of the program's instances (see
     /// `Converter::link_symbols`), for the interpreter.
     pub(crate) link_symbols: sparagmos_mir::FastMap<sparagmos_mir::DefId, String>,
+    /// Declaration inventory of the program's body-less
+    /// foreign declarations (see `Converter::foreign_decls`),
+    /// for the interpreter.
+    pub(crate) foreign_decls:
+        sparagmos_mir::FastMap<sparagmos_mir::DefId, sparagmos_mir::ForeignDecl>,
     /// The source-file table the bodies' source lines index into
     /// (see `Converter::source_files`), for the interpreter's
     /// debugger interface.
