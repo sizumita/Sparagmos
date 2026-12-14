@@ -220,6 +220,58 @@ fn run_mode_real_ffi_never_real_boundary() {
     );
 }
 
+const SYSTEM_SRC: &str = r#"
+extern "C" {
+    fn system(command: *const u8) -> i32;
+}
+
+fn main() {
+    println!("s={}", unsafe { system(b"true\0".as_ptr()) });
+}
+"#;
+
+const POPEN_SRC: &str = r#"
+extern "C" {
+    fn popen(command: *const u8, mode: *const u8) -> *mut u8;
+}
+
+fn main() {
+    let f = unsafe { popen(b"true\0".as_ptr(), b"r\0".as_ptr()) };
+    println!("null={}", f.is_null());
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_process_spawn_boundary() {
+    if !cfg!(unix) {
+        return;
+    }
+    // The process-spawn entry points are process control,
+    // the same side of the boundary as the `execve`
+    // family: `system` and `popen` are never routed to
+    // the host symbols either, even with the path enabled.
+    // (`posix_spawn` / `posix_spawnp` stand on the same
+    // refusal list, pinned by the interpreter's unit
+    // tests.)
+    let out = run_real_ffi("real-ffi-system", SYSTEM_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("real FFI call to system")
+            && stderr.contains("never real"),
+        "the boundary error must be reported; stderr={stderr}"
+    );
+
+    let out = run_real_ffi("real-ffi-popen", POPEN_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("real FFI call to popen")
+            && stderr.contains("never real"),
+        "the boundary error must be reported; stderr={stderr}"
+    );
+}
+
 const NAMED_LIBRARY_SRC: &str = r#"
 #[link(name = "m")]
 extern "C" {

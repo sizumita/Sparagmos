@@ -59,6 +59,11 @@ use crate::value::{RefTarget, Value};
 ///   `abort` are process replacement and termination, which
 ///   belong to the process model (it runs guest destructors
 ///   and `atexit` handlers and reports to the harness).
+/// * `system` / `popen` and `posix_spawn` / `posix_spawnp`
+///   are process creation through a shell or a spawn
+///   helper — process control, the same side of the
+///   boundary as the `execve` family, not library calls a
+///   guest links for computation.
 /// * `signal` / `sigaction` would reprogram the driver's own
 ///   dispositions.
 /// * `pthread_create` would start a host thread with no
@@ -89,6 +94,10 @@ pub(crate) fn real_ffi_refused_symbol(symbol: &str) -> bool {
             | "execl"
             | "execlp"
             | "execle"
+            | "system"
+            | "popen"
+            | "posix_spawn"
+            | "posix_spawnp"
             | "exit"
             | "_exit"
             | "_Exit"
@@ -571,6 +580,10 @@ mod tests {
             "execve",
             "execvp",
             "execlp",
+            "system",
+            "popen",
+            "posix_spawn",
+            "posix_spawnp",
             "exit",
             "_exit",
             "abort",
