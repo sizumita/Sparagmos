@@ -9,11 +9,16 @@
 //! resolves out of a real `dlopen` of that library, and the
 //! dynamic-loading leaves in `builtins::libc_sys` serve a
 //! guest's own `dlopen` / `dlsym` / `dlerror` over the
-//! same machinery. Aggregates and foreign memory (P3-4),
-//! variadics (P3-5) and callback trampolines (P3-6) are
-//! later increments; a declaration needing one of them
-//! fails here with a named error, never with a fabricated
-//! answer.
+//! same machinery. Aggregates and foreign memory are
+//! increment P3-4 (see the call-site repairs in
+//! [`Interpreter::exec_real_ffi_resolved`]): aggregates
+//! pass by value through a codec-stored image, pointees
+//! whose authoritative form is a value are materialised
+//! and copied back, and host-owned memory a call returns
+//! is registered as a foreign extent. Variadics (P3-5)
+//! and callback trampolines (P3-6) are later increments;
+//! a declaration needing one of them fails here with a
+//! named error, never with a fabricated answer.
 //!
 //! The rules the design fixes, and where they live here:
 //!
@@ -42,11 +47,13 @@
 //!
 //! Pointers are the phase-1 dividend: a guest address is the
 //! host virtual address itself, so a pointer argument whose
-//! target resolves to an address passes as-is, zero copy,
+//! target's bytes are its storage passes as-is, zero copy,
 //! and the callee reads and writes the guest's actual bytes.
-//! A pointer whose target has no address (a handle-held form
-//! with no byte image) declines with a named error —
-//! materialising it is P3-4's work, not a silent copy here.
+//! A pointer whose target's authoritative form is a value
+//! (a modelled container's element, a handle-held form) is
+//! materialised through the codec into a scratch carve for
+//! the call and copied back when the callee wrote (§3.3) —
+//! the one Value↔bytes path the phase-1 codec is.
 //!
 //! The path serves unix hosts: libffi is linked only there,
 //! and on any other platform every call the path claims
@@ -140,12 +147,14 @@ pub(crate) fn real_ffi_refused_symbol(symbol: &str) -> bool {
 }
 
 /// The libffi type of a scalar type of the recorded
-/// signature, or `None` for a shape increment P3-2 does not
-/// serve: aggregates and tuples (P3-4), function pointers
-/// (P3-6), 128-bit integers and the `f16` / `f128` floats
-/// (libffi has no scalar type for them), and fat-pointer
-/// pointees (a slice, `str` or `dyn` pointee makes the
-/// pointer itself two words, not one scalar).
+/// signature, or `None` for a shape the scalar path does
+/// not serve: aggregates (served by
+/// [`Interpreter::ffi_type_of_full`], increment P3-4),
+/// function pointers (P3-6), 128-bit integers and the
+/// `f16` / `f128` floats (libffi has no scalar type for
+/// them), and fat-pointer pointees (a slice, `str` or
+/// `dyn` pointee makes the pointer itself two words, not
+/// one scalar).
 #[cfg(unix)]
 fn ffi_type_of(ty: &Ty) -> Option<libffi::middle::Type> {
     use libffi::middle::Type;
@@ -178,6 +187,110 @@ fn ffi_type_of(ty: &Ty) -> Option<libffi::middle::Type> {
     })
 }
 
+/// Whether a type is an aggregate the by-value path
+/// (increment P3-4) considers: a tuple, an array, or an
+/// ADT. Whether one is actually served is the codec's
+/// layout evidence (see [`Codec::aggregate_fields`]).
+fn is_aggregate_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::Tuple(_) | Ty::Array(..) | Ty::Adt(_))
+}
+
+/// The length of the NUL-terminated string at a host
+/// address, bounded by the end of the mapping the
+/// address stands in (and a byte bound within it):
+/// `None` when no NUL stands before the bound (the
+/// address names no string this path can measure, and
+/// the extent it would register is a guess). The
+/// address is a real host pointer a real call returned,
+/// read in place — the process shares the mapping, and
+/// the scan never crosses out of it.
+#[cfg(unix)]
+fn bounded_c_string_len(addr: u64) -> Option<u64> {
+    const BOUND: u64 = 1 << 20;
+    let (_, end) = host_mapping(addr)?;
+    let limit = end.min(addr.saturating_add(BOUND));
+    let mut at = addr;
+    while at < limit {
+        if unsafe { *(at as *const u8) } == 0 {
+            return Some(at - addr);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The host mapping containing `addr`, as `(start,
+/// end)` from the process's own maps: `None` when no
+/// mapping contains it (the address is not the
+/// process's own memory at all).
+#[cfg(unix)]
+fn host_mapping(addr: u64) -> Option<(u64, u64)> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some((lo, hi)) = range.split_once('-') else { continue };
+        let (Ok(lo), Ok(hi)) = (
+            u64::from_str_radix(lo, 16),
+            u64::from_str_radix(hi, 16),
+        ) else {
+            continue;
+        };
+        if addr >= lo && addr < hi {
+            return Some((lo, hi));
+        }
+    }
+    None
+}
+
+/// Whether the host mapping containing `addr` is
+/// allocator memory a host `free` releases: the
+/// process's own maps name the mapping — an anonymous
+/// mapping, or the `[heap]` mapping, is allocator
+/// memory; a file-backed mapping is a loaded library's
+/// storage (its statics, its string literals), which is
+/// never freed. The ownership half of the foreign
+/// extent record (increment P3-4).
+#[cfg(unix)]
+fn foreign_is_host_heap(addr: u64) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some((lo, hi)) = range.split_once('-') else { continue };
+        let (Ok(lo), Ok(hi)) = (
+            u64::from_str_radix(lo, 16),
+            u64::from_str_radix(hi, 16),
+        ) else {
+            continue;
+        };
+        if addr >= lo && addr < hi {
+            // Fields after the range: permissions,
+            // offset, device, inode, then the pathname.
+            let pathname = parts.nth(4);
+            return matches!(pathname, None | Some("[heap]"));
+        }
+    }
+    false
+}
+
+/// The extent a foreign registration records for a
+/// returned pointer, from its declared pointee: a byte
+/// pointee names a C string, whose extent is the string
+/// and its terminator; any other pointee's extent is
+/// the type's size. `None` when neither gives an
+/// extent — the address then keeps the standing
+/// address-only behaviour, unregistered.
+#[cfg(unix)]
+fn foreign_extent_size(addr: u64, pointee: &Ty, codec: &Codec) -> Option<u64> {
+    if matches!(pointee, Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)) {
+        return bounded_c_string_len(addr).map(|len| len + 1);
+    }
+    codec.size_of(pointee).filter(|&size| size > 0)
+}
+
 /// One argument's storage slot for the libffi call: the
 /// value in exactly the shape its `ffi_type` names, held in
 /// a vector whose addresses the call's argument array points
@@ -196,6 +309,12 @@ enum FfiSlot {
     F32(f32),
     F64(f64),
     Ptr(*mut std::ffi::c_void),
+    /// The value's bytes at a guest address (an
+    /// aggregate's codec-stored image, a materialised
+    /// pointee, in a scratch carve): the argument the
+    /// call reads is the address itself, and libffi
+    /// reads the value from there.
+    Bytes(u64),
 }
 
 #[cfg(unix)]
@@ -214,6 +333,9 @@ impl FfiSlot {
             FfiSlot::F32(v) => arg(v),
             FfiSlot::F64(v) => arg(v),
             FfiSlot::Ptr(v) => arg(v),
+            FfiSlot::Bytes(addr) => {
+                arg(unsafe { &*((*addr) as *const u8) })
+            }
         }
     }
 }
@@ -731,13 +853,64 @@ impl<'a> Interpreter<'a> {
         self.ffi_dlerror.borrow_mut().take()
     }
 
+    /// The libffi type of a recorded signature type,
+    /// scalars and (increment P3-4) aggregates alike. An
+    /// aggregate's type is the structure of its fields'
+    /// types in the codec's recorded layout order, and
+    /// the construction verifies the layout before the
+    /// type is used: the offsets libffi computes for the
+    /// structure (`struct_offsets`) must be the recorded
+    /// offsets exactly, and the structure's total size
+    /// the recorded size, so the bytes the codec wrote
+    /// are the bytes the callee's classification reads. A
+    /// layout the two disagree on — a `packed` aggregate,
+    /// a field order libffi lays out differently —
+    /// declines, as does a field whose type the
+    /// conversion did not record and an enum or union by
+    /// value (their tag shares storage with the payload,
+    /// which a field list does not express).
+    #[cfg(unix)]
+    fn ffi_type_of_full(
+        &self,
+        codec: &Codec,
+        ty: &Ty,
+    ) -> Option<libffi::middle::Type> {
+        if let Some(scalar) = ffi_type_of(ty) {
+            return Some(scalar);
+        }
+        let fields = codec.aggregate_fields(ty)?;
+        let mut field_types = Vec::with_capacity(fields.len());
+        for (_, _, field_ty) in &fields {
+            field_types.push(self.ffi_type_of_full(codec, field_ty)?);
+        }
+        let mut struct_ty = libffi::middle::Type::structure(field_types);
+        let offsets = struct_ty
+            .struct_offsets(libffi::middle::ffi_abi_FFI_DEFAULT_ABI)
+            .ok()?;
+        if offsets.len() != fields.len() {
+            return None;
+        }
+        for (computed, &(recorded, _, _)) in offsets.iter().zip(fields.iter()) {
+            if u64::try_from(*computed).ok()? != recorded {
+                return None;
+            }
+        }
+        let ffi_size = unsafe { (*struct_ty.as_raw_ptr()).size } as u64;
+        if ffi_size != codec.size_of(ty)? {
+            return None;
+        }
+        Some(struct_ty)
+    }
+
     /// The eligibility of one recorded signature for the
-    /// scalar path, shared by the declaration call and
-    /// the host-address call: variadics are a later
+    /// real path, shared by the declaration call and the
+    /// host-address call: variadics are a later
     /// increment, only the C and system ABIs are served,
     /// the arity must match the record, and every type
-    /// must have a scalar libffi type. Returns the
-    /// libffi types the call is prepared from.
+    /// must have a libffi type — a scalar's, or an
+    /// aggregate's verified structure (increment P3-4).
+    /// Returns the libffi types the call is prepared
+    /// from.
     #[cfg(unix)]
     fn check_real_ffi_sig(
         &self,
@@ -769,22 +942,25 @@ impl<'a> Interpreter<'a> {
                 format!("{} arguments", arg_values.len()),
             ));
         }
+        let codec = Codec::new(self.program());
         let mut arg_types = Vec::with_capacity(sig.inputs.len());
         for ty in &sig.inputs {
-            arg_types.push(ffi_type_of(ty).ok_or_else(|| {
+            arg_types.push(self.ffi_type_of_full(&codec, ty).ok_or_else(|| {
                 named(format!(
                     "real FFI call to {symbol}: argument type {ty:?} is \
-                     not a scalar the real path serves (phase 3, \
-                     increments P3-4/P3-6)"
+                     not a shape the real path serves (a scalar, or an \
+                     aggregate whose recorded layout is the C layout; \
+                     function pointers are phase 3, increment P3-6)"
                 ))
             })?);
         }
         let ret_ty = &sig.output;
-        let ret_type = ffi_type_of(ret_ty).ok_or_else(|| {
+        let ret_type = self.ffi_type_of_full(&codec, ret_ty).ok_or_else(|| {
             named(format!(
                 "real FFI call to {symbol}: return type {ret_ty:?} is \
-                 not a scalar the real path serves (phase 3, \
-                 increments P3-4/P3-6)"
+                 not a shape the real path serves (a scalar, or an \
+                 aggregate whose recorded layout is the C layout; \
+                 function pointers are phase 3, increment P3-6)"
             ))
         })?;
         Ok((arg_types, ret_type))
@@ -846,8 +1022,36 @@ impl<'a> Interpreter<'a> {
 
     /// The libffi call itself, once the symbol is
     /// resolved and the signature checked: marshal the
-    /// arguments into their slots, call, apply the errno
-    /// rule, and shape the return value.
+    /// arguments into their plans and slots, call, apply
+    /// the errno rule, repair the call site (increment
+    /// P3-4), and shape the return value.
+    ///
+    /// The call-site repairs are the design's §3.3, in
+    /// the order the native machine gives them:
+    ///
+    /// * **Initialisation marking**: for each pointer
+    ///   argument whose pointee type has a known extent,
+    ///   that extent is marked initialised in the guest
+    ///   memory's init map — the host may have written
+    ///   any of it. An opaque byte buffer's extent is
+    ///   its whole allocation (the call's contract is
+    ///   the allocation, not the one byte the type
+    ///   names); over-marking is deliberate, as the
+    ///   design fixes.
+    /// * **Copy-back**: a pointee that was materialised
+    ///   (its authoritative form is a value) is loaded
+    ///   back and written into the place it denotes —
+    ///   but only when the call actually changed the
+    ///   bytes, so a read-only call leaves the value's
+    ///   form exactly as it stood.
+    /// * **Foreign extents**: a pointer the call answers
+    ///   — the return value, or a word written through an
+    ///   out-pointer — that names no guest allocation is
+    ///   registered as a host-owned extent (see
+    ///   [`Self::register_foreign_pointer`]), so the
+    ///   guest's reads and writes through it reach the
+    ///   host's bytes and a guest `free` of it routes by
+    ///   ownership.
     #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     fn exec_real_ffi_resolved(
@@ -861,10 +1065,23 @@ impl<'a> Interpreter<'a> {
         arg_values: &[Value],
     ) -> InterpResult<Value> {
         let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
-        // Marshal the arguments into their slots.
+        // Marshal the arguments into their plans and
+        // slots. (A codec is constructed per use below:
+        // it borrows the program, and the call between
+        // the uses needs `self` whole.)
+        let mut plans: Vec<FfiArgPlan> = Vec::with_capacity(arg_values.len());
         let mut slots: Vec<FfiSlot> = Vec::with_capacity(arg_values.len());
         for (i, (ty, value)) in sig.inputs.iter().zip(arg_values.iter()).enumerate() {
-            slots.push(self.ffi_slot(frames, symbol, i, ty, value)?);
+            let (plan, slot) = self.ffi_arg_plan(
+                frames,
+                &Codec::new(self.program()),
+                symbol,
+                i,
+                ty,
+                value,
+            )?;
+            plans.push(plan);
+            slots.push(slot);
         }
         let args: Vec<libffi::middle::Arg> =
             slots.iter().map(FfiSlot::as_arg).collect();
@@ -874,17 +1091,65 @@ impl<'a> Interpreter<'a> {
                  recorded signature"
             ))
         })?;
-        // The call. The return buffer is sized for the
-        // widest scalar served (eight bytes) with a second
-        // word of slack; libffi writes the return per its
-        // type into its head.
+        // The return storage: a scalar lands in the word
+        // buffer (sized for the widest scalar served,
+        // with a second word of slack); an aggregate
+        // lands in a scratch carve the call site
+        // allocates in guest memory (the sret buffer of
+        // the design's §3.3), sized and aligned by the
+        // codec's layout of the type, and libffi's call
+        // writes it per the platform's aggregate-return
+        // convention.
+        let ret_carve = if is_aggregate_ty(&sig.output) {
+            let size = Codec::new(self.program())
+                .size_of(&sig.output)
+                .ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: the return type \
+                     {:?} has no recorded size to carve its return \
+                     buffer by",
+                    sig.output
+                ))
+            })?;
+            let align = Codec::new(self.program())
+                .align_of(&sig.output)
+                .unwrap_or(1);
+            let id = self
+                .alloc_insert_sized(size, align, false)
+                .ok_or_else(|| {
+                    named(format!(
+                        "real FFI call to {symbol}: the return \
+                         buffer's scratch allocation failed"
+                    ))
+                })?;
+            let carve = self.alloc_address(id).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: the return buffer's \
+                     scratch carve has no address"
+                ))
+            })?;
+            Some((carve, size))
+        } else {
+            None
+        };
         let mut retbuf = [0u64; 2];
         unsafe {
-            cif.call_return_into(
-                libffi::middle::CodePtr(addr as *mut std::ffi::c_void),
-                &args,
-                libffi::middle::Ret::new(&mut retbuf),
-            );
+            match ret_carve {
+                Some((carve, _)) => {
+                    cif.call_return_into(
+                        libffi::middle::CodePtr(addr as *mut std::ffi::c_void),
+                        &args,
+                        libffi::middle::Ret::new(&mut *(carve as *mut u8)),
+                    );
+                }
+                None => {
+                    cif.call_return_into(
+                        libffi::middle::CodePtr(addr as *mut std::ffi::c_void),
+                        &args,
+                        libffi::middle::Ret::new(&mut retbuf),
+                    );
+                }
+            }
         }
         // The errno rule (design section 3.4): read the
         // host errno before anything else can overwrite
@@ -895,7 +1160,73 @@ impl<'a> Interpreter<'a> {
         // would.
         let errno = host_errno();
         self.set_errno(frames, errno)?;
-        ffi_return_value(&sig.output, retbuf)
+        // Initialisation marking: the extents the
+        // pointee types name, over the storage the call
+        // could write.
+        for plan in &plans {
+            match plan {
+                FfiArgPlan::Direct {
+                    mark: Some((at, len)),
+                    ..
+                } => {
+                    self.memory.borrow_mut().mark_init(*at, *len);
+                }
+                FfiArgPlan::Materialised { scratch, size, .. } => {
+                    self.memory.borrow_mut().mark_init(*scratch, *size);
+                }
+                _ => {}
+            }
+        }
+        // Foreign extents for pointer words the call
+        // wrote through out-pointer arguments (a
+        // `*mut *mut T` the callee fills: the asprintf
+        // shape, within a non-variadic signature).
+        for (plan, ty) in plans.iter().zip(sig.inputs.iter()) {
+            let (Ty::Ref(outer), Some(at)) = (ty, plan.call_address()) else {
+                continue;
+            };
+            let Ty::Ref(inner) = &**outer else { continue };
+            let mut word = [0u8; 8];
+            if self.memory.borrow().read_bytes(at, &mut word).is_ok() {
+                self.register_foreign_pointer(u64::from_ne_bytes(word), inner);
+            }
+        }
+        // Copy-back: a materialised pointee whose bytes
+        // the call changed is loaded back and written
+        // into the place the pointer denotes.
+        for plan in plans {
+            if let FfiArgPlan::Materialised {
+                scratch,
+                size,
+                resolved,
+                pointee,
+                snapshot,
+            } = plan
+            {
+                let now = self.memory.borrow().read_bytes_maybe(scratch, size)?;
+                if now != snapshot {
+                    let value = Codec::new(self.program())
+                        .load(&self.memory.borrow(), scratch, &pointee)?;
+                    self.write_resolved(frames, &resolved, value)?;
+                }
+            }
+        }
+        // The return value's shape.
+        if let Some((carve, size)) = ret_carve {
+            self.memory.borrow_mut().mark_init(carve, size);
+            return Codec::new(self.program())
+                .load(&self.memory.borrow(), carve, &sig.output);
+        }
+        let value = ffi_return_value(&sig.output, retbuf)?;
+        if let (Ty::Ref(pointee), Value::Ref(RefTarget::Address(word))) =
+            (sig.output.as_ref(), &value)
+        {
+            if let Some((at, len)) = self.pointee_mark_extent(*word, pointee) {
+                self.memory.borrow_mut().mark_init(at, len);
+            }
+            self.register_foreign_pointer(*word, pointee);
+        }
+        Ok(value)
     }
 
     /// The invocation on a platform the real path does not
@@ -923,19 +1254,76 @@ impl<'a> Interpreter<'a> {
         })
     }
 
-    /// One argument's slot: the guest value in the shape
-    /// its declared type's libffi type reads. Integers and
+    /// One argument's plan and slot: the guest value in
+    /// the shape its declared type's libffi type reads,
+    /// and the record of what the call site repairs
+    /// afterwards (see [`FfiArgPlan`]). Integers and
     /// floats convert from the value's scalar forms (the
-    /// signed and unsigned forms are interchangeable here:
-    /// the bits are the argument, the declared type gives
-    /// them their width); a pointer resolves to its raw
-    /// address through the address machinery — the guest
-    /// address is the host address, so the callee sees the
-    /// guest's actual bytes.
+    /// signed and unsigned forms are interchangeable
+    /// here: the bits are the argument, the declared type
+    /// gives them their width); an aggregate is stored
+    /// through the codec into a scratch carve the call
+    /// reads; a pointer follows
+    /// [`Self::ffi_pointer_plan`].
     #[cfg(unix)]
-    fn ffi_slot(
+    fn ffi_arg_plan(
         &self,
         frames: &[Frame],
+        codec: &Codec,
+        symbol: &str,
+        index: usize,
+        ty: &Ty,
+        value: &Value,
+    ) -> InterpResult<(FfiArgPlan, FfiSlot)> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        if is_aggregate_ty(ty) {
+            let size = codec.size_of(ty).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: argument {index} of \
+                     aggregate type {ty:?} has no recorded size to \
+                     marshal by"
+                ))
+            })?;
+            if !codec.encodable(ty, value) {
+                return Err(named(format!(
+                    "real FFI call to {symbol}: argument {index} of \
+                     aggregate type {ty:?} is a value form the codec \
+                     cannot store, so its bytes cannot be prepared \
+                     for the call"
+                )));
+            }
+            let align = codec.align_of(ty).unwrap_or(1);
+            let id = self
+                .alloc_insert_sized(size, align, false)
+                .ok_or_else(|| {
+                    named(format!(
+                        "real FFI call to {symbol}: argument {index}'s \
+                         scratch allocation failed"
+                    ))
+                })?;
+            let scratch = self.alloc_address(id).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: argument {index}'s \
+                     scratch carve has no address"
+                ))
+            })?;
+            codec.store(&mut self.memory.borrow_mut(), scratch, ty, value)?;
+            return Ok((
+                FfiArgPlan::Aggregate { scratch },
+                FfiSlot::Bytes(scratch),
+            ));
+        }
+        if let Ty::Ref(pointee) = ty {
+            return self.ffi_pointer_plan(frames, codec, symbol, index, pointee, value);
+        }
+        let slot = self.ffi_scalar_slot(symbol, index, ty, value)?;
+        Ok((FfiArgPlan::Scalar, slot))
+    }
+
+    /// A scalar argument's slot (see [`Self::ffi_arg_plan`]).
+    #[cfg(unix)]
+    fn ffi_scalar_slot(
+        &self,
         symbol: &str,
         index: usize,
         ty: &Ty,
@@ -964,56 +1352,393 @@ impl<'a> Interpreter<'a> {
             }
             (Ty::Float(FloatTy::F32), Value::Float(f)) => FfiSlot::F32(*f as f32),
             (Ty::Float(FloatTy::F64), Value::Float(f)) => FfiSlot::F64(*f),
-            (Ty::Ref(pointee), v) => {
-                let addr = self.ffi_pointer(frames, symbol, index, pointee, v)?;
-                FfiSlot::Ptr(addr as *mut std::ffi::c_void)
-            }
             _ => return Err(mismatch("a scalar argument value", value)),
         })
     }
 
-    /// The raw address a pointer argument denotes: null is
-    /// 0, an address-class pointer is itself, and any other
-    /// reference resolves through the address machinery
-    /// against its declared pointee type. A target with no
-    /// address — a handle-held form's interior, a detached
-    /// value root — is the materialisation case (P3-4) and
-    /// fails with a named error; a function pointer value
-    /// is a callback (P3-6).
+    /// A pointer argument's plan and slot. Null is 0 and
+    /// an integer-forged pointer is its word: both pass
+    /// as-is. Any other reference is judged by where its
+    /// storage lives:
+    ///
+    /// * A pointee whose authoritative form is a value —
+    ///   a place, an allocation or a static the value
+    ///   machinery reads as a value, over a sized,
+    ///   codec-storable pointee type — is materialised
+    ///   (see [`Self::materialise_plan`]): the host
+    ///   writes the carve, never the value's own form,
+    ///   and the copy-back lands its writes where the
+    ///   guest's reads look.
+    /// * Otherwise the target's address passes as-is,
+    ///   zero copy (the phase-1 dividend: the bytes are
+    ///   the storage), with the pointee extent the
+    ///   call-site marking records. A target with no
+    ///   address and no materialisable value declines
+    ///   with a named error; a function pointer value is
+    ///   a callback (P3-6).
     #[cfg(unix)]
-    fn ffi_pointer(
+    fn ffi_pointer_plan(
         &self,
         frames: &[Frame],
+        codec: &Codec,
         symbol: &str,
         index: usize,
         pointee: &Ty,
         value: &Value,
-    ) -> InterpResult<u64> {
+    ) -> InterpResult<(FfiArgPlan, FfiSlot)> {
         let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
         match value {
-            Value::Ref(RefTarget::Null) => Ok(0),
-            Value::Ref(target) => self
-                .target_address(frames, target, Some(pointee))
-                .ok_or_else(|| {
-                    named(format!(
-                        "real FFI call to {symbol}: argument {index} \
-                         denotes storage with no host address (a \
-                         handle-held form); materialising it is phase 3, \
-                         increment P3-4"
-                    ))
-                }),
-            Value::Int(v) => Ok(*v as u64),
-            Value::Uint(v) => Ok(*v as u64),
+            Value::Ref(RefTarget::Null) => Ok((
+                FfiArgPlan::Direct {
+                    addr: 0,
+                    mark: None,
+                },
+                FfiSlot::Ptr(std::ptr::null_mut()),
+            )),
+            Value::Int(v) => Ok((
+                FfiArgPlan::Direct {
+                    addr: *v as u64,
+                    mark: None,
+                },
+                FfiSlot::Ptr(*v as u64 as *mut std::ffi::c_void),
+            )),
+            Value::Uint(v) => Ok((
+                FfiArgPlan::Direct {
+                    addr: *v as u64,
+                    mark: None,
+                },
+                FfiSlot::Ptr(*v as u64 as *mut std::ffi::c_void),
+            )),
             Value::FnPtr(_) => Err(named(format!(
                 "real FFI call to {symbol}: argument {index} is a \
                  function pointer; callback trampolines are phase 3, \
                  increment P3-6"
             ))),
+            Value::Ref(RefTarget::Address(addr)) => {
+                let addr = *addr;
+                // An address that resolves to guest
+                // storage may still denote a value-held
+                // pointee (a modelled buffer's element):
+                // the materialised route is the one whose
+                // copy-back the guest's reads observe.
+                if let Some(resolved) = self.resolve_address(frames, addr) {
+                    if let Some(plan) =
+                        self.materialise_plan(frames, codec, resolved, pointee)
+                    {
+                        // The argument is the pointer
+                        // itself: the slot holds the carve's
+                        // address as the pointer value.
+                        let scratch = plan.call_address().unwrap_or(0);
+                        return Ok((
+                            plan,
+                            FfiSlot::Ptr(scratch as *mut std::ffi::c_void),
+                        ));
+                    }
+                }
+                Ok((
+                    FfiArgPlan::Direct {
+                        addr,
+                        mark: self.pointee_mark_extent(addr, pointee),
+                    },
+                    FfiSlot::Ptr(addr as *mut std::ffi::c_void),
+                ))
+            }
+            Value::Ref(target) => {
+                if let Ok(resolved) = self.deref_value(frames, value) {
+                    if let Some(plan) =
+                        self.materialise_plan(frames, codec, resolved, pointee)
+                    {
+                        // The argument is the pointer
+                        // itself: the slot holds the carve's
+                        // address as the pointer value.
+                        let scratch = plan.call_address().unwrap_or(0);
+                        return Ok((
+                            plan,
+                            FfiSlot::Ptr(scratch as *mut std::ffi::c_void),
+                        ));
+                    }
+                }
+                let addr = self
+                    .target_address(frames, target, Some(pointee))
+                    .ok_or_else(|| {
+                        named(format!(
+                            "real FFI call to {symbol}: argument {index} \
+                             denotes storage the real path cannot \
+                             marshal: it has no host address, and its \
+                             value is not a form the codec can \
+                             materialise (phase 3, increment P3-4 \
+                             serves addressable storage and \
+                             codec-storable values)"
+                        ))
+                    })?;
+                Ok((
+                    FfiArgPlan::Direct {
+                        addr,
+                        mark: self.pointee_mark_extent(addr, pointee),
+                    },
+                    FfiSlot::Ptr(addr as *mut std::ffi::c_void),
+                ))
+            }
             other => Err(InterpError::type_mismatch(
                 format!("real FFI call to {symbol}, argument {index}"),
                 "a pointer",
                 other.kind_name(),
             )),
+        }
+    }
+
+    /// The materialised plan for one resolved pointee
+    /// (increment P3-4): the pointee's current value,
+    /// read through the value machinery, codec-stored
+    /// into a scratch carve the call passes instead of
+    /// the value's own storage. `None` when the route
+    /// does not apply — the resolution is a detached
+    /// value (a copy-back could not land in the place
+    /// the guest reads), the pointee has no recorded
+    /// size or is zero-sized (nothing the callee can
+    /// write), the value cannot be read (for a reason
+    /// other than standing uninitialised, the
+    /// out-parameter shape), or the codec cannot store
+    /// the value's form — and the caller falls back to
+    /// the target's address.
+    #[cfg(unix)]
+    fn materialise_plan(
+        &self,
+        frames: &[Frame],
+        codec: &Codec,
+        resolved: Resolved,
+        pointee: &Ty,
+    ) -> Option<FfiArgPlan> {
+        if matches!(resolved, Resolved::Value(..)) {
+            return None;
+        }
+        // A byte pointee is an opaque buffer: its extent
+        // is the allocation's, not the one byte the type
+        // names, and the direct route (with the
+        // whole-allocation marking) is its serving.
+        if matches!(pointee, Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)) {
+            return None;
+        }
+        let size = codec.size_of(pointee)?;
+        if size == 0 {
+            return None;
+        }
+        let pre = match self.read_resolved(frames, &resolved) {
+            Ok(value) => value,
+            Err(InterpError::UninitializedRead { .. }) => Value::Uninit,
+            Err(_) => return None,
+        };
+        if !matches!(pre, Value::Uninit) && !codec.encodable(pointee, &pre) {
+            return None;
+        }
+        let align = codec.align_of(pointee).unwrap_or(1);
+        let id = self.alloc_insert_sized(size, align, false)?;
+        let scratch = self.alloc_address(id)?;
+        let mut mem = self.memory.borrow_mut();
+        codec.store(&mut mem, scratch, pointee, &pre).ok()?;
+        let snapshot = mem.read_bytes_maybe(scratch, size).ok()?;
+        Some(FfiArgPlan::Materialised {
+            scratch,
+            size,
+            resolved,
+            pointee: pointee.clone(),
+            snapshot,
+        })
+    }
+
+    /// The extent the call-site marking records for a
+    /// pointer at `addr` (design §3.3): the pointee's own
+    /// extent when its type has a recorded size; an
+    /// opaque byte buffer's extent is its whole
+    /// allocation — the call's contract is the
+    /// allocation, not the one byte the type names — as
+    /// is an extent the type does not determine. `None`
+    /// when the address names no guest allocation (a
+    /// frame carve's storage is the frame memory's own
+    /// init record, not this map's).
+    fn pointee_mark_extent(&self, addr: u64, pointee: &Ty) -> Option<(u64, u64)> {
+        if addr == 0 {
+            return None;
+        }
+        let info = self.memory.borrow().allocation_info(addr)?;
+        if matches!(pointee, Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)) {
+            return Some((info.base, info.size));
+        }
+        match Codec::new(self.program()).size_of(pointee) {
+            Some(size) if size > 0 => Some((addr, size)),
+            _ => Some((info.base, info.size)),
+        }
+    }
+
+    /// The foreign extent containing `addr`, as `(base,
+    /// allocation id, size)`, when the address is inside
+    /// one: the record `resolve_address` consults for a
+    /// host-owned address a real call returned
+    /// (increment P3-4).
+    pub(crate) fn foreign_extent_at(&self, addr: u64) -> Option<(u64, u64, u64)> {
+        self.ffi_foreign_extents
+            .borrow()
+            .iter()
+            .find(|(&base, &(_, size, _))| addr >= base && addr - base < size)
+            .map(|(&base, &(id, size, _))| (base, id, size))
+    }
+
+    /// Register a host-owned address a real call
+    /// answered — a returned pointer, or a word written
+    /// through an out-pointer — as a foreign extent
+    /// (increment P3-4), when it names memory the guest
+    /// does not own: not null, not a host function this
+    /// run resolved, not inside a guest allocation or
+    /// any guest region. The extent's size is the
+    /// pointee type's extent (a byte pointee's is the C
+    /// string it names), and its ownership — host-heap
+    /// memory a guest `free` releases through the host
+    /// `free`, or storage that is never freed — is the
+    /// mapping the address stands in. An address whose
+    /// extent cannot be determined keeps the standing
+    /// address-only behaviour, unregistered.
+    #[cfg(unix)]
+    fn register_foreign_pointer(&self, addr: u64, pointee: &Ty) {
+        if addr == 0 || self.is_host_fn_addr(addr) {
+            return;
+        }
+        if self.foreign_extent_at(addr).is_some() {
+            return;
+        }
+        {
+            let mem = self.memory.borrow();
+            if mem.allocation_info(addr).is_some() || mem.classify(addr).is_some() {
+                return;
+            }
+        }
+        let codec = Codec::new(self.program());
+        let Some(size) = foreign_extent_size(addr, pointee, &codec) else {
+            return;
+        };
+        if !self.memory.borrow_mut().register_foreign_extent(addr, size) {
+            return;
+        }
+        // The extent is shaped like a sized carve (the
+        // `alloc_insert_sized` form): an element block
+        // with the extent as its layout, so the guest's
+        // reads and writes through the address price
+        // their positions in bytes and elements exactly
+        // as they do over a guest heap buffer.
+        {
+            let mut mem = self.memory.borrow_mut();
+            mem.set_entry_elem_block(addr, true);
+            mem.set_entry_layout(addr, Some((size, 1)));
+        }
+        let id = self.next_alloc.get();
+        self.next_alloc.set(id + 1);
+        self.alloc_addrs.borrow_mut().insert(id, addr);
+        self.ffi_foreign_extents
+            .borrow_mut()
+            .insert(addr, (id, size, foreign_is_host_heap(addr)));
+    }
+
+    /// Release the foreign extent registered at base
+    /// `addr`, when one stands there: host-heap memory
+    /// returns to the host `free` and its extent is
+    /// unregistered; storage that is never freed keeps
+    /// its extent (a guest `free` of it is the native
+    /// undefined case, and this model's answer is to
+    /// leave the memory standing). Returns whether an
+    /// extent stood at `addr` — the free routes consult
+    /// it so a foreign address never reaches the guest
+    /// allocator.
+    pub(crate) fn free_foreign_pointer(&self, addr: u64) -> bool {
+        let Some(&(id, _, host_libc)) =
+            self.ffi_foreign_extents.borrow().get(&addr)
+        else {
+            return false;
+        };
+        if !host_libc {
+            return true;
+        }
+        self.ffi_foreign_extents.borrow_mut().remove(&addr);
+        self.alloc_addrs.borrow_mut().remove(&id);
+        self.memory.borrow_mut().unregister_extent(addr);
+        #[cfg(unix)]
+        unsafe {
+            libc::free(addr as *mut std::ffi::c_void);
+        }
+        true
+    }
+
+    /// [`Self::free_foreign_pointer`] by allocation id,
+    /// for the allocation free path (`free_alloc`): a
+    /// foreign extent's id names host memory, and its
+    /// release is the ownership route, never the guest
+    /// allocator's.
+    pub(crate) fn free_foreign_alloc(&self, id: u64) -> bool {
+        let Some(addr) = self.alloc_addrs.borrow().get(&id).copied() else {
+            return false;
+        };
+        if !self.ffi_foreign_extents.borrow().contains_key(&addr) {
+            return false;
+        }
+        self.free_foreign_pointer(addr)
+    }
+}
+
+/// One argument's prepared form for a real call, and
+/// the record of what the call site repairs after the
+/// call (increment P3-4; see
+/// [`Interpreter::exec_real_ffi_resolved`]).
+#[cfg(unix)]
+enum FfiArgPlan {
+    /// A scalar argument: nothing to repair.
+    Scalar,
+    /// An aggregate by value: its codec-stored image in
+    /// the scratch carve at this guest address, which
+    /// the call reads; the callee's copy is its own, so
+    /// nothing is copied back.
+    Aggregate {
+        /// The carve's guest address.
+        scratch: u64,
+    },
+    /// A pointer passing as the address itself, zero
+    /// copy: the callee reads and writes the storage
+    /// directly. `mark` is the extent the call-site
+    /// marking records as initialised after the call,
+    /// when the address names guest storage.
+    Direct {
+        /// The address passed.
+        addr: u64,
+        /// The extent to mark initialised, if any.
+        mark: Option<(u64, u64)>,
+    },
+    /// A pointer whose pointee's authoritative form is
+    /// a value: the value, codec-stored into the scratch
+    /// carve at this guest address before the call, and
+    /// copied back into `resolved` after it when the
+    /// bytes changed (`snapshot` is the pre-call image).
+    Materialised {
+        /// The carve's guest address.
+        scratch: u64,
+        /// The pointee's size in bytes.
+        size: u64,
+        /// The place the pointer denotes, for copy-back.
+        resolved: Resolved,
+        /// The pointee's type, for the copy-back load.
+        pointee: Ty,
+        /// The carve's pre-call byte image.
+        snapshot: Vec<Option<u8>>,
+    },
+}
+
+#[cfg(unix)]
+impl FfiArgPlan {
+    /// The address the call actually passes for this
+    /// argument, when the argument is one the callee
+    /// writes through (a direct pointer, a materialised
+    /// pointee's carve).
+    fn call_address(&self) -> Option<u64> {
+        match self {
+            FfiArgPlan::Direct { addr, .. } => Some(*addr),
+            FfiArgPlan::Materialised { scratch, .. } => Some(*scratch),
+            _ => None,
         }
     }
 }
@@ -1046,9 +1771,10 @@ fn uint_bits(value: &Value) -> Option<u128> {
 /// integers are read at their width and extended the way
 /// the type's signedness prescribes (the buffer's upper
 /// bits are the register's, not the value's), a pointer is
-/// null or an address-class reference (foreign-extent
-/// registration is P3-4; the address itself is already the
-/// host address the guest's later accesses resolve).
+/// null or an address-class reference (the caller
+/// registers a foreign extent for it, increment P3-4;
+/// the address itself is already the host address the
+/// guest's later accesses resolve).
 #[cfg(unix)]
 fn ffi_return_value(ty: &Ty, retbuf: [u64; 2]) -> InterpResult<Value> {
     let word = retbuf[0];
@@ -1198,6 +1924,32 @@ mod tests {
         assert_eq!(
             ffi_return_value(&Ty::Ref(Box::new(Ty::i32())), [0x1234, 0]).unwrap(),
             Value::Ref(RefTarget::Address(0x1234))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn foreign_ownership_reads_the_mapping() {
+        // A leaked heap allocation stands in an
+        // anonymous (or `[heap]`) mapping: host-heap
+        // memory a guest `free` releases.
+        let boxed = Box::leak(Box::new(42u64));
+        assert!(foreign_is_host_heap(
+            boxed as *mut u64 as u64
+        ));
+        // A static string stands in the binary's
+        // file-backed mapping: never freed.
+        static WORD: &str = "foreign-static";
+        assert!(!foreign_is_host_heap(WORD.as_ptr() as u64));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bounded_c_string_len_measures_the_string() {
+        static WORD: &[u8] = b"hello-ffi\0trailing";
+        assert_eq!(
+            bounded_c_string_len(WORD.as_ptr() as u64),
+            Some(9)
         );
     }
 }

@@ -1671,6 +1671,14 @@ impl<'a> Interpreter<'a> {
     /// error: glue also runs for places whose box was
     /// fabricated rather than allocated.
     pub(crate) fn free_alloc(&self, id: u64) {
+        // A foreign extent (real FFI, phase 3 increment
+        // P3-4) is host memory, not a guest carve: its
+        // release routes by ownership (see
+        // `free_foreign_alloc`), never through the guest
+        // allocator.
+        if self.free_foreign_alloc(id) {
+            return;
+        }
         self.release_alloc_address(id);
         self.alloc_handles.borrow_mut().remove(&id);
         self.alloc_exposed.borrow_mut().remove(&id);

@@ -802,6 +802,20 @@ pub struct Interpreter<'a> {
     /// pending — always, in a run that does not enable
     /// the path.
     ffi_dlerror: std::cell::RefCell<Option<String>>,
+    /// Foreign extents the real FFI path (phase 3,
+    /// issue #1164, increment P3-4) has registered for
+    /// host-owned addresses a real call returned, by
+    /// base address: the extent's guest allocation id,
+    /// its size, and whether it is host-heap memory a
+    /// guest `free` releases through the host `free`
+    /// (`true`) or storage that is never freed \u2014 a
+    /// loaded library's statics (`false`). The extent's
+    /// bytes live in the guest memory's extents table
+    /// at the host address itself; this map is the
+    /// ownership record the free routes consult. Empty
+    /// in every run that does not enable the path.
+    ffi_foreign_extents:
+        std::cell::RefCell<sparagmos_mir::FastMap<u64, (u64, u64, bool)>>,
     /// Vtable addresses in the const region, by the vtable
     /// identity number the conversion assigned, and the
     /// reverse map. The identity record itself lives in
@@ -2057,6 +2071,9 @@ impl<'a> Interpreter<'a> {
             ffi_lib_symbols: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             ffi_host_fns: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             ffi_dlerror: std::cell::RefCell::new(None),
+            ffi_foreign_extents: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
             vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_ids: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_templates: std::cell::RefCell::new(

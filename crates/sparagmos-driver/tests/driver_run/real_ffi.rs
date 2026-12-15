@@ -1,14 +1,18 @@
 use super::{fixture, run_driver, run_driver_extra, temp_dir, Command};
 
-// The real FFI path (phase 3, issue #1164, increment P3-2):
-// with the driver's `--real-ffi` option, a body-less foreign
-// declaration the builtin registry does not claim is served
-// by a real call into the host process's global symbol
-// table, marshalled by libffi from the declaration
-// inventory (P3-1). The path is opt-in: without the option
-// every fixture below keeps its standing failure. The
-// fixtures' expected outputs are the native ones (each was
-// checked against a native rustc run of the same source).
+// The real FFI path (phase 3, issue #1164, increments
+// P3-2 through P3-4): with the driver's `--real-ffi`
+// option, a body-less foreign declaration the builtin
+// registry does not claim is served by a real call into
+// the host process's global symbol table, marshalled by
+// libffi from the declaration inventory (P3-1). P3-3
+// added named libraries (real dlopen / dlsym / dlerror);
+// P3-4 added aggregates by value and foreign memory
+// (materialise / copy-back, foreign extents). The path is
+// opt-in: without the option every fixture below keeps
+// its standing failure. The fixtures' expected outputs
+// are the native ones (each was checked against a native
+// rustc run of the same source).
 //
 // The path resolves host symbols with `dlsym`, a unix
 // facility; on a platform without it the runs cannot be
@@ -328,38 +332,331 @@ fn run_mode_real_ffi_variadic_is_p3_5() {
     );
 }
 
-const AGGREGATE_SRC: &str = r#"
+/// The fixture library for the P3-4 probes: aggregates
+/// by value in both directions, an out-pointer fill, and
+/// the foreign-memory shapes (a host-heap string, a
+/// static string, a host-heap byte buffer, a byte-buffer
+/// writer). Its exports exist in no system library, so
+/// the values the guests print can only come from the
+/// real calls.
+const FIXTURE4_LIB_SRC: &str = r#"
+use std::ffi::{c_char, c_void};
+
+extern "C" {
+    fn malloc(n: usize) -> *mut c_void;
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct Pair {
-    one: u16,
-    two: u16,
+    pub one: u16,
+    pub two: u16,
 }
 
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Big {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Mixed {
+    pub x: f64,
+    pub n: i32,
+    pub y: f64,
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_make_pair(a: u16, b: u16) -> Pair {
+    Pair { one: a + 1, two: b + 2 }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_swap_pair(p: Pair) -> Pair {
+    Pair { one: p.two, two: p.one }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_make_big(seed: u64) -> Big {
+    Big { a: seed + 1, b: seed + 2, c: seed + 3, d: seed + 4 }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_sum_big(b: Big) -> u64 {
+    b.a + b.b + b.c + b.d
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_mix(m: Mixed) -> Mixed {
+    Mixed { x: m.x * 2.0, n: m.n + 5, y: m.y + 0.5 }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_fill_pair(out: *mut Pair, a: u16, b: u16) {
+    unsafe {
+        (*out).one = a * 3;
+        (*out).two = b * 3;
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_greeting() -> *mut c_char {
+    unsafe {
+        let p = malloc(10) as *mut c_char;
+        std::ptr::copy_nonoverlapping(
+            b"hello-ffi\0".as_ptr() as *const c_char,
+            p,
+            10,
+        );
+        p
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_static_word() -> *const c_char {
+    b"static-word\0".as_ptr() as *const c_char
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_bytes4() -> *mut u8 {
+    unsafe {
+        let p = malloc(5) as *mut u8;
+        for i in 0..4usize {
+            *p.add(i) = 255 - i as u8;
+        }
+        *p.add(4) = 0;
+        p
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fix_write_bytes(dst: *mut u8, n: u64) {
+    unsafe {
+        for i in 0..n {
+            *dst.add(i as usize) = (i * 7 + 1) as u8;
+        }
+    }
+}
+"#;
+
+/// Build the P3-4 fixture library into `dir` and return
+/// its path, or `None` when the `rustc` on PATH cannot
+/// build it (the test is inert then, in the style of the
+/// P3-3 fixture test).
+fn build_fixture4(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let lib_src = fixture(dir, "fixture4lib.rs", FIXTURE4_LIB_SRC);
+    let lib_path = dir.join("libfixture4.so");
+    let built = Command::new("rustc")
+        .arg("--crate-type")
+        .arg("cdylib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-o")
+        .arg(&lib_path)
+        .arg(&lib_src)
+        .output()
+        .ok()?;
+    if !built.status.success() {
+        return None;
+    }
+    Some(lib_path)
+}
+
+const AGGREGATE4_SRC: &str = r#"
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Pair {
+    pub one: u16,
+    pub two: u16,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Big {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct Mixed {
+    pub x: f64,
+    pub n: i32,
+    pub y: f64,
+}
+
+#[link(name = "LIBPATH")]
 extern "C" {
-    fn sparagmos_agg_probe() -> Pair;
+    fn sparagmos_fix_make_pair(a: u16, b: u16) -> Pair;
+    fn sparagmos_fix_swap_pair(p: Pair) -> Pair;
+    fn sparagmos_fix_make_big(seed: u64) -> Big;
+    fn sparagmos_fix_sum_big(b: Big) -> u64;
+    fn sparagmos_fix_mix(m: Mixed) -> Mixed;
+    fn sparagmos_fix_fill_pair(out: *mut Pair, a: u16, b: u16);
 }
 
 fn main() {
-    let p = unsafe { sparagmos_agg_probe() };
-    println!("pair={} {}", p.one, p.two);
+    unsafe {
+        let p = sparagmos_fix_make_pair(10, 20);
+        println!("pair={} {}", p.one, p.two);
+        let q = sparagmos_fix_swap_pair(p);
+        println!("swap={} {}", q.one, q.two);
+        let b = sparagmos_fix_make_big(100);
+        println!("big={} {} {} {}", b.a, b.b, b.c, b.d);
+        println!("sum={}", sparagmos_fix_sum_big(b));
+        let m = sparagmos_fix_mix(Mixed { x: 1.5, n: 7, y: 2.25 });
+        println!("mix={} {} {}", m.x, m.n, m.y);
+        let mut out = Pair { one: 0, two: 0 };
+        sparagmos_fix_fill_pair(&mut out, 5, 6);
+        println!("fill={} {}", out.one, out.two);
+        let mut v = vec![Pair { one: 0, two: 0 }];
+        sparagmos_fix_fill_pair(&mut v[0], 5, 6);
+        println!("vec={} {}", v[0].one, v[0].two);
+    }
 }
 "#;
 
 #[test]
-fn run_mode_real_ffi_aggregate_is_p3_4() {
+fn run_mode_real_ffi_aggregate_calls() {
     if !cfg!(unix) {
         return;
     }
-    // An aggregate return is increment P3-4's shape: the
-    // run fails with the named not-a-scalar error, not a
-    // fabricated value.
-    let out = run_real_ffi("real-ffi-aggregate", AGGREGATE_SRC);
+    // Aggregates by value (increment P3-4): a small
+    // struct returned in a register, a large one through
+    // the hidden return buffer, a mixed-layout struct in
+    // both directions, an out-pointer fill into a local,
+    // and the same fill through a pointer whose pointee's
+    // authoritative form is a value — a `Vec` element,
+    // materialised for the call and copied back. The
+    // expected lines are the native run's.
+    let dir = temp_dir("real-ffi-aggregate4");
+    let Some(lib_path) = build_fixture4(&dir) else {
+        return;
+    };
+    let src = AGGREGATE4_SRC.replace(
+        "LIBPATH",
+        &lib_path.display().to_string(),
+    );
+    let out = run_real_ffi("real-ffi-aggregate4-run", &src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "real FFI aggregate calls must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "pair=11 22\nswap=22 11\nbig=101 102 103 104\nsum=410\nmix=3 12 2.75\nfill=15 18\nvec=15 18\n"
+    );
+}
+
+const FOREIGN4_SRC: &str = r#"
+use std::ffi::{c_char, CStr};
+
+#[link(name = "LIBPATH")]
+extern "C" {
+    fn sparagmos_fix_greeting() -> *mut c_char;
+    fn sparagmos_fix_static_word() -> *const c_char;
+    fn sparagmos_fix_bytes4() -> *mut u8;
+    fn sparagmos_fix_write_bytes(dst: *mut u8, n: u64);
+    fn free(p: *mut std::ffi::c_void);
+}
+
+fn main() {
+    unsafe {
+        let g = sparagmos_fix_greeting();
+        println!("greet={}", CStr::from_ptr(g).to_str().unwrap());
+        free(g as *mut std::ffi::c_void);
+        println!("freed");
+        let s = sparagmos_fix_static_word();
+        println!("static={}", CStr::from_ptr(s).to_str().unwrap());
+        let q = sparagmos_fix_bytes4();
+        let slice = std::slice::from_raw_parts(q, 4);
+        println!("bytes={:?}", slice);
+        free(q as *mut std::ffi::c_void);
+        let mut local = [0u8; 6];
+        sparagmos_fix_write_bytes(local.as_mut_ptr(), 6);
+        println!("local={:?}", local);
+    }
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_foreign_memory() {
+    if !cfg!(unix) {
+        return;
+    }
+    // Foreign memory (increment P3-4): pointers a real
+    // call returns that name no guest allocation are
+    // registered as foreign extents — a host-heap string
+    // the guest reads through `CStr` and releases with
+    // the modelled `free` (routed to the host `free` by
+    // ownership), a library static the guest reads, a
+    // host-heap buffer the guest reads as a slice — and
+    // a byte-buffer write into a guest local, whose
+    // extent the call-site marking records. The expected
+    // lines are the native run's.
+    let dir = temp_dir("real-ffi-foreign4");
+    let Some(lib_path) = build_fixture4(&dir) else {
+        return;
+    };
+    let src = FOREIGN4_SRC.replace(
+        "LIBPATH",
+        &lib_path.display().to_string(),
+    );
+    let out = run_real_ffi("real-ffi-foreign4-run", &src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "real FFI foreign-memory probe must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "greet=hello-ffi\nfreed\nstatic=static-word\nbytes=[255, 254, 253, 252]\nlocal=[1, 8, 15, 22, 29, 36]\n"
+    );
+}
+
+const ENUM_SRC: &str = r#"
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub enum Probe {
+    A(u16),
+    B(u16),
+}
+
+extern "C" {
+    fn sparagmos_enum_probe() -> Probe;
+}
+
+fn main() {
+    let p = unsafe { sparagmos_enum_probe() };
+    println!("probe={:?}", std::mem::discriminant(&p));
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_enum_by_value_declines() {
+    if !cfg!(unix) {
+        return;
+    }
+    // An enum by value stays unserved in P3-4: its tag
+    // shares storage with the payload, which a libffi
+    // field list does not express, so the eligibility
+    // check declines it with the named not-a-shape error
+    // before any resolution happens.
+    let out = run_real_ffi("real-ffi-enum", ENUM_SRC);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
     assert!(
-        stderr.contains("is not a scalar the real path serves"),
-        "the not-a-scalar error must be reported; stderr={stderr}"
+        stderr.contains("not a shape the real path serves"),
+        "the not-a-shape error must be reported; stderr={stderr}"
     );
 }
 

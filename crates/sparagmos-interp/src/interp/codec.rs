@@ -1230,6 +1230,73 @@ impl<'p> Codec<'p> {
         })
     }
 
+    /// The size of a type, for the real FFI path's
+    /// marshalling (phase 3, increment P3-4): the
+    /// codec's own size table, the one its loads and
+    /// stores price by.
+    pub(crate) fn size_of(&self, ty: &Ty) -> Option<u64> {
+        self.ty_size(ty)
+    }
+
+    /// The alignment of a type (see [`Self::size_of`]).
+    pub(crate) fn align_of(&self, ty: &Ty) -> Option<u64> {
+        self.ty_align(ty)
+    }
+
+    /// The fields of an aggregate type as `(offset,
+    /// size, field type)` triples in offset order, for
+    /// the real FFI path's libffi type construction
+    /// (phase 3, increment P3-4): a tuple's recorded
+    /// layout, an array's elements at their stride, a
+    /// single-variant ADT's recorded field layouts and
+    /// types. `None` for a non-aggregate, an enum or
+    /// union (their tag and payload share storage in
+    /// ways a field list does not express), or a field
+    /// whose type the conversion did not record.
+    pub(crate) fn aggregate_fields(
+        &self,
+        ty: &Ty,
+    ) -> Option<Vec<(u64, u64, Ty)>> {
+        match ty {
+            Ty::Tuple(ts) => {
+                let (offsets, _) = self.tuple_layout(ts)?;
+                ts.iter()
+                    .zip(offsets.iter())
+                    .map(|(t, &(off, size))| Some((off, size, t.clone())))
+                    .collect()
+            }
+            Ty::Array(elem, n) => {
+                let size = self.ty_size(elem)?;
+                (0..*n)
+                    .map(|i| Some((i * size, size, (**elem).clone())))
+                    .collect()
+            }
+            Ty::Adt(name) => {
+                if self.is_union(name) {
+                    return None;
+                }
+                let key = self.layout_key(name)?;
+                let variants = adt_field_tys_of(self.program, name)?;
+                if variants.len() != 1 {
+                    return None;
+                }
+                let rows = self.program.adt_field_layouts.get(&key)?.first()?;
+                let tys = variants.first()?;
+                if rows.len() != tys.len() {
+                    return None;
+                }
+                let mut fields: Vec<(u64, u64, Ty)> =
+                    Vec::with_capacity(rows.len());
+                for (i, &(off, size)) in rows.iter().enumerate() {
+                    fields.push((off, size, tys.get(i)?.as_ref()?.clone()));
+                }
+                fields.sort_by_key(|&(off, _, _)| off);
+                Some(fields)
+            }
+            _ => None,
+        }
+    }
+
     /// The layout of a tuple type: `(offset, size)` per
     /// field and the total size. The compiler's recorded
     /// layout comes first (see

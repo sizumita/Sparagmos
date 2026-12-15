@@ -12467,6 +12467,18 @@ impl<'a> Interpreter<'a> {
                         self.free_alloc(*id);
                     }
                 }
+                if let Value::Ref(RefTarget::Address(addr)) = ptr {
+                    // A foreign extent a real FFI call
+                    // returned (phase 3, increment P3-4):
+                    // its release routes to the host
+                    // `free` when the extent is host-heap
+                    // memory, and is declined (the extent
+                    // stands) when it is storage that is
+                    // never freed. Any other address
+                    // names no extent and keeps the
+                    // standing answer.
+                    self.free_foreign_pointer(*addr);
+                }
                 Ok(Value::Unit)
             }
             Builtin::LibcRealloc => {
