@@ -2919,3 +2919,418 @@ fn run_mode_tool_interception_dual_form_binding() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "dual form guest ok\n", "stderr={stderr}");
 }
+
+const DESIGNATED_BINDING_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write(
+        "my_lib.rs",
+        "#![crate_type = \"lib\"]\npub fn value() -> u32 { 11 }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["-L", ".", "--crate-type", "rlib", "my_lib.rs"]);
+    assert!(
+        out.status.success(),
+        "lib build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A 2018-path consumer: no `extern crate` item anywhere;
+    // the crate is named only in a path. The explicit
+    // `--extern` designation alone must put the designated
+    // build in the compilation's extern prelude (without it
+    // this fails with E0433).
+    std::fs::write(
+        "main.rs",
+        "fn main() { assert_eq!(my_lib::value(), 11); }\n",
+    )
+    .unwrap();
+    let out = compile(
+        &rustc,
+        &[
+            "--edition=2021",
+            "main.rs",
+            "--extern",
+            "my_lib=libmy_lib.rlib",
+            "-L",
+            ".",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "designated consumer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    println!("designated binding guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_designated_binding_binds_path_consumer() {
+    let dir = temp_dir("tool-designated-binding");
+    let src = fixture(&dir, "designated_binding_guest.rs", DESIGNATED_BINDING_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "designated binding guest ok\n", "stderr={stderr}");
+}
+
+const PATHLESS_EXTERN_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // One build standing in both linkable forms.
+    std::fs::write("bar.rs", "pub fn value() -> u32 { 5 }\n").unwrap();
+    let out = compile(
+        &rustc,
+        &["-L", ".", "bar.rs", "--crate-type", "rlib", "--crate-type", "dylib"],
+    );
+    assert!(
+        out.status.success(),
+        "bar build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::write(
+        "main.rs",
+        "extern crate bar;\nfn main() { assert_eq!(bar::value(), 5); }\n",
+    )
+    .unwrap();
+
+    // A pathless `--extern <name>`: the compiler resolves
+    // the name against the search directories, exactly as a
+    // native invocation does (forwarding the bare name to a
+    // session with nothing to resolve it against fails with
+    // E0786 on the placeholder).
+    let out = compile(&rustc, &["--edition=2021", "main.rs", "--extern", "bar", "-L", "."]);
+    assert!(
+        out.status.success(),
+        "pathless consumer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // With `-Cprefer-dynamic` the dynamic form is the one
+    // the resolution binds.
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "main.rs", "--extern", "bar", "-Cprefer-dynamic", "-L", "."],
+    );
+    assert!(
+        out.status.success(),
+        "pathless prefer-dynamic consumer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A valued binding for the same name beats the pathless
+    // form.
+    let out = compile(
+        &rustc,
+        &[
+            "--edition=2021",
+            "main.rs",
+            "--extern",
+            "bar=libbar.rlib",
+            "--extern",
+            "bar",
+            "-L",
+            ".",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "valued+pathless consumer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    println!("pathless extern guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_pathless_extern_resolves() {
+    let dir = temp_dir("tool-pathless-extern");
+    let src = fixture(&dir, "pathless_extern_guest.rs", PATHLESS_EXTERN_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "pathless extern guest ok\n", "stderr={stderr}");
+}
+
+const SDYLIB_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write(
+        "libr.rs",
+        "#![feature(export_stable)]\n#![crate_type = \"sdylib\"]\n#[export_stable]\npub mod m {\n    #[repr(C)]\n    pub struct S { pub x: i32 }\n    pub extern \"C\" fn foo1(x: S) -> i32 { x.x }\n}\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2015", "-L", ".", "libr.rs"]);
+    assert!(
+        out.status.success(),
+        "sdylib build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The build's library file carries the dynamic-library
+    // name, not an rlib name.
+    assert!(
+        std::path::Path::new("liblibr.so").exists(),
+        "sdylib library file missing"
+    );
+
+    // The consumer binds the crate through its interface,
+    // as a native consumer does.
+    std::fs::write(
+        "app.rs",
+        "extern crate libr;\nuse libr::m;\nfn main() { let _s = m::S { x: 3 }; let _f = m::foo1; }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2015", "-L", ".", "app.rs"]);
+    assert!(
+        out.status.success(),
+        "sdylib consumer failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    println!("sdylib guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_sdylib_build_and_consumer() {
+    let dir = temp_dir("tool-sdylib");
+    let src = fixture(&dir, "sdylib_guest.rs", SDYLIB_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "sdylib guest ok\n", "stderr={stderr}");
+}
+
+const PRINT_WITH_DEP_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write(
+        "bar.rs",
+        "#[no_mangle] pub extern \"C\" fn my_bar_add(l: i32, r: i32) -> i32 { l + r }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["-L", ".", "bar.rs", "--crate-type", "rlib"]);
+    assert!(
+        out.status.success(),
+        "bar build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // An informational invocation is still answered only
+    // after its input's dependencies resolve: the `extern
+    // crate` scan must bind the recorded build for these
+    // invocations too (without it this fails with E0786 on
+    // the placeholder).
+    std::fs::write(
+        "foo.rs",
+        "extern crate bar;\n#[no_mangle] pub extern \"C\" fn my_foo_add(l: i32, r: i32) -> i32 { bar::my_bar_add(l, r) }\n",
+    )
+    .unwrap();
+    let out = compile(
+        &rustc,
+        &["-L", ".", "foo.rs", "--crate-type", "staticlib", "--print", "native-static-libs"],
+    );
+    assert!(
+        out.status.success(),
+        "--print native-static-libs failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    std::fs::write(
+        "main.rs",
+        "extern crate bar;\nfn main() { assert_eq!(bar::my_bar_add(1, 2), 3); }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["-L", ".", "main.rs", "-Clto", "--print", "link-args"]);
+    assert!(
+        out.status.success(),
+        "--print link-args failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    println!("print with dep guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_print_binds_scanned_dependencies() {
+    let dir = temp_dir("tool-print-dep");
+    let src = fixture(&dir, "print_with_dep_guest.rs", PRINT_WITH_DEP_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "print with dep guest ok\n", "stderr={stderr}");
+}
+
+const LS_INSPECTION_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn compile_in(rustc: &str, dir: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+fn texts_differ(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    if a.len() != b.len() {
+        return true;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write(
+        "foo.rs",
+        "#![crate_type = \"rlib\"]\npub fn z() -> i32 { 3 }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["-L", ".", "--emit", "link", "foo.rs"]);
+    assert!(
+        out.status.success(),
+        "foo build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::path::Path::new("libfoo.rlib").exists(), "rlib missing");
+
+    // The input of this invocation is the build's own
+    // placeholder file: the inspection is answered from a
+    // real rebuild of the recorded crate, on stdout.
+    let out = compile(&rustc, &["-Zls=root", "libfoo.rlib"]);
+    assert!(
+        out.status.success(),
+        "-Zls failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("name foo"), "listing lacks the crate name");
+    assert!(text.contains("hash "), "listing lacks the crate hash");
+
+    // The same build inspected twice reports the same listing.
+    let out = compile(&rustc, &["-Zls=root", "libfoo.rlib"]);
+    assert!(out.status.success());
+    let text2 = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(!texts_differ(&text, &text2), "inspection is not deterministic");
+
+    // A build that dropped the metadata crate hash reports a
+    // different listing: the rebuild replays the producing
+    // invocation's own arguments.
+    let out = compile(
+        &rustc,
+        &["-L", ".", "--emit", "link", "foo.rs", "-Zmetadata-crate-hash=no"],
+    );
+    assert!(
+        out.status.success(),
+        "alt build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = compile(&rustc, &["-Zls=root", "libfoo.rlib"]);
+    assert!(
+        out.status.success(),
+        "alt -Zls failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text3 = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(texts_differ(&text, &text3), "metadata-crate-hash=no listing did not move");
+
+    println!("ls inspection guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_ls_inspection_on_built_artifact() {
+    let dir = temp_dir("tool-ls-inspection");
+    let src = fixture(&dir, "ls_inspection_guest.rs", LS_INSPECTION_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "ls inspection guest ok\n", "stderr={stderr}");
+}
