@@ -10518,6 +10518,23 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // Foreign extents (real FFI, phase 3 increment
+        // P3-4): a host-owned extent a real call
+        // returned, registered at its host address; the
+        // position resolves to the extent's allocation,
+        // exactly as a heap allocation's does.
+        if let Some((base, id, _size)) = self.foreign_extent_at(addr) {
+            let off = addr - base;
+            let projection = if off > 0 {
+                vec![RefProj::ByteOffset(off as i128)]
+            } else {
+                Vec::new()
+            };
+            return Some(Resolved::Alloc {
+                id,
+                projection,
+            });
+        }
         None
     }
 

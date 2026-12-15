@@ -1569,6 +1569,43 @@ impl GuestMemory {
         Ok(out)
     }
 
+    /// Register a foreign extent: memory the host owns
+    /// (a real FFI call's returned buffer, a loaded
+    /// library's static storage), at its real host
+    /// address, so the byte model can read and write it
+    /// like any other extent. Unlike
+    /// [`Self::register_extent`] the address is not
+    /// inside any guest region — the memory is the
+    /// host process's own mapping, which this process
+    /// shares — so the only check is overlap with a
+    /// live entry. The extent is registered fully
+    /// initialised: its bytes are real host bytes the
+    /// host wrote before the guest received the
+    /// address. Returns false when a live entry already
+    /// overlaps the span.
+    pub(crate) fn register_foreign_extent(&mut self, addr: u64, size: u64) -> bool {
+        if size == 0 || self.any_entry_overlaps(addr, size) {
+            return false;
+        }
+        let mut entry = AllocEntry::new(size, 1, DefaultState::Uninit);
+        entry.init = std::rc::Rc::new(vec![(0, size)]);
+        self.extents.insert(addr, entry);
+        true
+    }
+
+    /// Remove an extent registered with
+    /// [`Self::register_extent`] or
+    /// [`Self::register_foreign_extent`], by base
+    /// address: the span denotes nothing from here on.
+    /// Returns whether an entry stood there.
+    pub(crate) fn unregister_extent(&mut self, addr: u64) -> bool {
+        let removed = self.extents.remove(&addr).is_some();
+        if removed {
+            self.entry_hint.set(None);
+        }
+        removed
+    }
+
     /// Write `bytes` at `addr` and mark the range initialised
     /// in the owning allocation's init map.
     pub(crate) fn write_bytes(&mut self, addr: u64, bytes: &[u8]) -> InterpResult<()> {
