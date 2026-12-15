@@ -11,15 +11,15 @@ Sparagmos の目標は「Rust 1.100.0 を 99% のレベルで実行できるこ�
 |---|---|
 | 1. MIR バリアント網羅率 | 77.5% (実装済み 31 / 母数 40) |
 | 2(a). 自前コーパスのパス率 | 100% (47 / 47) |
-| 2(b). rustc テストスイート部分集合のパス率 | 88.651% (パス 22,107 / 母数 24,937 の全母数換算) |
+| 2(b). rustc テストスイート部分集合のパス率 | 89.630% (パス 22,351 / 母数 24,937 の全母数換算) |
 | 2(c). rustc 自体の実行 | 未着手 |
 | 参考. コーパスの JIT 経路パス率 | 100% (47 / 47) |
-| 3. std 機能網羅率 | 98.453% (1,718 / 1,745) |
-| 4. テストスイート全体の JIT パス率 | 69.812% (17,409 / 24,937) |
+| 3. std 機能網羅率 | 98.336% (1,714 / 1,743) |
+| 4. テストスイート全体の JIT パス率 | 70.269% (17,523 / 24,937) |
 
-現在の実測値は、Official Measurement run 46130581325 (main ヘッド
-`dd6ed868`) の結果です。この値は run 46126779916 で確定し、
-run 46128372340 と run 46130581325 でもレコード単位で同一でした。
+現在の実測値は、Official Measurement run 49575746211 (main ヘッド
+`bd90f321`) の結果です。この値は前回の確定値 (run 49562280601)
+ともレコード単位で同一でした。
 指標2(b) は母数 24,937 件の全件を判定できました
 (詳細は指標2(b) の節)。
 
@@ -95,64 +95,36 @@ FFI を含むテスト、補助ファイルやビルドステップを要する�
 
 | 判定種別 | 件数 | 判定済み | 現在のパス |
 |---|---|---|---|
-| 実行 (exec) | 4,149 | 4,149 | 3,953 (95.276%) |
-| コンパイル時検証 (compile-check) | 18,332 | 18,332 | 17,923 (97.769%) |
-| 手順 (procedure / run-make) | 551 | 551 | 90 (16.334%) |
-| デバッガ実行 (exec-debugger) | 170 | 170 | 141 (82.941%) |
+| 実行 (exec) | 4,149 | 4,149 | 4,040 (97.373%) |
+| コンパイル時検証 (compile-check) | 18,332 | 18,332 | 18,054 (98.484%) |
+| 手順 (procedure / run-make) | 551 | 551 | 108 (19.601%) |
+| デバッガ実行 (exec-debugger) | 170 | 170 | 149 (87.647%) |
 | rustdoc 検証 | 1,735 | 1,735 | 0 |
-| 合計 | 24,937 | 24,937 | **22,107** |
+| 合計 | 24,937 | 24,937 | **22,351** |
 
-パス率は全母数換算で **88.651%** (22,107 / 24,937) です。パスして
-いないのは 2,830 件で、全て判定済みの失敗です (種別ごとの残りは、
-実行 196、コンパイル時検証 409、rustdoc 検証 1,735、手順 461、
-デバッガ実行 29)。
+パス率は全母数換算で **89.630%** (22,351 / 24,937) です。パスして
+いないのは 2,586 件で、全て判定済みの失敗です (種別ごとの残りは、
+実行 109、コンパイル時検証 278、rustdoc 検証 1,735、手順 443、
+デバッガ実行 21)。
 
 #### Windows クラスの判定について
 
-Windows 両クラス (windows-msvc 72 件、windows-gnu 9 件、計 81 件)
+Windows 両クラス (windows-msvc 73 件、windows-gnu 9 件、計 82 件)
 は、ネイティブの Windows ランナー上でビルドしたドライバで判定して
-います。今回の計測では 81 件すべてを判定できました。windows-gnu の
-9 件は全て失敗として判定されています。手順の 6 件
-(`tests/run-make/mingw-export-call-convention`、
-`tests/run-make/raw-dylib-custom-dlltool`、
-`tests/run-make/windows-gnu-corrupt-drective`、
-`tests/run-make/compiler-rt-works-on-mingw`、
-`tests/run-make/raw-dylib-cross-compilation`、
-`tests/run-make/raw-dylib-whitespace`) はいずれも stage-3 の
-サポートビルド失敗、コンパイル時検証の 2 件
-(`tests/ui/linkage-attr/raw-dylib/windows/dlltool-failed.rs`、
-`tests/ui/linkage-attr/raw-dylib/windows/invalid-dlltool.rs`) は
-失敗すべきテストでの compiler crash、rustdoc 検証の 1 件
-(`tests/rustdoc-json/targets/x86_64_pc_windows_gnu.rs`) は
-未試行 (stage-4 のチェッカーツール) です。
+います。今回の計測では windows-msvc の 73 件のうち 33 件がパスし、
+windows-gnu の 9 件はパス 0 件でした。
 
 #### 前回確定値との差分
 
-前回の確定値 (run 46121037139) との差分は gain 4 / loss 1 です。
-gain は unsafe-binder のコンパイル時検証 4 件
-(`tests/mir-opt/gvn_on_unsafe_binder.rs`、
-`tests/ui/unsafe-binders/cat-projection.rs`、
-`tests/ui/unsafe-binders/expr.rs`、
-`tests/ui/unsafe-binders/unsafe-binders-debuginfo.rs`) で、
-PR #992 (wrap/unwrap の identity bodies) によるものです。
-loss は `tests/ui/packed/packed-struct-drop-aligned.rs`
-(実行、終了コード不一致) の 1 件です。判定が変わらない
-バケット移動は、`tests/debuginfo/unsafe-binders.rs`
-(デバッガ実行) が「変換未完 (デバッガセッション)」から
-「デバッガ出力の不一致」へ移った 1 件です。
-`tests/ui-fulldeps/run-compiler-twice.rs` (実行) は既知の
-不安定レコードで、バケットが timeout とメモリ律速の間を
-行き来しています (現行の run では timeout)。
-
-以前にトリアージ済みの
-`tests/ui/layout/layout-cycle.rs`、
-`tests/ui/layout/post-mono-layout-cycle.rs` (共に
-コンパイル時検証)、`tests/ui/impl-trait/example-calendar.rs`
-(実行)、`tests/ui/imports/ambiguous-reachable.rs`
-(コンパイル時検証) は引き続きパスしています。
-`tests/ui/recursion/recursion_limit/zero-overflow.rs`
-(コンパイル時検証、根因のギャップは Issue #509 に記録済み)
-は今回も同じバケットで失敗したままです。
+前回の確定値 (run 49562280601) との差分は gain 0 / loss 0 で、
+全レコードが同一の判定でした。run 49562280601 では
+PR #1301 (ツール横取りの出力命名) により、その前の
+run 49550308718 に対して gain 8 / loss 2 があり、loss の 2 件
+(`tests/run-make/lto-linkage-used-attr`、
+`tests/run-make/mixing-deps`、いずれも手順) は Issue #1303
+として記録され、修正 (PR #1304) が進行中です。
+run 49550308718 では PR #1300 (DirEntry::file_type) により
+gain 3 / loss 0 がありました。
 
 #### パスの定義
 
@@ -184,11 +156,14 @@ loss は `tests/ui/packed/packed-struct-drop-aligned.rs`
   1.100.0 ツールチェン (チャネルは stable、リリースビルド
   構成) に対して compiletest と同じ方法で評価します。各
   レコードは、ホストモデルが認める最初のクラス
-  (linux-x86_64 / linux-aarch64 / darwin-aarch64 /
-  darwin-x86_64 / windows-msvc / windows-gnu) に割り当て
-  られ、そのクラスの CI ランナー上で判定されます。どの
-  クラスも認めないレコードは Linux クラスに残り、試行せず
-  失敗として数えます (バケット「環境外」)。残るのはホスト
+  (linux-x86_64 / linux-aarch64 / windows-msvc /
+  windows-gnu) に割り当てられ、そのクラスの CI ランナー上で
+  判定されます。darwin クラスは有効化されていません。
+  macOS ホストだけが認めるレコードと、どのクラスも認めない
+  レコードは Linux クラスに残り、試行せず失敗として数えます
+  (バケット「環境外」)。darwin のみの 5 件が失敗として
+  固定されるため、指標2(b) の構成上の上限は
+  24,932 / 24,937 = 99.980% です。残るのはホスト
   の属性ではない前提 (他ターゲットへのコンパイル条件、
   nightly チャネル、debug assertions / Enzyme / offload を
   有効化した rustc ビルド、ホストターゲットの未対応
@@ -218,7 +193,7 @@ by-value 反復 (IntoIter) も要素型ごとのレイアウトで実行でき�
 
 出現ベースで定義します。指標2のプログラム群 (自前コーパス + テスト
 部分集合の stage-1 候補) の変換済み MIR に実際に呼び出し先として現れる
-`std` / `core` / `alloc` の関数パスの集合が母数です。現在 **1,745** 件。
+`std` / `core` / `alloc` の関数パスの集合が母数です。現在 **1,743** 件。
 変換できるプログラムが増えると現れるパスも増えるため、母数は測定ごとに
 動き得ます。
 
@@ -226,13 +201,9 @@ by-value 反復 (IntoIter) も要素型ごとのレイアウトで実行でき�
 
 あるパスへの呼び出しがインタプリタで実行可能であること。すなわち、
 変換済みプログラムにその関数の本体が含まれるか、インタプリタの
-ビルトインとして解決できること。現在 **1,718 / 1,745 (98.453%)**。
-全プログラムで本体が揃うことを要求する厳密値では 1,702 / 1,745 (97.536%)
-です。母数は run 46115245830 で 1,746 から離脱1・追加0 で
-1,745 になりました。離脱した
-`std::iter::adapters::chain::and_then_or_clear` は実行可能
-(厳密でも実行可能) だった項目で、分子と厳密値もそれぞれ
-1件ずつ減っています。共通する項目の flip は 0 件です。
+ビルトインとして解決できること。現在 **1,714 / 1,743 (98.336%)**。
+全プログラムで本体が揃うことを要求する厳密値では 1,698 / 1,743
+(97.418%) です。
 
 ## 指標4: テストスイート全体の JIT パス率
 
@@ -252,26 +223,14 @@ procedure / exec-debugger / rustdoc のレコードは現在 JIT 経路では
 
 ### 現在値
 
-**17,409 / 24,937 (69.812%)**。内訳はコンパイル時検証
-15,906 / 18,332、実行 1,503 / 4,149 で、procedure / exec-debugger /
-rustdoc の nature は 0 件です。前回の確定値 (run 46121037139) との
-差分は gain 3 / loss 0 です。gain は unsafe-binder の 3 件
-(`tests/mir-opt/gvn_on_unsafe_binder.rs`、
-`tests/ui/unsafe-binders/expr.rs`、
-`tests/ui/unsafe-binders/unsafe-binders-debuginfo.rs`、いずれも
-コンパイル時検証) で、指標2(b) の gain のうち JIT 経路でも
-反転したものです。残る 1 件
-(`tests/ui/unsafe-binders/cat-projection.rs`) は指標2(b) では
-パスしましたが、JIT 経路では JIT ロワリング未対応 (その他) で
-引き続き失敗しています。`tests/ui/sized/coinductive-1.rs` と
-`tests/ui/sized/coinductive-1-gat.rs` (共にコンパイル時検証、
-JIT ロワリング未対応 (その他)) と
-`tests/ui/sized/coinductive-2.rs` (実行、
-「変換済み本体を持たない関数への呼び出し」) も引き続き
-失敗しています。主な失敗要因は、JIT ロワリング未対応 (その他) と、
-変換済み本体を持たない関数への呼び出しです。この値は、未対応の
-呼び出しを到達時点で失敗するトラップとして下げ、String をヒープ
-機構で処理する現在の jit-compile の意味論のもとで測ったものです。
+**17,523 / 24,937 (70.269%)**。内訳はコンパイル時検証
+16,010 / 18,332、実行 1,513 / 4,149 で、procedure / exec-debugger /
+rustdoc の nature は 0 件です。前回の確定値 (run 49562280601) との
+差分は gain 0 / loss 0 です。主な失敗要因は、変換済み本体を
+持たない関数への呼び出しと、JIT ロワリング未対応 (その他) です。
+この値は、未対応の呼び出しを到達時点で失敗するトラップとして
+下げ、String をヒープ機構で処理する現在の jit-compile の意味論の
+もとで測ったものです。
 
 JIT 化の実装作業は、指標1・2・3 が 99% に達してから行います。
 それまでは計測とベースライン報告のみです。
@@ -280,11 +239,18 @@ JIT 化の実装作業は、指標1・2・3 が 99% に達してから行いま�
 
 実行モデルとカバレッジに影響する、現在の制限をまとめます。
 
-- フラットなバイトアドレスメモリを持ちません。参照は値のツリーへの
-  パスで表現されます。このため `UnsafeCell::get()` のような生ポインタ
-  経由のアクセスの一部形状は、ポインタ先のスカラではなく ADT 全体を
-  返します。
-- ファイルシステムと環境変数の読み取りはモデル化していません。
+- ゲストメモリは実アドレスのバイトアドレス空間で、値とバイト列の
+  変換は単一の Codec が担います (実行モデル移行フェーズ1)。
+  std 自体の MIR を実行し (フェーズ2)、ビルトインとして残るのは
+  shim 境界 (アロケータ、panic/unwind の入口、TLS とスレッド、
+  intrinsic、libc の syscall 層) と、設計上恒久の
+  `PanicAlreadyBorrowed` 1 種だけです。実 FFI は opt-in
+  (`--real-ffi`、既定オフ) で有効化されます (フェーズ3)。
+  それでも表現形の不一致が残る形状は、個別レコードの失敗として
+  現れます。
+- ファイルシステムは実 libc リーフ経由で実ファイルシステムに
+  当たります。一部の fs 面 (モデル化された DirEntry の symlink
+  メタデータ等) にはネイティブとの乖離が残ります。
   コマンドライン引数、標準出力・標準エラー、プロセス終了、時刻、
   スレッド (協調スケジューリング) はモデル化しています。
 - `static` のストレージはありますが、static の内部へのファット参照
