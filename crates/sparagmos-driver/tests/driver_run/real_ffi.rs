@@ -1,14 +1,17 @@
 use super::{fixture, run_driver, run_driver_extra, temp_dir, Command};
 
 // The real FFI path (phase 3, issue #1164, increments
-// P3-2 through P3-4): with the driver's `--real-ffi`
+// P3-2 through P3-5): with the driver's `--real-ffi`
 // option, a body-less foreign declaration the builtin
 // registry does not claim is served by a real call into
 // the host process's global symbol table, marshalled by
 // libffi from the declaration inventory (P3-1). P3-3
 // added named libraries (real dlopen / dlsym / dlerror);
 // P3-4 added aggregates by value and foreign memory
-// (materialise / copy-back, foreign extents). The path is
+// (materialise / copy-back, foreign extents). P3-5 added
+// variadic calls: the buffer-bound formatting family is
+// served for real, and stream-bound output stays on the
+// descriptor model. The path is
 // opt-in: without the option every fixture below keeps
 // its standing failure. The fixtures' expected outputs
 // are the native ones (each was checked against a native
@@ -317,18 +320,243 @@ fn main() {
 "#;
 
 #[test]
-fn run_mode_real_ffi_variadic_is_p3_5() {
+fn run_mode_real_ffi_variadic_absent_symbol_declines_at_resolution() {
     if !cfg!(unix) {
         return;
     }
-    // Variadic calls are increment P3-5: the eligibility
-    // check names them before any resolution happens.
+    // Variadic calls are increment P3-5: the declaration
+    // is eligible now, so the call reaches resolution and
+    // fails there (the probe symbol exists in no library)
+    // with the standing unknown-function error, not with
+    // an eligibility decline.
     let out = run_real_ffi("real-ffi-variadic", VARIADIC_SRC);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
     assert!(
-        stderr.contains("increment P3-5"),
-        "the P3-5 error must be reported; stderr={stderr}"
+        stderr.contains("unknown function"),
+        "resolution must be attempted; stderr={stderr}"
+    );
+    assert!(
+        !stderr.contains("P3-5"),
+        "no eligibility decline may remain; stderr={stderr}"
+    );
+}
+
+const SNPRINTF_SRC: &str = r#"
+use std::ffi::{c_char, CStr};
+
+extern "C" {
+    fn snprintf(buf: *mut u8, n: usize, fmt: *const u8, ...) -> i32;
+    fn sprintf(buf: *mut u8, fmt: *const u8, ...) -> i32;
+    fn sscanf(src: *const u8, fmt: *const u8, ...) -> i32;
+}
+
+fn show(buf: &[u8]) -> String {
+    unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) }
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+fn main() {
+    unsafe {
+        let mut buf = [0u8; 96];
+        let n = snprintf(
+            buf.as_mut_ptr(),
+            96,
+            b"%d|%ld|%u|%lu|%f|%c|%s\0".as_ptr(),
+            42i32,
+            -123456789i64,
+            4000000000u32,
+            9876543210u64,
+            2.5f64,
+            65i32,
+            b"tail\0".as_ptr(),
+        );
+        println!("n={} {}", n, show(&buf));
+        let m = snprintf(
+            buf.as_mut_ptr(),
+            96,
+            b"%d|%d|%f\0".as_ptr(),
+            -7i8 as i32,
+            60000u16 as i32,
+            1.25f32 as f64,
+        );
+        println!("m={} {}", m, show(&buf));
+        let t = snprintf(buf.as_mut_ptr(), 4, b"%s\0".as_ptr(), b"abcdefgh\0".as_ptr());
+        println!("t={} {}", t, show(&buf));
+        let s = sprintf(buf.as_mut_ptr(), b"[%05d]\0".as_ptr(), 42i32);
+        println!("s={} {}", s, show(&buf));
+        let q = snprintf(
+            buf.as_mut_ptr(),
+            96,
+            b"%d %ld %d\0".as_ptr(),
+            100i32,
+            20000000000i64,
+            300i32,
+        );
+        println!("q={} {}", q, show(&buf));
+        let r = snprintf(
+            buf.as_mut_ptr(),
+            96,
+            b"%f %d %f\0".as_ptr(),
+            1.5f64,
+            7i32,
+            2.5f64,
+        );
+        println!("r={} {}", r, show(&buf));
+        let o = snprintf(
+            buf.as_mut_ptr(),
+            96,
+            b"%d %d %d %d %d %d %d %d\0".as_ptr(),
+            1i32, 2i32, 3i32, 4i32, 5i32, 6i32, 7i32, 8i32,
+        );
+        println!("o={} {}", o, show(&buf));
+        let mut nw: i32 = 0;
+        let w = snprintf(
+            buf.as_mut_ptr(),
+            96,
+            b"%d%n\0".as_ptr(),
+            12345i32,
+            &mut nw as *mut i32,
+        );
+        println!("w={} {} nw={}", w, show(&buf), nw);
+        let mut x: i32 = 0;
+        let mut y: f64 = 0.0;
+        let mut word = [0u8; 8];
+        let k = sscanf(
+            b"123 4.5 hey\0".as_ptr(),
+            b"%d %lf %7s\0".as_ptr(),
+            &mut x as *mut i32,
+            &mut y as *mut f64,
+            word.as_mut_ptr(),
+        );
+        println!("k={} {} {} {}", k, x, y, show(&word));
+    }
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_snprintf_family_is_real() {
+    if !cfg!(unix) {
+        return;
+    }
+    // The buffer-bound formatting family (increment
+    // P3-5) is served for real through `ffi_prep_cif_var`:
+    // the callee's own `va_arg` walk reads the tail the
+    // guest passed (every promoted class, mixed-width
+    // sequences in both register classes, more integer
+    // arguments than the register file holds), and its
+    // writes land in the guest's buffers (the formatted
+    // bytes, the `%n` count, `sscanf`'s out-pointers).
+    // The expected lines are the native run's.
+    let out = run_real_ffi("real-ffi-snprintf", SNPRINTF_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "variadic formatting calls must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "n=51 42|-123456789|4000000000|9876543210|2.500000|A|tail\n\
+         m=17 -7|60000|1.250000\n\
+         t=8 abc\n\
+         s=7 [00042]\n\
+         q=19 100 20000000000 300\n\
+         r=19 1.500000 7 2.500000\n\
+         o=15 1 2 3 4 5 6 7 8\n\
+         w=5 12345 nw=5\n\
+         k=3 123 4.5 hey\n"
+    );
+}
+
+const PRINTF_SRC: &str = r#"
+extern "C" {
+    fn printf(fmt: *const u8, ...) -> i32;
+}
+
+fn main() {
+    unsafe {
+        printf(b"v=%d\0".as_ptr(), 42i32);
+    }
+    println!("done");
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_printf_stays_on_the_descriptor_model() {
+    if !cfg!(unix) {
+        return;
+    }
+    // Stream-bound variadic output (increment P3-5) is
+    // not rerouted to the driver's host descriptors: the
+    // eligibility check names the descriptor model, to
+    // whose captured streams the guest's output belongs.
+    let out = run_real_ffi("real-ffi-printf", PRINTF_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("descriptor model"),
+        "the stream-bound error must be reported; stderr={stderr}"
+    );
+}
+
+const VARIADIC_LIB_SRC: &str = r#"
+#[link(name = "LIBPATH")]
+extern "C" {
+    fn sparagmos_variadic_probe(x: i32, ...) -> i32;
+}
+
+fn main() {
+    println!("v={}", unsafe { sparagmos_variadic_probe(1, 2i32) });
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_variadic_named_library_declines_at_resolution() {
+    if !cfg!(unix) {
+        return;
+    }
+    // A variadic declaration naming a library is eligible
+    // the same way (increment P3-5): the call reaches
+    // resolution in that library and fails there (the
+    // fixture exports no such symbol) with the standing
+    // unknown-function error.
+    let dir = temp_dir("real-ffi-variadic-lib");
+    let Some(lib_path) = build_fixture4(&dir) else {
+        return;
+    };
+    let src = VARIADIC_LIB_SRC.replace(
+        "LIBPATH",
+        &lib_path.display().to_string(),
+    );
+    let out = run_real_ffi("real-ffi-variadic-lib-run", &src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("unknown function"),
+        "resolution must be attempted; stderr={stderr}"
+    );
+}
+
+#[test]
+fn run_mode_real_ffi_flag_off_variadic_keeps_standing_failure() {
+    if !cfg!(unix) {
+        return;
+    }
+    // Without the opt-in the variadic call keeps its
+    // standing failure (increment P3-5 changes nothing
+    // with the flag off): the run fails, naming the
+    // unserved function.
+    let dir = temp_dir("real-ffi-variadic-off");
+    let src = fixture(&dir, "case.rs", SNPRINTF_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("snprintf"),
+        "the standing failure must name the call; stderr={stderr}"
     );
 }
 

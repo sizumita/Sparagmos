@@ -15,10 +15,21 @@
 //! pass by value through a codec-stored image, pointees
 //! whose authoritative form is a value are materialised
 //! and copied back, and host-owned memory a call returns
-//! is registered as a foreign extent. Variadics (P3-5)
-//! and callback trampolines (P3-6) are later increments;
-//! a declaration needing one of them fails here with a
-//! named error, never with a fabricated answer.
+//! is registered as a foreign extent. Variadics are
+//! increment P3-5: a variadic call is prepared with
+//! `ffi_prep_cif_var`, the fixed prefix from the recorded
+//! signature and the tail marshalled from the guest's
+//! actual argument values under the C default promotions.
+//! The buffer-bound formatting family is served for real;
+//! the stream-bound output functions stay on the
+//! descriptor model by named error, because their output
+//! belongs to the guest's captured streams, not the
+//! driver's host descriptors; and the receiving side (a
+//! guest-defined variadic, a host-created `va_list`)
+//! stays on the interpreter's own va-list model. Callback
+//! trampolines (P3-6) are a later increment; a declaration
+//! needing one fails here with a named error, never with
+//! a fabricated answer.
 //!
 //! The rules the design fixes, and where they live here:
 //!
@@ -66,6 +77,70 @@ use crate::error::{InterpError, InterpResult};
 use crate::value::Value;
 #[cfg(unix)]
 use crate::value::RefTarget;
+
+/// The libffi type of one variadic tail value, under the
+/// C default argument promotions (increment P3-5). The
+/// tail has no recorded signature (the declaration
+/// records only the fixed prefix), so the type comes from
+/// the value the guest actually passes. A Rust guest has
+/// already applied the promotions in its own source
+/// (rustc rejects an unpromoted tail argument), and the
+/// interpreter's integer values are width-erased: a
+/// promoted integer occupies one word either way, and a
+/// callee's `va_arg` reads the width it expects from
+/// that word, so an integer tail value is marshalled as
+/// the 64-bit integer of its own signedness, a float as
+/// the double it already is (an `f32` value is stored as
+/// the exact double its promotion produces), and a
+/// reference as the pointer. Shapes with no promoted
+/// class have no type here and decline at the
+/// eligibility check: aggregates (no recorded type at
+/// the call), fat and trait-object references (two
+/// words, not a C pointer), a guest `va_list` (the
+/// receiving side, which stays on the interpreter's own
+/// va-list model), 128-bit floats, and integers beyond
+/// 64 bits.
+#[cfg(unix)]
+fn ffi_variadic_tail_type(value: &Value) -> Option<libffi::middle::Type> {
+    use libffi::middle::Type;
+    match value {
+        // `bool` promotes to `int`.
+        Value::Bool(_) => Some(Type::i32()),
+        Value::Int(v) => i64::try_from(*v).ok().map(|_| Type::i64()),
+        Value::Uint(v) => u64::try_from(*v).ok().map(|_| Type::u64()),
+        Value::Float(_) => Some(Type::f64()),
+        Value::Ref(_) => Some(Type::pointer()),
+        _ => None,
+    }
+}
+
+/// Whether the symbol a variadic declaration names (a
+/// recorded name, possibly carrying a version suffix) is
+/// one of the stream-bound formatting functions: the
+/// variadic output functions whose destination is a
+/// stream or descriptor the descriptor model owns
+/// (increment P3-5). Their buffer-bound siblings (the
+/// `snprintf` family) are not listed and are served for
+/// real; the `v*` spellings take a guest `va_list` as a
+/// fixed argument, so they are not variadic
+/// declarations at all.
+#[cfg(unix)]
+fn stream_bound_variadic(symbol: &str) -> bool {
+    let plain = symbol.split('@').next().unwrap_or(symbol);
+    matches!(
+        plain,
+        "printf"
+            | "fprintf"
+            | "dprintf"
+            | "wprintf"
+            | "fwprintf"
+            | "__printf_chk"
+            | "__fprintf_chk"
+            | "__dprintf_chk"
+            | "__wprintf_chk"
+            | "__fwprintf_chk"
+    )
+}
 
 /// Whether `symbol` must never be served by a real call,
 /// however it is declared (phase-3 design §5, plus the errno
@@ -650,10 +725,10 @@ impl<'a> Interpreter<'a> {
         addr: usize,
         arg_values: &[Value],
     ) -> InterpResult<Value> {
-        let (arg_types, ret_type) =
+        let (arg_types, ret_type, variadic) =
             self.check_real_ffi_sig(symbol, sig, arg_values)?;
         self.exec_real_ffi_resolved(
-            frames, symbol, sig, addr, arg_types, ret_type, arg_values,
+            frames, symbol, sig, addr, arg_types, ret_type, variadic, arg_values,
         )
     }
 
@@ -904,13 +979,20 @@ impl<'a> Interpreter<'a> {
 
     /// The eligibility of one recorded signature for the
     /// real path, shared by the declaration call and the
-    /// host-address call: variadics are a later
-    /// increment, only the C and system ABIs are served,
-    /// the arity must match the record, and every type
-    /// must have a libffi type — a scalar's, or an
-    /// aggregate's verified structure (increment P3-4).
-    /// Returns the libffi types the call is prepared
-    /// from.
+    /// host-address call: only the C and system ABIs are
+    /// served, the values must cover the signature, and
+    /// every fixed type must have a libffi type (a
+    /// scalar's, or an aggregate's verified structure,
+    /// increment P3-4). A variadic signature (increment
+    /// P3-5) is eligible when its fixed prefix is
+    /// non-empty (the variadic preparation needs the
+    /// anchor) and every tail value has a promoted class
+    /// (see [`ffi_variadic_tail_type`]); the stream-bound
+    /// formatting symbols decline by named error, staying
+    /// on the descriptor model. Returns the libffi types
+    /// the call is prepared from (the fixed prefix first,
+    /// then the tail) and, for a variadic call, the fixed
+    /// argument count the preparation anchors on.
     #[cfg(unix)]
     fn check_real_ffi_sig(
         &self,
@@ -920,12 +1002,22 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<(
         Vec<libffi::middle::Type>,
         libffi::middle::Type,
+        Option<usize>,
     )> {
         let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
-        if sig.c_variadic {
+        if sig.c_variadic && stream_bound_variadic(symbol) {
             return Err(named(format!(
-                "real FFI call to {symbol}: variadic calls are phase 3, \
-                 increment P3-5"
+                "real FFI call to {symbol}: stream-bound variadic \
+                 output stays on the descriptor model, to whose \
+                 captured streams the guest's output belongs; the \
+                 real path serves the buffer-bound variadics"
+            )));
+        }
+        if sig.c_variadic && sig.inputs.is_empty() {
+            return Err(named(format!(
+                "real FFI call to {symbol}: a variadic signature \
+                 with no fixed argument has no anchor for the \
+                 variadic preparation and is not served"
             )));
         }
         if sig.abi != "C" && sig.abi != "system" {
@@ -935,7 +1027,12 @@ impl<'a> Interpreter<'a> {
                 sig.abi
             )));
         }
-        if arg_values.len() != sig.inputs.len() {
+        let arity_ok = if sig.c_variadic {
+            arg_values.len() >= sig.inputs.len()
+        } else {
+            arg_values.len() == sig.inputs.len()
+        };
+        if !arity_ok {
             return Err(InterpError::type_mismatch(
                 format!("real FFI call to {symbol}"),
                 format!("{} arguments", sig.inputs.len()),
@@ -943,7 +1040,7 @@ impl<'a> Interpreter<'a> {
             ));
         }
         let codec = Codec::new(self.program());
-        let mut arg_types = Vec::with_capacity(sig.inputs.len());
+        let mut arg_types = Vec::with_capacity(arg_values.len());
         for ty in &sig.inputs {
             arg_types.push(self.ffi_type_of_full(&codec, ty).ok_or_else(|| {
                 named(format!(
@@ -954,6 +1051,26 @@ impl<'a> Interpreter<'a> {
                 ))
             })?);
         }
+        if sig.c_variadic {
+            for value in &arg_values[sig.inputs.len()..] {
+                if matches!(value, Value::FnPtr(_)) {
+                    return Err(named(format!(
+                        "real FFI call to {symbol}: a function pointer \
+                         in the variadic tail is a host callback, \
+                         phase 3, increment P3-6"
+                    )));
+                }
+                arg_types.push(ffi_variadic_tail_type(value).ok_or_else(|| {
+                    named(format!(
+                        "real FFI call to {symbol}: a variadic argument \
+                         of the form {} is not a shape the real path \
+                         serves (the promoted classes: integers, \
+                         doubles and pointers)",
+                        value.kind_name()
+                    ))
+                })?);
+            }
+        }
         let ret_ty = &sig.output;
         let ret_type = self.ffi_type_of_full(&codec, ret_ty).ok_or_else(|| {
             named(format!(
@@ -963,7 +1080,8 @@ impl<'a> Interpreter<'a> {
                  function pointers are phase 3, increment P3-6)"
             ))
         })?;
-        Ok((arg_types, ret_type))
+        let variadic = sig.c_variadic.then_some(sig.inputs.len());
+        Ok((arg_types, ret_type, variadic))
     }
 
     /// The invocation itself, reached once
@@ -982,7 +1100,7 @@ impl<'a> Interpreter<'a> {
     ) -> InterpResult<Value> {
         let symbol = decl.symbol.as_str();
         let sig = &decl.sig;
-        let (arg_types, ret_type) =
+        let (arg_types, ret_type, variadic) =
             self.check_real_ffi_sig(symbol, sig, arg_values)?;
         // Resolution, lazy and cached (section 3.2 of the
         // design): the recorded symbol may carry a version
@@ -1016,7 +1134,7 @@ impl<'a> Interpreter<'a> {
             }
         };
         self.exec_real_ffi_resolved(
-            frames, symbol, sig, addr, arg_types, ret_type, arg_values,
+            frames, symbol, sig, addr, arg_types, ret_type, variadic, arg_values,
         )
     }
 
@@ -1062,6 +1180,7 @@ impl<'a> Interpreter<'a> {
         addr: usize,
         arg_types: Vec<libffi::middle::Type>,
         ret_type: libffi::middle::Type,
+        variadic: Option<usize>,
         arg_values: &[Value],
     ) -> InterpResult<Value> {
         let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
@@ -1071,21 +1190,38 @@ impl<'a> Interpreter<'a> {
         // the uses needs `self` whole.)
         let mut plans: Vec<FfiArgPlan> = Vec::with_capacity(arg_values.len());
         let mut slots: Vec<FfiSlot> = Vec::with_capacity(arg_values.len());
-        for (i, (ty, value)) in sig.inputs.iter().zip(arg_values.iter()).enumerate() {
-            let (plan, slot) = self.ffi_arg_plan(
-                frames,
-                &Codec::new(self.program()),
-                symbol,
-                i,
-                ty,
-                value,
-            )?;
+        for (i, value) in arg_values.iter().enumerate() {
+            // The fixed prefix marshals by its recorded
+            // types; the variadic tail (increment P3-5)
+            // marshals from the values themselves, under
+            // the promotions the eligibility check typed
+            // them by.
+            let (plan, slot) = match sig.inputs.get(i) {
+                Some(ty) => self.ffi_arg_plan(
+                    frames,
+                    &Codec::new(self.program()),
+                    symbol,
+                    i,
+                    ty,
+                    value,
+                )?,
+                None => self.ffi_variadic_arg_plan(frames, symbol, value)?,
+            };
             plans.push(plan);
             slots.push(slot);
         }
         let args: Vec<libffi::middle::Arg> =
             slots.iter().map(FfiSlot::as_arg).collect();
-        let cif = libffi::middle::Cif::try_new(arg_types, ret_type).map_err(|_| {
+        // A variadic call is prepared with
+        // `ffi_prep_cif_var`, anchored on the fixed
+        // prefix's count (increment P3-5).
+        let cif = match variadic {
+            Some(fixed) => {
+                libffi::middle::Cif::try_new_variadic(arg_types, fixed, ret_type)
+            }
+            None => libffi::middle::Cif::try_new(arg_types, ret_type),
+        }
+        .map_err(|_| {
             named(format!(
                 "real FFI call to {symbol}: libffi declined the \
                  recorded signature"
@@ -1252,6 +1388,151 @@ impl<'a> Interpreter<'a> {
                 decl.symbol
             ),
         })
+    }
+
+    /// One variadic tail value's plan and slot
+    /// (increment P3-5): the value in the promoted shape
+    /// its libffi type (see [`ffi_variadic_tail_type`])
+    /// reads. The promoted scalars ride in their slots.
+    /// A pointer follows the fixed path's two routes
+    /// (increment P3-4): where the target is a root place
+    /// whose own declaration names the pointee type, the
+    /// materialise / copy-back route serves the
+    /// value-held shapes whose bytes are not the storage
+    /// the guest's reads observe; every other target
+    /// passes its address as-is (the phase-1 dividend),
+    /// because the width the callee reads or writes
+    /// through it is named by its format or protocol,
+    /// not by anything the call records, and the whole
+    /// allocation the address names is init-marked after
+    /// the call, the deliberate over-marking the design
+    /// fixes wherever a foreign write's extent is not
+    /// determined (frame storage has its own init record
+    /// and needs no mark).
+    #[cfg(unix)]
+    fn ffi_variadic_arg_plan(
+        &self,
+        frames: &[Frame],
+        symbol: &str,
+        value: &Value,
+    ) -> InterpResult<(FfiArgPlan, FfiSlot)> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        match value {
+            Value::Bool(b) => Ok((FfiArgPlan::Scalar, FfiSlot::I32(i32::from(*b)))),
+            Value::Int(v) => match i64::try_from(*v) {
+                Ok(v) => Ok((FfiArgPlan::Scalar, FfiSlot::I64(v))),
+                Err(_) => Err(named(format!(
+                    "real FFI call to {symbol}: a variadic integer \
+                     argument does not fit the 64-bit word the \
+                     promoted classes pass"
+                ))),
+            },
+            Value::Uint(v) => match u64::try_from(*v) {
+                Ok(v) => Ok((FfiArgPlan::Scalar, FfiSlot::U64(v))),
+                Err(_) => Err(named(format!(
+                    "real FFI call to {symbol}: a variadic integer \
+                     argument does not fit the 64-bit word the \
+                     promoted classes pass"
+                ))),
+            },
+            Value::Float(f) => Ok((FfiArgPlan::Scalar, FfiSlot::F64(*f))),
+            Value::Ref(RefTarget::Null) => Ok((
+                FfiArgPlan::Direct {
+                    addr: 0,
+                    mark: None,
+                },
+                FfiSlot::Ptr(std::ptr::null_mut()),
+            )),
+            Value::Ref(target) => {
+                let codec = Codec::new(self.program());
+                let pointee = self.tail_pointee_ty(frames, target);
+                if let Some(pointee) = &pointee {
+                    if let Ok(resolved) = self.deref_value(frames, value) {
+                        if let Some(plan) = self.materialise_plan(
+                            frames,
+                            &codec,
+                            resolved,
+                            pointee,
+                        ) {
+                            let scratch = plan.call_address().unwrap_or(0);
+                            return Ok((
+                                plan,
+                                FfiSlot::Ptr(scratch as *mut std::ffi::c_void),
+                            ));
+                        }
+                    }
+                }
+                let addr = self
+                    .target_address(frames, target, pointee.as_ref())
+                    .ok_or_else(|| {
+                        named(format!(
+                            "real FFI call to {symbol}: a variadic pointer \
+                             argument does not resolve to a host address"
+                        ))
+                    })?;
+                let mark = match &pointee {
+                    Some(pointee) => self.pointee_mark_extent(addr, pointee),
+                    None => self
+                        .memory
+                        .borrow()
+                        .allocation_info(addr)
+                        .map(|info| (info.base, info.size)),
+                };
+                Ok((
+                    FfiArgPlan::Direct { addr, mark },
+                    FfiSlot::Ptr(addr as *mut std::ffi::c_void),
+                ))
+            }
+            Value::FnPtr(_) => Err(named(format!(
+                "real FFI call to {symbol}: a function pointer in \
+                 the variadic tail is a host callback, phase 3, \
+                 increment P3-6"
+            ))),
+            other => Err(named(format!(
+                "real FFI call to {symbol}: a variadic argument of \
+                 the form {} is not a shape the real path serves \
+                 (the promoted classes: integers, doubles and \
+                 pointers)",
+                other.kind_name()
+            ))),
+        }
+    }
+
+    /// The pointee type of a variadic tail pointer, when
+    /// the target itself records it (increment P3-5): a
+    /// root place in a live frame, with no projection,
+    /// denotes its own local's storage, whose declared
+    /// type is the pointee's. A local with a recorded
+    /// element size denotes a sequence's buffer instead
+    /// (see [`Self::target_address`]), and every other
+    /// target (a projected place, an allocation, a
+    /// static, a bare address) records no type here: the
+    /// caller serves those by the direct route.
+    #[cfg(unix)]
+    fn tail_pointee_ty(&self, frames: &[Frame], target: &RefTarget) -> Option<Ty> {
+        let RefTarget::Place {
+            frame,
+            local,
+            projection,
+        } = target
+        else {
+            return None;
+        };
+        if !projection.is_empty() {
+            return None;
+        }
+        let frame = frames.iter().find(|f| f.id == *frame)?;
+        let body = self.program().get(&frame.func)?;
+        if body
+            .local_elem_sizes
+            .get(*local)
+            .copied()
+            .flatten()
+            .is_some()
+        {
+            return None;
+        }
+        body.local_tys.get(*local).cloned()
     }
 
     /// One argument's plan and slot: the guest value in
@@ -1854,6 +2135,70 @@ mod tests {
         for symbol in ["cos", "abs", "labs", "strcpy", "toupper", "pow", "strlen", "dlopen"] {
             assert!(!real_ffi_refused_symbol(symbol), "{symbol} must not be refused");
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stream_bound_variadics_are_the_stream_family() {
+        for symbol in [
+            "printf",
+            "fprintf",
+            "dprintf",
+            "wprintf",
+            "fwprintf",
+            "__printf_chk",
+            "__fprintf_chk",
+            "printf@GLIBC_2.2.5",
+        ] {
+            assert!(stream_bound_variadic(symbol), "{symbol} must be stream-bound");
+        }
+        for symbol in ["snprintf", "sprintf", "vsnprintf", "sscanf", "cos"] {
+            assert!(
+                !stream_bound_variadic(symbol),
+                "{symbol} must not be stream-bound"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn variadic_tail_types_are_the_promoted_classes() {
+        use libffi::middle::Type;
+        let raw = |v: &Value| {
+            ffi_variadic_tail_type(v).map(|t| t.as_raw_ptr())
+        };
+        // `bool` promotes to `int`; integers marshal at
+        // the 64-bit width of their own signedness;
+        // floats as doubles; references as pointers.
+        assert_eq!(raw(&Value::Bool(true)), Some(Type::i32().as_raw_ptr()));
+        assert_eq!(raw(&Value::Int(-5)), Some(Type::i64().as_raw_ptr()));
+        assert_eq!(
+            raw(&Value::Int(i64::MAX as i128)),
+            Some(Type::i64().as_raw_ptr())
+        );
+        assert_eq!(raw(&Value::Uint(7)), Some(Type::u64().as_raw_ptr()));
+        assert_eq!(raw(&Value::Float(1.5)), Some(Type::f64().as_raw_ptr()));
+        assert_eq!(
+            raw(&Value::Ref(RefTarget::Null)),
+            Some(Type::pointer().as_raw_ptr())
+        );
+        // Beyond the promoted classes: integers past 64
+        // bits, aggregates, fat references, a guest
+        // va_list, 128-bit floats and function pointers
+        // have no tail type.
+        assert_eq!(raw(&Value::Int(i128::MAX)), None);
+        assert_eq!(raw(&Value::Uint(u128::MAX)), None);
+        assert_eq!(raw(&Value::Tuple(vec![])), None);
+        assert_eq!(
+            raw(&Value::FatRef {
+                base: Box::new(Value::Int(0)),
+                len: 0,
+            }),
+            None
+        );
+        assert_eq!(raw(&Value::VaList(0)), None);
+        assert_eq!(raw(&Value::Float128(0)), None);
+        assert_eq!(raw(&Value::FnPtr(0)), None);
     }
 
     #[test]
