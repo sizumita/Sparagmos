@@ -66,6 +66,13 @@ struct ToolArtifact {
     /// the same configuration its build used, not merely
     /// against the same libraries.
     rustc_args: Vec<String>,
+    /// The `--emit` kinds the producing invocation spelled
+    /// (empty when it spelled none): the output kinds shape
+    /// the crate's recorded hash -- a build emitting both
+    /// `link` and `metadata` hashes differently from one
+    /// emitting `link` alone -- so the metadata-inspection
+    /// rebuild (see `ls_inspection_run`) replays them.
+    emit_kinds: Vec<String>,
     /// The identity (device and inode) of the placeholder
     /// file the producing invocation left at its output
     /// path, as it stood when the build recorded it: how a
@@ -107,6 +114,7 @@ fn cloned_artifact(a: &ToolArtifact) -> ToolArtifact {
         aux_specs: a.aux_specs.clone(),
         aux_pins: a.aux_pins.clone(),
         rustc_args: a.rustc_args.clone(),
+        emit_kinds: a.emit_kinds.clone(),
         file_id: a.file_id,
     }
 }
@@ -160,6 +168,85 @@ impl ToolRegistry {
             .iter()
             .find(|(p, _)| p == path)
             .map(|(_, a)| cloned_artifact(a))
+    }
+
+    /// The recorded artifact a pathless `--extern <name>`
+    /// denotes, resolved the way the compiler's own locator
+    /// resolves it: the `-L` directories in the order the
+    /// invocation spelled them, and within one directory the
+    /// form the invocation's link preference consumes first
+    /// (the rlib, then the shared library, then the rmeta;
+    /// with `-C prefer-dynamic` the shared library first). A
+    /// recorded file matches the name when it is spelled the
+    /// way the locator spells a candidate for the crate:
+    /// `lib<name>.<ext>`, or `lib<name>-<suffix>.<ext>` for a
+    /// build that carried an extra-filename suffix. Among
+    /// equally ranked candidates the most recently recorded
+    /// stands (a rebuilt crate's later build is the one its
+    /// directory now holds). `None` when no recorded artifact
+    /// matches: the name is then the session's own to resolve
+    /// (a sysroot crate above all).
+    fn artifact_for_pathless(
+        &self,
+        name: &str,
+        search_dirs: &[std::path::PathBuf],
+        prefer_dynamic: bool,
+    ) -> Option<ToolArtifact> {
+        let entries = self.entries.lock().unwrap();
+        let mut best: Option<(usize, u8, u8, usize, ToolArtifact)> = None;
+        for (dir_idx, dir) in search_dirs.iter().enumerate() {
+            for (rec_idx, (path, art)) in entries.iter().enumerate() {
+                if path.parent() != Some(dir.as_path()) {
+                    continue;
+                }
+                let Some(fname) = path.file_name().map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let Some(stem) = fname.strip_prefix(&format!("lib{name}")) else {
+                    continue;
+                };
+                let (exact, ext) = if let Some(e) = stem.strip_prefix('.') {
+                    (0u8, e)
+                } else if let Some(rest) = stem.strip_prefix('-') {
+                    match rest.rsplit_once('.') {
+                        Some((_, e)) => (1u8, e),
+                        None => continue,
+                    }
+                } else {
+                    continue;
+                };
+                let form = match ext {
+                    "rlib" => {
+                        if prefer_dynamic {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    "so" => {
+                        if prefer_dynamic {
+                            0
+                        } else {
+                            1
+                        }
+                    }
+                    "rmeta" => 2,
+                    _ => continue,
+                };
+                let better = match &best {
+                    None => true,
+                    Some((d, f, e, r, _)) => {
+                        (dir_idx, form, exact) < (*d, *f, *e)
+                            || ((dir_idx, form, exact) == (*d, *f, *e) && rec_idx > *r)
+                    }
+                };
+                if better {
+                    best = Some((dir_idx, form, exact, rec_idx, cloned_artifact(art)));
+                }
+            }
+        }
+        best.map(|(_, _, _, _, art)| art)
     }
 
     /// The artifact an execution of the file at `path` must
@@ -658,8 +745,10 @@ impl ToolRegistry {
             let Some((path, dep)) = consumed_form(artifact, &forms) else {
                 continue;
             };
-            if matches!(dep.crate_type.as_deref(), Some("dylib") | Some("cdylib"))
-                && !path.is_file()
+            if matches!(
+                dep.crate_type.as_deref(),
+                Some("dylib") | Some("cdylib") | Some("sdylib")
+            ) && !path.is_file()
             {
                 return Some(path);
             }
@@ -732,7 +821,7 @@ fn artifact_filename(
 ) -> String {
     match crate_type {
         "bin" => format!("{bin_base}{extra_filename}"),
-        "dylib" | "cdylib" | "proc-macro" => {
+        "dylib" | "cdylib" | "sdylib" | "proc-macro" => {
             format!("lib{crate_name}{extra_filename}.so")
         }
         "staticlib" => format!("lib{crate_name}{extra_filename}.a"),
@@ -946,7 +1035,10 @@ fn consumed_form(
     forms: &[(std::path::PathBuf, ToolArtifact)],
 ) -> Option<(std::path::PathBuf, ToolArtifact)> {
     let dynamic = forms.iter().find(|(_, a)| {
-        matches!(a.crate_type.as_deref(), Some("dylib") | Some("cdylib"))
+        matches!(
+            a.crate_type.as_deref(),
+            Some("dylib") | Some("cdylib") | Some("sdylib")
+        )
     });
     let static_form = forms.iter().find(|(_, a)| {
         matches!(
@@ -1059,6 +1151,205 @@ fn child_stream(stderr: &[u8]) -> Vec<u8> {
         }
     }
     out.into_bytes()
+}
+
+/// Serve a `-Zls` inspection whose input names a recorded
+/// artifact (see the call site in `tool_run`): rebuild the
+/// crate and its recorded dependencies with the real
+/// compiler into a scratch directory -- replaying the
+/// producing invocation's forwarded arguments and
+/// environment, since both can shape the crate hash the
+/// listing reports -- then let a conversion session inspect
+/// the real crate file. The session's report text is the
+/// answer, on stdout for a successful inspection, matching
+/// how the informational branch reports `--print`.
+fn ls_inspection_run(
+    registry: &ToolRegistry,
+    exe: &std::path::Path,
+    art: &ToolArtifact,
+    sysroot: &Option<String>,
+    forward: &[String],
+) -> Result<sparagmos_interp::ToolRunOutcome, String> {
+    let failure = |text: String| sparagmos_interp::ToolRunOutcome {
+        exit_code: 1,
+        stdout: Vec::new(),
+        stderr: text.into_bytes(),
+    };
+    let build_sysroot = match sysroot {
+        Some(dir) => dir.clone(),
+        None => std::env::var("SPARAGMOS_SYSROOT")
+            .unwrap_or_else(|_| env!("SPARAGMOS_BUILD_SYSROOT").to_string()),
+    };
+    let aux_dir =
+        std::env::temp_dir().join(format!("sparagmos-ls-inspect-{}", std::process::id()));
+    if std::fs::create_dir_all(&aux_dir).is_err() {
+        return Ok(failure(format!(
+            "cannot create inspection scratch directory {}\n",
+            aux_dir.display()
+        )));
+    }
+    register_process_scratch(&aux_dir);
+    let default_edition = art.edition.as_deref().unwrap_or("2015");
+    // The recorded list's roots, as in `artifact_run`: the
+    // entries no other entry's build recorded as a
+    // dependency.
+    let mut is_dependency = vec![false; art.aux_specs.len()];
+    for (j, spec) in art.aux_specs.iter().enumerate() {
+        let deps: Vec<String> = art
+            .aux_pins
+            .get(j)
+            .and_then(|pin| registry.artifact_for_spec(spec, pin))
+            .map(|owner| owner.aux_specs.clone())
+            .unwrap_or_default();
+        for dep in &deps {
+            if let Some(k) = art.aux_specs.iter().position(|x| x == dep) {
+                if k != j {
+                    is_dependency[k] = true;
+                }
+            }
+        }
+    }
+    let roots: Vec<(String, usize)> = art
+        .aux_specs
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !is_dependency[*i])
+        .map(|(i, spec)| (spec.split('=').next().unwrap_or("").to_string(), i))
+        .collect();
+    let (dep_specs, _binds) =
+        registry.designated_aux_specs(&art.aux_specs, &art.aux_pins, &roots);
+    let mut previous: Vec<AuxBuilt> = Vec::new();
+    for spec_text in &dep_specs {
+        let spec = match parse_aux_spec(spec_text) {
+            Ok(spec) => spec,
+            Err(reason) => return Ok(failure(format!("{reason}\n"))),
+        };
+        match compile_aux(
+            &build_sysroot,
+            default_edition,
+            &aux_dir,
+            &spec,
+            &previous,
+            &[],
+            &[],
+            Mode::Convert,
+        ) {
+            Ok(built) => previous.push(built),
+            Err(reason) => return Ok(failure(format!("{reason}\n"))),
+        }
+    }
+    // The crate itself, built the way its producing
+    // invocation built it: the recorded forwarded arguments
+    // minus the crate-type tokens the spec already carries,
+    // under the recorded environment.
+    let mut spec_text = format!("{}={}", art.name, registry.effective_source(art).display());
+    if let Some(edition) = &art.edition {
+        spec_text.push_str(&format!(";edition={edition}"));
+    }
+    if let Some(crate_type) = &art.crate_type {
+        spec_text.push_str(&format!(";crate-type={crate_type}"));
+    }
+    if carried_force_unstable(&art.rustc_args) {
+        spec_text.push_str(";force-unstable=yes");
+    }
+    for dep in &dep_specs {
+        let Some((dep_name, rest)) = dep.split_once('=') else {
+            continue;
+        };
+        let dep_path = rest.split(';').next().unwrap_or("");
+        if !dep_name.is_empty() && !dep_path.is_empty() {
+            spec_text.push_str(&format!(";need={dep_name}={dep_path}"));
+        }
+    }
+    let mut spec = match parse_aux_spec(&spec_text) {
+        Ok(spec) => spec,
+        Err(reason) => return Ok(failure(format!("{reason}\n"))),
+    };
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut skip_next = false;
+    for token in &art.rustc_args {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if token == "--crate-type" {
+            skip_next = true;
+            continue;
+        }
+        if token.starts_with("--crate-type=") {
+            continue;
+        }
+        extra_args.push(token.clone());
+    }
+    if !art.emit_kinds.is_empty() {
+        extra_args.push(format!("--emit={}", art.emit_kinds.join(",")));
+    }
+    spec.extra_args = extra_args;
+    spec.compile_envs = art
+        .compile_envs
+        .iter()
+        .map(|(name, value)| {
+            (
+                String::from_utf8_lossy(name).into_owned(),
+                value
+                    .as_ref()
+                    .map(|value| String::from_utf8_lossy(value).into_owned()),
+            )
+        })
+        .collect();
+    let built = match compile_aux(
+        &build_sysroot,
+        default_edition,
+        &aux_dir,
+        &spec,
+        &previous,
+        &[],
+        &[],
+        Mode::Convert,
+    ) {
+        Ok(built) => built,
+        Err(reason) => return Ok(failure(format!("{reason}\n"))),
+    };
+    let Some(real_file) = &built.artifact else {
+        return Ok(failure(format!(
+            "inspection target {} produced no crate file\n",
+            art.name
+        )));
+    };
+    let mut tail: Vec<String> = vec![real_file.display().to_string()];
+    if let Some(dir) = sysroot {
+        tail.push("--sysroot".to_string());
+        tail.push(dir.clone());
+    }
+    tail.push("--rustc-arg".to_string());
+    tail.push("-L".to_string());
+    tail.push("--rustc-arg".to_string());
+    tail.push(format!("dependency={}", aux_dir.display()));
+    for token in forward {
+        tail.push("--rustc-arg".to_string());
+        tail.push(token.clone());
+    }
+    let (code, _stdout, stderr) = run_convert_subprocess(
+        exe,
+        &tail,
+        &art.build_cwd,
+        art.compile_env_clear,
+        &art.compile_envs,
+    )?;
+    let text = child_stream(&stderr);
+    Ok(if code == 0 {
+        sparagmos_interp::ToolRunOutcome {
+            exit_code: 0,
+            stdout: text,
+            stderr: Vec::new(),
+        }
+    } else {
+        sparagmos_interp::ToolRunOutcome {
+            exit_code: code,
+            stdout: Vec::new(),
+            stderr: text,
+        }
+    })
 }
 
 /// Run this driver binary as a subprocess (convert mode for a
@@ -1595,6 +1886,24 @@ pub(crate) fn tool_run(
     // nonexistent or non-crate file among them).
     let mut explicit_extern_names: sparagmos_mir::FastSet<String> =
         sparagmos_mir::FastSet::default();
+    // The names the invocation bound through a valued
+    // `--extern name=path` (as opposed to a pathless
+    // `--extern name`): a valued binding is the name's
+    // binding, and a pathless spelling of the same name
+    // adds nothing (see the pathless resolution after the
+    // parse).
+    let mut valued_extern_names: sparagmos_mir::FastSet<String> =
+        sparagmos_mir::FastSet::default();
+    // The names the invocation bound through a pathless
+    // `--extern name`, in spelling order: resolved against
+    // the registry after the parse (see below), the way the
+    // compiler's locator resolves them against the `-L`
+    // directories.
+    let mut pathless_externs: Vec<String> = Vec::new();
+    // The `-L` directories the invocation carries, in
+    // spelling order, absolutized: the search path of the
+    // pathless resolution.
+    let mut search_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].clone();
@@ -1674,6 +1983,12 @@ pub(crate) fn tool_run(
                         None => (v.clone(), None),
                     };
                     explicit_extern_names.insert(name.clone());
+                    match &path {
+                        Some(_) => {
+                            valued_extern_names.insert(name.clone());
+                        }
+                        None => pathless_externs.push(name.clone()),
+                    }
                     let bound = path.as_ref().and_then(|p| {
                         let abs = absolutize(&cwd, p);
                         registry.get(&abs).map(|art| (name.clone(), art))
@@ -1745,6 +2060,21 @@ pub(crate) fn tool_run(
                     if (flag == "-Z" || flag == "-W") && v == "help" {
                         informational = true;
                     }
+                    if flag == "-L" {
+                        // The directory a pathless `--extern`
+                        // searches (see the resolution after
+                        // the parse): the value may carry a
+                        // kind prefix (`dependency=`, `native=`,
+                        // and their kin).
+                        let dir = match v.split_once('=') {
+                            Some((kind, d)) if matches!(
+                                kind,
+                                "dependency" | "native" | "crate" | "all" | "framework"
+                            ) => d,
+                            _ => v.as_str(),
+                        };
+                        search_dirs.push(absolutize(&cwd, dir));
+                    }
                     forward.push(v);
                 }
             }
@@ -1791,6 +2121,154 @@ pub(crate) fn tool_run(
         forward.push("--help".to_string());
     }
 
+    // The input's absolute path and text, computed once here:
+    // the binding resolution below (and every branch after
+    // it) reads them, and the branches that answer without a
+    // full conversion -- the informational family above all --
+    // need the bindings exactly as the main path does.
+    let input_abs: Option<std::path::PathBuf> =
+        input.as_ref().map(|inp| absolutize(&cwd, inp));
+    let source_text: String = input_abs
+        .as_ref()
+        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+        .unwrap_or_default();
+
+    // Pathless `--extern <name>` bindings resolve against
+    // the registry, the way the compiler's locator resolves
+    // them against the `-L` directories: a recorded artifact
+    // standing where the locator would look is bound as the
+    // artifact it is, and the forwarded locator spelling is
+    // dropped -- left in place, it hands the session's own
+    // locator a zero-length placeholder file to mmap. A
+    // name the invocation also bound with a value keeps that
+    // binding (the valued form wins, as under rustc), and a
+    // name no recorded artifact matches keeps its forwarded
+    // spelling for the session to resolve (a sysroot crate).
+    let prefer_dynamic = carried_prefer_dynamic(&args);
+    for name in pathless_externs.clone() {
+        if valued_extern_names.contains(&name) {
+            continue;
+        }
+        let Some(art) =
+            registry.artifact_for_pathless(&name, &search_dirs, prefer_dynamic)
+        else {
+            continue;
+        };
+        if let Some(pos) = forward
+            .windows(2)
+            .position(|w| w[0] == "--extern" && w[1] == name)
+        {
+            forward.drain(pos..pos + 2);
+        }
+        bind_artifact_with_deps(registry, &name, &art, &mut aux, &mut aux_pins);
+        if let Some(idx) = aux
+            .iter()
+            .position(|spec| *spec == aux_spec_for(&name, &art))
+        {
+            top_level.push((name.clone(), idx));
+        }
+    }
+
+    // Registered artifacts the input declares through
+    // `extern crate` items bind too (the driver's session
+    // binding counts them as declarations, as for `--aux`).
+    // A name the invocation bound through an explicit
+    // `--extern` is not scanned for: the explicit binding is
+    // the name's binding, as under rustc, and a scan-added
+    // second binding would shadow a forwarded path the
+    // session must judge on its own (a nonexistent or
+    // non-crate file among them). This runs before every
+    // branch below: an informational invocation whose print
+    // kind is answered only after resolution (`--print
+    // link-args`, `--print native-static-libs`) needs the
+    // bindings no less than a full conversion does, and
+    // without them its session resolves the names against
+    // the `-L` directories and finds the placeholder files.
+    if input.is_some() {
+        // Group the candidates by name first: when several
+        // distinct builds stand under one declared name, the
+        // invocation's own search directories are what
+        // disambiguates them under the real compiler -- its
+        // loader only searches those directories. If exactly
+        // one candidate stands in one of them, it alone
+        // binds; otherwise every candidate binds as before
+        // and the compilation itself refuses the ambiguity
+        // (E0464), as a native invocation handed them all
+        // does.
+        let mut by_name: Vec<(String, Vec<(std::path::PathBuf, ToolArtifact)>)> =
+            Vec::new();
+        for (location, art) in registry.all() {
+            if explicit_extern_names.contains(&art.name) {
+                continue;
+            }
+            let needle = format!("extern crate {}", art.name);
+            if !source_text.contains(&needle) {
+                continue;
+            }
+            match by_name.iter_mut().find(|(name, _)| *name == art.name) {
+                Some((_, group)) => group.push((location, art)),
+                None => by_name.push((art.name.clone(), vec![(location, art)])),
+            }
+        }
+        for (name, mut group) in by_name {
+            if group.len() > 1 {
+                let covered: Vec<(std::path::PathBuf, ToolArtifact)> = group
+                    .iter()
+                    .filter(|(location, _)| {
+                        location.parent().map_or(false, |parent| {
+                            search_dirs.iter().any(|dir| dir.as_path() == parent)
+                        })
+                    })
+                    .map(|(location, art)| (location.clone(), cloned_artifact(art)))
+                    .collect();
+                if covered.len() == 1 {
+                    group = covered;
+                }
+            }
+            for (_, art) in &group {
+                bind_artifact_with_deps(registry, &name, art, &mut aux, &mut aux_pins);
+                if let Some(idx) = aux
+                    .iter()
+                    .position(|spec| *spec == aux_spec_for(&name, art))
+                {
+                    top_level.push((name.clone(), idx));
+                }
+            }
+        }
+    }
+
+    // An inspection invocation (`-Zls`) whose input is one
+    // of this run's own recorded artifacts: the file at the
+    // input path is the build's zero-length placeholder, and
+    // handing it to the session leaves the compiler trying
+    // to mmap an empty file. The inspection is served on a
+    // real rebuild of the recorded crate (see
+    // `ls_inspection_run`). The recorded file identity must
+    // still stand at the path: a recipe that replaced the
+    // placeholder with real bytes (a copied-in crate file)
+    // gets the ordinary path, where the session judges the
+    // real file itself.
+    let ls_requested = forward.iter().enumerate().any(|(idx, tok)| {
+        tok.starts_with("-Zls")
+            || (tok == "-Z"
+                && forward
+                    .get(idx + 1)
+                    .map_or(false, |next| next.starts_with("ls")))
+    });
+    if ls_requested {
+        if let Some(abs) = &input_abs {
+            if let Some(art) = registry.get(abs) {
+                let standing = match (art.file_id, file_identity(abs)) {
+                    (Some(recorded), Some(current)) => recorded == current,
+                    _ => true,
+                };
+                if standing {
+                    return ls_inspection_run(registry, exe, &art, &sysroot, &forward);
+                }
+            }
+        }
+    }
+
     if informational {
         // `--print` / `--version` / `--explain` / the help
         // family: the convert session answers these itself
@@ -1821,9 +2299,15 @@ pub(crate) fn tool_run(
             tail.push("--sysroot".to_string());
             tail.push(absolutize(&cwd, sysroot).display().to_string());
         }
-        for spec in registry.pinned_aux_specs(&aux, &aux_pins) {
+        let (bound_specs, aux_binds) =
+            registry.designated_aux_specs(&aux, &aux_pins, &top_level);
+        for spec in &bound_specs {
             tail.push("--aux".to_string());
-            tail.push(spec);
+            tail.push(spec.clone());
+        }
+        for (name, path) in &aux_binds {
+            tail.push("--aux-bind".to_string());
+            tail.push(format!("{name}={path}"));
         }
         for tok in &forward {
             tail.push("--rustc-arg".to_string());
@@ -1877,9 +2361,15 @@ pub(crate) fn tool_run(
             tail.push("--sysroot".to_string());
             tail.push(absolutize(&cwd, sysroot).display().to_string());
         }
-        for spec in registry.pinned_aux_specs(&aux, &aux_pins) {
+        let (bound_specs, aux_binds) =
+            registry.designated_aux_specs(&aux, &aux_pins, &top_level);
+        for spec in &bound_specs {
             tail.push("--aux".to_string());
-            tail.push(spec);
+            tail.push(spec.clone());
+        }
+        for (name, path) in &aux_binds {
+            tail.push("--aux-bind".to_string());
+            tail.push(format!("{name}={path}"));
         }
         for tok in &forward {
             tail.push("--rustc-arg".to_string());
@@ -1901,9 +2391,8 @@ pub(crate) fn tool_run(
                 .to_vec(),
         });
     };
-    let input_abs = absolutize(&cwd, &input);
+    let input_abs = input_abs.expect("an input stands on the main path");
     let edition = edition.unwrap_or_else(|| "2015".to_string());
-    let source_text = std::fs::read_to_string(&input_abs).unwrap_or_default();
     // The crate's name: the invocation's `--crate-name`,
     // else the source's own `#![crate_name]` declaration
     // (the name the compiler itself gives the crate, and
@@ -1938,33 +2427,10 @@ pub(crate) fn tool_run(
     // invocation produced.
     let source_tree = snapshot_source_tree(&input_abs);
 
-    // Registered artifacts the input declares through
-    // `extern crate` items bind too (the driver's session
-    // binding counts them as declarations, as for `--aux`).
-    // A name the invocation bound through an explicit
-    // `--extern` is not scanned for: the explicit binding is
-    // the name's binding, as under rustc, and a scan-added
-    // second binding would shadow it in the session.
-    for (_, art) in registry.all() {
-        if explicit_extern_names.contains(&art.name) {
-            continue;
-        }
-        let needle = format!("extern crate {}", art.name);
-        if source_text.contains(&needle) {
-            bind_artifact_with_deps(
-                registry,
-                &art.name,
-                &art,
-                &mut aux,
-                &mut aux_pins,
-            );
-            if let Some(idx) =
-                aux.iter().position(|s| s == &aux_spec_for(&art.name, &art))
-            {
-                top_level.push((art.name.clone(), idx));
-            }
-        }
-    }
+    // The `extern crate` scan binding this input's declared
+    // artifacts ran before the branches above (see the
+    // resolution after the argument parse): `aux` and
+    // `top_level` already carry its bindings.
 
     let out_base = match &out_dir {
         Some(dir) => absolutize(&cwd, dir),
@@ -2169,6 +2635,7 @@ pub(crate) fn tool_run(
                 aux_specs: aux.clone(),
                 aux_pins: aux_pins.clone(),
                 rustc_args: forward.clone(),
+                emit_kinds: emits.iter().map(|(kind, _)| kind.clone()).collect(),
                 file_id,
             },
         );
@@ -2258,6 +2725,56 @@ pub(crate) fn rustc_shim(args: &[String]) -> i32 {
         Err(e) => {
             eprintln!(
                 "sparagmos-driver rustc-shim: cannot start {rustc}: {e}"
+            );
+            1
+        }
+    }
+}
+
+/// Perform an sdylib interface build (see the dispatch in
+/// `driver_main_inner`): the compiler in a session rebuilds
+/// an sdylib dependency's interface file into metadata by
+/// re-invoking the compiler binary with
+/// `-Zbuild-sdylib-interface`, and in a session that binary
+/// is this driver. The build is a plain metadata compile of
+/// the interface file, so the real compiler performs it --
+/// the same compiler that performs the auxiliary builds --
+/// with the invocation's arguments unchanged.
+pub(crate) fn sdylib_interface_build(args: &[String]) -> i32 {
+    let mut sysroot: Option<String> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--sysroot" {
+            sysroot = iter.next().cloned();
+        } else if let Some(dir) = arg.strip_prefix("--sysroot=") {
+            sysroot = Some(dir.to_string());
+        }
+    }
+    let sysroot = sysroot
+        .or_else(|| std::env::var("SPARAGMOS_SYSROOT").ok())
+        .unwrap_or_else(|| env!("SPARAGMOS_BUILD_SYSROOT").to_string());
+    let rustc = std::path::Path::new(&sysroot).join("bin").join("rustc");
+    // The resolved compiler must not be this driver itself:
+    // a sysroot whose rustc is the driver would re-enter
+    // this dispatch without end.
+    if let (Ok(mine), Ok(theirs)) = (
+        std::env::current_exe().and_then(|p| std::fs::canonicalize(p)),
+        std::fs::canonicalize(&rustc),
+    ) {
+        if mine == theirs {
+            eprintln!(
+                "sparagmos-driver: sdylib interface build: \
+                 the sysroot compiler is this driver itself"
+            );
+            return 1;
+        }
+    }
+    match std::process::Command::new(&rustc).args(args).status() {
+        Ok(status) => status.code().unwrap_or(101),
+        Err(e) => {
+            eprintln!(
+                "sparagmos-driver: sdylib interface build: cannot start {}: {e}",
+                rustc.display()
             );
             1
         }

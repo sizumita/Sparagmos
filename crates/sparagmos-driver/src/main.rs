@@ -1007,6 +1007,15 @@ fn driver_main_inner() {
     if argv.get(1).map(|a| a.as_str()) == Some("rustc-shim") {
         exit_process(rustc_shim(&argv[2..]));
     }
+    // An sdylib interface build is not a session mode either:
+    // the compiler in a session rebuilds an sdylib
+    // dependency's interface file into metadata by
+    // re-invoking the compiler binary -- this process --
+    // with `-Zbuild-sdylib-interface` (see
+    // `sdylib_interface_build` in tools.rs).
+    if argv.iter().any(|arg| arg == "-Zbuild-sdylib-interface") {
+        exit_process(sdylib_interface_build(&argv[1..]));
+    }
     let mode = match argv.get(1).map(|a| a.as_str()) {
         Some("run") => Mode::Run,
         Some("coverage-map") => Mode::CoverageMap,
@@ -1649,6 +1658,23 @@ fn driver_main_inner() {
     if !aux_built.is_empty() {
         args.push("-L".to_string());
         args.push(format!("dependency={}", aux_dir.display()));
+        // An sdylib auxiliary binds through the locator (see
+        // the binding loop below), and the locator searches
+        // only unkinded directories for a directly declared
+        // crate -- the `dependency=` directory above serves
+        // transitive searches and leaves the declaration to
+        // whatever placeholder stands in the recipe's own
+        // directories. Stand the aux directory as an unkinded
+        // search directory too when an interface artifact is
+        // among the builds.
+        if aux_built.iter().any(|b| {
+            b.artifact
+                .as_ref()
+                .map_or(false, |a| a.extension().map_or(false, |e| e == "rs"))
+        }) {
+            args.push("-L".to_string());
+            args.push(aux_dir.display().to_string());
+        }
         // A prebuilt auxiliary's own dependencies live next to
         // it (the build's deps directory), not in `aux_dir`.
         for (_, path, _) in &aux_lib_specs {
@@ -1667,13 +1693,79 @@ fn driver_main_inner() {
         let main_text = std::fs::read_to_string(&input).unwrap_or_default();
         let mut top_names = declared_aux_binding_names(&main_text);
         top_names.extend(locator_names.iter().cloned());
+        // The invocation's own binding designations (--aux-bind,
+        // see the field's note): an explicit --extern on the
+        // intercepted invocation's command line puts the crate in
+        // the compilation's extern prelude whether or not the
+        // source textually declares it -- a 2018-edition consumer
+        // naming the crate only in a path (foo::bar()) declares
+        // nothing, and without the designation in this set the
+        // designated build stands built but unbound and the
+        // compilation fails with E0433/E0432. The designations
+        // still choose WHICH build binds (see
+        // designated_elsewhere below): this set only admits the
+        // name.
+        top_names.extend(aux_binds.iter().map(|(name, _)| name.clone()));
         // Prebuilt auxiliaries bind unconditionally (see the
         // --aux-lib note at their construction).
         top_names.extend(aux_lib_specs.iter().map(|(name, _, _)| name.clone()));
         let mut binding_declared = declared_binding_names(&main_text);
         binding_declared.extend(locator_names.iter().cloned());
+        // A designated name is a true binding declaration in the
+        // same sense: the binding the invocation spelled is the
+        // name's binding, under the name it spelled (see the
+        // top_names note above).
+        binding_declared.extend(aux_binds.iter().map(|(name, _)| name.clone()));
         for built in &aux_built {
             if let Some(artifact) = &built.artifact {
+                // An sdylib build's artifact is its interface
+                // file (`lib<name>.rs`): an `--extern` naming
+                // it is refused by the locator (an extern
+                // location must be a library file), and one
+                // naming the stub library finds no metadata
+                // in it. The crate binds the way a native
+                // consumer binds it: the locator finds the
+                // interface/library pair in the `-L dependency`
+                // directory added above. One exception: when
+                // the invocation itself designates an interface
+                // file for the name (the export/extern-opt
+                // shape -- `--extern libr=libinterface.rs`
+                // alongside the library), the name already has
+                // an exact location, the locator takes the
+                // exact-path route for it, and the pair must be
+                // completed on that route: the build's
+                // full-metadata `.rmeta` (see `compile_aux`)
+                // stands as the name's second location, the
+                // form a metadata-only session loads.
+                let bind_path: std::path::PathBuf = if artifact
+                    .extension()
+                    .map_or(false, |ext| ext == "rs")
+                {
+                    let rmeta = artifact.with_extension("rmeta");
+                    let designated_interface = args.windows(2).any(|w| {
+                        w[0] == "--extern"
+                            && extern_spec_crate_name(&w[1]) == built.name
+                            && w[1]
+                                .rsplit('=')
+                                .next()
+                                .map_or(false, |path| path.ends_with(".rs"))
+                    }) || args.iter().any(|a| {
+                        a.strip_prefix("--extern=").map_or(false, |spec| {
+                            extern_spec_crate_name(spec) == built.name
+                                && spec
+                                    .rsplit('=')
+                                    .next()
+                                    .map_or(false, |path| path.ends_with(".rs"))
+                        })
+                    });
+                    if designated_interface && rmeta.exists() {
+                        rmeta
+                    } else {
+                        continue;
+                    }
+                } else {
+                    artifact.clone()
+                };
                 for bind in bind_names_for(built, &top_names, &binding_declared) {
                     // A name the invocation designated (see
                     // `--aux-bind`) binds the one build the
@@ -1690,7 +1782,7 @@ fn driver_main_inner() {
                         continue;
                     }
                     args.push("--extern".to_string());
-                    args.push(format!("{}={}", bind, artifact.display()));
+                    args.push(format!("{}={}", bind, bind_path.display()));
                 }
             }
         }

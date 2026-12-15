@@ -12655,3 +12655,55 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 120 (extern-resolution fallback: designated bindings, pathless --extern, sdylib forms, scan bindings for informational runs, -Zls build-then-inspect)
+
+The tool interception now keeps references to
+the artifacts it produced resolvable in the
+conversion session. Designated `--extern`
+bindings (`--aux-bind`) admit their name even
+when the consumer never textually declares
+the crate, in both the main compilation and
+aux builds; a pathless `--extern <name>` is
+resolved against the recorded artifacts in
+the invocation's `-L` search order instead of
+being forwarded to fail on the zero-length
+placeholder; `sdylib` is treated as the
+linkable dynamic crate type it is (artifact
+file name, aux link/collect forms, dynamic
+consumed forms), its interface file is the
+aux build's linkable artifact, and a
+full-metadata `.rmeta` is produced from the
+interface with the real compiler so
+metadata-only sessions can load it; the
+`extern crate` scan and pathless resolution
+run before the informational early return, so
+`--print` invocations receive their scan
+bindings; when several recorded builds share
+one declared name the scan prefers the build
+standing in a directory the invocation
+actually searches; and an invocation whose
+input is a recorded artifact placeholder
+under `-Zls` is answered by building the
+artifact for real (replaying its recorded
+emit kinds and rustc arguments) and running
+the listing against the built file.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 111 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.33 s | 2.06x |
+| matmul_kernel | 5.350 s | 10.30 s | 10.64 s | 1.99x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.74x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.67x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.81 s | 2.89x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.13x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

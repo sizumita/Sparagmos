@@ -634,6 +634,21 @@ pub(crate) struct AuxSpec {
     /// multi-version build does. `None` when the name is
     /// built once in the conversion.
     pub(crate) uniq: Option<String>,
+    /// Extra compiler arguments the build replays verbatim
+    /// (only the metadata-inspection rebuild in the tool
+    /// interception sets these, from the producing
+    /// invocation's recorded forwarded arguments: flags such
+    /// as `-Zmetadata-crate-hash=no` shape the crate's
+    /// recorded hash, so an inspection that rebuilds the
+    /// crate must build it the way it was built).
+    pub(crate) extra_args: Vec<String>,
+    /// Environment the build runs under, beyond the scrub
+    /// (only the metadata-inspection rebuild sets these,
+    /// from the producing invocation's recorded environment:
+    /// a proc-macro dependency's expansion can depend on it,
+    /// and with it the rebuilt crate's hash). A `None` value
+    /// removes the variable.
+    pub(crate) compile_envs: Vec<(String, Option<String>)>,
 }
 
 /// Parse one `--aux` value: `<name>=<file.rs>` optionally followed
@@ -660,6 +675,8 @@ pub(crate) fn parse_aux_spec(spec: &str) -> Result<AuxSpec, String> {
         force_unstable: false,
         needs: Vec::new(),
         uniq: None,
+        extra_args: Vec::new(),
+        compile_envs: Vec::new(),
     };
     for attr in parts {
         let (key, value) = attr
@@ -948,7 +965,7 @@ pub(crate) fn compile_aux(
     let effective_type_owned;
     let effective_type = match declared_types
         .iter()
-        .find(|t| matches!(t.as_str(), "rlib" | "lib" | "dylib" | "proc-macro"))
+        .find(|t| matches!(t.as_str(), "rlib" | "lib" | "dylib" | "sdylib" | "proc-macro"))
     {
         Some(linkable) => {
             effective_type_owned = linkable.clone();
@@ -1029,6 +1046,17 @@ pub(crate) fn compile_aux(
     // dummy staticlib both ways).
     cmd.arg("-L")
         .arg(format!("native={}", aux_dir.display()));
+    // The same locator rule as the main compilation (see
+    // there): a previous sdylib build binds through the
+    // locator, which searches unkinded directories for a
+    // directly declared crate.
+    if previous.iter().any(|b| {
+        b.artifact
+            .as_ref()
+            .map_or(false, |a| a.extension().map_or(false, |e| e == "rs"))
+    }) {
+        cmd.arg("-L").arg(aux_dir.display().to_string());
+    }
     // The harness's native support library (librust_test_helpers
     // .a, built once by the subset runner from the test tree's
     // rust_test_helpers.c): auxiliary crates that name it in a
@@ -1057,6 +1085,17 @@ pub(crate) fn compile_aux(
     deps.extend(locator_extern_names(&own_flags));
     let mut binding_declared = declared_binding_names(&src_text);
     binding_declared.extend(locator_extern_names(&own_flags));
+    // The designations the producing invocation recorded for
+    // this crate (the spec's needs): the --extern bindings its
+    // own command line carried. They admit their names as this
+    // build's bindings exactly as the main compilation's
+    // --aux-bind designations admit theirs (see main): a crate
+    // that uses a dependency only through 2018 paths declares
+    // nothing in its source, and the recorded designation is
+    // the only evidence the binding exists. Which build of the
+    // name binds is still binding_decision's call below.
+    deps.extend(spec.needs.iter().map(|(name, _)| name.clone()));
+    binding_declared.extend(spec.needs.iter().map(|(name, _)| name.clone()));
     // For each name the previous builds provide, the
     // last build providing it (see `binding_decision`).
     let mut last_provider: sparagmos_mir::FastMap<String, usize> =
@@ -1070,6 +1109,14 @@ pub(crate) fn compile_aux(
     }
     for (idx, prev) in previous.iter().enumerate() {
         if let Some(artifact) = &prev.artifact {
+            // An sdylib build's artifact is its interface
+            // file: not an `--extern` location (see the main
+            // compilation's binding note); the `-L dependency`
+            // directory this build already carries lets the
+            // locator find the pair.
+            if artifact.extension().map_or(false, |ext| ext == "rs") {
+                continue;
+            }
             for bind in bind_names_for(prev, &deps, &binding_declared) {
                 let is_last = last_provider.get(bind).copied() == Some(idx);
                 if !binding_decision(&spec.needs, bind, prev, is_last) {
@@ -1131,6 +1178,16 @@ pub(crate) fn compile_aux(
     for name in env_scrub {
         cmd.env_remove(name);
     }
+    for (name, value) in &spec.compile_envs {
+        match value {
+            Some(value) => {
+                cmd.env(name, value);
+            }
+            None => {
+                cmd.env_remove(name);
+            }
+        }
+    }
     let (aux_env, aux_unset) = declared_rustc_env(&src_text, &spec.cfgs);
     for name in &aux_unset {
         cmd.env_remove(name);
@@ -1170,6 +1227,9 @@ pub(crate) fn compile_aux(
         if !codegen_opt_present(&current, "metadata=") {
             cmd.arg("-C").arg(format!("metadata=sparagmos{uniq}"));
         }
+    }
+    for arg in &spec.extra_args {
+        cmd.arg(arg);
     }
     // The crate's own overflow-checks setting, resolved from
     // the very command line it is about to be built with (its
@@ -1263,6 +1323,13 @@ pub(crate) fn compile_aux(
                 Some("rlib") => 0,
                 Some("rmeta") => 1,
                 Some("so") | Some("dylib") | Some("dll") => 2,
+                // An sdylib build also writes its interface
+                // file (`lib<name>.rs`) beside the library:
+                // the stub library carries no `.rustc`
+                // section, and a consumer binds the crate
+                // through the interface -- that file is the
+                // build's linkable artifact.
+                Some("rs") if effective_type == "sdylib" => 0,
                 _ => continue,
             };
             let produced = match dir_before.get(&fname) {
@@ -1282,8 +1349,51 @@ pub(crate) fn compile_aux(
             }
         }
     }
+    // An sdylib's full metadata lives only in its
+    // interface: a metadata-only consumer -- every
+    // conversion session, in the locator's
+    // `only_needs_metadata` mode -- cannot use the
+    // interface/library pair and demands a full-metadata
+    // `.rmeta` standing beside it. Produce it the way the
+    // compiler itself does when it loads the interface (see
+    // `sdylib_interface_build`), into the same directory,
+    // under the name the interface file itself carries.
+    if effective_type == "sdylib" {
+        if let Some(interface) = &artifact {
+            let mut icmd = std::process::Command::new(
+                std::path::Path::new(sysroot).join("bin").join("rustc"),
+            );
+            icmd.arg(interface)
+                .arg("--emit=metadata")
+                .arg(format!("--crate-name={effective_name}"))
+                .arg(format!("--out-dir={}", aux_dir.display()))
+                .arg("-Zbuild-sdylib-interface")
+                .env("RUSTC_BOOTSTRAP", "1");
+            match icmd.output() {
+                Ok(out) if out.status.success() => {
+                    let produced =
+                        aux_dir.join(format!("lib{effective_name}.rmeta"));
+                    let expected = interface.with_extension("rmeta");
+                    if produced != expected && produced.exists() {
+                        let _ = std::fs::rename(&produced, &expected);
+                    }
+                }
+                Ok(out) => {
+                    return Err(format!(
+                        "auxiliary crate `{name}`: sdylib interface build failed: {}",
+                        String::from_utf8_lossy(&out.stderr)
+                    ));
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "auxiliary crate `{name}`: cannot run the sdylib interface build: {e}"
+                    ));
+                }
+            }
+        }
+    }
     let (link, collect) = match effective_type {
-        "rlib" | "lib" | "dylib" => (true, true),
+        "rlib" | "lib" | "dylib" | "sdylib" => (true, true),
         "proc-macro" => (true, false),
         _ => (false, false),
     };
