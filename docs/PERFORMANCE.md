@@ -12313,3 +12313,115 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-15 — pass 114 (DirEntry::file_type served: a claim answers from the snapshot's dirent byte, with std's lstat fallback)
+
+The post-migration re-census family A1c
+(12 records, all `tests/run-make/*`
+recipes that enumerate directories):
+every one stopped at the same first
+unsupported terminator, `Call to
+std::fs::DirEntry::file_type (no
+converted body)`. The sibling accessors
+`path` / `file_name` / `metadata` have
+been claimed since the fs-entry work,
+but `file_type` had neither a claim nor
+a body in the default configuration --
+and the official measurement runs the
+default configuration.
+
+What serves it now:
+
+- A new claim, `DirEntryFileType`,
+  registered beside the sibling
+  accessors and served in every
+  configuration. It is not in the fs
+  retirement family: no body is
+  collected for the name in the
+  default configuration, and none
+  under a MIR sysroot either (the fs
+  battery records the name as
+  body-less in both configurations).
+- The answer is std's own composition
+  (its unix `DirEntry::file_type`
+  body): the snapshot dirent's type
+  byte names the kind directly, as a
+  `FileType` mode holding only the
+  kind bits (`S_IFREG` / `S_IFDIR` /
+  `S_IFLNK` / `S_IFIFO` / `S_IFCHR` /
+  `S_IFBLK` / `S_IFSOCK`); a byte
+  naming no kind (`DT_UNKNOWN`) falls
+  back to the entry path's lstat
+  metadata -- which does not follow
+  symlinks -- and stores its full
+  `st_mode`, exactly as std's fallback
+  does. The guest's own `FileType`
+  bodies (the predicates, `Debug`,
+  the `FileTypeExt` surface) read the
+  value unchanged: they mask the mode
+  with `S_IFMT`.
+- The snapshot producer now records
+  the full kind byte the host API
+  reports: alongside the
+  file/dir/symlink trichotomy it maps
+  the block/char/fifo/socket
+  predicates onto their `DT_*` bytes,
+  where it previously collapsed them
+  to `DT_UNKNOWN`. A modelled entry
+  therefore answers from its snapshot
+  for those kinds too, as a real
+  dirent does, instead of falling
+  back to a stat the native answer
+  never performs.
+
+Verification: the workspace builds
+pass (root workspace, and test-code
+compilation for both the interp and
+driver workspaces). Guest probes
+against the native compiler in the
+default configuration agree exactly:
+the kind predicates over a fixture
+holding a regular file, a directory,
+a symlink and a fifo; the mode words
+(32768 / 16384 / 40960 / 4096, the
+kind bits alone); and the
+collect-then-delete shape, where the
+entries answer from the snapshot
+after the names are gone. Two new
+driver tests in the nested-handle
+battery pin the surface (kinds, and
+the after-delete shape); they pass
+with no MIR sysroot present (the CI
+configuration). On this host the
+battery's MIR halves fail on pristine
+main as well -- the MIR `read_dir`
+machinery stops over modelled
+entries before any entry method runs
+(a file-name-only guest fails
+identically on a pristine build) --
+so the MIR half is not host-verified
+here; the claim is registered for
+both configurations by the same
+registry path that serves the
+default one. One divergence the
+probes surfaced is not this family's:
+`FileType` equality compares the
+full mode words under the structural
+comparison model, where std's manual
+implementation compares them masked
+-- metadata-derived values already
+disagree on pristine main (two
+directories of different permissions
+compare unequal), so it is recorded
+here and left to its own family.
+
+Bench (release driver, `run` wall
+time; large kernels median of 3,
+small median of 5): loop_sum 12.46 s,
+matmul_kernel 10.54 s, loop_sum_s
+0.34 s, matmul_kernel_s 0.34 s,
+vec_push_sum_s 0.82 s,
+string_concat_s 0.35 s -- all in the
+standing ranges of pass 111;
+vec_push_sum_s remains the standing
+debt.

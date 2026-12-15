@@ -199,6 +199,21 @@ pub enum Builtin {
     /// metadata does not follow them; the divergence is
     /// pinned in the driver's fs retirement battery).
     DirEntryMetadata,
+    /// `std::fs::DirEntry::file_type(&entry) ->
+    /// io::Result<FileType>`: std's own answer -- the
+    /// kind the modelled entry's snapshot dirent byte
+    /// names, or, for a byte naming no kind, the file
+    /// type of the entry path's lstat metadata (the
+    /// fallback std's own body performs; it does not
+    /// follow symlinks). The claim serves every
+    /// configuration and is not in the fs
+    /// retirement family: no body is collected for
+    /// the name in the default configuration, and
+    /// none under a MIR sysroot either (the fs
+    /// battery records the name as body-less in
+    /// both), so the modelled answer is the only
+    /// service the name has.
+    DirEntryFileType,
     /// A `std::sys::fs` leaf operation, performed on the host
     /// filesystem: the arguments and results are plain values
     /// (paths as byte strings, `io::Error` in std's own shape),

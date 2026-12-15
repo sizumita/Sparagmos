@@ -487,6 +487,47 @@ pub(super) fn metadata_value(md: &std::fs::Metadata) -> InterpResult<Value> {
     ))
 }
 
+/// A `std::fs::FileType` value from a mode word: the
+/// public wrapper around the sys value, whose one field
+/// is the mode itself. The guest's own `FileType` bodies
+/// mask the word with `S_IFMT`, so the word a producer
+/// stores is the kind bits alone when the kind is all
+/// that is known (std's dirent answer) and the full
+/// `st_mode` when it comes from a stat (std's metadata
+/// answer) -- the two shapes std's own constructors
+/// store.
+pub(super) fn file_type_value(mode: u32) -> Value {
+    Value::Enum {
+        variant: 0,
+        fields: vec![Value::Enum {
+            variant: 0,
+            fields: vec![Value::Uint(mode as u128)],
+        }],
+    }
+}
+
+/// The `FileType` value of a host metadata: std's own
+/// `FileAttr::file_type`, the full `st_mode` word in
+/// the sys shape.
+#[cfg(unix)]
+pub(super) fn metadata_file_type_value(md: &std::fs::Metadata) -> InterpResult<Value> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file_type_value(md.mode()))
+}
+
+/// A `FileType` value on a non-Unix host: the modelled
+/// shape is the Unix mode word, which has no equivalent
+/// on this platform, so the operation is named
+/// unsupported rather than filled with an invented
+/// field value (the `metadata_value` discipline).
+#[cfg(not(unix))]
+pub(super) fn metadata_file_type_value(md: &std::fs::Metadata) -> InterpResult<Value> {
+    let _ = md;
+    Err(unsupported(
+        "fs file type: the modelled shape is the host Unix mode word; this host platform has no equivalent",
+    ))
+}
+
 /// The mode of a `std::fs::Permissions` value. std's shape
 /// is a chain of single-field wrappers - the public
 /// `Permissions { inner }`, the sys `Permissions`, and its
@@ -556,6 +597,7 @@ pub(crate) fn fs_sys_lookup(canonical: &str) -> Option<Builtin> {
         "std::fs::DirEntry::path" => Builtin::DirEntryPath,
         "std::fs::DirEntry::file_name" => Builtin::DirEntryFileName,
         "std::fs::DirEntry::metadata" => Builtin::DirEntryMetadata,
+        "std::fs::DirEntry::file_type" => Builtin::DirEntryFileType,
         "std::sys::fs::metadata" => Builtin::FsSys(FsSysOp::Metadata),
         "std::sys::fs::symlink_metadata" => Builtin::FsSys(FsSysOp::SymlinkMetadata),
         "std::sys::fs::canonicalize" => Builtin::FsSys(FsSysOp::Canonicalize),

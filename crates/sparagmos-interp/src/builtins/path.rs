@@ -972,9 +972,9 @@ impl<'a> Interpreter<'a> {
         // The dirent facts the host entry reports: its
         // inode (on Unix) and the type byte the entry's
         // own `file_type` body maps onto a mode. The host
-        // API exposes the type only as the
-        // file/dir/symlink trichotomy (plus the rest), so
-        // the byte is the `DT_REG` / `DT_DIR` / `DT_LNK`
+        // API exposes the type as the file/dir/symlink
+        // trichotomy plus, on Unix, the block/char/fifo/
+        // socket predicates, so the byte is the `DT_*`
         // of the entry's kind, or `DT_UNKNOWN` for
         // anything else -- over which the body itself
         // falls back to the entry's metadata.
@@ -986,6 +986,21 @@ impl<'a> Interpreter<'a> {
         #[cfg(not(unix))]
         let ino = 0u64;
         let host_type = entry.file_type().ok();
+        #[cfg(unix)]
+        let d_type: u128 = {
+            use std::os::unix::fs::FileTypeExt;
+            match host_type {
+                Some(ft) if ft.is_symlink() => 10,      // DT_LNK
+                Some(ft) if ft.is_dir() => 4,           // DT_DIR
+                Some(ft) if ft.is_file() => 8,          // DT_REG
+                Some(ft) if ft.is_block_device() => 6,  // DT_BLK
+                Some(ft) if ft.is_char_device() => 2,   // DT_CHR
+                Some(ft) if ft.is_fifo() => 1,          // DT_FIFO
+                Some(ft) if ft.is_socket() => 12,       // DT_SOCK
+                _ => 0,                                 // DT_UNKNOWN
+            }
+        };
+        #[cfg(not(unix))]
         let d_type: u128 = match host_type {
             Some(ft) if ft.is_symlink() => 10, // DT_LNK
             Some(ft) if ft.is_dir() => 4,      // DT_DIR
@@ -1019,6 +1034,43 @@ impl<'a> Interpreter<'a> {
             variant: 0,
             fields: vec![sys_entry],
         })
+    }
+
+    /// The type byte of a `DirEntry` in std's real
+    /// layout (see [`Interpreter::dir_entry_value`]):
+    /// the second word of the minimal dirent the
+    /// snapshot records, the byte std's own
+    /// `file_type` body matches on. `None` when the
+    /// value is not a modelled entry in that layout.
+    pub(super) fn dir_entry_d_type(&self, value: &Value) -> Option<u32> {
+        let Value::Enum { fields, .. } = value else {
+            return None;
+        };
+        let [sys] = fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum {
+            fields: sys_fields, ..
+        } = sys
+        else {
+            return None;
+        };
+        let [_dir, dirent, _name] = sys_fields.as_slice() else {
+            return None;
+        };
+        let Value::Enum {
+            fields: dirent_fields, ..
+        } = dirent
+        else {
+            return None;
+        };
+        let [_ino, d_type] = dirent_fields.as_slice() else {
+            return None;
+        };
+        match d_type {
+            Value::Uint(byte) => Some(*byte as u32),
+            _ => None,
+        }
     }
 
     /// The (full path, file name) values of a `DirEntry`
