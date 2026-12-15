@@ -12425,3 +12425,49 @@ string_concat_s 0.35 s -- all in the
 standing ranges of pass 111;
 vec_push_sum_s remains the standing
 debt.
+## 2026-12-15 — A2 output naming, pass 115 (tool-interception output fabrication)
+
+The intercepted-compile success path in
+`tool_run` now names and creates the outputs
+the way the reference compiler does: every
+`--emit` kind lands at its explicit or
+conventional path (llvm-bc and obj were
+dropped, and a `link` emit's explicit path
+was ignored); with `-o`, emit files take the
+`-o` stem (and a single output is the `-o`
+file itself); `-C extra-filename` suffixes
+emit files too; several `#![crate_type]`
+declarations and one comma-listed
+`--crate-type` flag each build one artifact
+per type; and a binary takes the input file
+stem's verbatim spelling (hyphens kept) when
+its crate name came from that stem. Six
+run-make records of the re-census's A2
+family (98) re-run singly through the
+stage-3 harness pass with this change:
+multiple-emits, emit-named-files,
+obey-crate-type-flag, output-with-hyphens,
+output-type-permutations, reset-codegen-1.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the
+readings sit in the previous passes'
+ranges (a parallel lane was loading the
+host during the run). The change is on the
+tool-interception path only, which the
+kernels never take; no kernel movement is
+claimed.
+
+| kernel | legacy ea7df229 | pass 111 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.37 s | 2.07x |
+| matmul_kernel | 5.350 s | 10.30 s | 11.12 s | 2.08x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.82 s | 2.95x |
+| string_concat_s | 0.267 s | 0.30 s | 0.31 s | 1.15x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

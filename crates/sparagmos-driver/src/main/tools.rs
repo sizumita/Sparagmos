@@ -636,16 +636,181 @@ fn absolutize(cwd: &std::path::Path, path: &str) -> std::path::PathBuf {
 /// The file name a real rustc gives the artifact of one crate
 /// type: the crate name with the build's `-C extra-filename`
 /// suffix verbatim between it and the extension ("" when the
-/// invocation set none).
-fn artifact_filename(crate_name: &str, crate_type: &str, extra_filename: &str) -> String {
+/// invocation set none). A binary is the one exception to the
+/// crate-name rule: rustc names it after the input file's stem
+/// verbatim (hyphens kept) when the crate name itself came
+/// from that stem, so the caller passes that stem as
+/// `bin_base` (the crate name when it was spelled by
+/// `--crate-name` or `#![crate_name]`).
+fn artifact_filename(
+    crate_name: &str,
+    bin_base: &str,
+    crate_type: &str,
+    extra_filename: &str,
+) -> String {
     match crate_type {
-        "bin" => format!("{crate_name}{extra_filename}"),
+        "bin" => format!("{bin_base}{extra_filename}"),
         "dylib" | "cdylib" | "proc-macro" => {
             format!("lib{crate_name}{extra_filename}.so")
         }
         "staticlib" => format!("lib{crate_name}{extra_filename}.a"),
         "rmeta" => format!("lib{crate_name}{extra_filename}.rmeta"),
         _ => format!("lib{crate_name}{extra_filename}.rlib"),
+    }
+}
+
+/// The output files of one intercepted invocation, named the
+/// way a real rustc names them. The naming rules (each
+/// verified against the reference compiler):
+///
+/// - An explicit `--emit kind=path` names that kind's file.
+/// - With `-o` and exactly one output, the output is the `-o`
+///   file itself, whatever its kind.
+/// - With `-o` and several outputs, the `-o` path is a
+///   template: a binary link output is the `-o` file itself,
+///   the other link outputs keep their conventional names,
+///   and every emit file is named from the `-o` file's stem
+///   (metadata keeps its `lib` prefix: `lib<stem>.rmeta`;
+///   dep-info is `<stem>.d`).
+/// - Without `-o`, link outputs take their conventional
+///   names (see `artifact_filename`) in the out dir, and an
+///   emit file is `<crate><extra>.<ext>` there (metadata:
+///   `lib<crate><extra>.rmeta`; dep-info: `<crate>.d`).
+struct ToolOutputs {
+    /// One path per crate type, in type order; empty when
+    /// the invocation produces no link output.
+    link: Vec<std::path::PathBuf>,
+    /// The metadata emit's file, when one was requested.
+    metadata: Option<std::path::PathBuf>,
+    /// The dep-info emit's file, when one was requested.
+    dep_info: Option<std::path::PathBuf>,
+    /// The MIR emit's file, when one was requested.
+    mir: Option<std::path::PathBuf>,
+    /// The text emit files (llvm-ir, llvm-bc, asm, obj), in
+    /// request order.
+    text: Vec<std::path::PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tool_outputs(
+    cwd: &std::path::Path,
+    out_base: &std::path::Path,
+    crate_name: &str,
+    bin_base: &str,
+    extra_suffix: &str,
+    types: &[String],
+    link_output: bool,
+    out_file: &Option<String>,
+    emits: &[(String, Option<String>)],
+) -> ToolOutputs {
+    let out_abs = out_file.as_ref().map(|o| absolutize(cwd, o));
+    let non_link = emits.iter().filter(|(k, _)| k != "link").count();
+    let n_outputs = (if link_output { types.len() } else { 0 }) + non_link;
+    let single = out_abs.is_some() && n_outputs == 1;
+    // The `-o` template: its directory and file stem.
+    let (o_dir, o_stem) = match &out_abs {
+        Some(p) => (
+            p.parent().map(|d| d.to_path_buf()),
+            p.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        ),
+        None => (None, String::new()),
+    };
+    let explicit = |kind: &str| -> Option<std::path::PathBuf> {
+        emits
+            .iter()
+            .find(|(k, _)| k == kind)
+            .and_then(|(_, p)| p.as_ref())
+            .map(|p| absolutize(cwd, p))
+    };
+    // The path of one non-link emit file of the extension
+    // class `ext` (the metadata and dep-info shapes differ
+    // and are handled by their own closures below).
+    let emit_file = |kind: &str, ext: &str| -> Option<std::path::PathBuf> {
+        if !emits.iter().any(|(k, _)| k == kind) {
+            return None;
+        }
+        if let Some(p) = explicit(kind) {
+            return Some(p);
+        }
+        if single {
+            return out_abs.clone();
+        }
+        if let (Some(dir), true) = (&o_dir, out_abs.is_some()) {
+            return Some(dir.join(format!("{o_stem}{extra_suffix}.{ext}")));
+        }
+        Some(out_base.join(format!("{crate_name}{extra_suffix}.{ext}")))
+    };
+    let mut link = Vec::new();
+    if link_output {
+        for (idx, ty) in types.iter().enumerate() {
+            let path = if idx == 0 {
+                explicit("link")
+            } else {
+                None
+            }
+            .or_else(|| {
+                if single || (out_abs.is_some() && ty == "bin") {
+                    out_abs.clone()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                out_base.join(artifact_filename(crate_name, bin_base, ty, extra_suffix))
+            });
+            link.push(path);
+        }
+    }
+    let metadata = if !emits.iter().any(|(k, _)| k == "metadata") {
+        None
+    } else if let Some(p) = explicit("metadata") {
+        Some(p)
+    } else if single {
+        out_abs.clone()
+    } else if let (Some(dir), true) = (&o_dir, out_abs.is_some()) {
+        Some(dir.join(format!("lib{o_stem}{extra_suffix}.rmeta")))
+    } else {
+        Some(out_base.join(artifact_filename(
+            crate_name,
+            bin_base,
+            "rmeta",
+            extra_suffix,
+        )))
+    };
+    let dep_info = if !emits.iter().any(|(k, _)| k == "dep-info") {
+        None
+    } else if let Some(p) = explicit("dep-info") {
+        Some(p)
+    } else if single {
+        out_abs.clone()
+    } else if let (Some(dir), true) = (&o_dir, out_abs.is_some()) {
+        Some(dir.join(format!("{o_stem}.d")))
+    } else {
+        Some(out_base.join(format!("{crate_name}.d")))
+    };
+    let mut text = Vec::new();
+    for (kind, ext) in [
+        ("llvm-ir", "ll"),
+        ("llvm-bc", "bc"),
+        ("asm", "s"),
+        ("obj", "o"),
+    ] {
+        for (_, path) in emits.iter().filter(|(k, _)| k == kind) {
+            let p = match path {
+                Some(p) => absolutize(cwd, p),
+                None => emit_file(kind, ext).expect("kind is present"),
+            };
+            text.push(p);
+        }
+    }
+    ToolOutputs {
+        link,
+        metadata,
+        dep_info,
+        mir: emit_file("mir", "mir"),
+        text,
     }
 }
 
@@ -1372,7 +1537,14 @@ pub(crate) fn tool_run(
             "--crate-name" => crate_name = take_value(inline, &mut i),
             "--crate-type" => {
                 if let Some(v) = take_value(inline, &mut i) {
-                    crate_types.push(v.clone());
+                    // One flag's value is a comma list in
+                    // rustc's grammar (`--crate-type
+                    // rlib,dylib,staticlib` builds three
+                    // artifacts); the forwarded spelling keeps
+                    // the list as written.
+                    for ty in v.split(',') {
+                        crate_types.push(ty.to_string());
+                    }
                     forward.push(format!("--crate-type={v}"));
                 }
             }
@@ -1547,14 +1719,28 @@ pub(crate) fn tool_run(
     // (the name the compiler itself gives the crate, and
     // the one the recipe looks its artifacts up by), else
     // the file stem.
+    let mut name_from_stem = false;
     let crate_name = crate_name
         .or_else(|| declared_crate_name(&source_text))
         .unwrap_or_else(|| {
+            name_from_stem = true;
             input_abs
                 .file_stem()
                 .map(|s| s.to_string_lossy().replace('-', "_"))
                 .unwrap_or_else(|| "crate".to_string())
         });
+    // The base a binary output is named from: the input
+    // file's stem verbatim (hyphens kept) when the crate
+    // name came from that stem, else the crate name as
+    // spelled (see `artifact_filename`).
+    let bin_base = if name_from_stem {
+        input_abs
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate_name.clone())
+    } else {
+        crate_name.clone()
+    };
     // The source tree this build converts, snapshotted
     // into every artifact it records: the recipe may
     // rewrite or delete the sources once the build returns,
@@ -1590,19 +1776,57 @@ pub(crate) fn tool_run(
         }
     }
 
-    // A MIR emit is served by the same subprocess through the
-    // driver's `--dump`: decide its path before running.
     let out_base = match &out_dir {
         Some(dir) => absolutize(&cwd, dir),
         None => cwd.clone(),
     };
-    let mir_dump: Option<std::path::PathBuf> = emits
-        .iter()
-        .find(|(kind, _)| kind == "mir")
-        .map(|(_, path)| match path {
-            Some(p) => absolutize(&cwd, p),
-            None => out_base.join(format!("{crate_name}.mir")),
-        });
+    // The crate types the invocation builds: its own
+    // `--crate-type` flags, else the source's `#![crate_type]`
+    // declarations (one artifact per declared type, as rustc
+    // builds), else the default (a test crate or a root with
+    // `main` builds a binary, anything else a library).
+    let types: Vec<String> = if crate_types.is_empty() {
+        let declared = declared_crate_types(&source_text);
+        if test_crate {
+            vec!["bin".to_string()]
+        } else if !declared.is_empty() {
+            declared
+        } else if crate_root_has_main(&input_abs, &source_text) {
+            vec!["bin".to_string()]
+        } else {
+            vec!["rlib".to_string()]
+        }
+    } else {
+        crate_types.clone()
+    };
+    // The output-name suffix `-C extra-filename` gives every
+    // artifact of the build ("" when the invocation set
+    // none: `-C metadata` alone does not suffix the name).
+    let extra_suffix = extra_filename.as_deref().unwrap_or("");
+    // Whether the invocation produces its crate-type outputs
+    // at all: an `--emit` list replaces the default emit
+    // set, and only a `link` emit among it (or no `--emit`
+    // at all) writes them -- `--emit metadata` alone writes
+    // no rlib beside the rmeta.
+    let link_output =
+        emits.is_empty() || emits.iter().any(|(k, _)| k == "link");
+    // The invocation's output files, named as a real rustc
+    // names them (see `tool_outputs`). Decided before the
+    // run: a MIR emit is served by the same subprocess
+    // through the driver's `--dump`, which takes the path
+    // as an argument.
+    let outputs = tool_outputs(
+        &cwd,
+        &out_base,
+        &crate_name,
+        &bin_base,
+        extra_suffix,
+        &types,
+        link_output,
+        &out_file,
+        &emits,
+    );
+    let mir_dump: Option<std::path::PathBuf> = outputs.mir.clone();
 
     let mut tail = vec![
         input_abs.display().to_string(),
@@ -1681,18 +1905,16 @@ pub(crate) fn tool_run(
                 &request.envs,
             ) {
                 if verdict_code == 0 {
-                    for (kind, path) in &emits {
-                        if kind == "dep-info" {
-                            write_dep_info_emit(
-                                path,
-                                &cwd,
-                                &out_base,
-                                &crate_name,
-                                &input_abs,
-                                &aux,
-                                None,
-                            );
-                        }
+                    if let Some(p) = &outputs.dep_info {
+                        write_dep_info_emit(
+                            &Some(p.display().to_string()),
+                            &cwd,
+                            &out_base,
+                            &crate_name,
+                            &input_abs,
+                            &aux,
+                            None,
+                        );
                     }
                     return Ok(sparagmos_interp::ToolRunOutcome {
                         exit_code: 0,
@@ -1711,46 +1933,15 @@ pub(crate) fn tool_run(
 
     // Success: record and create the artifacts a real compiler
     // would have produced, so later invocations and the
-    // recipe's own file checks find them.
-    // The crate types the invocation builds: its own
-    // `--crate-type` flags, else the source's `#![crate_type]`
-    // declaration, else the default (a test crate or a root
-    // with `main` builds a binary, anything else a library).
-    // A metadata emit is not a crate type: the emit loop
-    // below records it under the build's first type, the
-    // type a later `--extern` binding rebuilds the source
-    // as when it binds the artifact as an auxiliary crate.
-    let types: Vec<String> = if crate_types.is_empty() {
-        let has_main = crate_root_has_main(&input_abs, &source_text);
-        if test_crate {
-            // A `--test` build's primary output is the test
-            // binary, named after the crate, whether or not
-            // the root declares a `main` (the harness supplies
-            // it); a metadata emit the invocation also carries
-            // is recorded by the emit loop below, as rustc
-            // writes both.
-            vec!["bin".to_string()]
-        } else if let Some(declared) = declared_crate_type(&source_text) {
-            vec![declared]
-        } else if has_main {
-            vec!["bin".to_string()]
-        } else {
-            vec!["rlib".to_string()]
-        }
-    } else {
-        crate_types.clone()
-    };
-    // The output-name suffix `-C extra-filename` gives every
-    // artifact of the build ("" when the invocation set
-    // none: `-C metadata` alone does not suffix the name).
-    let extra_suffix = extra_filename.as_deref().unwrap_or("");
-    // Whether the invocation produces its crate-type outputs
-    // at all: an `--emit` list replaces the default emit
-    // set, and only a `link` emit among it (or no `--emit`
-    // at all) writes them -- `--emit metadata` alone writes
-    // no rlib beside the rmeta.
-    let link_output =
-        emits.is_empty() || emits.iter().any(|(k, _)| k == "link");
+    // recipe's own file checks find them. The files and their
+    // names are the output plan computed before the run (see
+    // `tool_outputs`): every link output and the metadata
+    // emit are recorded in the registry, the rest are created
+    // as files only.
+    // A metadata emit is not a crate type: it is recorded
+    // under the build's first type, the type a later
+    // `--extern` binding rebuilds the source as when it binds
+    // the artifact as an auxiliary crate.
     let mut primary: Option<std::path::PathBuf> = None;
     let mut record = |path: std::path::PathBuf,
                       crate_type: Option<String>,
@@ -1792,77 +1983,33 @@ pub(crate) fn tool_run(
             },
         );
     };
-    if let Some(out) = &out_file {
-        // `-o` names the invocation's one output (a real rustc
-        // refuses `-o` with several crate types), so the type is
-        // known exactly when the invocation carried one.
-        record(
-            absolutize(&cwd, out),
-            (types.len() == 1).then(|| types[0].clone()),
-            registry,
-            &mut primary,
-        );
-    } else if link_output {
-        for ty in &types {
-            record(
-                out_base.join(artifact_filename(&crate_name, ty, extra_suffix)),
-                Some(ty.clone()),
-                registry,
-                &mut primary,
-            );
-        }
+    for (path, ty) in outputs.link.iter().zip(types.iter()) {
+        record(path.clone(), Some(ty.clone()), registry, &mut primary);
     }
-    for (kind, path) in &emits {
-        match kind.as_str() {
-            "metadata" => {
-                let p = match path {
-                    Some(p) => absolutize(&cwd, p),
-                    None => out_base.join(artifact_filename(
-                        &crate_name,
-                        "rmeta",
-                        extra_suffix,
-                    )),
-                };
-                // The recorded type is the build's own crate
-                // type, not the emit kind: a later `--extern`
-                // binding rebuilds the source as an auxiliary
-                // crate under this type, and `rmeta` is not a
-                // crate type a compiler accepts.
-                record(p, Some(types[0].clone()), registry, &mut primary);
-            }
-            "dep-info" => {
-                write_dep_info_emit(
-                    path,
-                    &cwd,
-                    &out_base,
-                    &crate_name,
-                    &input_abs,
-                    &aux,
-                    primary.as_deref(),
-                );
-            }
-            "llvm-ir" => {
-                let p = match path {
-                    Some(p) => absolutize(&cwd, p),
-                    None => out_base.join(format!("{crate_name}.ll")),
-                };
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&p, b"");
-            }
-            "asm" => {
-                let p = match path {
-                    Some(p) => absolutize(&cwd, p),
-                    None => out_base.join(format!("{crate_name}.s")),
-                };
-                if let Some(parent) = p.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                let _ = std::fs::write(&p, b"");
-            }
-            _ => {}
+    if let Some(p) = &outputs.metadata {
+        // The recorded type is the build's own crate type,
+        // not the emit kind: a later `--extern` binding
+        // rebuilds the source as an auxiliary crate under
+        // this type, and `rmeta` is not a crate type a
+        // compiler accepts.
+        record(p.clone(), Some(types[0].clone()), registry, &mut primary);
+    }
+    if let Some(p) = &outputs.dep_info {
+        write_dep_info_emit(
+            &Some(p.display().to_string()),
+            &cwd,
+            &out_base,
+            &crate_name,
+            &input_abs,
+            &aux,
+            primary.as_deref(),
+        );
+    }
+    for p in &outputs.text {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
+        let _ = std::fs::write(p, b"");
     }
 
     Ok(sparagmos_interp::ToolRunOutcome {
