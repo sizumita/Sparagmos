@@ -1994,6 +1994,150 @@ fn run_mode_tool_interception_artifact_naming_and_binding() {
     assert_eq!(stdout, "artifact naming guest ok\n", "stderr={stderr}");
 }
 
+const OUTPUT_NAMING_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write("foo.rs", "pub fn f() -> u32 { 3 }\n").unwrap();
+
+    // Every `--emit` kind lands at its explicitly named
+    // path, including the kinds the interception used to
+    // drop on the floor (llvm-bc, obj) and a `link` emit
+    // naming its own file.
+    std::fs::create_dir("emit").unwrap();
+    for (kind, file) in [
+        ("asm", "emit/libfoo.s"),
+        ("llvm-bc", "emit/libfoo.bc"),
+        ("llvm-ir", "emit/libfoo.ll"),
+        ("obj", "emit/libfoo.o"),
+        ("metadata", "emit/libfoo.rmeta"),
+        ("link", "emit/libfoo.rlib"),
+        ("dep-info", "emit/libfoo.d"),
+        ("mir", "emit/libfoo.mir"),
+    ] {
+        let out = compile(
+            &rustc,
+            &["--edition=2021", "foo.rs", "--crate-type", "lib", &format!("--emit={kind}={file}")],
+        );
+        assert!(
+            out.status.success(),
+            "emit {kind} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(exists(file), "emit {kind} did not write {file}");
+    }
+
+    // With `-o` and several emits, the emit files are named
+    // from the `-o` stem, not the crate name.
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "foo.rs", "--crate-type", "lib", "--emit", "asm,llvm-ir", "-o", "out"],
+    );
+    assert!(out.status.success(), "multi-emit -o failed");
+    assert!(exists("out.ll"), "-o stem llvm-ir missing");
+    assert!(exists("out.s"), "-o stem asm missing");
+    assert!(!exists("foo.ll"), "crate-named llvm-ir written beside -o stem files");
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "foo.rs", "--crate-type", "lib", "--emit", "asm,llvm-ir", "-o", "out2.ext"],
+    );
+    assert!(out.status.success(), "multi-emit -o.ext failed");
+    assert!(exists("out2.ll"), "-o out2.ext llvm-ir missing");
+    assert!(exists("out2.s"), "-o out2.ext asm missing");
+
+    // With `-o` and exactly one output, the output is the
+    // `-o` file itself, whatever its kind.
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "foo.rs", "--crate-type", "lib", "--emit", "asm", "-o", "single"],
+    );
+    assert!(out.status.success(), "single-emit -o failed");
+    assert!(exists("single"), "single-output -o file missing");
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "foo.rs", "--crate-type", "lib", "--emit", "dep-info", "-o", "custom"],
+    );
+    assert!(out.status.success(), "single dep-info -o failed");
+    assert!(exists("custom"), "dep-info did not land at the -o path");
+    assert!(!exists("foo.d"), "dep-info written at the default name beside the -o file");
+
+    // `-C extra-filename` suffixes the emit files too.
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "foo.rs", "--crate-type", "lib", "-Cextra-filename=-abcd", "--emit", "llvm-ir,asm"],
+    );
+    assert!(out.status.success(), "extra-filename emits failed");
+    assert!(exists("foo-abcd.ll"), "extra-filename llvm-ir missing");
+    assert!(exists("foo-abcd.s"), "extra-filename asm missing");
+
+    // A source declaring several crate types builds one
+    // artifact per declared type.
+    std::fs::write(
+        "two.rs",
+        "#![crate_type = \"rlib\"]\n#![crate_type = \"dylib\"]\npub fn g() -> u32 { 4 }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "two.rs"]);
+    assert!(out.status.success(), "multi-declared-type build failed");
+    assert!(exists("libtwo.rlib"), "declared rlib artifact missing");
+    assert!(exists("libtwo.so"), "declared dylib artifact missing");
+
+    // One `--crate-type` flag carrying a comma list builds
+    // one artifact per listed type.
+    std::fs::write("three.rs", "pub fn h() -> u32 { 5 }\n").unwrap();
+    let out = compile(
+        &rustc,
+        &["--edition=2021", "three.rs", "--crate-type", "rlib,dylib,staticlib"],
+    );
+    assert!(out.status.success(), "comma crate-type build failed");
+    assert!(exists("libthree.rlib"), "comma-list rlib artifact missing");
+    assert!(exists("libthree.so"), "comma-list dylib artifact missing");
+    assert!(exists("libthree.a"), "comma-list staticlib artifact missing");
+
+    // A binary is named after the input file's stem
+    // verbatim (hyphens kept) when the crate name came from
+    // that stem; the library form uses the underscored
+    // crate name.
+    std::fs::write("foo-bar.rs", "fn main() {}\n").unwrap();
+    let out = compile(&rustc, &["--edition=2021", "foo-bar.rs", "--crate-type", "bin"]);
+    assert!(out.status.success(), "hyphen bin build failed");
+    assert!(exists("foo-bar"), "hyphenated binary missing");
+    let out = compile(&rustc, &["--edition=2021", "foo-bar.rs", "--crate-type", "lib"]);
+    assert!(out.status.success(), "hyphen lib build failed");
+    assert!(exists("libfoo_bar.rlib"), "underscored rlib missing");
+
+    println!("output naming guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_output_naming() {
+    let dir = temp_dir("tool-output-naming");
+    let src = fixture(&dir, "output_naming_guest.rs", OUTPUT_NAMING_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "output naming guest ok\n", "stderr={stderr}");
+}
+
 const DEP_INFO_GUEST_SRC: &str = r#"
 use std::process::Command;
 
