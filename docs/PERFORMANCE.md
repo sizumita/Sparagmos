@@ -11806,3 +11806,187 @@ movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-15 — phase 3, pass 109 (P3-4: aggregates and foreign memory, opt-in)
+
+The fourth phase-3 increment (design on
+issue #1164, §3.3): under the same opt-in as
+P3-2/P3-3, a declaration whose signature
+carries aggregates is served by the real
+call — structures by value in both
+directions, including the hidden return
+buffer for large aggregates — and the call
+site repairs the memory model around the
+call: pointees whose authoritative form is
+a value are materialised and copied back,
+host writes are marked in the
+initialisation map, and host-owned memory a
+call returns is registered as a foreign
+extent the guest can read, write and free
+by ownership.
+
+How it is served:
+
+- Aggregate types are built from the
+  codec's recorded layout: a tuple's
+  recorded offsets, an array's elements at
+  their stride, a single-variant ADT's
+  recorded field layouts and types. The
+  construction verifies the layout before
+  the type is used — the field offsets
+  libffi computes for the structure must be
+  the recorded offsets exactly, and its
+  total size the recorded size — so the
+  bytes the codec writes are the bytes the
+  callee's classification reads. A layout
+  the two disagree on (a `packed`
+  aggregate, a field order libffi lays out
+  differently), a field whose type the
+  conversion did not record, and an enum or
+  union by value (the tag shares storage
+  with the payload, which a field list does
+  not express) decline with the named
+  not-a-shape error. An aggregate argument
+  is codec-stored into a scratch carve the
+  call reads; an aggregate return lands in
+  a scratch carve the call site allocates,
+  is marked initialised, and is loaded back
+  through the codec.
+- A pointer argument is judged by where its
+  storage lives. A pointee whose
+  authoritative form is a value (a modelled
+  container's element, a handle-held form)
+  over a sized, codec-storable type is
+  materialised: the value is read through
+  the value machinery, codec-stored into a
+  scratch carve the call passes, and after
+  the call the carve's bytes are compared
+  with the pre-call image — only when the
+  callee wrote is the value loaded back and
+  written into the place the pointer
+  denotes, so a read-only call leaves the
+  value's form exactly as it stood. A byte
+  pointee is an opaque buffer and keeps the
+  zero-copy route. Any other target passes
+  as its address, zero copy, as P3-2/P3-3
+  served it.
+- Call-site marking (design §3.3): after
+  the call, each pointer argument's pointee
+  extent is marked initialised — a sized
+  pointee's own extent, an opaque byte
+  buffer's whole allocation (the call's
+  contract is the allocation, not the one
+  byte the type names); over-marking is
+  deliberate, as the design fixes.
+- Foreign extents: a pointer a call answers
+  — the return value, or a word written
+  through an out-pointer — that names no
+  guest allocation and no guest region is
+  registered at its host address in the
+  guest memory's extents table, shaped like
+  a sized carve (an element block with the
+  extent as its layout), with an ownership
+  record: host-heap memory (an anonymous or
+  `[heap]` mapping) or never-freed storage
+  (a file-backed mapping — a loaded
+  library's statics). The extent's size is
+  the pointee type's extent; a byte
+  pointee's is the C string it names,
+  measured within its mapping. The address
+  resolves to the extent's allocation, so
+  the guest's reads and writes through it
+  reach the host's bytes; a guest `free` of
+  a host-heap extent routes to the host
+  `free` and unregisters it, and of
+  never-freed storage is declined (the
+  extent stands). A returned pointer whose
+  pointee type gives no extent (a
+  `void` pointee) is not registered and
+  keeps the standing address-only
+  behaviour.
+
+Two remainders are recorded, both
+pre-existing model divergences the probes
+measured rather than defects of the
+marshalling: a byte buffer written through
+a modelled `Vec<u8>`'s buffer pointer is
+not observed by the guest's later reads of
+the vector's elements (the vector's held
+element values are authoritative in the
+default configuration; the same divergence
+exists for any host write into that shadow
+carve, and the MIR-sysroot configuration,
+where std's own MIR runs over the real
+buffer, does not have it), and formatting a
+foreign pointer with `{:p}` reaches the
+formatting support's standing
+no-addresses error once the pointer's
+value has been reified to its extent's
+allocation.
+
+Verification (host A/B against pristine
+34cc5c07, suites with `--no-fail-fast`,
+totals from the raw `test result` lines):
+root workspace 983 passed / 0 failed
+on this tree against 981 / 0 on pristine
+(the difference is the two new unit
+tests); driver workspace 3,364 passed /
+11 failed against 3,361 / 12 (the
+difference is the net two new driver
+tests: the P3-4 aggregate decline pin
+replaced by the aggregate,
+foreign-memory and enum-decline tests).
+The failure sets are the standing host
+set on both sides: the dir_entry family,
+the two fmt_fn_def_value levels and
+into_iter_partial_consumption_drops. The
+stdout-boundedness guest hangs on this
+host; it was killed by exact PID on both
+trees and is counted as a skip on both.
+One further pristine-only failure
+(hashmap_pair_clone_consumption) passes
+standalone on the pristine tree and
+in-suite on this tree — a contention
+flake under the two lanes' parallel
+suites. The issue #1295 hash-map
+debug-format test passed on both sides
+in this run.
+The flag-on driver tests are the positive
+evidence: the eighteen real-FFI tests —
+the P3-2/P3-3 set (with the P3-4 decline
+pin replaced) plus aggregates by value in
+both directions against a fixture library
+the test itself builds (register-class and
+sret returns, a mixed-layout struct, an
+out-pointer fill into a local and into a
+`Vec` element), foreign extents (a
+host-heap string read through `CStr` and
+released by the modelled `free`, a library
+static, a host-heap buffer read as a
+slice, a byte-buffer write into a guest
+local), and the enum-by-value decline.
+Every expected output was taken from a
+native rustc run of the same source first.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the
+readings sit in the previous passes'
+ranges (taken while another lane's suite
+runs shared the host). The real path is
+behind the opt-in flag and off the
+kernels' paths; no kernel movement is
+claimed.
+
+| kernel | legacy ea7df229 | pass 108 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.47 s | 12.14 s | 2.03x |
+| matmul_kernel | 5.350 s | 10.63 s | 10.31 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.34 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.35 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.82 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.31 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
