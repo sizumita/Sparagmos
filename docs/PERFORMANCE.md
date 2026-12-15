@@ -12150,3 +12150,166 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-15 — phase 3, pass 111 (P3-6: callback trampolines, opt-in)
+
+The sixth phase-3 increment (design on
+issue #1164, §3.5 and §4 P3-6): under the
+same opt-in as P3-2 through P3-5, a guest
+function pointer an argument carries is
+served by the real call, as a callback.
+The value becomes a libffi closure: the
+host callee receives the trampoline's
+code address, and when it invokes the
+callback, the closure's handler marshals
+the arguments back through the codec and
+re-enters the interpreter for the guest
+function through the same `call_sync`
+path a guest call through a function
+pointer takes, then marshals the guest's
+return value back to the host.
+
+Scope (the design's Q3, now the recorded
+decision on #1164): synchronous,
+same-thread callbacks only — the
+qsort-comparator shape, where the
+callback runs on the calling thread
+inside the outer real call.
+Registration-shaped callees (the
+exit-handler family: `atexit`, `on_exit`,
+`__cxa_atexit`, `at_quick_exit`,
+`pthread_atfork`) decline a guest
+function pointer with a named error,
+because they store it for invocation
+after the call returns, when no
+interpreter context exists to re-enter.
+
+How it is served:
+
+- Eligibility (the shared signature
+  check) types a function pointer — in a
+  fixed position or as the return — as
+  the pointer the trampoline fills, and
+  the argument plans route a function
+  pointer value (in a function-pointer
+  position, in a pointer position, or in
+  a variadic tail) to the one trampoline
+  route. A null stays null; a host
+  function address passes as itself.
+- The closure's signature is the guest
+  function's own: the IR function-pointer
+  type carries no signature, so it comes
+  from the function's body (its argument
+  and return locals) or, for a body-less
+  name, the declaration inventory's
+  record. Marshalling is symmetric with
+  the call path: scalars at their widths,
+  floats in their own register class,
+  aggregates by value in both directions,
+  nested function pointers mapped through
+  the trampoline tables both ways.
+- One closure stands per guest function
+  for the run, registered in both
+  directions, so pointer identity is
+  stable across calls and a callback
+  value crossing back rebuilds as the
+  guest function value. Lifetime: a
+  trampoline is allocated lazily at the
+  first call that hands the function out,
+  and freed exactly once, when the
+  interpreter is dropped at the end of
+  the run — never per call, because a
+  callee may hold the address beyond the
+  call that created it; the count is
+  bounded by the run's distinct callback
+  functions, not by its calls.
+- Reentrancy: the call site installs a
+  thread-local re-entry context around
+  the libffi call and removes it
+  immediately after; no borrow of
+  interpreter state is live across the
+  call (the design's audit), and a nested
+  real call inside a callback saves and
+  restores the enclosing context. No
+  unwind crosses the C boundary: a guest
+  error in a callback is recorded in the
+  context and surfaces as the outer
+  call's own error (a panicking
+  comparator is the run's abort outcome,
+  the native shape), and an interpreter
+  panic in the re-entry is caught at the
+  trampoline and reported the same way.
+
+Verification: host A/B against pristine
+63e23b81, both suites with
+`--no-fail-fast` and SPARAGMOS_MIR_SYSROOT
+unset. Root workspace: 986 passed / 0
+failed against 984 / 1 — the difference
+is exactly the increment's one new unit
+test, and the pristine side's one failure
+is the guestmem resident-pages RSS load
+flake, which passed on the branch side.
+Driver workspace: 3,371 passed / 13
+failed against 3,367 / 12 — the
+difference is the increment's five new
+driver tests, plus the nondeterministic
+random-key HashMap guest
+(hashmap_pair_clone_consumption), which
+failed on the branch side and passed on
+the pristine side in the suite runs and
+fails on both sides under resampling
+(branch 1 of 6, pristine 3 of 6). The
+remaining failure sets are identical:
+the known pristine set on this host
+(the dir_entry family,
+fmt_fn_def_value_opt_level_2/3,
+into_iter_partial_consumption_drops),
+plus two items counted as skips on both
+sides under the standing protocol: the
+stdout-memory blocking-writes guest,
+killed by exact PID after ~7.5 minutes
+on both sides, and the tostring
+generic-growth guest, killed by exact
+PID at ~13 minutes on both sides.
+Branch-only failures: none.
+
+The flag-on evidence is five new driver
+tests, each checked against a native
+rustc run of the same source first:
+real libc `qsort` with guest comparators
+(an i32 ordering, an f64 descending
+ordering, and a comparator whose body
+itself makes a real call — the nested
+`abs`); a fixture cdylib whose exports
+invoke guest callbacks synchronously (a
+fold accumulating across invocations in
+i32 and f64 forms, a callback taking an
+aggregate by value, one returning an
+aggregate by value, a callback handed
+back by the callee with its pointer
+identity intact, and two callbacks in a
+variadic tail); and three pins — the
+`__cxa_atexit` storing decline, the
+panicking comparator's abort outcome,
+and the flag-off qsort standing failure.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the
+readings sit in the previous passes'
+ranges. The real path is behind the
+opt-in flag and off the kernels' paths;
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 110 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.35 s | 12.17 s | 2.03x |
+| matmul_kernel | 5.350 s | 10.55 s | 10.30 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.80 s | 2.87x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
