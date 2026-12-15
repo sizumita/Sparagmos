@@ -12615,3 +12615,43 @@ movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 118 (docs sync: COVERAGE.md to the current measured state, CI.md darwin classes)
+
+A documentation-only pass. docs/COVERAGE.md
+now reports the settled official measurement
+run 49575746211 (main head bd90f321):
+metric 2(b) 89.630% (22,351 / 24,937), with
+the per-nature split, metric 3 at
+1,714 / 1,743 (the denominator is 1,743),
+metric 4 at 17,523 / 24,937, the completed
+execution-model migration (real-address
+memory, std MIR execution, real FFI behind
+the opt-in) in place of the pre-migration
+limitations, and the darwin ceiling
+(24,932 / 24,937 = 99.980%). docs/CI.md no
+longer describes the darwin host classes as
+enabled: the partition classes are
+linux-x86_64, linux-aarch64, windows-msvc
+and windows-gnu, and a record only a macOS
+model admits falls to the residual Linux
+class. No code changed.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 111 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.19 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.30 s | 10.36 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

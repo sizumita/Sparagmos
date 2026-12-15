@@ -653,10 +653,9 @@ on push and schedule runs, and on dispatch runs when the
   is `not attempted (unevaluatable condition)`).
 - The enabled classes are `linux-x86_64` (the `measure` shards
   on `ubuntu-latest`) and, as the `measure-host` jobs,
-  `linux-aarch64` (`ubuntu-24.04-arm`), `darwin-aarch64`
-  (`macos-15`), `darwin-x86_64` (`macos-15-intel`),
-  `windows-msvc` (`windows-latest`) and `windows-gnu`
-  (`windows-latest`); each class is a separate
+  `linux-aarch64` (`ubuntu-24.04-arm`), `windows-msvc`
+  (`windows-latest`) and `windows-gnu` (`windows-latest`);
+  each class is a separate
   `build-host-<class>` / `measure-host-<class>` job pair, and
   runs with a driver its own build job builds natively on the
   class's runner and the runner's host model selected through
@@ -665,17 +664,14 @@ on push and schedule runs, and on dispatch runs when the
   the other classes' judging untouched; the aggregate still
   requires every class's measure jobs to have succeeded, so a
   class that went unjudged fails the run's publication instead
-  of dropping out of the denominator. On the survey of run
-  45564001677 the partition assigns 56 records to
-  `linux-aarch64`, 29 to `darwin-aarch64`, 2 to
-  `darwin-x86_64`, 72 to `windows-msvc` and 9 to
-  `windows-gnu`: a
-  record both macOS models admit goes to `darwin-aarch64`,
-  which precedes `darwin-x86_64` in the partition order, so
-  `darwin-x86_64` holds only the records its model alone
-  admits. (One further record, tests/debuginfo/thread-names.rs,
-  is admitted by both the darwin and the windows-msvc models;
-  it goes to darwin, the earlier class.) Every other record
+  of dropping out of the denominator. The darwin classes are
+  not enabled: no macOS runners judge records, so a record
+  only a macOS host model admits falls to the residual
+  `linux-x86_64` class and is recorded out of environment
+  there (the partition still covers the survey exactly once,
+  so the denominator is unchanged). On the current survey
+  the partition assigns 56 records to `linux-aarch64`, 73 to
+  `windows-msvc` and 9 to `windows-gnu`. Every other record
   stays in the Linux class.
   The host jobs do not restore the rustdoc artifact tree (it is
   a Linux-built tree), so a class record whose stage 4 needs it
