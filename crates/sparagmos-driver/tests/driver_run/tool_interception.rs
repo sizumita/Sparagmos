@@ -2600,3 +2600,214 @@ fn run_mode_tool_interception_honours_sysroot_override() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "sysroot guest ok\n", "stderr={stderr}");
 }
+
+// ------------------------------------------------------------------
+// The no-input shapes (the help family, an unrecognized
+// option, a valid option set with nothing to compile): the
+// compiler answers all of them from its option parsing
+// alone, and the interception answers them the same way --
+// the informational ones from the conversion session, the
+// failures with the compiler's own verdicts.
+
+const NO_INPUT_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+
+    // `--help` is answered with the compiler's help text.
+    let help = Command::new(&rustc).arg("--help").output().unwrap();
+    assert!(help.status.success(), "--help failed");
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("Usage: rustc"),
+        "--help text missing"
+    );
+
+    // A bare invocation prints the same help text and
+    // succeeds, exactly as the real compiler's does.
+    let bare = Command::new(&rustc).output().unwrap();
+    assert!(bare.status.success(), "bare invocation failed");
+    assert_eq!(bare.stdout, help.stdout, "bare output differs from --help");
+
+    // `-C help` lists the codegen options and succeeds.
+    let chelp = Command::new(&rustc)
+        .args(["-C", "help"])
+        .output()
+        .unwrap();
+    assert!(chelp.status.success(), "-C help failed");
+    assert!(
+        String::from_utf8_lossy(&chelp.stdout).contains("codegen options"),
+        "-C help text missing"
+    );
+
+    // An unrecognized option is the invocation's own
+    // failure: exit code 1 and the compiler's diagnostic.
+    let bad = Command::new(&rustc)
+        .arg("--invalid-arg-foo")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1), "unrecognized option must fail");
+    assert!(
+        String::from_utf8_lossy(&bad.stderr)
+            .contains("Unrecognized option: 'invalid-arg-foo'"),
+        "unrecognized-option diagnostic missing: {}",
+        String::from_utf8_lossy(&bad.stderr)
+    );
+
+    // A valid option set with no input file fails the way
+    // the compiler fails it.
+    let noinput = Command::new(&rustc)
+        .args(["-C", "opt-level=2"])
+        .output()
+        .unwrap();
+    assert_eq!(noinput.status.code(), Some(1), "no-input must fail");
+    assert!(
+        String::from_utf8_lossy(&noinput.stderr)
+            .starts_with("error: no input filename given"),
+        "no-input diagnostic missing: {}",
+        String::from_utf8_lossy(&noinput.stderr)
+    );
+
+    println!("no-input guest ok");
+}
+"#;
+
+#[test]
+fn run_mode_tool_interception_answers_no_input_invocations() {
+    let dir = temp_dir("tool-intercept-no-input");
+    let src = fixture(&dir, "no_input_guest.rs", NO_INPUT_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "no-input guest ok\n", "stderr={stderr}");
+}
+
+// ------------------------------------------------------------------
+// The host's `uname`: answered by running the host's own
+// program, the one fallback answer that is a host fact
+// rather than a produced artifact.
+
+const UNAME_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let out = Command::new("uname").output().unwrap();
+    assert!(out.status.success(), "uname failed");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Linux\n");
+    println!("uname guest ok");
+}
+"#;
+
+#[test]
+#[cfg(target_os = "linux")]
+fn run_mode_tool_interception_answers_uname_from_the_host() {
+    let dir = temp_dir("tool-intercept-uname");
+    let src = fixture(&dir, "uname_guest.rs", UNAME_GUEST_SRC);
+    // A tool program is named, as the harness's runs name
+    // one: the interception (and with it the artifact
+    // fallback that answers `uname`) is installed only for
+    // such a run.
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(&src, &["--tool-program", driver]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "uname guest ok\n", "stderr={stderr}");
+}
+
+// ------------------------------------------------------------------
+// A named rustdoc program: the invocation is answered by
+// running the real rustdoc program (its `main.rs` from the
+// artifact tree) as a guest of a nested run. The test
+// stands a tiny program in for rustdoc itself -- an empty
+// artifact tree (the conversion never loads the unreferenced
+// externs) and a `main.rs` that reports its arguments -- so
+// what is exercised is the routing: the spawn reaches the
+// rustdoc answer, and the nested program's output and exit
+// state come back as the invocation's outcome.
+
+const RUSTDOC_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let rustdoc = std::env::args().nth(1).unwrap();
+    let out = Command::new(&rustdoc)
+        .arg("--check-me")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "rustdoc invocation failed");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "tiny rustdoc: --check-me\n"
+    );
+    println!("rustdoc guest ok");
+}
+"#;
+
+const TINY_RUSTDOC_MAIN_SRC: &str = r#"
+fn main() {
+    let arg = std::env::args().nth(1).unwrap_or_default();
+    println!("tiny rustdoc: {arg}");
+}
+"#;
+
+#[test]
+fn run_mode_tool_interception_routes_rustdoc_programs() {
+    let dir = temp_dir("tool-intercept-rustdoc");
+    let tree = dir.join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("librustdoc.rlib"), "").unwrap();
+    std::fs::write(tree.join("librustc_driver.so"), "").unwrap();
+    let main_rs = fixture(&dir, "tiny_rustdoc_main.rs", TINY_RUSTDOC_MAIN_SRC);
+    let src = fixture(&dir, "rustdoc_guest.rs", RUSTDOC_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = Command::new(driver)
+        .arg("run")
+        .arg(&src)
+        .arg("--edition")
+        .arg("2021")
+        .arg("--rustdoc-program")
+        .arg(driver)
+        .arg("--guest-arg")
+        .arg(driver)
+        .env("SPARAGMOS_RUSTDOC_ARTIFACTS", &tree)
+        .env("SPARAGMOS_RUSTDOC_MAIN_RS", &main_rs)
+        .output()
+        .expect("failed to run sparagmos-driver");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "rustdoc guest ok\n", "stderr={stderr}");
+}
+
+#[test]
+fn run_mode_tool_interception_rustdoc_without_a_tree_is_named() {
+    let dir = temp_dir("tool-intercept-rustdoc-no-tree");
+    let tree = dir.join("empty-tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    let src = fixture(&dir, "rustdoc_guest.rs", RUSTDOC_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = Command::new(driver)
+        .arg("run")
+        .arg(&src)
+        .arg("--edition")
+        .arg("2021")
+        .arg("--rustdoc-program")
+        .arg(driver)
+        .arg("--guest-arg")
+        .arg(driver)
+        .env("SPARAGMOS_RUSTDOC_ARTIFACTS", &tree)
+        .output()
+        .expect("failed to run sparagmos-driver");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("rustdoc artifact tree unavailable"),
+        "stderr={stderr}"
+    );
+}

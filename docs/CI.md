@@ -550,10 +550,35 @@ on push and schedule runs, and on dispatch runs when the
   pass for such a recipe is weaker evidence than a native
   run-make pass. Recipes whose checks need the real artifact
   (native linking, object or DWARF inspection), recipes that
-  run a program the run did not produce, and recipes that
+  run a program the run did not produce and no configured
+  tool answer covers, and recipes that
   spawn a child to feed its stdin (the process model
   fabricates no child handle, and tool requests carry no
   stdin) stay unsupported.
+- Two further answers complete the stage-3 interception.
+  The recipe's rustdoc invocations -- the harness names the
+  toolchain's rustdoc with `--rustdoc-program`, as it names
+  the compiler with `--tool-program` -- are answered by
+  running the real rustdoc program: rustdoc's own `main.rs`
+  from the source tree, bound to the rustdoc artifact tree
+  the stage-4 harness uses and located the way it locates
+  it, executed by the driver in run mode with the recipe's
+  arguments, environment and working directory; the nested
+  run carries the run's own tool routing, so the
+  compilations rustdoc itself spawns are answered by the
+  nested run's interception. And a compiler invocation
+  naming no input file is answered from the compiler's
+  option parsing alone: the help family (`--help`, a bare
+  invocation, `-C help`, `-Z help`, `-W help`,
+  `-C passes=list`) is informational, answered by the
+  conversion session as `--print` is; any other no-input
+  invocation is put to the session over a scratch crate,
+  whose failure is the invocation's own failure (an
+  unrecognized option above all), and whose success leaves
+  only the missing input to report, in the compiler's own
+  words. A spawn of the host's `uname` is answered by
+  running it: what it reports is a host fact of the kind
+  the run already answers from the host.
 - One class of intercepted invocation is not judged by
   conversion: when a recipe's compiler invocation carries
   an emit set that is dep-info alone, the real compiler

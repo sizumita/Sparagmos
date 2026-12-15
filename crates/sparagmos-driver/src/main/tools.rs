@@ -983,6 +983,22 @@ fn run_convert_subprocess(
     env_clear: bool,
     envs: &[(Vec<u8>, Option<Vec<u8>>)],
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    run_tool_subprocess(exe, tail, cwd, env_clear, envs, TOOL_RUN_TIMEOUT)
+}
+
+/// `run_convert_subprocess` with a caller-chosen cap: a
+/// rustdoc run (see `rustdoc_run`) converts and executes the
+/// whole rustdoc closure, which the per-conversion cap above
+/// was never sized for; its enclosing harness budget (the
+/// recipe run's own) is the one that decides.
+fn run_tool_subprocess(
+    exe: &std::path::Path,
+    tail: &[String],
+    cwd: &std::path::Path,
+    env_clear: bool,
+    envs: &[(Vec<u8>, Option<Vec<u8>>)],
+    timeout: std::time::Duration,
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
     let mut cmd = std::process::Command::new(exe);
     cmd.args(tail)
@@ -1017,7 +1033,7 @@ fn run_convert_subprocess(
         let _ = err_pipe.read_to_end(&mut buf);
         buf
     });
-    let deadline = std::time::Instant::now() + TOOL_RUN_TIMEOUT;
+    let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -1605,7 +1621,7 @@ pub(crate) fn tool_run(
                     forward.push(v);
                 }
             }
-            "--version" | "-V" | "--explain" => {
+            "--version" | "-V" | "--explain" | "--help" | "-h" => {
                 informational = true;
                 forward.push(arg.clone());
             }
@@ -1619,6 +1635,13 @@ pub(crate) fn tool_run(
                     if let Some(suffix) = v.strip_prefix("extra-filename=") {
                         extra_filename = Some(suffix.to_string());
                     }
+                    // `-C help` and `-C passes=list` are
+                    // informational spellings: the compiler
+                    // answers them from its own tables and
+                    // compiles nothing.
+                    if v == "help" || v == "passes=list" {
+                        informational = true;
+                    }
                     forward.push(v);
                 }
             }
@@ -1627,6 +1650,11 @@ pub(crate) fn tool_run(
             | "--color" | "--diagnostic-width" | "-A" | "-W" | "-D" | "-F" => {
                 forward.push(flag.to_string());
                 if let Some(v) = take_value(inline, &mut i) {
+                    // `-Z help` / `-W help`: informational
+                    // spellings, as `-C help` above.
+                    if (flag == "-Z" || flag == "-W") && v == "help" {
+                        informational = true;
+                    }
                     forward.push(v);
                 }
             }
@@ -1638,6 +1666,15 @@ pub(crate) fn tool_run(
                 if let Some(suffix) = arg[2..].strip_prefix("extra-filename=") {
                     extra_filename = Some(suffix.to_string());
                 }
+                if arg == "-Chelp" {
+                    informational = true;
+                }
+                forward.push(arg.clone());
+            }
+            _ if arg == "-Zhelp" || arg == "-Whelp" => {
+                // The glued informational spellings of the
+                // `-Z` / `-W` option families.
+                informational = true;
                 forward.push(arg.clone());
             }
             _ if flag.starts_with('-') && flag.len() > 1 => {
@@ -1655,12 +1692,22 @@ pub(crate) fn tool_run(
         }
     }
 
+    // A bare invocation (no arguments at all) is the help
+    // invocation: the real compiler prints its help text and
+    // exits successfully, exactly as for `--help` -- so ask
+    // the session for the help text explicitly.
+    if args.is_empty() {
+        informational = true;
+        forward.push("--help".to_string());
+    }
+
     if informational {
-        // `--print` / `--version` / `--explain`: the convert
-        // session answers these itself (the compiler skips
-        // conversion and reports success); the printed text is
-        // the child's stdout. An invocation without an input
-        // runs over an empty scratch crate.
+        // `--print` / `--version` / `--explain` / the help
+        // family: the convert session answers these itself
+        // (the compiler skips conversion and reports
+        // success); the printed text is the child's stdout.
+        // An invocation without an input runs over an empty
+        // scratch crate.
         let input = match input {
             Some(path) => path,
             None => {
@@ -1670,7 +1717,11 @@ pub(crate) fn tool_run(
                 ));
                 register_process_scratch(&scratch);
                 if !scratch.exists() {
-                    let _ = std::fs::write(&scratch, "");
+                    // A minimal valid crate: an informational
+                    // question the compiler does not answer
+                    // early still converts the scratch, and an
+                    // empty file is not a valid binary crate.
+                    let _ = std::fs::write(&scratch, "fn main() {}\n");
                 }
                 scratch.display().to_string()
             }
@@ -1707,9 +1758,58 @@ pub(crate) fn tool_run(
     }
 
     let Some(input) = input else {
-        return Err(
-            "tool interception: the invocation names no input file".to_string(),
-        );
+        // No input file: the real compiler still answers the
+        // invocation from its option parsing alone -- an
+        // unrecognized option is an error in its own right,
+        // and a fully valid option set fails with `no input
+        // filename given`. The convert session's parser is
+        // the compiler's own, so consult it over an empty
+        // scratch crate: a session failure is the invocation's
+        // own failure (the unrecognized-option error above
+        // all), and a session success means every option was
+        // accepted, leaving only the missing input to report
+        // -- in the compiler's own words, as its stderr.
+        let scratch = std::env::temp_dir().join(format!(
+            "sparagmos-tool-no-input-{}.rs",
+            std::process::id()
+        ));
+        register_process_scratch(&scratch);
+        if !scratch.exists() {
+            // A minimal valid crate, so the session's verdict
+            // turns on the invocation's options alone (an
+            // empty file fails as a binary crate for want of
+            // a `main`, which is the scratch's defect, not
+            // the invocation's).
+            let _ = std::fs::write(&scratch, "fn main() {}\n");
+        }
+        let mut tail = vec![scratch.display().to_string()];
+        if let Some(sysroot) = &sysroot {
+            tail.push("--sysroot".to_string());
+            tail.push(absolutize(&cwd, sysroot).display().to_string());
+        }
+        for spec in registry.pinned_aux_specs(&aux, &aux_pins) {
+            tail.push("--aux".to_string());
+            tail.push(spec);
+        }
+        for tok in &forward {
+            tail.push("--rustc-arg".to_string());
+            tail.push(tok.clone());
+        }
+        let (code, _stdout, stderr) =
+            run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs)?;
+        if code != 0 {
+            return Ok(sparagmos_interp::ToolRunOutcome {
+                exit_code: if code == 101 { 101 } else { 1 },
+                stdout: Vec::new(),
+                stderr: child_stream(&stderr),
+            });
+        }
+        return Ok(sparagmos_interp::ToolRunOutcome {
+            exit_code: 1,
+            stdout: Vec::new(),
+            stderr: b"error: no input filename given\n\nerror: aborting due to 1 previous error\n\n"
+                .to_vec(),
+        });
     };
     let input_abs = absolutize(&cwd, &input);
     let edition = edition.unwrap_or_else(|| "2015".to_string());
@@ -2105,6 +2205,11 @@ fn record_shim_verdict(rustc: &str, rest: &[String]) {
         }
         i += 1;
     }
+    if input.is_empty() {
+        // No input file among the arguments: a probe, not a
+        // compilation unit (see the doc comment above).
+        return;
+    }
     let cwd = std::env::current_dir().unwrap_or_default();
     let request = sparagmos_interp::ToolRunRequest {
         program: rustc.as_bytes().to_vec(),
@@ -2121,7 +2226,6 @@ fn record_shim_verdict(rustc: &str, rest: &[String]) {
     let verdict = match tool_run(&request, &registry, &exe, false) {
         Ok(outcome) if outcome.exit_code == 0 => "converted",
         Ok(_) => "failed",
-        Err(reason) if reason.contains("names no input file") => return,
         Err(_) => "unsupported",
     };
     let Some(path) = std::env::var_os(CARGO_SHIM_VERDICTS_ENV) else {
@@ -2253,6 +2357,378 @@ fn request_guest_env(
     guest_env
 }
 
+/// The tool runner answering the documentation tool's
+/// programs for a run that named any (see `rustdoc_run`):
+/// the closure carries the run's own tool routing, which
+/// the rustdoc subprocess is given as its own configuration.
+pub(crate) fn doc_runner(
+    tool_programs: &[String],
+    rustdoc_programs: &[String],
+) -> Option<sparagmos_interp::ToolRunner> {
+    if rustdoc_programs.is_empty() {
+        return None;
+    }
+    let exe = std::env::current_exe().unwrap_or_default();
+    let tool_programs: Vec<String> = tool_programs.to_vec();
+    let rustdoc_programs: Vec<String> = rustdoc_programs.to_vec();
+    Some(sparagmos_interp::ToolRunner(std::sync::Arc::new(
+        move |request| rustdoc_run(request, &exe, &tool_programs, &rustdoc_programs),
+    )))
+}
+
+/// The rustdoc artifact tree this run answers rustdoc
+/// invocations from (see docs/RUSTDOC-ARTIFACTS.md), located
+/// the way the subset runner's stage-4 harness locates it:
+/// the `SPARAGMOS_RUSTDOC_ARTIFACTS` environment variable,
+/// else the conventional home-directory location. A tree is
+/// usable when it carries the two artifacts a guest rustdoc
+/// invocation binds. `None` when no usable tree stands.
+fn rustdoc_artifacts_dir() -> Option<std::path::PathBuf> {
+    let cand = match std::env::var_os("SPARAGMOS_RUSTDOC_ARTIFACTS") {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::env::home_dir()?.join("rustdoc-artifacts-1.100.0"),
+    };
+    if cand.join("librustdoc.rlib").is_file()
+        && cand.join("librustc_driver.so").is_file()
+    {
+        Some(cand)
+    } else {
+        None
+    }
+}
+
+/// rustdoc's own `main.rs` -- the guest program's entry
+/// source -- located the way the stage-4 harness locates
+/// it: the `SPARAGMOS_RUSTDOC_MAIN_RS` environment variable,
+/// else the source tree this run's harness named through
+/// `SOURCE_ROOT` (the recipe environment carries it), else
+/// a full source tree in the home directory.
+fn rustdoc_main_rs() -> Option<std::path::PathBuf> {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(cand) = std::env::var_os("SPARAGMOS_RUSTDOC_MAIN_RS") {
+        paths.push(std::path::PathBuf::from(cand));
+    }
+    if let Some(root) = std::env::var_os("SOURCE_ROOT") {
+        paths.push(
+            std::path::PathBuf::from(root)
+                .join("src")
+                .join("tools")
+                .join("rustdoc")
+                .join("main.rs"),
+        );
+    }
+    if let Some(home) = std::env::home_dir() {
+        paths.push(
+            home.join("rust-src-1.100.0")
+                .join("src")
+                .join("tools")
+                .join("rustdoc")
+                .join("main.rs"),
+        );
+    }
+    paths.into_iter().find(|p| p.is_file())
+}
+
+/// The per-invocation cap on one rustdoc run: converting
+/// and executing the rustdoc closure is the heaviest run
+/// the interception answers, and the enclosing harness
+/// budget (the recipe run's own timeout) is the one that
+/// decides a run that would overrun the record -- this cap
+/// only keeps a wedged subprocess from outliving the run
+/// that spawned it by an unbounded margin.
+const RUSTDOC_RUN_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(900);
+
+/// Answer one intercepted rustdoc invocation (a run-make
+/// recipe's documentation call) by running the real rustdoc
+/// program: the artifact tree's rustdoc, converted and
+/// executed by this driver in run mode -- the shape the
+/// subset runner's stage-4 harness runs it in -- with the
+/// recipe's arguments as the guest's arguments, the
+/// recipe's environment as the guest's environment, and
+/// the recipe's working directory as the guest's.
+///
+/// A rustdoc invocation is not a compiler invocation: the
+/// conversion machinery that answers the compiler produces
+/// no documentation, and the recipes that call rustdoc
+/// check the documentation it produced (the files of the
+/// doc tree, the doctests it ran, the diagnostics of a bad
+/// input), so the only answer the interception can give is
+/// rustdoc itself running. The nested run carries this
+/// run's own tool routing (the compiler programs and the
+/// rustdoc program are forwarded as the subprocess's own
+/// `--tool-program` / `--rustdoc-program`), so the
+/// compilations rustdoc itself spawns -- doctest builds
+/// above all -- are answered by the nested run's
+/// interception from its own registry, and the binaries
+/// those builds produce run from that registry when
+/// rustdoc executes them.
+///
+/// The subprocess discipline is `artifact_run`'s: the
+/// guest's stderr travels through its own private channel
+/// file, the guest's environment travels as a complete
+/// assignment in a private file the run entry applies after
+/// conversion, and an exit code of 2 is disambiguated
+/// between the subprocess's own driver failure and the
+/// program's own choice by the driver lines on the
+/// subprocess's stderr.
+pub(crate) fn rustdoc_run(
+    request: &sparagmos_interp::ToolRunRequest,
+    exe: &std::path::Path,
+    tool_programs: &[String],
+    rustdoc_programs: &[String],
+) -> Result<sparagmos_interp::ToolRunOutcome, String> {
+    let Some(artifacts) = rustdoc_artifacts_dir() else {
+        return Err(
+            "tool interception: rustdoc artifact tree unavailable (no librustdoc.rlib / librustc_driver.so in the configured tree; build it with scripts/build-rustdoc-artifacts.sh)"
+                .to_string(),
+        );
+    };
+    let Some(main_rs) = rustdoc_main_rs() else {
+        return Err(
+            "tool interception: rustdoc main.rs not found (src/tools/rustdoc/main.rs)"
+                .to_string(),
+        );
+    };
+    let cwd: std::path::PathBuf = match &request.cwd {
+        Some(dir) => std::path::PathBuf::from(os_string_from_bytes(dir)),
+        None => std::env::current_dir()
+            .map_err(|e| format!("tool interception: no working directory: {e}"))?,
+    };
+    let cwd = if cwd.is_absolute() {
+        cwd
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("tool interception: no working directory: {e}"))?
+            .join(cwd)
+    };
+    let program = String::from_utf8_lossy(&request.program).into_owned();
+    // The path `current_exe()` answers with in the guest
+    // rustdoc's run: the rustdoc program the invocation
+    // denotes (the spawn resolution's settled path, as in
+    // `artifact_run`), since rustdoc finds its sysroot --
+    // and with it the standard library it documents
+    // against -- from its own executable's location.
+    let exe_path = match &request.resolved_program {
+        Some(resolved) => {
+            let resolved = std::path::PathBuf::from(os_string_from_bytes(resolved));
+            if resolved.is_absolute() {
+                resolved
+            } else {
+                std::env::current_dir()
+                    .map_err(|e| {
+                        format!("tool interception: no working directory: {e}")
+                    })?
+                    .join(resolved)
+            }
+        }
+        None => absolutize(&cwd, &program),
+    };
+    let (stderr_path, stderr_file) =
+        create_private_temp_file("rustdoc-stderr").map_err(|e| {
+            format!("tool interception: cannot allocate the guest stderr channel: {e}")
+        })?;
+    drop(stderr_file);
+    let guest_env = request_guest_env(request);
+    let env_path = write_guest_env_file(&guest_env).map_err(|e| {
+        format!("tool interception: cannot record the guest environment: {e}")
+    })?;
+    let program_name = match &request.argv0 {
+        Some(argv0) => String::from_utf8_lossy(argv0).into_owned(),
+        None => program.clone(),
+    };
+    let mut tail = vec![
+        "run".to_string(),
+        main_rs.display().to_string(),
+        "--edition".to_string(),
+        "2024".to_string(),
+        "--rustc-arg".to_string(),
+        "--extern".to_string(),
+        "--rustc-arg".to_string(),
+        format!("rustdoc={}", artifacts.join("librustdoc.rlib").display()),
+        "--rustc-arg".to_string(),
+        "--extern".to_string(),
+        "--rustc-arg".to_string(),
+        format!(
+            "rustc_driver={}",
+            artifacts.join("librustc_driver.so").display()
+        ),
+        "--rustc-arg".to_string(),
+        "-L".to_string(),
+        "--rustc-arg".to_string(),
+        format!("dependency={}", artifacts.display()),
+    ];
+    for prog in tool_programs {
+        tail.push("--tool-program".to_string());
+        tail.push(prog.clone());
+    }
+    for prog in rustdoc_programs {
+        tail.push("--rustdoc-program".to_string());
+        tail.push(prog.clone());
+    }
+    tail.push("--guest-cwd".to_string());
+    tail.push(cwd.display().to_string());
+    tail.push("--guest-stderr-file".to_string());
+    tail.push(stderr_path.display().to_string());
+    tail.push("--guest-env-file".to_string());
+    tail.push(env_path.display().to_string());
+    tail.push("--guest-program-name".to_string());
+    tail.push(program_name);
+    tail.push("--guest-exe-path".to_string());
+    tail.push(exe_path.display().to_string());
+    let args_path = match push_guest_args(&mut tail, &request.args) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = std::fs::remove_file(&stderr_path);
+            let _ = std::fs::remove_file(&env_path);
+            return Err(format!(
+                "tool interception: running rustdoc: cannot record the guest arguments: {e}"
+            ));
+        }
+    };
+    let outcome = run_tool_subprocess(
+        exe,
+        &tail,
+        &cwd,
+        false,
+        &[],
+        RUSTDOC_RUN_TIMEOUT,
+    );
+    let guest_stderr = std::fs::read(&stderr_path).unwrap_or_default();
+    let _ = std::fs::remove_file(&stderr_path);
+    let _ = std::fs::remove_file(&env_path);
+    if let Some(path) = &args_path {
+        let _ = std::fs::remove_file(path);
+    }
+    let (code, stdout, stderr) = outcome?;
+    if code == 2 {
+        // As in `artifact_run`: exit 2 is both the
+        // subprocess's driver-failure code and a code the
+        // program itself may exit with; the driver's own
+        // stderr channel tells them apart.
+        let text = String::from_utf8_lossy(&stderr);
+        let reason = text.lines().find_map(|line| {
+            line.strip_prefix("sparagmos-driver run: unsupported: ")
+                .or_else(|| line.strip_prefix("sparagmos-driver: compilation failed: "))
+                .map(|rest| rest.to_string())
+        });
+        let driver_failed = reason.is_some()
+            || text.lines().any(|line| line.starts_with("sparagmos-driver"));
+        if driver_failed {
+            let reason =
+                reason.unwrap_or_else(|| "rustdoc could not be run".to_string());
+            return Err(format!(
+                "tool interception: running rustdoc: {reason}"
+            ));
+        }
+    }
+    Ok(sparagmos_interp::ToolRunOutcome {
+        exit_code: code,
+        stdout,
+        stderr: guest_stderr,
+    })
+}
+
+/// Whether `path` is the host's own `uname` program: one
+/// of the two canonical system locations. A recipe-local
+/// file that happens to be named `uname` is not the host's
+/// program and keeps the registry's standing answer.
+fn is_system_uname(path: &std::path::Path) -> bool {
+    path == std::path::Path::new("/usr/bin/uname")
+        || path == std::path::Path::new("/bin/uname")
+}
+
+/// Answer an invocation of the host's `uname` by running
+/// it and relaying its outcome. `uname` is the one program
+/// that is neither a named tool nor an artifact this run
+/// produced whose answer is a pure host fact -- the kernel
+/// and machine names `uname(2)` reports -- of the same kind
+/// the run already answers from the host (the filesystem,
+/// the environment): run-make-support's platform detection
+/// shells out to it, and there is no modelled value the
+/// interpreter could fabricate more truthfully than the
+/// host's own report. The run is the host's binary at its
+/// canonical system path, under the invocation's own
+/// environment and working directory, with no standard
+/// input; it is read-only and informational, which is
+/// what keeps it inside the fallback's contract -- the
+/// fallback starts no other real program.
+fn uname_run(
+    request: &sparagmos_interp::ToolRunRequest,
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<sparagmos_interp::ToolRunOutcome, String> {
+    use std::io::Read as _;
+    let guest_env = request_guest_env(request);
+    let mut cmd = std::process::Command::new(path);
+    for arg in &request.args {
+        cmd.arg(os_string_from_bytes(arg));
+    }
+    if let Some(argv0) = &request.argv0 {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            cmd.arg0(os_string_from_bytes(argv0));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = argv0;
+        }
+    }
+    cmd.current_dir(cwd)
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    for (key, value) in &guest_env {
+        cmd.env(os_string_from_bytes(key), os_string_from_bytes(value));
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        format!("tool interception: cannot start `{}`: {e}", path.display())
+    })?;
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline =
+        std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(
+                        "tool interception: `uname` timed out".to_string(),
+                    );
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "tool interception: waiting on `uname` failed: {e}"
+                ));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(sparagmos_interp::ToolRunOutcome {
+        exit_code: status.code().unwrap_or(101),
+        stdout,
+        stderr,
+    })
+}
+
 pub(crate) fn artifact_run(
     request: &sparagmos_interp::ToolRunRequest,
     registry: &ToolRegistry,
@@ -2306,6 +2782,14 @@ pub(crate) fn artifact_run(
     let artifact = match registry.get_for_run(&path) {
         Ok(Some(artifact)) => artifact,
         Ok(None) => {
+            // The host's `uname` is answered by running it
+            // (see `uname_run`): it is the one program that
+            // is neither a named tool nor an artifact whose
+            // answer is a host fact of the kind the run
+            // already reports.
+            if is_system_uname(&path) {
+                return uname_run(request, &path, &cwd);
+            }
             return Err(format!(
                 "tool interception: program `{program}` is not an artifact this run produced"
             ));
