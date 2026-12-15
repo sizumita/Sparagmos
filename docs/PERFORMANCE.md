@@ -11990,3 +11990,163 @@ claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-15 — phase 3, pass 110 (P3-5: variadic calls, opt-in)
+
+The fifth phase-3 increment (design on
+issue #1164, §4 P3-5): under the same
+opt-in as P3-2 through P3-4, a variadic
+declaration is served by the real call.
+The call is prepared with
+`ffi_prep_cif_var`: the fixed prefix comes
+from the recorded signature, and the
+variadic tail is marshalled from the
+guest's actual argument values under the
+C default argument promotions. The
+buffer-bound formatting family (the
+`snprintf` class) is served for real; the
+stream-bound output functions stay on the
+descriptor model by named error, because
+their output belongs to the guest's
+captured streams, not the driver's host
+descriptors; and the receiving side (a
+guest-defined variadic, a host-created
+`va_list`) stays on the interpreter's own
+va-list model.
+
+How it is served:
+
+- Eligibility (the shared signature check)
+  drops the P3-5 decline. A variadic
+  signature needs a non-empty fixed prefix
+  (the variadic preparation's anchor) and
+  at least the fixed prefix's values; the
+  stream-bound set (`printf`, `fprintf`,
+  `dprintf`, the wide spellings, and the
+  `__*_chk` forms) declines with the named
+  descriptor-model error before anything
+  else. A function pointer in the tail is
+  a host callback and keeps the P3-6
+  decline.
+- The tail has no recorded signature, so
+  each tail value's libffi type comes from
+  the value itself: a Rust guest has
+  already applied the promotions in its
+  own source (rustc rejects an unpromoted
+  tail argument), and the interpreter's
+  integer values are width-erased — a
+  promoted integer occupies one word
+  either way, and a callee's `va_arg`
+  reads the width it expects from that
+  word — so an integer tail value is
+  marshalled as the 64-bit integer of its
+  own signedness, a float as the double it
+  already is, and a reference as the
+  pointer. Shapes with no promoted class
+  decline with a named error: aggregates
+  (no recorded type at the call), fat and
+  trait-object references, a guest
+  `va_list`, 128-bit floats, and integers
+  beyond 64 bits. (An `i128` / `u128` tail
+  value that happens to fit in 64 bits is
+  therefore passed as one word, not in
+  the two-register `__int128` layout — a
+  recorded limit of typing the tail from
+  values.)
+- A tail pointer follows the fixed path's
+  two routes (P3-4): where the target is
+  a root place whose own declaration
+  names the pointee type, the materialise
+  / copy-back route serves the value-held
+  shapes; every other target passes its
+  address as-is, with the whole allocation
+  init-marked after the call (the design's
+  deliberate over-marking where a foreign
+  write's extent is not determined). The
+  errno rule and the return shaping are
+  the fixed path's, unchanged.
+
+Verification: host A/B against pristine
+8f922edf, both suites with
+`--no-fail-fast` and SPARAGMOS_MIR_SYSROOT
+unset. Root workspace: 985 passed / 0
+failed against 983 / 0 — the difference
+is exactly the increment's two new unit
+tests (the promotion table and the
+stream-bound set). Driver workspace:
+3,366 passed / 13 failed against 3,363 /
+12 — the difference is the increment's
+four net-new driver tests (one further
+test replaces the P3-5 decline pin). The
+failure sets are the known pristine set
+on both sides (the dir_entry family,
+fmt_fn_def_value_opt_level_2/3,
+into_iter_partial_consumption_drops),
+plus two items counted as skips on both
+sides: the stdout-memory blocking-writes
+guest, killed by exact PID under the
+standing protocol, and the tostring
+generic-growth guest, which did not
+finish in the observation window under
+the two suites' shared load and was
+killed symmetrically (both sides behaved
+identically; the guest is not served by
+this increment's path). The one
+branch-only failure in the suite runs,
+hashmap_pair_clone_consumption, is a
+nondeterministic random-key guest:
+resampled, it fails intermittently on
+the pristine tree as well (2 of 9 samples,
+against 4 of 8 on this tree), with the
+same uninitialised-read shape in
+`PartialEq::eq` — not a regression of
+this increment. Issue #1295's defect
+stays fixed on both sides.
+
+The flag-on driver tests are the positive
+evidence: the twenty-two real-FFI tests —
+the P3-2 through P3-4 set plus the
+variadic increment's: the buffer-bound
+formatting family served for real against
+libc (every promoted class read by the
+callee's own `va_arg` walk, mixed-width
+sequences in both register classes, more
+integer arguments than the register file
+holds, the would-be-length return on
+truncation, a `%n` write-through, and
+`sscanf`'s out-pointers into guest
+locals), the stream-bound `printf` pin,
+a variadic declaration against a named
+library reaching resolution, an absent
+variadic symbol reaching resolution in
+the global table, and the flag-off
+standing failure. Every expected output
+was taken from a native rustc run of the
+same source first. (The host has no C
+compiler, and a Rust-defined variadic is
+not a C-ABI variadic — its `VaList` rides
+in a register as a pointer — so the
+`va_arg` consumer evidence is libc's own
+formatting family, the design's named
+class, rather than a fixture consumer.)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the
+readings sit in the previous passes'
+ranges. The real path is behind the
+opt-in flag and off the kernels' paths;
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 109 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.14 s | 12.35 s | 2.06x |
+| matmul_kernel | 5.350 s | 10.31 s | 10.55 s | 1.97x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.31 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
