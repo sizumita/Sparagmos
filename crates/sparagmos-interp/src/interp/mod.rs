@@ -816,6 +816,33 @@ pub struct Interpreter<'a> {
     /// in every run that does not enable the path.
     ffi_foreign_extents:
         std::cell::RefCell<sparagmos_mir::FastMap<u64, (u64, u64, bool)>>,
+    /// Callback trampolines the real FFI path (phase 3,
+    /// issue #1164, increment P3-6) has prepared, by guest
+    /// function address: the trampoline's code address.
+    /// One trampoline stands per guest function for the
+    /// run, so a function pointer value compares equal
+    /// across calls exactly as it does natively. Empty in
+    /// every run that does not enable the path.
+    #[cfg(unix)]
+    ffi_callbacks: std::cell::RefCell<sparagmos_mir::FastMap<u64, usize>>,
+    /// The reverse record for a callback trampoline: its
+    /// code address, and the guest function address it
+    /// denotes, so a callback value crossing back into
+    /// the guest (a callee returning the callback it was
+    /// handed, a nested callback receiving one) rebuilds
+    /// as the function value it denotes.
+    #[cfg(unix)]
+    ffi_trampolines: std::cell::RefCell<sparagmos_mir::FastMap<usize, u64>>,
+    /// The live callback trampolines (increment P3-6), in
+    /// creation order: the owning record. A trampoline
+    /// lives for the run, never freed early, because a
+    /// callee may hold the address beyond the call that
+    /// created it (the design's closure lifetime rule,
+    /// §3.5); the run's trampolines are bounded by its
+    /// distinct callback functions, not by its calls.
+    #[cfg(unix)]
+    ffi_callback_closures:
+        std::cell::RefCell<Vec<real_ffi::CallbackClosure>>,
     /// Vtable addresses in the const region, by the vtable
     /// identity number the conversion assigned, and the
     /// reverse map. The identity record itself lives in
@@ -2074,6 +2101,12 @@ impl<'a> Interpreter<'a> {
             ffi_foreign_extents: std::cell::RefCell::new(
                 sparagmos_mir::FastMap::default(),
             ),
+            #[cfg(unix)]
+            ffi_callbacks: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            #[cfg(unix)]
+            ffi_trampolines: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
+            #[cfg(unix)]
+            ffi_callback_closures: std::cell::RefCell::new(Vec::new()),
             vtable_addrs: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_ids: std::cell::RefCell::new(sparagmos_mir::FastMap::default()),
             vtable_templates: std::cell::RefCell::new(
