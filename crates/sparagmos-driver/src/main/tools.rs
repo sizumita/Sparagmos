@@ -860,10 +860,20 @@ struct ToolOutputs {
     /// The text emit files (llvm-ir, llvm-bc, asm, obj), in
     /// request order.
     text: Vec<std::path::PathBuf>,
+    /// The same files under the spellings the invocation's
+    /// own construction gives them (a relative spelling
+    /// stays relative): the forms the real compiler's
+    /// output diagnostics name (see
+    /// `output_filename_failure`).
+    link_spelled: Vec<String>,
+    metadata_spelled: Option<String>,
+    dep_info_spelled: Option<String>,
+    mir_spelled: Option<String>,
+    text_spelled: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tool_outputs(
+fn tool_outputs_plan(
     cwd: &std::path::Path,
     out_base: &std::path::Path,
     crate_name: &str,
@@ -873,7 +883,13 @@ fn tool_outputs(
     link_output: bool,
     out_file: &Option<String>,
     emits: &[(String, Option<String>)],
-) -> ToolOutputs {
+) -> (
+    Vec<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Option<std::path::PathBuf>,
+    Vec<std::path::PathBuf>,
+) {
     let out_abs = out_file.as_ref().map(|o| absolutize(cwd, o));
     let non_link = emits.iter().filter(|(k, _)| k != "link").count();
     let n_outputs = (if link_output { types.len() } else { 0 }) + non_link;
@@ -976,12 +992,66 @@ fn tool_outputs(
             text.push(p);
         }
     }
+    (link, metadata, dep_info, emit_file("mir", "mir"), text)
+}
+
+/// Plan one invocation's output files (see
+/// `tool_outputs_plan`) in both forms the interception
+/// needs: the absolute paths it writes and records, and
+/// the spellings the invocation's own construction gives
+/// them, which the real compiler's output diagnostics use
+/// (an `--out-dir` spelled `.` names its artifact
+/// `./lib<crate>.rlib`; an `-o` names itself). The spelled
+/// plan is the same computation over the spelled bases --
+/// an empty working directory leaves every relative
+/// spelling as spelled.
+#[allow(clippy::too_many_arguments)]
+fn tool_outputs(
+    cwd: &std::path::Path,
+    out_base: &std::path::Path,
+    out_base_spelled: &std::path::Path,
+    crate_name: &str,
+    bin_base: &str,
+    extra_suffix: &str,
+    types: &[String],
+    link_output: bool,
+    out_file: &Option<String>,
+    emits: &[(String, Option<String>)],
+) -> ToolOutputs {
+    let (link, metadata, dep_info, mir, text) = tool_outputs_plan(
+        cwd,
+        out_base,
+        crate_name,
+        bin_base,
+        extra_suffix,
+        types,
+        link_output,
+        out_file,
+        emits,
+    );
+    let (link_s, metadata_s, dep_info_s, mir_s, text_s) = tool_outputs_plan(
+        std::path::Path::new(""),
+        out_base_spelled,
+        crate_name,
+        bin_base,
+        extra_suffix,
+        types,
+        link_output,
+        out_file,
+        emits,
+    );
+    let spelled = |p: &std::path::PathBuf| p.display().to_string();
     ToolOutputs {
         link,
         metadata,
         dep_info,
-        mir: emit_file("mir", "mir"),
+        mir,
         text,
+        link_spelled: link_s.iter().map(&spelled).collect(),
+        metadata_spelled: metadata_s.as_ref().map(&spelled),
+        dep_info_spelled: dep_info_s.as_ref().map(&spelled),
+        mir_spelled: mir_s.as_ref().map(&spelled),
+        text_spelled: text_s.iter().map(&spelled).collect(),
     }
 }
 
@@ -1742,22 +1812,21 @@ fn crate_root_has_main(root: &std::path::Path, root_text: &str) -> bool {
 /// it bound. Shared by the success path's emit loop and the
 /// dep-info verdict fallback in `tool_run`, the two places an
 /// invocation is judged to have produced dep-info.
+/// Write one invocation's dep-info file at its planned
+/// path. The write is attempted exactly where the plan
+/// names it -- no parent directory is created for it: the
+/// real compiler writes the dep-info file ahead of the
+/// output directory it later creates for its primary
+/// outputs, so a directory chain that does not stand is
+/// the invocation's failure (see `dep_info_write_failure`
+/// at the call sites), not a directory to make.
 fn write_dep_info_emit(
-    path: &Option<String>,
-    cwd: &std::path::Path,
-    out_base: &std::path::Path,
+    p: &std::path::Path,
     crate_name: &str,
     input_abs: &std::path::Path,
     aux: &[String],
     primary: Option<&std::path::Path>,
-) {
-    let p = match path {
-        Some(p) => absolutize(cwd, p),
-        None => out_base.join(format!("{crate_name}.d")),
-    };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+) -> Result<(), std::io::Error> {
     let mut deps = vec![input_abs.to_path_buf()];
     for spec in aux {
         if let Some((_, src)) = spec.split_once('=') {
@@ -1780,7 +1849,132 @@ fn write_dep_info_emit(
         text += &format!("\n{}:", d.display());
     }
     text.push('\n');
-    let _ = std::fs::write(&p, text);
+    std::fs::write(p, text)
+}
+
+/// Whether two absolute paths name the same file, compared
+/// on their components with `.` components disregarded
+/// (the spellings the interception absolutizes can differ
+/// in those alone).
+fn same_output_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    use std::path::Component;
+    let comps = |p: &std::path::Path| {
+        p.components()
+            .filter(|c| !matches!(c, Component::CurDir))
+            .map(|c| c.as_os_str().to_owned())
+            .collect::<Vec<std::ffi::OsString>>()
+    };
+    comps(a) == comps(b)
+}
+
+/// The failure outcome of one compiler error line, in the
+/// shape the real compiler's own abort takes.
+fn compiler_error_outcome(line: String) -> sparagmos_interp::ToolRunOutcome {
+    sparagmos_interp::ToolRunOutcome {
+        exit_code: 1,
+        stdout: Vec::new(),
+        stderr: format!("{line}\n\nerror: aborting due to 1 previous error\n\n").into_bytes(),
+    }
+}
+
+/// The real compiler's output-filename judgements, applied
+/// to one invocation's planned outputs: an output standing
+/// on the input file is refused ("the input file ... would
+/// be overwritten by the generated executable"), and an
+/// output standing on an existing directory is refused
+/// ("the generated executable ... conflicts with the
+/// existing directory ..."). Every output kind is judged
+/// -- link outputs and the metadata, dep-info, MIR and
+/// text emits alike, each verified against the reference
+/// compiler -- in plan order; the first refusal is the
+/// invocation's failure. The diagnostics name the input
+/// and the output by the spellings the invocation itself
+/// used, as the compiler's do.
+fn output_filename_failure(
+    input_spelled: &str,
+    input_abs: &std::path::Path,
+    outputs: &ToolOutputs,
+) -> Option<sparagmos_interp::ToolRunOutcome> {
+    let mut planned: Vec<(&std::path::Path, &str)> = Vec::new();
+    planned.extend(
+        outputs
+            .link
+            .iter()
+            .map(|p| p.as_path())
+            .zip(outputs.link_spelled.iter().map(|s| s.as_str())),
+    );
+    if let (Some(p), Some(s)) = (&outputs.metadata, &outputs.metadata_spelled) {
+        planned.push((p.as_path(), s.as_str()));
+    }
+    if let (Some(p), Some(s)) = (&outputs.dep_info, &outputs.dep_info_spelled) {
+        planned.push((p.as_path(), s.as_str()));
+    }
+    if let (Some(p), Some(s)) = (&outputs.mir, &outputs.mir_spelled) {
+        planned.push((p.as_path(), s.as_str()));
+    }
+    planned.extend(
+        outputs
+            .text
+            .iter()
+            .map(|p| p.as_path())
+            .zip(outputs.text_spelled.iter().map(|s| s.as_str())),
+    );
+    for (path, spelled) in planned {
+        if same_output_path(path, input_abs) {
+            return Some(compiler_error_outcome(format!(
+                "error: the input file \"{input_spelled}\" would be overwritten by the generated executable"
+            )));
+        }
+        if std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false) {
+            return Some(compiler_error_outcome(format!(
+                "error: the generated executable for the input file \"{input_spelled}\" conflicts with the existing directory \"{spelled}\""
+            )));
+        }
+    }
+    None
+}
+
+/// The failure an output write the host refuses makes of
+/// the invocation: the real compiler names the file it
+/// could not write, by its spelled name, and aborts.
+fn output_write_failure(spelled: &str, err: &std::io::Error) -> sparagmos_interp::ToolRunOutcome {
+    compiler_error_outcome(format!("error: failed to write file {spelled}: {err}"))
+}
+
+/// The failure a dep-info write the host refuses makes of
+/// the invocation, in the real compiler's own words for
+/// that file.
+fn dep_info_write_failure(
+    spelled: &str,
+    err: &std::io::Error,
+) -> sparagmos_interp::ToolRunOutcome {
+    compiler_error_outcome(format!(
+        "error: error writing dependencies to `{spelled}`: {err}"
+    ))
+}
+
+/// The interface file an sdylib build writes beside its
+/// library: `lib` + the library file's stem + `.rs`, the
+/// prefix left off when the stem already carries it --
+/// the name the real compiler gives it for `-o` and
+/// `--out-dir` spellings alike (verified against the
+/// reference compiler: `-o output` writes `liboutput.rs`,
+/// `-o foo.so` writes `libfoo.rs`, an `--out-dir` build's
+/// `lib<crate>.so` stands beside `lib<crate>.rs`).
+fn sdylib_interface_path(link_output: &std::path::Path) -> std::path::PathBuf {
+    let stem = link_output
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = if stem.starts_with("lib") {
+        format!("{stem}.rs")
+    } else {
+        format!("lib{stem}.rs")
+    };
+    match link_output.parent() {
+        Some(parent) => parent.join(name),
+        None => std::path::PathBuf::from(name),
+    }
 }
 
 /// Answer one intercepted tool invocation (a run-make recipe's
@@ -2471,9 +2665,17 @@ pub(crate) fn tool_run(
     // run: a MIR emit is served by the same subprocess
     // through the driver's `--dump`, which takes the path
     // as an argument.
+    // The output base as the invocation spelled it: the
+    // real compiler's output diagnostics name an output by
+    // its spelled construction (see `tool_outputs`).
+    let out_base_spelled = match &out_dir {
+        Some(dir) => std::path::PathBuf::from(dir),
+        None => std::path::PathBuf::new(),
+    };
     let outputs = tool_outputs(
         &cwd,
         &out_base,
+        &out_base_spelled,
         &crate_name,
         &bin_base,
         extra_suffix,
@@ -2561,16 +2763,27 @@ pub(crate) fn tool_run(
                 &request.envs,
             ) {
                 if verdict_code == 0 {
+                    // The dep-info file is the invocation's
+                    // only artifact, and it stands under the
+                    // same output judgements as any success:
+                    // a filename the real compiler refuses,
+                    // and a write the host refuses, fail the
+                    // invocation here too, in the compiler's
+                    // own words.
+                    if let Some(failure) =
+                        output_filename_failure(&input, &input_abs, &outputs)
+                    {
+                        return Ok(failure);
+                    }
                     if let Some(p) = &outputs.dep_info {
-                        write_dep_info_emit(
-                            &Some(p.display().to_string()),
-                            &cwd,
-                            &out_base,
-                            &crate_name,
-                            &input_abs,
-                            &aux,
-                            None,
-                        );
+                        if let Err(e) =
+                            write_dep_info_emit(p, &crate_name, &input_abs, &aux, None)
+                        {
+                            return Ok(dep_info_write_failure(
+                                outputs.dep_info_spelled.as_deref().unwrap_or_default(),
+                                &e,
+                            ));
+                        }
                     }
                     return Ok(sparagmos_interp::ToolRunOutcome {
                         exit_code: 0,
@@ -2587,13 +2800,95 @@ pub(crate) fn tool_run(
         });
     }
 
-    // Success: record and create the artifacts a real compiler
-    // would have produced, so later invocations and the
-    // recipe's own file checks find them. The files and their
-    // names are the output plan computed before the run (see
-    // `tool_outputs`): every link output and the metadata
-    // emit are recorded in the registry, the rest are created
-    // as files only.
+    // Success: create the artifacts a real compiler would
+    // have produced, so later invocations and the recipe's
+    // own file checks find them, and record them in the
+    // registry. The files and their names are the output
+    // plan computed before the run (see `tool_outputs`):
+    // every link output and the metadata emit are recorded,
+    // the rest are created as files only.
+    //
+    // The output side is judged the way the real compiler
+    // judges it, in its order. The output filenames first
+    // (see `output_filename_failure`). Then the dep-info
+    // file: the compiler writes it ahead of the output
+    // directory it creates for its primary outputs, so a
+    // directory chain that does not stand is the failure
+    // its dep-info write reports. Then the remaining
+    // files, with the output directory itself created for
+    // them (the compiler creates it, a chain included) but
+    // no parent of an explicitly named output created (the
+    // compiler creates none: an `-o` into a directory that
+    // does not stand fails). A write the host refuses is
+    // the invocation's failure, in the compiler's words,
+    // and a failed invocation records nothing.
+    if let Some(failure) = output_filename_failure(&input, &input_abs, &outputs) {
+        return Ok(failure);
+    }
+    if let Some(p) = &outputs.dep_info {
+        if let Err(e) = write_dep_info_emit(
+            p,
+            &crate_name,
+            &input_abs,
+            &aux,
+            outputs.link.first().map(|p| p.as_path()),
+        ) {
+            return Ok(dep_info_write_failure(
+                outputs.dep_info_spelled.as_deref().unwrap_or_default(),
+                &e,
+            ));
+        }
+    }
+    let _ = std::fs::create_dir_all(&out_base);
+    let mut write_failure: Option<sparagmos_interp::ToolRunOutcome> = None;
+    let mut write_file = |path: &std::path::Path, spelled: &str, executable: bool| {
+        if write_failure.is_some() {
+            return;
+        }
+        if let Err(e) = std::fs::write(path, b"") {
+            write_failure = Some(output_write_failure(spelled, &e));
+            return;
+        }
+        if executable {
+            // A real compiler's binary output is executable:
+            // the recipe's spawn of it (and its own executable
+            // checks) must find it so.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    };
+    for ((path, ty), spelled) in outputs
+        .link
+        .iter()
+        .zip(types.iter())
+        .zip(outputs.link_spelled.iter())
+    {
+        if ty == "sdylib" {
+            // An sdylib build writes its interface file
+            // beside the library, ahead of it: the write
+            // the real compiler's own failure for a
+            // directory that does not stand names.
+            let interface = sdylib_interface_path(path);
+            let interface_spelled =
+                sdylib_interface_path(std::path::Path::new(spelled.as_str()));
+            write_file(&interface, &interface_spelled.display().to_string(), false);
+        }
+        write_file(path, spelled, ty == "bin");
+    }
+    if let (Some(p), Some(spelled)) = (&outputs.metadata, &outputs.metadata_spelled) {
+        write_file(p, spelled, false);
+    }
+    for (p, spelled) in outputs.text.iter().zip(outputs.text_spelled.iter()) {
+        write_file(p, spelled, false);
+    }
+    if let Some(failure) = write_failure {
+        return Ok(failure);
+    }
+
+    // Every write stands: record the artifacts.
     // A metadata emit is not a crate type: it is recorded
     // under the build's first type, the type a later
     // `--extern` binding rebuilds the source as when it binds
@@ -2605,20 +2900,6 @@ pub(crate) fn tool_run(
                       primary: &mut Option<std::path::PathBuf>| {
         if primary.is_none() {
             *primary = Some(path.clone());
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, b"");
-        if crate_type.as_deref() == Some("bin") {
-            // A real compiler's binary output is executable:
-            // the recipe's spawn of it (and its own executable
-            // checks) must find it so.
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
-            }
         }
         let file_id = file_identity(&path);
         registry.record(
@@ -2650,23 +2931,6 @@ pub(crate) fn tool_run(
         // this type, and `rmeta` is not a crate type a
         // compiler accepts.
         record(p.clone(), Some(types[0].clone()), registry, &mut primary);
-    }
-    if let Some(p) = &outputs.dep_info {
-        write_dep_info_emit(
-            &Some(p.display().to_string()),
-            &cwd,
-            &out_base,
-            &crate_name,
-            &input_abs,
-            &aux,
-            primary.as_deref(),
-        );
-    }
-    for p in &outputs.text {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(p, b"");
     }
 
     Ok(sparagmos_interp::ToolRunOutcome {
