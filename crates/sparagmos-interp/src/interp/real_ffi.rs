@@ -27,9 +27,17 @@
 //! driver's host descriptors; and the receiving side (a
 //! guest-defined variadic, a host-created `va_list`)
 //! stays on the interpreter's own va-list model. Callback
-//! trampolines (P3-6) are a later increment; a declaration
-//! needing one fails here with a named error, never with
-//! a fabricated answer.
+//! trampolines are increment P3-6: a guest function
+//! pointer an argument carries becomes a libffi closure
+//! whose handler re-enters the interpreter for the guest
+//! function while the outer call is on the stack —
+//! synchronous, same-thread callbacks only (the design's
+//! §3.5 scope), with registration-shaped callees (the
+//! exit-handler family) declined by name, since a
+//! trampoline invoked after its call has returned has no
+//! interpreter context to re-enter. A declaration
+//! needing a shape beyond that fails here with a named
+//! error, never with a fabricated answer.
 //!
 //! The rules the design fixes, and where they live here:
 //!
@@ -225,11 +233,14 @@ pub(crate) fn real_ffi_refused_symbol(symbol: &str) -> bool {
 /// signature, or `None` for a shape the scalar path does
 /// not serve: aggregates (served by
 /// [`Interpreter::ffi_type_of_full`], increment P3-4),
-/// function pointers (P3-6), 128-bit integers and the
-/// `f16` / `f128` floats (libffi has no scalar type for
-/// them), and fat-pointer pointees (a slice, `str` or
-/// `dyn` pointee makes the pointer itself two words, not
-/// one scalar).
+/// function pointers (served by the callback route,
+/// increment P3-6, which prepares them as the pointer
+/// the trampoline's address fills — see
+/// [`Interpreter::callback_trampoline`]), 128-bit
+/// integers and the `f16` / `f128` floats (libffi has
+/// no scalar type for them), and fat-pointer pointees
+/// (a slice, `str` or `dyn` pointee makes the pointer
+/// itself two words, not one scalar).
 #[cfg(unix)]
 fn ffi_type_of(ty: &Ty) -> Option<libffi::middle::Type> {
     use libffi::middle::Type;
@@ -569,6 +580,168 @@ fn library_file_candidates(name: &str) -> Vec<String> {
     versioned.dedup();
     out.extend(versioned);
     out
+}
+
+/// Whether `symbol` is a registration-shaped callee: one
+/// whose contract is to store a callback for invocation
+/// after the call returns (the exit-handler family). A
+/// trampoline's handler re-enters the interpreter through
+/// the context the outer call installs, which exists only
+/// while that call is on the stack, so a stored callback
+/// has no honest serving (increment P3-6, the design's
+/// §3.5 scope limit): passing a guest function pointer to
+/// one of these declines by name. The boundary symbols
+/// that would store a callback across a thread or signal
+/// boundary (`pthread_create`, `sigaction`) are on the
+/// never-real list already and never reach this check.
+#[cfg(unix)]
+fn callback_storing_symbol(symbol: &str) -> bool {
+    let plain = symbol.split('@').next().unwrap_or(symbol);
+    matches!(
+        plain,
+        "atexit" | "on_exit" | "__cxa_atexit" | "at_quick_exit" | "pthread_atfork"
+    )
+}
+
+/// One guest callback's trampoline record (increment
+/// P3-6): the guest function the trampoline re-enters,
+/// and the signature the closure is prepared from — the
+/// guest function's own recorded signature (its body's
+/// local types, or the declaration inventory's record
+/// for a body-less name), because the IR function
+/// pointer type carries no signature of its own. Held
+/// in the owning record beside the closure, which reads
+/// it as the closure's user data.
+#[cfg(unix)]
+struct FfiCallbackData {
+    /// The guest code address of the function.
+    fn_addr: u64,
+    /// The argument types, in order.
+    inputs: Vec<Ty>,
+    /// The return type.
+    output: Ty,
+    /// The return storage's byte count the handler
+    /// zeroes when the callback cannot run: the type's
+    /// size for a scalar, the aggregate's recorded size,
+    /// zero for a unit return.
+    ret_zero: usize,
+}
+
+/// A live callback trampoline (increment P3-6): the
+/// libffi closure that owns the executable trampoline,
+/// and the record the closure's handler reads. One
+/// stands per guest function for the run (see
+/// [`Interpreter::callback_trampoline`]); the closure
+/// field drops before the record, so the trampoline is
+/// freed before the user data it points at.
+#[cfg(unix)]
+pub(crate) struct CallbackClosure {
+    _closure: libffi::middle::Closure<'static>,
+    _data: Box<FfiCallbackData>,
+}
+
+/// The re-entry context a real call installs for its
+/// duration (increment P3-6): the interpreter and the
+/// frame stack a callback handler re-enters through,
+/// and the first error a callback recorded, which the
+/// call site returns as the call's own error once the
+/// host callee unwinds back to it. Raw pointers because
+/// the context outlives no call: it is installed on the
+/// stack of [`Interpreter::exec_real_ffi_resolved`]
+/// immediately before the libffi call and removed
+/// immediately after, and the handler runs only inside
+/// that window, on the same thread, under the design's
+/// synchronous-callback scope (§3.5). A nested real call
+/// (a callback that itself calls out) saves and restores
+/// the enclosing context, so contexts nest with the
+/// calls.
+#[cfg(unix)]
+struct FfiCallbackCtx {
+    interp: *mut Interpreter<'static>,
+    frames: *mut Vec<Frame>,
+    error: Option<InterpError>,
+}
+
+#[cfg(unix)]
+thread_local! {
+    static FFI_CALLBACK_CTX: std::cell::Cell<Option<*mut FfiCallbackCtx>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The trampoline handler (increment P3-6): libffi
+/// calls it with the host callee's arguments when the
+/// callee invokes a guest callback. It marshals the
+/// arguments through the codec, re-enters the
+/// interpreter for the guest function through the
+/// installed context, and marshals the guest's return
+/// value back. A handler invocation with no context
+/// installed — a stored trampoline invoked after its
+/// call returned, or on another thread — is outside
+/// the design's synchronous scope: it aborts the
+/// process rather than fabricate an answer, the native
+/// shape of calling through a dangling registration.
+/// A guest error is recorded in the context and the
+/// return storage zeroed; the call site surfaces it as
+/// the outer call's error. An interpreter panic in the
+/// re-entry is caught at this boundary for the same
+/// reason: unwinding through the host callee's frames
+/// is not a shape the run can survive, so it is
+/// recorded as the call's error instead.
+#[cfg(unix)]
+unsafe extern "C" fn ffi_callback_handler(
+    _cif: &libffi::low::ffi_cif,
+    ret: &mut u64,
+    args: *const *const std::ffi::c_void,
+    data: &FfiCallbackData,
+) {
+    let ret_ptr = ret as *mut u64 as *mut u8;
+    let zero_ret = |data: &FfiCallbackData| {
+        if data.ret_zero > 0 {
+            unsafe {
+                std::ptr::write_bytes(ret_ptr, 0, data.ret_zero);
+            }
+        }
+    };
+    let Some(ctx) = FFI_CALLBACK_CTX.with(|cell| cell.get()) else {
+        eprintln!(
+            "sparagmos: a real-FFI callback trampoline was invoked \
+             outside the synchronous real call that created it; \
+             stored and cross-thread callbacks are outside the \
+             phase-3 design's scope (section 3.5)"
+        );
+        std::process::abort();
+    };
+    if unsafe { (*ctx).error.is_some() } {
+        zero_ret(data);
+        return;
+    }
+    let interp_ptr = unsafe { (*ctx).interp };
+    let frames_ptr = unsafe { (*ctx).frames };
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let interp = unsafe { &mut *interp_ptr };
+        let frames = unsafe { &mut *frames_ptr };
+        interp.invoke_guest_callback(frames, data, args, ret_ptr)
+    }));
+    let error = match outcome {
+        Ok(Ok(())) => None,
+        Ok(Err(error)) => Some(error),
+        Err(_) => Some(InterpError::UnsupportedTerminator {
+            kind: format!(
+                "real FFI callback to the guest function at {:#x}: the \
+                 interpreter panicked while re-entering the guest \
+                 body; the panic is contained at the trampoline and \
+                 reported as the outer call's error rather than \
+                 unwinding through the host callee",
+                data.fn_addr
+            ),
+        }),
+    };
+    if let Some(error) = error {
+        unsafe {
+            (*ctx).error = Some(error);
+        }
+        zero_ret(data);
+    }
 }
 
 impl<'a> Interpreter<'a> {
@@ -983,7 +1156,8 @@ impl<'a> Interpreter<'a> {
     /// served, the values must cover the signature, and
     /// every fixed type must have a libffi type (a
     /// scalar's, or an aggregate's verified structure,
-    /// increment P3-4). A variadic signature (increment
+    /// increment P3-4; a function pointer's is the pointer
+    /// the callback trampoline fills, increment P3-6). A variadic signature (increment
     /// P3-5) is eligible when its fixed prefix is
     /// non-empty (the variadic preparation needs the
     /// anchor) and every tail value has a promoted class
@@ -1042,23 +1216,30 @@ impl<'a> Interpreter<'a> {
         let codec = Codec::new(self.program());
         let mut arg_types = Vec::with_capacity(arg_values.len());
         for ty in &sig.inputs {
+            if matches!(ty, Ty::FnPtr) {
+                // A function pointer is a callback
+                // (increment P3-6): its libffi type is the
+                // pointer the trampoline's address fills.
+                arg_types.push(libffi::middle::Type::pointer());
+                continue;
+            }
             arg_types.push(self.ffi_type_of_full(&codec, ty).ok_or_else(|| {
                 named(format!(
                     "real FFI call to {symbol}: argument type {ty:?} is \
-                     not a shape the real path serves (a scalar, or an \
-                     aggregate whose recorded layout is the C layout; \
-                     function pointers are phase 3, increment P3-6)"
+                     not a shape the real path serves (a scalar, an \
+                     aggregate whose recorded layout is the C layout, \
+                     or a function pointer)"
                 ))
             })?);
         }
         if sig.c_variadic {
             for value in &arg_values[sig.inputs.len()..] {
                 if matches!(value, Value::FnPtr(_)) {
-                    return Err(named(format!(
-                        "real FFI call to {symbol}: a function pointer \
-                         in the variadic tail is a host callback, \
-                         phase 3, increment P3-6"
-                    )));
+                    // A function pointer in the tail is a
+                    // callback (increment P3-6): its
+                    // promoted class is the pointer.
+                    arg_types.push(libffi::middle::Type::pointer());
+                    continue;
                 }
                 arg_types.push(ffi_variadic_tail_type(value).ok_or_else(|| {
                     named(format!(
@@ -1072,14 +1253,22 @@ impl<'a> Interpreter<'a> {
             }
         }
         let ret_ty = &sig.output;
-        let ret_type = self.ffi_type_of_full(&codec, ret_ty).ok_or_else(|| {
-            named(format!(
-                "real FFI call to {symbol}: return type {ret_ty:?} is \
-                 not a shape the real path serves (a scalar, or an \
-                 aggregate whose recorded layout is the C layout; \
-                 function pointers are phase 3, increment P3-6)"
-            ))
-        })?;
+        let ret_type = if matches!(&**ret_ty, Ty::FnPtr) {
+            // A returned function pointer is the pointer
+            // itself (increment P3-6): the call site
+            // rebuilds the guest function value when the
+            // word is a trampoline this run issued.
+            libffi::middle::Type::pointer()
+        } else {
+            self.ffi_type_of_full(&codec, ret_ty).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: return type {ret_ty:?} is \
+                     not a shape the real path serves (a scalar, or an \
+                     aggregate whose recorded layout is the C layout, \
+                     or a function pointer)"
+                ))
+            })?
+        };
         let variadic = sig.c_variadic.then_some(sig.inputs.len());
         Ok((arg_types, ret_type, variadic))
     }
@@ -1269,6 +1458,28 @@ impl<'a> Interpreter<'a> {
             None
         };
         let mut retbuf = [0u64; 2];
+        // The callback context (increment P3-6): while
+        // the call is on the stack, a trampoline the
+        // callee invokes re-enters through these pointers
+        // (see [`FfiCallbackCtx`]). The audit the design
+        // requires (§3.5): no borrow of interpreter state
+        // is live across this call — the marshalling above
+        // holds only owned plans and slots, the memory
+        // borrows inside it are statement-scoped and
+        // dropped, and the program is a shared reference —
+        // so the handler's re-entry takes the interpreter
+        // exactly as a fresh nested call would. The
+        // context is removed before the call site's own
+        // repairs run, and a nested real call inside a
+        // callback saves and restores this one, so
+        // contexts nest with the calls.
+        let mut callback_ctx = FfiCallbackCtx {
+            interp: self as *mut Self as *mut Interpreter<'static>,
+            frames: frames as *mut Vec<Frame>,
+            error: None,
+        };
+        let previous_ctx = FFI_CALLBACK_CTX
+            .with(|cell| cell.replace(Some(&mut callback_ctx as *mut FfiCallbackCtx)));
         unsafe {
             match ret_carve {
                 Some((carve, _)) => {
@@ -1286,6 +1497,14 @@ impl<'a> Interpreter<'a> {
                     );
                 }
             }
+        }
+        FFI_CALLBACK_CTX.with(|cell| cell.set(previous_ctx));
+        // A callback's error is the call's error: the
+        // guest function's failure inside the callee is
+        // reported as this call's failure, never swallowed
+        // into a fabricated return (increment P3-6).
+        if let Some(error) = callback_ctx.error {
+            return Err(error);
         }
         // The errno rule (design section 3.4): read the
         // host errno before anything else can overwrite
@@ -1354,6 +1573,26 @@ impl<'a> Interpreter<'a> {
                 .load(&self.memory.borrow(), carve, &sig.output);
         }
         let value = ffi_return_value(&sig.output, retbuf)?;
+        // A function pointer the call answers rebuilds
+        // as the guest function value when the word is a
+        // trampoline this run issued (increment P3-6):
+        // the callee handed the guest's own callback back.
+        let value = if matches!(*sig.output, Ty::FnPtr) {
+            match &value {
+                Value::Ref(RefTarget::Address(word)) => match self
+                    .ffi_trampolines
+                    .borrow()
+                    .get(&(*word as usize))
+                    .copied()
+                {
+                    Some(guest) => Value::FnPtr(guest),
+                    None => value,
+                },
+                _ => value,
+            }
+        } else {
+            value
+        };
         if let (Ty::Ref(pointee), Value::Ref(RefTarget::Address(word))) =
             (sig.output.as_ref(), &value)
         {
@@ -1483,11 +1722,7 @@ impl<'a> Interpreter<'a> {
                     FfiSlot::Ptr(addr as *mut std::ffi::c_void),
                 ))
             }
-            Value::FnPtr(_) => Err(named(format!(
-                "real FFI call to {symbol}: a function pointer in \
-                 the variadic tail is a host callback, phase 3, \
-                 increment P3-6"
-            ))),
+            Value::FnPtr(_) => self.callback_plan(symbol, value),
             other => Err(named(format!(
                 "real FFI call to {symbol}: a variadic argument of \
                  the form {} is not a shape the real path serves \
@@ -1557,6 +1792,11 @@ impl<'a> Interpreter<'a> {
         value: &Value,
     ) -> InterpResult<(FfiArgPlan, FfiSlot)> {
         let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        if matches!(ty, Ty::FnPtr) {
+            // A function pointer argument is a callback
+            // (increment P3-6).
+            return self.callback_plan(symbol, value);
+        }
         if is_aggregate_ty(ty) {
             let size = codec.size_of(ty).ok_or_else(|| {
                 named(format!(
@@ -1655,8 +1895,9 @@ impl<'a> Interpreter<'a> {
     ///   the storage), with the pointee extent the
     ///   call-site marking records. A target with no
     ///   address and no materialisable value declines
-    ///   with a named error; a function pointer value is
-    ///   a callback (P3-6).
+    ///   with a named error; a function pointer value —
+    ///   or a value standing in a function-pointer-typed
+    ///   position — is a callback (increment P3-6).
     #[cfg(unix)]
     fn ffi_pointer_plan(
         &self,
@@ -1668,6 +1909,9 @@ impl<'a> Interpreter<'a> {
         value: &Value,
     ) -> InterpResult<(FfiArgPlan, FfiSlot)> {
         let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        if matches!(pointee, Ty::FnPtr) {
+            return self.callback_plan(symbol, value);
+        }
         match value {
             Value::Ref(RefTarget::Null) => Ok((
                 FfiArgPlan::Direct {
@@ -1690,11 +1934,7 @@ impl<'a> Interpreter<'a> {
                 },
                 FfiSlot::Ptr(*v as u64 as *mut std::ffi::c_void),
             )),
-            Value::FnPtr(_) => Err(named(format!(
-                "real FFI call to {symbol}: argument {index} is a \
-                 function pointer; callback trampolines are phase 3, \
-                 increment P3-6"
-            ))),
+            Value::FnPtr(_) => self.callback_plan(symbol, value),
             Value::Ref(RefTarget::Address(addr)) => {
                 let addr = *addr;
                 // An address that resolves to guest
@@ -1961,6 +2201,578 @@ impl<'a> Interpreter<'a> {
         }
         self.free_foreign_pointer(addr)
     }
+
+    /// The libffi type of one type in a callback's
+    /// signature (increment P3-6): what
+    /// [`Self::ffi_type_of_full`] serves, and a function
+    /// pointer as the pointer it marshals as (a nested
+    /// callback: the handler maps the addresses through
+    /// the trampoline tables both ways). An aggregate
+    /// with a function-pointer field keeps the by-value
+    /// path's decline — the field's bytes would carry a
+    /// guest code address into the callee — because the
+    /// recursion into fields goes through
+    /// `ffi_type_of_full`, not this function.
+    #[cfg(unix)]
+    fn callback_ffi_type(
+        &self,
+        codec: &Codec,
+        ty: &Ty,
+    ) -> Option<libffi::middle::Type> {
+        if matches!(ty, Ty::FnPtr) {
+            return Some(libffi::middle::Type::pointer());
+        }
+        self.ffi_type_of_full(codec, ty)
+    }
+
+    /// The trampoline address for a guest function
+    /// (increment P3-6): the executable closure a host
+    /// callee is handed in place of the guest's code
+    /// address, prepared once per guest function for the
+    /// run and registered in both directions — by guest
+    /// address (so one function has one trampoline, and
+    /// pointer identity is stable: the same function
+    /// pointer value compares equal across calls, as it
+    /// does natively) and by trampoline address (so a
+    /// callback value crossing back — a host function
+    /// returning the callback it was handed, a nested
+    /// callback receiving one — rebuilds as the guest
+    /// function value it denotes). The closure lives in
+    /// the run's owning record for the run's duration:
+    /// a callee may hold the address beyond the call
+    /// that created it, and the design's lifetime rule
+    /// (§3.5) frees nothing a callee could still name;
+    /// the count is bounded by the run's distinct
+    /// callback functions, not by its calls.
+    ///
+    /// The closure's signature is the guest function's
+    /// own: the IR function-pointer type carries no
+    /// signature, so it comes from the function's body
+    /// (its argument and return locals) or, for a
+    /// body-less name, the declaration inventory's
+    /// record (a foreign function the guest passes as a
+    /// callback: invoking it re-enters through the call
+    /// machinery, which serves the name by the real path
+    /// again). A signature with a shape the marshalling
+    /// cannot prepare — a variadic callback, a non-C
+    /// ABI on the recorded declaration, an argument or
+    /// return type with no libffi type — declines by
+    /// name, as does a function address that names no
+    /// function in the program.
+    #[cfg(unix)]
+    fn callback_trampoline(
+        &self,
+        symbol: &str,
+        fn_addr: u64,
+    ) -> InterpResult<usize> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        if let Some(addr) = self.ffi_callbacks.borrow().get(&fn_addr) {
+            return Ok(*addr);
+        }
+        let name = self.fn_name_at(fn_addr).ok_or_else(|| {
+            named(format!(
+                "real FFI call to {symbol}: the function pointer \
+                 {fn_addr:#x} names no function in the program, so \
+                 no callback signature can be prepared for it"
+            ))
+        })?;
+        let (inputs, output): (Vec<Ty>, Ty) =
+            if let Some(body) = self.program().get(&name) {
+                let inputs = (1..=body.arg_count)
+                    .map(|i| body.local_tys.get(i).cloned())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| {
+                        named(format!(
+                            "real FFI call to {symbol}: the callback \
+                             {name} has fewer recorded locals than its \
+                             argument count"
+                        ))
+                    })?;
+                let output = body.local_tys.first().cloned().ok_or_else(|| {
+                    named(format!(
+                        "real FFI call to {symbol}: the callback {name} \
+                         has no recorded return local"
+                    ))
+                })?;
+                (inputs, output)
+            } else if let Some(decl) = self.program.foreign_decls.get(&name) {
+                if decl.sig.c_variadic {
+                    return Err(named(format!(
+                        "real FFI call to {symbol}: the callback {name} \
+                         is a variadic foreign declaration; a closure \
+                         cannot be prepared for a variadic signature"
+                    )));
+                }
+                if decl.sig.abi != "C" && decl.sig.abi != "system" {
+                    return Err(named(format!(
+                        "real FFI call to {symbol}: the callback \
+                         {name} is recorded with ABI \"{}\", which the \
+                         real path does not serve",
+                        decl.sig.abi
+                    )));
+                }
+                (decl.sig.inputs.clone(), (*decl.sig.output).clone())
+            } else {
+                return Err(named(format!(
+                    "real FFI call to {symbol}: the callback {name} \
+                     has no body and no recorded declaration, so its \
+                     signature is unknown"
+                )));
+            };
+        let codec = Codec::new(self.program());
+        let mut arg_types = Vec::with_capacity(inputs.len());
+        for ty in &inputs {
+            arg_types.push(self.callback_ffi_type(&codec, ty).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: the callback {name} \
+                     takes an argument of type {ty:?}, a shape the \
+                     callback marshalling does not serve (a scalar, \
+                     an aggregate whose recorded layout is the C \
+                     layout, or a function pointer)"
+                ))
+            })?);
+        }
+        let ret_type = self.callback_ffi_type(&codec, &output).ok_or_else(|| {
+            named(format!(
+                "real FFI call to {symbol}: the callback {name} \
+                 returns type {output:?}, a shape the callback \
+                 marshalling does not serve (a scalar, an aggregate \
+                 whose recorded layout is the C layout, or a \
+                 function pointer)"
+            ))
+        })?;
+        let ret_zero = if matches!(output, Ty::Unit) {
+            0
+        } else if is_aggregate_ty(&output) {
+            codec.size_of(&output).ok_or_else(|| {
+                named(format!(
+                    "real FFI call to {symbol}: the callback {name} \
+                     returns an aggregate with no recorded size"
+                ))
+            })? as usize
+        } else {
+            codec.size_of(&output).unwrap_or(8) as usize
+        };
+        let cif = libffi::middle::Cif::try_new(arg_types, ret_type).map_err(|_| {
+            named(format!(
+                "real FFI call to {symbol}: libffi declined the \
+                 callback {name}'s signature"
+            ))
+        })?;
+        let data = Box::new(FfiCallbackData {
+            fn_addr,
+            inputs,
+            output,
+            ret_zero,
+        });
+        // The closure borrows its user data for as long
+        // as it lives; the owning record below holds the
+        // box beside the closure for exactly that span
+        // (and drops the closure first), so the reference
+        // is sound for the closure's whole life.
+        let data_ref: &'static FfiCallbackData =
+            unsafe { &*(&*data as *const FfiCallbackData) };
+        let closure =
+            libffi::middle::Closure::try_new(cif, ffi_callback_handler, data_ref)
+                .map_err(|_| {
+                    named(format!(
+                        "real FFI call to {symbol}: libffi could not \
+                         allocate the callback trampoline for {name}"
+                    ))
+                })?;
+        let code = *closure.code_ptr() as usize;
+        self.ffi_callbacks.borrow_mut().insert(fn_addr, code);
+        self.ffi_trampolines.borrow_mut().insert(code, fn_addr);
+        self.ffi_callback_closures
+            .borrow_mut()
+            .push(CallbackClosure {
+                _closure: closure,
+                _data: data,
+            });
+        Ok(code)
+    }
+
+    /// One callback argument's plan and slot (increment
+    /// P3-6), shared by the function-pointer-typed
+    /// positions, the pointer positions a guest function
+    /// pointer value stands in, and the variadic tail:
+    /// the value becomes the trampoline address for its
+    /// function, a null stays null, a trampoline handed
+    /// back denotes its guest function again, and a host
+    /// function address passes as itself (a host callback
+    /// needs no trampoline). Registration-shaped callees
+    /// decline by name (see [`callback_storing_symbol`]).
+    #[cfg(unix)]
+    fn callback_plan(
+        &self,
+        symbol: &str,
+        value: &Value,
+    ) -> InterpResult<(FfiArgPlan, FfiSlot)> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        let trampoline = |addr: u64| -> InterpResult<(FfiArgPlan, FfiSlot)> {
+            if callback_storing_symbol(symbol) {
+                return Err(named(format!(
+                    "real FFI call to {symbol}: {symbol} stores its \
+                     callback argument for invocation after the call \
+                     returns; callback trampolines serve synchronous \
+                     callbacks only — the callee must invoke the \
+                     callback on the calling thread before it \
+                     returns (phase-3 design, section 3.5)"
+                )));
+            }
+            let code = self.callback_trampoline(symbol, addr)?;
+            Ok((
+                FfiArgPlan::Scalar,
+                FfiSlot::Ptr(code as *mut std::ffi::c_void),
+            ))
+        };
+        match value {
+            Value::FnPtr(addr) => trampoline(*addr),
+            Value::Ref(RefTarget::Null) => Ok((
+                FfiArgPlan::Direct {
+                    addr: 0,
+                    mark: None,
+                },
+                FfiSlot::Ptr(std::ptr::null_mut()),
+            )),
+            Value::Int(0) | Value::Uint(0) => Ok((
+                FfiArgPlan::Scalar,
+                FfiSlot::Ptr(std::ptr::null_mut()),
+            )),
+            Value::Ref(RefTarget::Address(addr)) => {
+                let addr = *addr;
+                if let Some(guest) =
+                    self.ffi_trampolines.borrow().get(&(addr as usize)).copied()
+                {
+                    // The guest's own trampoline handed
+                    // back: it denotes the guest function.
+                    return trampoline(guest);
+                }
+                if self.is_host_fn_addr(addr) {
+                    return Ok((
+                        FfiArgPlan::Scalar,
+                        FfiSlot::Ptr(addr as *mut std::ffi::c_void),
+                    ));
+                }
+                if self.fn_name_at(addr).is_some() {
+                    return trampoline(addr);
+                }
+                Err(named(format!(
+                    "real FFI call to {symbol}: a callback argument \
+                     is the address {addr:#x}, which names no guest \
+                     function and no host function this run \
+                     resolved, so no callback can be prepared for it"
+                )))
+            }
+            other => Err(InterpError::type_mismatch(
+                format!("real FFI call to {symbol}, a callback argument"),
+                "a function pointer",
+                other.kind_name(),
+            )),
+        }
+    }
+
+    /// Re-enter the interpreter for one guest callback
+    /// (increment P3-6): marshal the host callee's
+    /// arguments from their libffi slots into guest
+    /// values, run the guest function through the same
+    /// `call_sync` path a guest call through a function
+    /// pointer takes, and marshal its return value into
+    /// the trampoline's return storage. Called only from
+    /// [`ffi_callback_handler`], with the re-entry
+    /// context installed.
+    #[cfg(unix)]
+    fn invoke_guest_callback(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        data: &FfiCallbackData,
+        args: *const *const std::ffi::c_void,
+        ret: *mut u8,
+    ) -> InterpResult<()> {
+        let name = self.fn_name_at(data.fn_addr).ok_or_else(|| {
+            InterpError::UnsupportedTerminator {
+                kind: format!(
+                    "real FFI callback: the function address {:#x} no \
+                     longer names a function in the program",
+                    data.fn_addr
+                ),
+            }
+        })?;
+        let mut values = Vec::with_capacity(data.inputs.len());
+        for (i, ty) in data.inputs.iter().enumerate() {
+            let slot = unsafe { *args.add(i) } as *const u8;
+            values.push(self.callback_arg_value(ty, slot)?);
+        }
+        let value = self.call_sync(frames, &name, values)?;
+        self.callback_return_write(frames, data, &value, ret)
+    }
+
+    /// One callback argument's guest value, read from
+    /// its libffi slot (increment P3-6): the mirror of
+    /// the call path's argument marshalling — a scalar
+    /// reads at its width from the slot's word (through
+    /// [`ffi_return_value`]'s width rules; a float reads
+    /// at its own width from its own register image), a
+    /// pointer is null or an address, a function pointer
+    /// rebuilds as the guest function value when the
+    /// word names one (or its trampoline), and an
+    /// aggregate's bytes are copied into a scratch carve
+    /// the codec loads the value from.
+    #[cfg(unix)]
+    fn callback_arg_value(
+        &self,
+        ty: &Ty,
+        slot: *const u8,
+    ) -> InterpResult<Value> {
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        if matches!(ty, Ty::FnPtr) {
+            let word = unsafe { *(slot as *const u64) };
+            if word == 0 {
+                return Ok(Value::Ref(RefTarget::Null));
+            }
+            if let Some(guest) = self
+                .ffi_trampolines
+                .borrow()
+                .get(&(word as usize))
+                .copied()
+            {
+                return Ok(Value::FnPtr(guest));
+            }
+            if self.fn_name_at(word).is_some() {
+                return Ok(Value::FnPtr(word));
+            }
+            return Ok(Value::Ref(RefTarget::Address(word)));
+        }
+        if is_aggregate_ty(ty) {
+            let codec = Codec::new(self.program());
+            let size = codec.size_of(ty).ok_or_else(|| {
+                named(format!(
+                    "real FFI callback: an aggregate argument of type \
+                     {ty:?} has no recorded size to marshal by"
+                ))
+            })?;
+            let align = codec.align_of(ty).unwrap_or(1);
+            let id = self.alloc_insert_sized(size, align, false).ok_or_else(|| {
+                named(
+                    "real FFI callback: an aggregate argument's \
+                     scratch allocation failed"
+                        .to_string(),
+                )
+            })?;
+            let carve = self.alloc_address(id).ok_or_else(|| {
+                named(
+                    "real FFI callback: an aggregate argument's \
+                     scratch carve has no address"
+                        .to_string(),
+                )
+            })?;
+            let mut bytes = vec![0u8; size as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(slot, bytes.as_mut_ptr(), bytes.len());
+            }
+            self.memory.borrow_mut().write_bytes(carve, &bytes)?;
+            return codec.load(&self.memory.borrow(), carve, ty);
+        }
+        match ty {
+            Ty::Float(FloatTy::F32) => {
+                let bits = unsafe { *(slot as *const u32) };
+                return Ok(Value::Float(f64::from(f32::from_bits(bits))));
+            }
+            Ty::Float(FloatTy::F64) => {
+                let bits = unsafe { *(slot as *const u64) };
+                return Ok(Value::Float(f64::from_bits(bits)));
+            }
+            _ => {}
+        }
+        let word = unsafe { *(slot as *const u64) };
+        ffi_return_value(ty, [word, 0])
+    }
+
+    /// Write one callback's guest return value into the
+    /// trampoline's return storage (increment P3-6): the
+    /// mirror of [`Self::callback_arg_value`]. A scalar
+    /// writes at its width; a reference writes the
+    /// address it resolves to (a guest function value
+    /// writes its trampoline); an aggregate is stored
+    /// through the codec into a scratch carve whose
+    /// bytes are copied out — except a value in integer
+    /// form for an aggregate type, the fieldless-enum
+    /// shape, whose word is the representation.
+    #[cfg(unix)]
+    fn callback_return_write(
+        &mut self,
+        frames: &[Frame],
+        data: &FfiCallbackData,
+        value: &Value,
+        ret: *mut u8,
+    ) -> InterpResult<()> {
+        let ty = &data.output;
+        let named = |what: String| InterpError::UnsupportedTerminator { kind: what };
+        let write_word = |word: u64, bytes: usize| {
+            let bytes = bytes.min(8);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    word.to_ne_bytes().as_ptr(),
+                    ret,
+                    bytes,
+                );
+            }
+        };
+        match ty {
+            Ty::Unit => Ok(()),
+            Ty::Float(FloatTy::F32) => match value {
+                Value::Float(f) => {
+                    write_word(u64::from((*f as f32).to_bits()), 4);
+                    Ok(())
+                }
+                other => Err(InterpError::type_mismatch(
+                    "real FFI callback return",
+                    "a float",
+                    other.kind_name(),
+                )),
+            },
+            Ty::Float(FloatTy::F64) => match value {
+                Value::Float(f) => {
+                    write_word(f.to_bits(), 8);
+                    Ok(())
+                }
+                other => Err(InterpError::type_mismatch(
+                    "real FFI callback return",
+                    "a float",
+                    other.kind_name(),
+                )),
+            },
+            Ty::FnPtr => {
+                let name = self
+                    .fn_name_at(data.fn_addr)
+                    .unwrap_or_else(|| "the callback".to_string());
+                let word = match value {
+                    Value::FnPtr(addr) => {
+                        self.callback_trampoline(&name, *addr)? as u64
+                    }
+                    Value::Ref(RefTarget::Null) => 0,
+                    Value::Ref(RefTarget::Address(addr)) => *addr,
+                    Value::Int(0) | Value::Uint(0) => 0,
+                    other => {
+                        return Err(InterpError::type_mismatch(
+                            "real FFI callback return",
+                            "a function pointer",
+                            other.kind_name(),
+                        ))
+                    }
+                };
+                write_word(word, 8);
+                Ok(())
+            }
+            Ty::Ref(_) => {
+                let word = match value {
+                    Value::Ref(RefTarget::Null) => 0,
+                    Value::Ref(RefTarget::Address(addr)) => *addr,
+                    Value::Ref(target) => self
+                        .target_address(frames, target, None)
+                        .ok_or_else(|| {
+                            named(
+                                "real FFI callback: the returned \
+                                 reference denotes storage with no \
+                                 host address"
+                                    .to_string(),
+                            )
+                        })?,
+                    Value::FnPtr(addr) => {
+                        let name = self
+                            .fn_name_at(data.fn_addr)
+                            .unwrap_or_else(|| "the callback".to_string());
+                        self.callback_trampoline(&name, *addr)? as u64
+                    }
+                    Value::Int(v) => *v as u64,
+                    Value::Uint(v) => *v as u64,
+                    other => {
+                        return Err(InterpError::type_mismatch(
+                            "real FFI callback return",
+                            "a pointer",
+                            other.kind_name(),
+                        ))
+                    }
+                };
+                write_word(word, 8);
+                Ok(())
+            }
+            _ if is_aggregate_ty(ty) => {
+                let codec = Codec::new(self.program());
+                let size = codec.size_of(ty).ok_or_else(|| {
+                    named(format!(
+                        "real FFI callback: the return type {ty:?} has \
+                         no recorded size to marshal by"
+                    ))
+                })?;
+                if codec.encodable(ty, value) {
+                    let align = codec.align_of(ty).unwrap_or(1);
+                    let id =
+                        self.alloc_insert_sized(size, align, false).ok_or_else(|| {
+                            named(
+                                "real FFI callback: the return value's \
+                                 scratch allocation failed"
+                                    .to_string(),
+                            )
+                        })?;
+                    let carve = self.alloc_address(id).ok_or_else(|| {
+                        named(
+                            "real FFI callback: the return value's \
+                             scratch carve has no address"
+                                .to_string(),
+                        )
+                    })?;
+                    codec.store(&mut self.memory.borrow_mut(), carve, ty, value)?;
+                    let mut bytes = vec![0u8; size as usize];
+                    self.memory.borrow().read_bytes(carve, &mut bytes)?;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            bytes.as_ptr(),
+                            ret,
+                            bytes.len(),
+                        );
+                    }
+                    return Ok(());
+                }
+                match value {
+                    Value::Int(v) => {
+                        write_word(*v as u64, size as usize);
+                        Ok(())
+                    }
+                    Value::Uint(v) => {
+                        write_word(*v as u64, size as usize);
+                        Ok(())
+                    }
+                    other => Err(named(format!(
+                        "real FFI callback: the return value's form {} \
+                         is not one the codec can store for type {ty:?}",
+                        other.kind_name()
+                    ))),
+                }
+            }
+            _ => {
+                // The remaining scalar returns (the
+                // integers and bool): the value's bits at
+                // the type's width.
+                let size = Codec::new(self.program()).size_of(ty).unwrap_or(8);
+                let word = match value {
+                    Value::Bool(b) => Some(u64::from(*b)),
+                    Value::Int(v) => Some(*v as u64),
+                    Value::Uint(v) => Some(*v as u64),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    InterpError::type_mismatch(
+                        "real FFI callback return",
+                        "an integer",
+                        value.kind_name(),
+                    )
+                })?;
+                write_word(word, size as usize);
+                Ok(())
+            }
+        }
+    }
 }
 
 /// One argument's prepared form for a real call, and
@@ -2078,7 +2890,7 @@ fn ffi_return_value(ty: &Ty, retbuf: [u64; 2]) -> InterpResult<Value> {
             Value::Float(f64::from(f32::from_bits(word as u32)))
         }
         Ty::Float(FloatTy::F64) => Value::Float(f64::from_bits(word)),
-        Ty::Ref(_) => {
+        Ty::Ref(_) | Ty::FnPtr => {
             if word == 0 {
                 Value::Ref(RefTarget::Null)
             } else {
@@ -2202,6 +3014,30 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn storing_callees_are_the_registration_family() {
+        for symbol in [
+            "atexit",
+            "on_exit",
+            "__cxa_atexit",
+            "at_quick_exit",
+            "pthread_atfork",
+            "__cxa_atexit@GLIBC_2.2.5",
+        ] {
+            assert!(
+                callback_storing_symbol(symbol),
+                "{symbol} must be registration-shaped"
+            );
+        }
+        for symbol in ["qsort", "bsearch", "cos", "snprintf", "atexit_handler"] {
+            assert!(
+                !callback_storing_symbol(symbol),
+                "{symbol} must not be registration-shaped"
+            );
+        }
+    }
+
+    #[test]
     fn library_candidates_try_the_name_then_the_conventional_files() {
         // A name that is already a path or a file name is
         // the only candidate.
@@ -2236,8 +3072,10 @@ mod tests {
         assert!(ffi_type_of(&Ty::Float(FloatTy::F64)).is_some());
         assert!(ffi_type_of(&Ty::Ref(Box::new(Ty::Uint(UintTy::U8)))).is_some());
         assert!(ffi_type_of(&Ty::Unit).is_some());
-        // Aggregates, 128-bit scalars, function pointers and
-        // fat pointers are later increments' shapes.
+        // Aggregates are the full path's shapes; 128-bit
+        // scalars decline; a function pointer's type is
+        // prepared by the callback route (increment P3-6),
+        // not by this scalar function.
         assert!(ffi_type_of(&Ty::Int(IntTy::I128)).is_none());
         assert!(ffi_type_of(&Ty::Float(FloatTy::F128)).is_none());
         assert!(ffi_type_of(&Ty::Tuple(vec![Ty::i32(), Ty::i32()])).is_none());

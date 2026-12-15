@@ -11,7 +11,12 @@ use super::{fixture, run_driver, run_driver_extra, temp_dir, Command};
 // (materialise / copy-back, foreign extents). P3-5 added
 // variadic calls: the buffer-bound formatting family is
 // served for real, and stream-bound output stays on the
-// descriptor model. The path is
+// descriptor model. P3-6 added callback trampolines:
+// a guest function pointer an argument carries becomes
+// a libffi closure that re-enters the guest function
+// while the outer call is on the stack (synchronous,
+// same-thread callbacks only; registration-shaped
+// callees decline by name). The path is
 // opt-in: without the option every fixture below keeps
 // its standing failure. The fixtures' expected outputs
 // are the native ones (each was checked against a native
@@ -1291,5 +1296,471 @@ fn run_mode_real_ffi_dlsym_without_declaration_declines() {
     assert!(
         stderr.contains("no declaration of cos is recorded"),
         "the no-signature error must be reported; stderr={stderr}"
+    );
+}
+
+const QSORT_SRC: &str = r#"
+use std::ffi::c_void;
+
+extern "C" {
+    fn qsort(
+        base: *mut c_void,
+        nmemb: usize,
+        size: usize,
+        compar: extern "C" fn(*const c_void, *const c_void) -> i32,
+    );
+    fn abs(x: i32) -> i32;
+}
+
+extern "C" fn cmp_i32(a: *const c_void, b: *const c_void) -> i32 {
+    let (x, y) = unsafe { (*(a as *const i32), *(b as *const i32)) };
+    if x < y {
+        -1
+    } else if x > y {
+        1
+    } else {
+        0
+    }
+}
+
+extern "C" fn cmp_abs(a: *const c_void, b: *const c_void) -> i32 {
+    let (x, y) = unsafe { (*(a as *const i32), *(b as *const i32)) };
+    let (x, y) = unsafe { (abs(x), abs(y)) };
+    if x < y {
+        -1
+    } else if x > y {
+        1
+    } else {
+        0
+    }
+}
+
+extern "C" fn cmp_f64_desc(a: *const c_void, b: *const c_void) -> i32 {
+    let (x, y) = unsafe { (*(a as *const f64), *(b as *const f64)) };
+    if x < y {
+        1
+    } else if x > y {
+        -1
+    } else {
+        0
+    }
+}
+
+fn main() {
+    let mut v: [i32; 6] = [5, 2, 9, 1, 7, 3];
+    unsafe {
+        qsort(v.as_mut_ptr() as *mut c_void, 6, 4, cmp_i32);
+    }
+    println!("sorted {:?}", v);
+    let mut w: [i32; 5] = [-3, 1, -4, 2, 0];
+    unsafe {
+        qsort(w.as_mut_ptr() as *mut c_void, 5, 4, cmp_abs);
+    }
+    println!("abs-sorted {:?}", w);
+    let mut d: [f64; 4] = [1.5, -2.5, 4.0, 0.25];
+    unsafe {
+        qsort(d.as_mut_ptr() as *mut c_void, 4, 8, cmp_f64_desc);
+    }
+    println!("desc {:?}", d);
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_qsort_guest_comparator() {
+    if !cfg!(unix) {
+        return;
+    }
+    // Callback trampolines (increment P3-6): the real
+    // libc `qsort` invokes guest comparators through a
+    // libffi closure, on the calling thread, inside the
+    // outer call. Three comparator shapes: a plain i32
+    // ordering, one whose body itself makes a real call
+    // (the nested `abs` — the callback context nests),
+    // and an f64 ordering (the callee passes element
+    // pointers; the guest reads the doubles through
+    // them). Expected output is the native run's.
+    let out = run_real_ffi("real-ffi-qsort", QSORT_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "real FFI qsort with guest comparators must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "sorted [1, 2, 3, 5, 7, 9]\nabs-sorted [0, 1, 2, -3, -4]\ndesc [4.0, 1.5, 0.25, -2.5]\n"
+    );
+}
+
+#[test]
+fn run_mode_real_ffi_qsort_flag_off_keeps_standing_failure() {
+    if !cfg!(unix) {
+        return;
+    }
+    // Without `--real-ffi` the callback shape changes
+    // nothing: `qsort` has no converted body and no
+    // model, exactly as before this increment.
+    let dir = temp_dir("real-ffi-qsort-off");
+    let src = fixture(&dir, "case.rs", QSORT_SRC);
+    let out = run_driver(&src);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("Call to case::qsort (no converted body)"),
+        "the standing conversion failure must be reported; stderr={stderr}"
+    );
+}
+
+const CXA_ATEXIT_SRC: &str = r#"
+use std::ffi::c_void;
+
+extern "C" {
+    fn __cxa_atexit(
+        f: extern "C" fn(*mut c_void),
+        arg: *mut c_void,
+        dso: *mut c_void,
+    ) -> i32;
+}
+
+extern "C" fn fini(_p: *mut c_void) {}
+
+fn main() {
+    unsafe {
+        let r = __cxa_atexit(fini, std::ptr::null_mut(), std::ptr::null_mut());
+        println!("cxa={r}");
+    }
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_stored_callback_declines() {
+    if !cfg!(unix) {
+        return;
+    }
+    // The scope limit (increment P3-6, design section
+    // 3.5): a registration-shaped callee stores its
+    // callback for invocation after the call returns,
+    // when no interpreter context exists to re-enter.
+    // Passing a guest function pointer to one declines
+    // with that named error — never a trampoline whose
+    // invocation would have nothing to run.
+    let out = run_real_ffi("real-ffi-stored-callback", CXA_ATEXIT_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("stores its callback argument"),
+        "the synchronous-only error must be reported; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("synchronous"),
+        "the synchronous-only error must be reported; stderr={stderr}"
+    );
+}
+
+const QSORT_PANIC_SRC: &str = r#"
+use std::ffi::c_void;
+
+extern "C" {
+    fn qsort(
+        base: *mut c_void,
+        nmemb: usize,
+        size: usize,
+        compar: extern "C" fn(*const c_void, *const c_void) -> i32,
+    );
+}
+
+extern "C" fn cmp_boom(a: *const c_void, b: *const c_void) -> i32 {
+    let (x, y) = unsafe { (*(a as *const i32), *(b as *const i32)) };
+    if x == 9 {
+        panic!("comparator refuses nine");
+    }
+    if x < y {
+        -1
+    } else if x > y {
+        1
+    } else {
+        0
+    }
+}
+
+fn main() {
+    let mut v: [i32; 4] = [9, 1, 4, 2];
+    unsafe {
+        qsort(v.as_mut_ptr() as *mut c_void, 4, 4, cmp_boom);
+    }
+    println!("sorted {:?}", v);
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_callback_panic_aborts() {
+    if !cfg!(unix) {
+        return;
+    }
+    // A guest panic inside a callback crosses the
+    // trampoline as the outer call's error: the
+    // comparator is an `extern "C"` function, whose
+    // nounwind boundary turns the panic into the run's
+    // abort outcome — the native shape (a panicking
+    // comparator aborts the process), never a swallowed
+    // error or a fabricated sort result.
+    let out = run_real_ffi("real-ffi-qsort-panic", QSORT_PANIC_SRC);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(134),
+        "a panicking callback must abort the run; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("comparator refuses nine"),
+        "the guest panic message must be reported; stderr={stderr}"
+    );
+}
+
+const CALLBACK_LIB_SRC: &str = r#"
+#![feature(c_variadic)]
+
+use std::ffi::c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Pair {
+    pub a: i32,
+    pub b: i32,
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_fold(
+    values: *const c_void,
+    n: usize,
+    init: i32,
+    f: extern "C" fn(i32, i32) -> i32,
+) -> i32 {
+    let mut acc = init;
+    for i in 0..n {
+        acc = f(acc, unsafe { *(values as *const i32).add(i) });
+    }
+    acc
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_fold_f64(
+    values: *const c_void,
+    n: usize,
+    init: f64,
+    f: extern "C" fn(f64, f64) -> f64,
+) -> f64 {
+    let mut acc = init;
+    for i in 0..n {
+        acc = f(acc, unsafe { *(values as *const f64).add(i) });
+    }
+    acc
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_pair_sum(
+    p: Pair,
+    f: extern "C" fn(Pair) -> i32,
+) -> i32 {
+    f(p) * 2 + 1
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_pair_swap(
+    p: Pair,
+    f: extern "C" fn(Pair) -> Pair,
+) -> i32 {
+    let q = f(p);
+    q.a * 100 + q.b
+}
+
+#[no_mangle]
+pub extern "C" fn sparagmos_fixture_echo_cb(
+    f: extern "C" fn(i32) -> i32,
+) -> extern "C" fn(i32) -> i32 {
+    f
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn sparagmos_fixture_apply_each(
+    x: i32,
+    count: i32,
+    mut ap: ...
+) -> i32 {
+    let mut total = 0;
+    for _ in 0..count {
+        let raw = ap.next_arg::<usize>();
+        let f: extern "C" fn(i32) -> i32 = std::mem::transmute(raw);
+        total += f(x);
+    }
+    total
+}
+"#;
+
+#[test]
+fn run_mode_real_ffi_fixture_callbacks() {
+    if !cfg!(unix) {
+        return;
+    }
+    // A fixture library whose exports take guest
+    // callbacks and invoke them synchronously (increment
+    // P3-6): repeated scalar callbacks accumulating
+    // across invocations, f64 callbacks (the SSE
+    // classes), an aggregate argument and an aggregate
+    // return through the trampoline, a callback handed
+    // back by the callee (pointer identity: the guest's
+    // own function value comes back, and calling it
+    // runs the guest body), and callbacks in a variadic
+    // tail. The library is a Rust cdylib built by the
+    // `rustc` on PATH (with the bootstrap the c_variadic
+    // fixture needs); where that cannot run, the test
+    // is inert. Expected output is the native run's.
+    let dir = temp_dir("real-ffi-callback-fixture");
+    let lib_src = fixture(&dir, "callbacklib.rs", CALLBACK_LIB_SRC);
+    let lib_path = dir.join("libsparagmoscallback.so");
+    let built = Command::new("rustc")
+        .arg("--crate-type")
+        .arg("cdylib")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-o")
+        .arg(&lib_path)
+        .arg(&lib_src)
+        .env("RUSTC_BOOTSTRAP", "1")
+        .output();
+    let built = match built {
+        Ok(out) => out,
+        Err(_) => return,
+    };
+    if !built.status.success() {
+        return;
+    }
+    let main_src = format!(
+        r#"
+extern crate dlaux;
+use std::ffi::c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Pair {{
+    a: i32,
+    b: i32,
+}}
+
+extern "C" {{
+    fn sparagmos_fixture_fold(
+        values: *const c_void,
+        n: usize,
+        init: i32,
+        f: extern "C" fn(i32, i32) -> i32,
+    ) -> i32;
+    fn sparagmos_fixture_fold_f64(
+        values: *const c_void,
+        n: usize,
+        init: f64,
+        f: extern "C" fn(f64, f64) -> f64,
+    ) -> f64;
+    fn sparagmos_fixture_pair_sum(p: Pair, f: extern "C" fn(Pair) -> i32) -> i32;
+    fn sparagmos_fixture_pair_swap(p: Pair, f: extern "C" fn(Pair) -> Pair) -> i32;
+    fn sparagmos_fixture_echo_cb(
+        f: extern "C" fn(i32) -> i32,
+    ) -> extern "C" fn(i32) -> i32;
+    fn sparagmos_fixture_apply_each(x: i32, count: i32, ...) -> i32;
+}}
+
+extern "C" fn addmul(acc: i32, x: i32) -> i32 {{
+    acc + x * 2
+}}
+
+extern "C" fn addmul_f(acc: f64, x: f64) -> f64 {{
+    acc + x * 2.0
+}}
+
+extern "C" fn pair_total(p: Pair) -> i32 {{
+    p.a * 10 + p.b
+}}
+
+extern "C" fn swap_pair(p: Pair) -> Pair {{
+    Pair {{ a: p.b, b: p.a }}
+}}
+
+extern "C" fn inc(x: i32) -> i32 {{
+    x + 1
+}}
+
+extern "C" fn dbl(x: i32) -> i32 {{
+    x * 2
+}}
+
+fn main() {{
+    unsafe {{
+        let _f: unsafe extern "C" fn(*const c_void, usize, i32, extern "C" fn(i32, i32) -> i32) -> i32 =
+            sparagmos_fixture_fold;
+        let _g: unsafe extern "C" fn(*const c_void, usize, f64, extern "C" fn(f64, f64) -> f64) -> f64 =
+            sparagmos_fixture_fold_f64;
+        let _p: unsafe extern "C" fn(Pair, extern "C" fn(Pair) -> i32) -> i32 =
+            sparagmos_fixture_pair_sum;
+        let _s: unsafe extern "C" fn(Pair, extern "C" fn(Pair) -> Pair) -> i32 =
+            sparagmos_fixture_pair_swap;
+        let _e: unsafe extern "C" fn(extern "C" fn(i32) -> i32) -> extern "C" fn(i32) -> i32 =
+            sparagmos_fixture_echo_cb;
+        let _a: unsafe extern "C" fn(i32, i32, ...) -> i32 =
+            sparagmos_fixture_apply_each;
+
+        let handle = dlaux::open({path:?});
+        assert!(!handle.is_null(), "dlopen of the callback fixture failed");
+        let p1 = dlaux::sym(handle, "sparagmos_fixture_fold");
+        assert!(!p1.is_null());
+        let fold: extern "C" fn(*const c_void, usize, i32, extern "C" fn(i32, i32) -> i32) -> i32 =
+            std::mem::transmute(p1);
+        let values: [i32; 3] = [3, 4, 5];
+        println!("fold={{}}", fold(values.as_ptr() as *const c_void, 3, 10, addmul));
+        let p2 = dlaux::sym(handle, "sparagmos_fixture_fold_f64");
+        assert!(!p2.is_null());
+        let fold_f: extern "C" fn(*const c_void, usize, f64, extern "C" fn(f64, f64) -> f64) -> f64 =
+            std::mem::transmute(p2);
+        let fvalues: [f64; 2] = [1.5, 2.5];
+        println!("foldf={{}}", fold_f(fvalues.as_ptr() as *const c_void, 2, 0.5, addmul_f));
+        let p3 = dlaux::sym(handle, "sparagmos_fixture_pair_sum");
+        assert!(!p3.is_null());
+        let pair_sum: extern "C" fn(Pair, extern "C" fn(Pair) -> i32) -> i32 =
+            std::mem::transmute(p3);
+        println!("pair={{}}", pair_sum(Pair {{ a: 7, b: 8 }}, pair_total));
+        let p4 = dlaux::sym(handle, "sparagmos_fixture_pair_swap");
+        assert!(!p4.is_null());
+        let pair_swap: extern "C" fn(Pair, extern "C" fn(Pair) -> Pair) -> i32 =
+            std::mem::transmute(p4);
+        println!("swap={{}}", pair_swap(Pair {{ a: 7, b: 8 }}, swap_pair));
+        let p5 = dlaux::sym(handle, "sparagmos_fixture_echo_cb");
+        assert!(!p5.is_null());
+        let echo_cb: extern "C" fn(extern "C" fn(i32) -> i32) -> extern "C" fn(i32) -> i32 =
+            std::mem::transmute(p5);
+        let echoed = echo_cb(inc);
+        println!("same={{}} val={{}}", echoed == inc, echoed(41));
+        let p6 = dlaux::sym(handle, "sparagmos_fixture_apply_each");
+        assert!(!p6.is_null());
+        let apply_each: extern "C" fn(i32, i32, extern "C" fn(i32) -> i32, extern "C" fn(i32) -> i32) -> i32 =
+            std::mem::transmute(p6);
+        println!("total={{}}", apply_each(10, 2, inc, dbl));
+    }}
+}}
+"#,
+        path = lib_path.display().to_string()
+    );
+    let out = run_dl_aux(
+        "real-ffi-callback-fixture-run",
+        DLAUX_SRC,
+        &main_src,
+        &["--real-ffi"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fixture callback probe must run; stderr={stderr}"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fold=34\nfoldf=8.5\npair=157\nswap=807\nsame=true val=42\ntotal=31\n"
     );
 }
