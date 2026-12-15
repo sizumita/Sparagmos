@@ -411,6 +411,76 @@ impl ToolRegistry {
         pins: &[(std::path::PathBuf, SourceTree)],
         top_level: &[(String, usize)],
     ) -> (Vec<String>, Vec<(String, String)>) {
+        // One build standing under several crate types at
+        // once (a source declaring both `rlib` and
+        // `dylib`, say) is one dependency offered in
+        // several forms, not several dependencies: a
+        // native consumer binds the crate once and the
+        // locator picks the form its link consumes. The
+        // recorded list keeps every form (the loader walk
+        // decides consumption from the full set), but a
+        // conversion handed every form builds the crate
+        // once per form -- each build taking the source's
+        // first linkable declared type -- and the
+        // consumer's compilation refuses the duplicates
+        // as multiple candidates for one dependency
+        // (E0464), where the native compilation accepts
+        // the single crate. The designation therefore
+        // collapses each build's forms (same name, same
+        // recorded pin, specs equal but for the
+        // crate-type attribute) to the first, and every
+        // position the callers and the recorded
+        // dependencies name is remapped to the standing
+        // form's place. Distinct builds of one source
+        // (another edition, a changed tree) keep their
+        // distinct specs and the designation discipline
+        // decides between them as before.
+        let form_key = |s: &str| -> String {
+            s.split(';')
+                .filter(|attr| !attr.starts_with("crate-type="))
+                .collect::<Vec<_>>()
+                .join(";")
+        };
+        // The collapse compares recorded pins, so it
+        // runs only on a list whose pins stand beside
+        // every spec (the shape every producer builds);
+        // a shorter pin list passes through unaltered,
+        // as it did before the collapse existed.
+        let mut remap: Vec<Option<usize>> = vec![None; specs.len()];
+        let mut kept_specs: Vec<String> = Vec::new();
+        let mut kept_pins: Vec<(std::path::PathBuf, SourceTree)> = Vec::new();
+        if pins.len() >= specs.len() {
+            for (i, spec) in specs.iter().enumerate() {
+                let sibling = kept_specs
+                    .iter()
+                    .zip(kept_pins.iter())
+                    .position(|(s, p)| {
+                        *p == pins[i] && form_key(s) == form_key(spec)
+                    });
+                match sibling {
+                    Some(j) => remap[i] = Some(j),
+                    None => {
+                        remap[i] = Some(kept_specs.len());
+                        kept_specs.push(spec.clone());
+                        kept_pins.push(pins[i].clone());
+                    }
+                }
+            }
+        } else {
+            kept_specs = specs.to_vec();
+            kept_pins = pins.to_vec();
+            for (i, slot) in remap.iter_mut().enumerate() {
+                *slot = Some(i);
+            }
+        }
+        let orig_specs = specs;
+        let specs: &[String] = &kept_specs;
+        let pins: &[(std::path::PathBuf, SourceTree)] = &kept_pins;
+        let top_level: Vec<(String, usize)> = top_level
+            .iter()
+            .filter_map(|(name, idx)| remap[*idx].map(|j| (name.clone(), j)))
+            .collect();
+        let top_level: &[(String, usize)] = &top_level;
         let mut out = self.pinned_aux_specs(specs, pins);
         let pinned_path = |spec: &str| -> String {
             let rest = spec.split_once('=').map(|(_, r)| r).unwrap_or("");
@@ -451,7 +521,19 @@ impl ToolRegistry {
             let deps: Vec<String> =
                 owner.aux_specs.iter().cloned().collect();
             for dep_spec in &deps {
-                let Some(j) = specs.iter().position(|s| s == dep_spec) else {
+                // A dependency recorded under a form the
+                // collapse dropped stands at its sibling
+                // form's place in this list.
+                let Some(j) = specs
+                    .iter()
+                    .position(|s| s == dep_spec)
+                    .or_else(|| {
+                        orig_specs
+                            .iter()
+                            .position(|s| s == dep_spec)
+                            .and_then(|old| remap[old])
+                    })
+                else {
                     continue;
                 };
                 let dep_name = dep_spec.split('=').next().unwrap_or("");
@@ -907,6 +989,14 @@ fn carried_force_unstable(args: &[String]) -> bool {
 /// `-L` directory. The expansion is recursive (a
 /// dependency's own dependencies precede it) and each
 /// distinct spec is bound once.
+///
+/// One build can stand in the list under several crate
+/// types at once (a source declaring both `rlib` and
+/// `dylib`, say): the recorded list keeps every form --
+/// the run-time loader walk decides which form a binary
+/// consumed from the full set -- and the conversion
+/// collapse of the forms into one binding happens where
+/// the list is designated (see `designated_aux_specs`).
 fn bind_artifact_with_deps(
     registry: &ToolRegistry,
     name: &str,
