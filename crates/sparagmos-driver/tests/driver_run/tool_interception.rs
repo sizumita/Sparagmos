@@ -3334,3 +3334,143 @@ fn run_mode_tool_interception_ls_inspection_on_built_artifact() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "ls inspection guest ok\n", "stderr={stderr}");
 }
+
+const OUTPUT_REFUSAL_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn stderr_of(out: &std::process::Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write("foo.rs", "fn main() {}\n").unwrap();
+
+    // An output standing on the input file is refused, in
+    // the compiler's words, and the input is left intact.
+    let out = compile(&rustc, &["foo.rs", "-o", "foo.rs"]);
+    assert_eq!(out.status.code(), Some(1), "output==input succeeded");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("the input file \"foo.rs\" would be overwritten by the generated executable"),
+        "overwrite wording missing: {err}"
+    );
+    assert_eq!(std::fs::read_to_string("foo.rs").unwrap(), "fn main() {}\n");
+
+    // The same refusal for a library output and for an
+    // explicit dep-info path naming the input.
+    std::fs::write("lib.rs", "pub fn f() {}\n").unwrap();
+    let out = compile(&rustc, &["lib.rs", "--crate-type=rlib", "-o", "lib.rs"]);
+    assert_eq!(out.status.code(), Some(1), "rlib output==input succeeded");
+    let out = compile(&rustc, &["foo.rs", "--emit=dep-info=foo.rs"]);
+    assert_eq!(out.status.code(), Some(1), "dep-info path==input succeeded");
+    assert!(
+        stderr_of(&out).contains("would be overwritten"),
+        "dep-info overwrite wording missing"
+    );
+
+    // An output standing on an existing directory is
+    // refused the same way.
+    std::fs::create_dir("foodir").unwrap();
+    let out = compile(&rustc, &["foo.rs", "-o", "foodir"]);
+    assert_eq!(out.status.code(), Some(1), "output==directory succeeded");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("conflicts with the existing directory \"foodir\""),
+        "directory-conflict wording missing: {err}"
+    );
+
+    // A dep-info invocation whose output directory chain
+    // does not stand fails at the dep-info write, and the
+    // chain is not created for it.
+    let out = compile(
+        &rustc,
+        &["foo.rs", "--emit=dep-info", "--out-dir", "no/such/dir"],
+    );
+    assert_eq!(out.status.code(), Some(1), "dep-info into a missing chain succeeded");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("error writing dependencies to `no/such/dir/foo.d`"),
+        "dep-info wording missing: {err}"
+    );
+    assert!(!std::path::Path::new("no").exists(), "dep-info created its directory chain");
+
+    // An `-o` into a directory that does not stand fails
+    // the write; the directory is not created for it.
+    let out = compile(&rustc, &["foo.rs", "-o", "missing/out"]);
+    assert_eq!(out.status.code(), Some(1), "-o into a missing directory succeeded");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("failed to write file missing/out"),
+        "write-failure wording missing: {err}"
+    );
+    assert!(!std::path::Path::new("missing").exists(), "-o created its parent directory");
+
+    // An sdylib build into a directory that does not stand
+    // fails at its interface write.
+    std::fs::write(
+        "libr.rs",
+        "#![feature(export_stable)]\n#![crate_type = \"sdylib\"]\n#[export_stable]\npub mod m {\n    #[repr(C)]\n    pub struct S { pub x: i32 }\n    pub extern \"C\" fn foo1(x: S) -> i32 { x.x }\n}\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2015", "libr.rs", "-o", "gone/output"]);
+    assert_eq!(out.status.code(), Some(1), "sdylib into a missing directory succeeded");
+    let err = stderr_of(&out);
+    assert!(
+        err.contains("failed to write file gone/liboutput.rs"),
+        "sdylib write-failure wording missing: {err}"
+    );
+    assert!(!std::path::Path::new("gone").exists(), "sdylib created its parent directory");
+
+    // The standing-directory sdylib build produces both the
+    // library and its interface file.
+    std::fs::create_dir("present").unwrap();
+    let out = compile(&rustc, &["--edition=2015", "libr.rs", "-o", "present/output"]);
+    assert!(
+        out.status.success(),
+        "sdylib build failed: {}",
+        stderr_of(&out)
+    );
+    assert!(std::path::Path::new("present/output").exists(), "sdylib library missing");
+    assert!(
+        std::path::Path::new("present/liboutput.rs").exists(),
+        "sdylib interface file missing"
+    );
+
+    // Positive control: the output directory of a primary
+    // output is created, a chain included, as the real
+    // compiler creates it.
+    let out = compile(&rustc, &["foo.rs", "--out-dir", "made/chain"]);
+    assert!(
+        out.status.success(),
+        "out-dir chain build failed: {}",
+        stderr_of(&out)
+    );
+    assert!(std::path::Path::new("made/chain/foo").exists(), "chained output missing");
+
+    println!("output refusal guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_output_refusals() {
+    let dir = temp_dir("tool-output-refusals");
+    let src = fixture(&dir, "output_refusal_guest.rs", OUTPUT_REFUSAL_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "output refusal guest ok\n", "stderr={stderr}");
+}

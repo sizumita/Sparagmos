@@ -12707,3 +12707,54 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 121 (output-filename validation and output-write fidelity in the tool interception)
+
+The tool interception now judges an invocation's
+output side the way the real compiler does. Every
+planned output — link, metadata, dep-info, MIR and
+text emits — is checked against the invocation's
+input before anything is written: an output
+standing on the input file is refused with the
+compiler's overwrite error, and an output standing
+on an existing directory with its
+directory-conflict error, both naming the paths in
+the invocation's own spellings and delivered in
+the compiler's diagnostic shape. The writes then
+follow the compiler's order and its directory
+behaviour: the dep-info file is written first,
+with no parent creation, and a refused write is
+the invocation's failure in the compiler's words
+(`error writing dependencies to ...`); the output
+directory is created for the primary outputs, a
+chain included, as the compiler creates it, but
+no parent of an explicitly named output is
+created, and a refused write fails the invocation
+(`failed to write file ...`). An sdylib build
+writes its interface file beside the library,
+ahead of it — the write the compiler's own
+failure for a directory that does not stand
+names. Artifacts are recorded in the registry
+only once every write stands, so a failed
+invocation records nothing. The dep-info-only
+verdict path applies the same filename judgement
+and write fidelity to its one artifact.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 120 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.33 s | 12.37 s | 2.07x |
+| matmul_kernel | 5.350 s | 10.64 s | 10.55 s | 1.97x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
