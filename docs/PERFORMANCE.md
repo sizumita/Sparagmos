@@ -12549,3 +12549,69 @@ movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 117 (one build, one binding: the conversion designation collapses a dual-form build's forms)
+
+The output-naming pass (115) records every crate
+type a build stands in, so a source declaring two
+linkable types (an `rlib` beside a `dylib`, an
+`rlib` beside a `cdylib`) now reaches a consumer's
+conversion under both forms. The conversion bound
+each form as its own `--aux` spec; the aux build
+takes the source's first linkable declared type
+for either spec, so the consumer's compilation
+received two bindings naming one crate and refused
+them as multiple candidates for the dependency
+(E0464), where the native compilation binds the
+crate once and the locator picks the consumed
+form. Two run-make records that passed before the
+naming pass failed on it: mixing-deps and
+lto-linkage-used-attr.
+
+The designation a conversion is handed
+(`designated_aux_specs`) now collapses each
+build's forms -- same name, same recorded pin,
+specs equal but for the crate-type attribute --
+to the first, remapping the positions the
+callers and the recorded dependencies name to
+the standing form's place. The recorded list
+keeps every form: the run-time loader walk still
+decides which form a built binary consumed from
+the full set, so a statically consumed library's
+removal stays invisible to its binary's run and
+a dynamically consumed one still fails the run
+naming the library. Distinct builds of one
+source (another edition, a changed tree) keep
+their distinct specs and the designation
+discipline decides between them as before.
+
+Verified by single-record stage-3 reproductions:
+mixing-deps and lto-linkage-used-attr pass again,
+and two of the naming pass's gained records
+(multiple-emits, obey-crate-type-flag) still
+pass. The tool-interception battery is fully
+green (28 tests), including a new guest pinning
+the dual-form shapes end to end and the
+consumed-form loader test the recorded full set
+serves.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the
+readings sit in the previous passes' ranges.
+The change is on the tool-interception path
+only, which the kernels never take; no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 111 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.53 s | 2.09x |
+| matmul_kernel | 5.350 s | 10.30 s | 10.45 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

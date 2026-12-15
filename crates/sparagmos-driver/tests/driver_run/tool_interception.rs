@@ -2811,3 +2811,111 @@ fn run_mode_tool_interception_rustdoc_without_a_tree_is_named() {
         "stderr={stderr}"
     );
 }
+
+const DUAL_FORM_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn exists(path: &str) -> bool {
+    std::path::Path::new(path).exists()
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // A source declaring two crate types builds both
+    // artifacts (the output plan's rule), and a consumer
+    // naming the crate binds it once: the forms are one
+    // dependency offered in several shapes, not several
+    // candidates. Binding every form built the crate once
+    // per form inside the consumer's conversion -- each
+    // build taking the source's first linkable declared
+    // type -- and the compilation refused the duplicates
+    // with E0464 (the mixing-deps and
+    // lto-linkage-used-attr recipes' regression).
+    std::fs::write(
+        "both.rs",
+        "#![crate_type = \"rlib\"]\n#![crate_type = \"dylib\"]\npub static foo: isize = 4;\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "both.rs", "-Cprefer-dynamic"]);
+    assert!(out.status.success(), "dual-form build failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(exists("libboth.rlib"), "rlib form missing");
+    assert!(exists("libboth.so"), "dylib form missing");
+
+    // A dylib consumer of the dual-form crate binds it
+    // once (its own build records the binding the next
+    // consumer's expansion replays).
+    std::fs::write(
+        "dylib.rs",
+        "#![crate_type = \"dylib\"]\nextern crate both;\npub fn addr() -> usize { unsafe { std::mem::transmute(&both::foo) } }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "dylib.rs", "-Cprefer-dynamic"]);
+    assert!(out.status.success(), "dylib consumer failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    // A binary consuming both crates binds each once,
+    // and its recorded run replays the same bindings.
+    std::fs::write(
+        "prog.rs",
+        "extern crate both;\nextern crate dylib;\nfn main() { assert_eq!(unsafe { std::mem::transmute::<&isize, usize>(&both::foo) }, dylib::addr()); }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "prog.rs"]);
+    assert!(out.status.success(), "prog consumer failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(dir.join("prog")).output().unwrap();
+    assert!(out.status.success(), "running prog failed");
+
+    // The rlib + cdylib declaration pair binds the same
+    // way (the lto-linkage-used-attr shape).
+    std::fs::write(
+        "lib.rs",
+        "#![crate_type = \"rlib\"]\n#![crate_type = \"cdylib\"]\npub fn f() -> u32 { 9 }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "lib.rs"]);
+    assert!(out.status.success(), "rlib+cdylib build failed: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::write(
+        "user.rs",
+        "extern crate lib;\nfn main() { assert_eq!(lib::f(), 9); }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "user.rs"]);
+    assert!(out.status.success(), "cdylib-pair consumer failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(dir.join("user")).output().unwrap();
+    assert!(out.status.success(), "running user failed");
+
+    // An explicit `--extern` naming one form's file binds
+    // that form, as before.
+    std::fs::write(
+        "explicit.rs",
+        "extern crate both;\nfn main() { assert_eq!(both::foo, 4); }\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["--edition=2021", "explicit.rs", "--extern", "both=libboth.so"]);
+    assert!(out.status.success(), "explicit-form consumer failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    println!("dual form guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_dual_form_binding() {
+    let dir = temp_dir("tool-dual-form");
+    let src = fixture(&dir, "dual_form_guest.rs", DUAL_FORM_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "dual form guest ok\n", "stderr={stderr}");
+}
