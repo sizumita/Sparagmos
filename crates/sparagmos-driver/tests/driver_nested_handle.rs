@@ -73,10 +73,13 @@
 //! keep the history). The shapes below pin the
 //! surface in both configurations: the model's
 //! service in the default configuration, the
-//! bodies' under the MIR sysroot. (The battery reads entry
-//! types through `metadata()`: `DirEntry::file_type`
-//! has no converted body in either configuration, a
-//! standing gap outside this family.)
+//! bodies' under the MIR sysroot. Entry types are
+//! read through `metadata()` and through
+//! `file_type()`: the latter is served by the
+//! `DirEntryFileType` claim in both configurations
+//! -- no body is collected for the name in the
+//! default configuration, and none under the MIR
+//! sysroot either.
 //!
 //! Every expectation below is the native compiler's
 //! own output for the same guest (exit code, stdout,
@@ -293,6 +296,115 @@ fn main() {
         0,
         "path=\"listing/sub\" dir=true\n\
          path=\"listing/sub/ab\"\n",
+        "",
+    );
+}
+
+#[test]
+fn dir_entry_file_type_kinds() {
+    assert_both(
+        "dir-entry-file-type",
+        r#"use std::fs;
+
+fn main() {
+    let mut rows = Vec::new();
+    for entry in fs::read_dir("listing").unwrap() {
+        let entry = entry.unwrap();
+        let ft = entry.file_type().unwrap();
+        rows.push(format!(
+            "{} dir={} file={} link={}",
+            entry.file_name().to_string_lossy(),
+            ft.is_dir(),
+            ft.is_file(),
+            ft.is_symlink()
+        ));
+    }
+    rows.sort();
+    for row in rows {
+        println!("{row}");
+    }
+}
+"#,
+        &|work: &Path| {
+            let listing = work.join("listing");
+            std::fs::create_dir_all(listing.join("sub")).unwrap();
+            std::fs::write(listing.join("alpha.txt"), "alpha").unwrap();
+            std::os::unix::fs::symlink(
+                "alpha.txt",
+                listing.join("link.txt"),
+            )
+            .unwrap();
+            let status = Command::new("mkfifo")
+                .arg(listing.join("pipe"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        },
+        0,
+        "alpha.txt dir=false file=true link=false\n\
+         link.txt dir=false file=false link=true\n\
+         pipe dir=false file=false link=false\n\
+         sub dir=true file=false link=false\n",
+        "",
+    );
+}
+
+#[test]
+fn dir_entry_file_type_after_delete() {
+    assert_both(
+        "dir-entry-file-type-deleted",
+        r#"use std::fs;
+
+fn main() {
+    let entries: Vec<_> = fs::read_dir("listing")
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    for entry in &entries {
+        let p = entry.path();
+        if p.is_dir() {
+            fs::remove_dir(&p).unwrap();
+        } else {
+            fs::remove_file(&p).unwrap();
+        }
+    }
+    let mut rows = Vec::new();
+    for entry in &entries {
+        let ft = entry.file_type().unwrap();
+        rows.push(format!(
+            "{} dir={} file={} link={}",
+            entry.file_name().to_string_lossy(),
+            ft.is_dir(),
+            ft.is_file(),
+            ft.is_symlink()
+        ));
+    }
+    rows.sort();
+    for row in rows {
+        println!("{row}");
+    }
+}
+"#,
+        &|work: &Path| {
+            let listing = work.join("listing");
+            std::fs::create_dir_all(listing.join("sub")).unwrap();
+            std::fs::write(listing.join("alpha.txt"), "alpha").unwrap();
+            std::os::unix::fs::symlink(
+                "alpha.txt",
+                listing.join("link.txt"),
+            )
+            .unwrap();
+            let status = Command::new("mkfifo")
+                .arg(listing.join("pipe"))
+                .status()
+                .unwrap();
+            assert!(status.success());
+        },
+        0,
+        "alpha.txt dir=false file=true link=false\n\
+         link.txt dir=false file=false link=true\n\
+         pipe dir=false file=false link=false\n\
+         sub dir=true file=false link=false\n",
         "",
     );
 }

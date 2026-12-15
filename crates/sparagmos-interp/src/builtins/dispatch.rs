@@ -5026,6 +5026,57 @@ impl<'a> Interpreter<'a> {
                     Err(e) => io_result_err(host_io_error(&e)),
                 })
             }
+            Builtin::DirEntryFileType => {
+                arity(1)?;
+                let entry = self.resolve_value(frames, &vals[0])?;
+                // std's own composition (its unix
+                // `DirEntry::file_type` body): the
+                // dirent's type byte names the kind
+                // directly, as a mode holding only the
+                // kind bits; a byte naming no kind
+                // (DT_UNKNOWN) falls back to the
+                // entry's metadata -- an lstat of the
+                // entry's full path, which does not
+                // follow symlinks, exactly as std's
+                // fallback stats it.
+                #[cfg(unix)]
+                let kind_mode = match self.dir_entry_d_type(&entry) {
+                    Some(1) => Some(0o010000),  // DT_FIFO -> S_IFIFO
+                    Some(2) => Some(0o020000),  // DT_CHR -> S_IFCHR
+                    Some(4) => Some(0o040000),  // DT_DIR -> S_IFDIR
+                    Some(6) => Some(0o060000),  // DT_BLK -> S_IFBLK
+                    Some(8) => Some(0o100000),  // DT_REG -> S_IFREG
+                    Some(10) => Some(0o120000), // DT_LNK -> S_IFLNK
+                    Some(12) => Some(0o140000), // DT_SOCK -> S_IFSOCK
+                    _ => None,
+                };
+                #[cfg(not(unix))]
+                let kind_mode: Option<u32> = None;
+                if let Some(mode) = kind_mode {
+                    return Ok(io_result_ok(file_type_value(mode)));
+                }
+                let (path, _) = self.dir_entry_parts(&entry).ok_or_else(|| {
+                    InterpError::type_mismatch(
+                        format!("builtin {name}"),
+                        "a directory entry value",
+                        entry.kind_name(),
+                    )
+                })?;
+                let bytes = self.path_buf_bytes_any(frames, &path)?.ok_or_else(|| {
+                    InterpError::type_mismatch(
+                        format!("builtin {name}"),
+                        "a directory entry holding a path buffer",
+                        path.kind_name(),
+                    )
+                })?;
+                if bytes.contains(&0) {
+                    return Ok(io_result_err(io_simple_error_value(20)));
+                }
+                Ok(match std::fs::symlink_metadata(host_path(&bytes)?) {
+                    Ok(md) => io_result_ok(metadata_file_type_value(&md)?),
+                    Err(e) => io_result_err(host_io_error(&e)),
+                })
+            }
             Builtin::PathStartsWith => {
                 arity(2)?;
                 let path = self.path_bytes(frames, &vals[0])?;
