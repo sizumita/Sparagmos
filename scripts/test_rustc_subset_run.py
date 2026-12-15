@@ -6316,6 +6316,8 @@ class Stage3ProcedureTests(unittest.TestCase):
         driver_argv = calls[-1]
         self.assertIn("--tool-program", driver_argv)
         self.assertIn("/tc/rustc", driver_argv)
+        self.assertIn("--rustdoc-program", driver_argv)
+        self.assertIn("/tc/rustdoc", driver_argv)
         self.assertIn("--aux-lib", driver_argv)
 
     def test_driver_unsupported_is_unsupported(self):

@@ -438,12 +438,7 @@ impl<'a> Interpreter<'a> {
             Ok(None) => self.host_outcome(state, output_captured),
             Err(e) => {
                 let named = self.tool_interception().is_some_and(
-                    |interception| {
-                        interception
-                            .programs
-                            .iter()
-                            .any(|p| p == &state.program)
-                    },
+                    |interception| interception.claims(&state.program),
                 );
                 if !named && self.process_host().is_some() {
                     match self.host_outcome(state, output_captured)? {
@@ -1315,7 +1310,7 @@ pub(super) fn spawn_gate_error(
         return Some(error);
     }
     if let Some(interception) = interception {
-        if interception.programs.iter().any(|p| p == &state.program) {
+        if interception.claims(&state.program) {
             return None;
         }
     }
@@ -1547,9 +1542,11 @@ pub(super) fn builder_thread_name(builder: &Value) -> Option<String> {
 
 /// Run the configured tool runner for this command, when the
 /// command's program is one of the intercepted tool programs --
-/// or, for any other program, the interception's fallback
-/// runner when one is configured (the host side answers for
-/// artifacts the guest itself produced earlier in the run).
+/// the documentation tool's programs route to their own runner
+/// when one is configured -- or, for any other program, the
+/// interception's fallback runner when one is configured (the
+/// host side answers for artifacts the guest itself produced
+/// earlier in the run).
 /// `None` when no interception applies, in which case the
 /// caller keeps the process model's standing answer. A runner
 /// error becomes the run's unsupported error: the tool ran the
@@ -1564,6 +1561,11 @@ pub(super) fn tool_outcome(
     };
     let runner = if interception.programs.iter().any(|p| p == &state.program) {
         &interception.runner
+    } else if interception.doc_programs.iter().any(|p| p == &state.program) {
+        match &interception.doc_runner {
+            Some(runner) => runner,
+            None => return Ok(None),
+        }
     } else if let Some(fallback) = &interception.fallback {
         fallback
     } else {

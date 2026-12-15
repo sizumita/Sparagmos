@@ -90,6 +90,15 @@ impl Eq for ToolRunner {}
 pub struct ToolInterception {
     pub programs: Vec<Vec<u8>>,
     pub runner: ToolRunner,
+    /// The programs routed to `doc_runner` instead of
+    /// `runner`: the documentation tool's own program names.
+    /// A rustdoc invocation is not a compiler invocation --
+    /// it is answered by running the real rustdoc program
+    /// (converted from its artifact tree), not by the
+    /// conversion machinery that answers the compiler -- so
+    /// it carries its own routing.
+    pub doc_programs: Vec<Vec<u8>>,
+    pub doc_runner: Option<ToolRunner>,
     /// The runner for programs that are NOT in `programs`, when
     /// the host side can still answer for some of them (the
     /// driver answers for the artifacts a recipe produced
@@ -100,6 +109,18 @@ pub struct ToolInterception {
     /// configured, an unlisted program keeps the process model's
     /// standing unsupported answer.
     pub fallback: Option<ToolRunner>,
+}
+
+impl ToolInterception {
+    /// Whether this interception claims `program` by name --
+    /// a compiler program or the documentation tool's: the
+    /// host side has taken responsibility for the program,
+    /// so its runner's answer (an outcome, or a named
+    /// refusal) is authoritative for the invocation.
+    pub fn claims(&self, program: &[u8]) -> bool {
+        self.programs.iter().any(|p| p == program)
+            || self.doc_programs.iter().any(|p| p == program)
+    }
 }
 
 /// How one stdio stream of a spawned child is wired, as the

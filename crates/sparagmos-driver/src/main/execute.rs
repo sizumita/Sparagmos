@@ -64,6 +64,7 @@ pub(crate) fn execute(
     sigpipe: sparagmos_interp::SigpipeInit,
     entry_shim_visible: bool,
     tool_programs: &[String],
+    rustdoc_programs: &[String],
     guest_stderr_file: Option<&str>,
     guest_stdout_passthrough: bool,
     program_name: Option<&str>,
@@ -120,6 +121,15 @@ pub(crate) fn execute(
             runner: sparagmos_interp::ToolRunner(std::sync::Arc::new(
                 move |request| self_run(request, &self_ctx, &exe),
             )),
+            // The documentation tool's routing does not depend
+            // on the compiler routing (see `rustdoc_run`): a
+            // run that names the rustdoc program gets the
+            // rustdoc answer in either branch.
+            doc_programs: rustdoc_programs
+                .iter()
+                .map(|prog| prog.as_bytes().to_vec())
+                .collect(),
+            doc_runner: doc_runner(tool_programs, rustdoc_programs),
             fallback: None,
         })
     } else {
@@ -135,6 +145,11 @@ pub(crate) fn execute(
             runner: sparagmos_interp::ToolRunner(std::sync::Arc::new(
                 move |request| tool_run(request, &registry, &exe, true),
             )),
+            doc_programs: rustdoc_programs
+                .iter()
+                .map(|prog| prog.as_bytes().to_vec())
+                .collect(),
+            doc_runner: doc_runner(tool_programs, rustdoc_programs),
             // Programs the guest itself produced during the run
             // (a recipe executing a binary it built) are answered
             // from the same registry: running the artifact means

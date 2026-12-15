@@ -12471,3 +12471,81 @@ claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-15 — pass 116 (the tool interception answers rustdoc and the no-input compiler invocations)
+
+The post-migration re-census (on EPIC #1)
+counted 65 run-make records failing on the
+tool interception's two refusals: the
+recipes' rustdoc invocations (61 records)
+and a `uname` spawn (1) met "not an artifact
+this run produced", because the stage-3
+harness named only the compiler as a tool
+program and the driver had no rustdoc-shaped
+answer at all; and compiler invocations
+naming no input file (3) met the hard refusal
+"the invocation names no input file", though
+the real compiler answers them from its
+option parsing alone.
+
+The interception now answers all three
+shapes. A named rustdoc program
+(`--rustdoc-program`, which the subset
+runner's stage-3 argv now carries alongside
+`--tool-program`) is routed to its own
+runner, which executes the real rustdoc
+program -- rustdoc's `main.rs` bound to the
+rustdoc artifact tree, located the way the
+stage-4 harness locates it -- as a guest of
+a nested driver run carrying the recipe's
+arguments, environment and working
+directory, and this run's own tool routing,
+so the compilations rustdoc spawns are
+answered by the nested run's interception.
+The no-input shapes are answered from the
+option parsing: the help family (`--help`,
+a bare invocation, `-C help`, `-Z help`,
+`-W help`, `-C passes=list`) joins the
+informational class the conversion session
+answers; any other no-input invocation is
+put to the session over a scratch crate,
+whose failure is the invocation's own (an
+unrecognized option above all), and whose
+success leaves the compiler's own
+`no input filename given` failure. A spawn
+of the host's `uname` is answered by
+running it, its report being a host fact.
+
+The evidence is four new driver tests: the
+no-input shapes against the compiler's own
+verdicts (help text, bare-equals-help, the
+unrecognized-option failure, the no-input
+failure), the `uname` answer, the rustdoc
+routing against a stand-in rustdoc program,
+and the named refusal when no artifact tree
+stands.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: the large
+kernels read above the previous pass's
+readings, and a same-session measurement of
+pristine main (9b39e189) reads the same
+(loop_sum 13.65 s against this pass's
+13.57 s), so the elevation is the host's
+state, not this change -- the interception
+is off the kernels' paths, and no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 111 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 13.57 s | 2.27x |
+| matmul_kernel | 5.350 s | 10.30 s | 11.32 s | 2.12x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.35 s | 1.85x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.35 s | 1.74x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.79 s | 2.84x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

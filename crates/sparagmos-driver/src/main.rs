@@ -1051,6 +1051,7 @@ fn driver_main_inner() {
     let mut aux_native_lib_dirs: Vec<std::path::PathBuf> = Vec::new();
     let mut aux_env_scrub: Vec<String> = Vec::new();
     let mut tool_programs: Vec<String> = Vec::new();
+    let mut rustdoc_programs: Vec<String> = Vec::new();
     let mut guest_process_host = false;
     let mut real_ffi = false;
     let mut compiletest_check_mode = false;
@@ -1280,6 +1281,13 @@ fn driver_main_inner() {
                     exit_process(2);
                 }));
             }
+            "--rustdoc-program" => {
+                i += 1;
+                rustdoc_programs.push(argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--rustdoc-program needs a path");
+                    exit_process(2);
+                }));
+            }
             "--sysroot" => {
                 i += 1;
                 sysroot = Some(argv.get(i).cloned().unwrap_or_else(|| {
@@ -1295,7 +1303,7 @@ fn driver_main_inner() {
                 }));
             }
             "-h" | "--help" => {
-    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--guest-process-host] [--real-ffi] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
+    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--rustdoc-program <path>] [--guest-process-host] [--real-ffi] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
                 return;
             }
             other if input.is_none() && !other.starts_with('-') => {
@@ -1963,6 +1971,7 @@ fn driver_main_inner() {
                     sigpipe,
                     entry_shim_visible,
                     &tool_programs,
+                    &rustdoc_programs,
                     guest_stderr_file.as_deref(),
                     guest_stdout_passthrough,
                     guest_program_name.as_deref(),

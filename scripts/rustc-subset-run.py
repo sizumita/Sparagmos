@@ -8592,7 +8592,22 @@ def fill_result_procedure(rec, rust_dir, driver_bin, out):
         driver_argv = [str(driver_bin), "run", str(rmake_rs),
                        "--edition", "2024",
                        "--aux-lib", f"run_make_support={rlib}",
-                       "--tool-program", paths["rustc"]]
+                       "--tool-program", paths["rustc"],
+                       "--rustdoc-program", paths["rustdoc"]]
+        # The driver's rustdoc answer (a guest run of the
+        # real rustdoc from its artifact tree) locates the
+        # tree the way stage 4 does: when this runner was
+        # configured with an explicit tree or main, hand the
+        # configuration to the driver invocation as its
+        # environment (the driver reads the same variables
+        # stage 4 reads); the conventional locations apply
+        # otherwise.
+        if _STAGE4_ARTIFACTS_ARG is not None:
+            guest_env["SPARAGMOS_RUSTDOC_ARTIFACTS"] = \
+                str(_STAGE4_ARTIFACTS_ARG)
+        if _STAGE4_MAIN_RS_ARG is not None:
+            guest_env["SPARAGMOS_RUSTDOC_MAIN_RS"] = \
+                str(_STAGE4_MAIN_RS_ARG)
         verdicts_path = None
         if cargo_shim:
             # The convert-and-delegate shim (issue #359): the
