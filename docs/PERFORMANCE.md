@@ -13165,3 +13165,84 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-17 — pass 131 (field-projection denominations: the declared type outranks the stored form)
+
+The five run-make records that stood at the
+field-projection stop after pass 130
+(`const-trait-stable-toolchain`, the three
+linker-flag recipes, `weird-output-filenames`)
+hit one disagreement in three places: a
+position whose stored form is an ADT value was
+read at the denomination of its fields, because
+the judgement consulted the stored shape alone
+where the position's declared type was in
+reach.
+
+A `slice::from_ref` window over an ADT element
+(the `Utf8Sequence::as_slice` shape) reaches the
+value walks as a `Subslice{0, 1}` step over the
+element itself, and the walks' enum arm read
+any enum as a vector aggregate, handing the
+element's own fields out as the window's
+elements; the index and field steps behind it
+then read the first field where the element
+belonged (`_120 as variant 0.0[0..1][0].1:
+expected tuple or ADT value, found unsigned
+integer`). The declared type in hand now
+decides: an enum the evidence types as a
+non-vector ADT is that ADT's own value, and a
+window over it is the one-element view of the
+value itself, as for a scalar. The same
+formation as a fat pointer is judged the same
+way at its consumers: the slice snapshot reads
+the element whole and the live index reference
+declines, both on the target's denoted
+declared type, and the place walk's
+fat-index identity extends from scalar elements
+to ADT elements.
+
+Behind the signature on the recipe path stood
+the mirror image: the `range_stack` vector,
+holding exactly one element inside its owner
+struct, is a one-field enum whose sole field is
+the element, and the `MaybeUninit` wrapper
+entry read it as a wrapper layer around that
+element — its payload evidence cannot tell a
+one-element vector's own value from a wrapper
+— so the length-slot write and every later
+resolution landed inside the element and the
+pop read the element's first field where the
+element belonged. The declared-type refusal
+that already covered a position that is its
+home local itself now extends to positions
+reached from the home local through field
+steps, whose declared type the field-type
+table names the same way.
+
+All five records clear the field-projection
+stop. They now stand together at a read of an
+uninitialized place inside
+`regex_automata::util::primitives::
+SmallIndex::as_usize` — the family
+`inline-always-many-cgu` already stands at —
+recorded here, not this pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 130 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.31 s | 12.24 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.34 s | 10.34 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.71x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.79 s | 2.81x |
+| string_concat_s | 0.267 s | 0.29 s | 0.31 s | 1.15x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

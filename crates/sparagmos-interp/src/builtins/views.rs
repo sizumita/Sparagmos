@@ -631,6 +631,28 @@ impl<'a> Interpreter<'a> {
         ) {
             return Ok(None);
         }
+        // A fat pointer of length 1 whose base denotes the
+        // slice's one element itself (the `slice::from_ref` /
+        // `slice::from_mut` formation over an ADT element):
+        // the appended index step would enter the element's
+        // own fields where the element itself belongs, so the
+        // live reference declines and the snapshot path reads
+        // the element whole (see `slice_elements_ref`). The
+        // judgement is the declared type's, as there: the
+        // target the base denotes is typed as the element
+        // type itself (an ADT that is not a `Vec`).
+        if fat_len == Some(1)
+            && matches!(&*base, Value::Enum { .. })
+            && crate::builtins::vec_real_aggregate_parts(&base).is_none()
+            && self
+                .target_denoted_ty(frames, &target, &target_projection)
+                .is_some_and(|ty| {
+                    matches!(ty, Ty::Adt(_))
+                        && !crate::interp::is_vec_adt_ty(&ty)
+                })
+        {
+            return Ok(None);
+        }
         let refr = match target {
             Resolved::Place {
                 frame_pos,
@@ -1083,6 +1105,62 @@ impl<'a> Interpreter<'a> {
                         self.entered_sequence_elements(frames, &target, *len)?
                     {
                         return Ok((elems, *len));
+                    }
+                    // A base denoting the slice's one element
+                    // itself (the `slice::from_ref` /
+                    // `slice::from_mut` formation over an ADT
+                    // element): the target's value is the
+                    // element, not an element sequence, and
+                    // the ordinary element reading below would
+                    // hand the element's own fields out as the
+                    // slice's elements. The judgement is the
+                    // target's declared type, stepped along
+                    // its projection: it names the element
+                    // type itself (an ADT that is not a
+                    // `Vec`), and the value at the target fits
+                    // that type's recorded shape.
+                    if *len == 1 {
+                        let projection = match &target {
+                            Resolved::Place { projection, .. }
+                            | Resolved::Static { projection, .. }
+                            | Resolved::Alloc { projection, .. }
+                            | Resolved::Value(_, projection) => {
+                                projection.clone()
+                            }
+                        };
+                        if let Some(ty) = self.target_denoted_ty(
+                            frames,
+                            &target,
+                            &projection,
+                        ) {
+                            if matches!(ty, Ty::Adt(_))
+                                && !crate::interp::is_vec_adt_ty(&ty)
+                            {
+                                if let Ok(value) =
+                                    self.read_resolved(frames, &target)
+                                {
+                                    if matches!(value, Value::Enum { .. })
+                                        && crate::builtins::vec_real_aggregate_parts(
+                                            &value,
+                                        )
+                                        .is_none()
+                                        && crate::interp::value_matches_adt_shape(
+                                            self.program(),
+                                            &value,
+                                            &ty,
+                                            0,
+                                        )
+                                    {
+                                        return Ok((
+                                            SliceElems::Values(Cow::Owned(
+                                                vec![value],
+                                            )),
+                                            1,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 // A fat pointer whose base denotes no storage
