@@ -13319,3 +13319,58 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-17 — pass 133 (the wrapper-peel refusal is a vector's alone: transparent cells peel again)
+
+Pass 131 extended the `MaybeUninit` wrapper peel's
+declared-type refusal from home-local positions to
+field-stepped ones, for every non-`MaybeUninit` ADT.
+That generality flipped
+`tests/ui-fulldeps/regions-mock-tcx.rs` from pass to
+fail: `TypedArena::grow` reaches its chunk vector
+through `RefCell::borrow_mut`, and the `RefMut`'s
+value pointer denotes the `RefCell`'s own `value`
+field, whose declared type is
+`UnsafeCell<Vec<ArenaChunk<T>>>`. The value stored
+there is the cell's own value form -- a one-field
+enum holding the vector -- and the peel into the
+payload field is the only route to the vector.
+Refusing it strands the position one layer out, and
+the chunk index lands on the reference the stranded
+position holds (`type mismatch in index projection
+on _6.*[len - 1]: expected array, byte or string
+value, found reference`).
+
+The refusal now covers only the position whose
+declared type is a vector itself. A vector's own
+modelled value is the bare element aggregate, the
+one ADT value the wrapper payload evidence cannot
+tell from a `MaybeUninit` layer -- the
+`range_stack` shape pass 131 measured. A transparent
+one-field wrapper's value (`UnsafeCell`,
+`ManuallyDrop`) is the same enum shape by design:
+the payload is the wrapper's own value, and the
+descent is the route through it. The record passes
+again on the fixed tree, the pass-linker-flags
+family still clears the field-projection stop and
+stands at the `SmallIndex::as_usize` uninitialized
+read, and the `slice::from_ref` foreign-element
+battery still passes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5), measured directly with the release
+driver: all kernels read in their standing ranges
+and no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 131 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 12.50 s | 2.09x |
+| matmul_kernel | 5.350 s | 10.34 s | 10.52 s | 1.97x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.71x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.31 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the standing
+performance debt, unchanged in kind.
