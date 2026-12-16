@@ -2194,20 +2194,28 @@ impl<'a> Interpreter<'a> {
         // place reached from its home local through field
         // steps (a struct's vector field, the shape a `&mut`
         // field borrow forms) has a declared type the
-        // field-type table names just as directly, and it
-        // outranks the stored form the same way. Without it a
-        // one-element vector's own value -- a one-field enum
-        // whose sole field is the element -- is read as a
-        // wrapper layer around that element whenever the
-        // element's own form passes the payload evidence
+        // field-type table names just as directly, and for a
+        // vector it outranks the stored form the same way.
+        // Without it a one-element vector's own value -- a
+        // one-field enum whose sole field is the element -- is
+        // read as a wrapper layer around that element whenever
+        // the element's own form passes the payload evidence
         // below, and every later resolution of the position
-        // lands inside the element.
+        // lands inside the element. The refusal is a vector's
+        // alone: a vector's own modelled value is the bare
+        // element aggregate, the one ADT value the wrapper
+        // evidence below cannot tell from a `MaybeUninit`
+        // layer. A transparent one-field wrapper's value
+        // (`UnsafeCell`, `ManuallyDrop`) is the same enum shape
+        // by design -- the payload IS the wrapper's own value,
+        // held at a field-stepped position of an arena chunk
+        // in `regions-mock-tcx` -- and the descent below is
+        // the only route through it, so a general ADT refusal
+        // strands those positions one layer out.
         if let Resolved::Place { projection, .. } = &resolved {
             if self
                 .target_denoted_ty(frames, &resolved, projection)
-                .is_some_and(|ty| {
-                    matches!(ty, Ty::Adt(_)) && !is_maybe_uninit_ty(&ty)
-                })
+                .is_some_and(|ty| is_vec_adt_ty(&ty))
             {
                 return resolved;
             }
