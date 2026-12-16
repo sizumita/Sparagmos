@@ -12941,3 +12941,46 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 127 (foreign `AsRef` / `AsMut` views run their impl bodies)
+
+A foreign type's `AsRef` / `AsMut` view now runs
+the type's own impl body. The builtin view
+denominates only the modelled receivers -- the
+string-like types, `Vec`, arrays and slices, and
+the wrappers whose view recurses into the wrapped
+type (`Box` / `Rc` / `Arc` / `Cow`), plus the
+identity view -- and stopped every other receiver
+outright, so a dependency's byte wrapper ended any
+guest run that reached it: the regex-syntax
+literal the run-make support library views as
+bytes is the measured case, reached from inside
+the support library's own bodies. The reach walk
+now demands the instance body for exactly the
+(`Self`, target) pairs the view does not serve,
+judged structurally against the view's own arms,
+and conversion binds the collected body in place
+of the builtin, as it already did for `Index` and
+`Default`. The modelled receivers keep the
+builtin: their collected bodies build the view
+from the receiver's raw parts, which the value
+model does not reproduce.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 126 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.28 s | 12.18 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.28 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.36 s | 1.90x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.36 s | 1.79x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.81 s | 2.90x |
+| string_concat_s | 0.267 s | 0.29 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

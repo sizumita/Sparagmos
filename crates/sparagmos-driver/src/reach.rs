@@ -1851,6 +1851,46 @@ fn consumer_instance_needs_body(
         };
         return !default_self_served(ty);
     }
+    // `AsRef::as_ref` / `AsMut::as_mut`: the builtins view
+    // the receiver's modelled data (see `Builtin::AsRef` in
+    // sparagmos-interp), which is the faithful semantics
+    // only for the receiver shapes the view machinery
+    // denominates -- the string-like types, `Vec`, arrays
+    // and slices, the wrappers whose view recurses into the
+    // wrapped type (`Box` / `Rc` / `Arc` / `Cow`), and the
+    // identity view. Any other `Self` type -- a foreign
+    // crate's byte wrapper above all (the regex-syntax
+    // literal whose `as_ref` the run-make recipes reach
+    // through the support library is the measured case) --
+    // has an impl body that means something the view cannot
+    // compute, and the builtin stops the call outright, so
+    // the instance body is the only faithful execution and
+    // must be collected (the interpreter's impl-call
+    // resolution binds it in place of the builtin, exactly
+    // as for `Index`). The `Self` type is the call's first
+    // generic argument and the target the second.
+    if matches!(
+        canonical,
+        "std::convert::AsRef::as_ref" | "core::convert::AsRef::as_ref"
+    ) {
+        let Some(GenericArgKind::Type(ty)) = args.0.first() else {
+            return false;
+        };
+        let target = match args.0.get(1) {
+            Some(GenericArgKind::Type(t)) => Some(t),
+            _ => None,
+        };
+        return !as_ref_view_served(ty, target);
+    }
+    if matches!(
+        canonical,
+        "std::convert::AsMut::as_mut" | "core::convert::AsMut::as_mut"
+    ) {
+        let Some(GenericArgKind::Type(ty)) = args.0.first() else {
+            return false;
+        };
+        return !as_mut_view_served(ty);
+    }
     // Hash-collection iteration: the `next` / `into_iter`
     // builtins model iterator states for sequences, not a raw
     // table's control-byte walk, so hash iterator and hash
@@ -3029,6 +3069,169 @@ fn default_self_served(ty: &Ty) -> bool {
             | "alloc::sync::Arc"
             | "std::hash::RandomState"
     )
+}
+
+/// Whether the `AsRef::as_ref` builtin's view serves a
+/// call with this `Self` type and target type: the Stable
+/// MIR counterpart of `view_value_as` in sparagmos-interp,
+/// judged structurally. Leading references are peeled
+/// first (the blanket `&T` / `&mut T` impls forward to the
+/// pointee's impl, and the builtin strips them the same
+/// way). A `Self` type this judgement cannot see into (a
+/// parameter, a projection, a `dyn` receiver) keeps the
+/// builtin: no monomorphic instance could be resolved for
+/// it here, and a `dyn` call dispatches through the vtable
+/// demand instead.
+fn as_ref_view_served(ty: &Ty, target: Option<&Ty>) -> bool {
+    let mut self_ty = ty.clone();
+    loop {
+        match guarded_ty_kind(&self_ty) {
+            Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) => {
+                self_ty = inner;
+            }
+            _ => break,
+        }
+    }
+    // The identity view: any type viewed as itself.
+    if target == Some(&self_ty) {
+        return true;
+    }
+    match guarded_ty_kind(&self_ty) {
+        Some(TyKind::RigidTy(RigidTy::Str)) => {
+            as_ref_string_like_target(target)
+        }
+        Some(
+            TyKind::RigidTy(RigidTy::Array(..))
+            | TyKind::RigidTy(RigidTy::Slice(..)),
+        ) => matches!(
+            target.and_then(guarded_ty_kind),
+            Some(
+                TyKind::RigidTy(RigidTy::Array(..))
+                    | TyKind::RigidTy(RigidTy::Slice(..))
+            )
+        ),
+        Some(TyKind::RigidTy(RigidTy::Adt(def, args))) => {
+            match def.name().as_str() {
+                "std::string::String" | "alloc::string::String"
+                | "std::ffi::OsString" | "std::ffi::OsStr"
+                | "std::path::PathBuf" | "std::path::Path" => {
+                    as_ref_string_like_target(target)
+                }
+                "std::vec::Vec" | "alloc::vec::Vec" => {
+                    matches!(
+                        target.and_then(guarded_ty_kind),
+                        Some(
+                            TyKind::RigidTy(RigidTy::Array(..))
+                                | TyKind::RigidTy(RigidTy::Slice(..))
+                        )
+                    ) || target.is_some_and(vec_container_ty)
+                }
+                // The wrappers' views recurse into the
+                // wrapped type (a `Box` whose target is the
+                // wrapped type itself is the field view).
+                "std::boxed::Box" => {
+                    let inner = args.0.iter().find_map(|arg| match arg {
+                        GenericArgKind::Type(t) => Some(t),
+                        _ => None,
+                    });
+                    match inner {
+                        Some(inner) => {
+                            target == Some(inner)
+                                || as_ref_view_served(inner, target)
+                        }
+                        None => true,
+                    }
+                }
+                "std::rc::Rc" | "std::sync::Arc" => {
+                    let inner = args.0.iter().find_map(|arg| match arg {
+                        GenericArgKind::Type(t) => Some(t),
+                        _ => None,
+                    });
+                    match inner {
+                        Some(inner) => as_ref_view_served(inner, target),
+                        None => true,
+                    }
+                }
+                "std::borrow::Cow" => {
+                    let inner = args.0.iter().rev().find_map(|arg| match arg {
+                        GenericArgKind::Type(t) => Some(t),
+                        _ => None,
+                    });
+                    match inner {
+                        Some(inner) => as_ref_view_served(inner, target),
+                        None => true,
+                    }
+                }
+                _ => false,
+            }
+        }
+        Some(
+            TyKind::Param(..)
+            | TyKind::Alias(..)
+            | TyKind::RigidTy(RigidTy::Dynamic(..)),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// The target types a string-like receiver's `AsRef` view
+/// serves (see `view_value_as`): its bytes, its text, and
+/// the OS-string / path views of the same bytes. The
+/// identity view is judged by the caller.
+fn as_ref_string_like_target(target: Option<&Ty>) -> bool {
+    match target.and_then(guarded_ty_kind) {
+        Some(TyKind::RigidTy(RigidTy::Slice(elem))) => matches!(
+            guarded_ty_kind(&elem),
+            Some(TyKind::RigidTy(RigidTy::Uint(UintTy::U8)))
+        ),
+        Some(TyKind::RigidTy(RigidTy::Str)) => true,
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => matches!(
+            def.name().as_str(),
+            "std::ffi::OsStr" | "std::path::Path"
+        ),
+        _ => false,
+    }
+}
+
+/// Whether the `AsMut::as_mut` builtin's view serves a
+/// call with this `Self` type: the mutable counterpart of
+/// `as_ref_view_served`, mirroring the mutable branch of
+/// `as_ref_view` in sparagmos-interp -- the string-like
+/// types, `Vec`, arrays and slices (the receiver place
+/// itself is the viewed storage) and `Box` (its allocation
+/// pointer). There is no identity arm: core has no
+/// identity `AsMut` blanket impl.
+fn as_mut_view_served(ty: &Ty) -> bool {
+    let mut self_ty = ty.clone();
+    loop {
+        match guarded_ty_kind(&self_ty) {
+            Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) => {
+                self_ty = inner;
+            }
+            _ => break,
+        }
+    }
+    match guarded_ty_kind(&self_ty) {
+        Some(TyKind::RigidTy(RigidTy::Str)) => true,
+        Some(
+            TyKind::RigidTy(RigidTy::Array(..))
+            | TyKind::RigidTy(RigidTy::Slice(..)),
+        ) => true,
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => matches!(
+            def.name().as_str(),
+            "std::string::String" | "alloc::string::String"
+                | "std::ffi::OsString" | "std::ffi::OsStr"
+                | "std::path::PathBuf" | "std::path::Path"
+                | "std::vec::Vec" | "alloc::vec::Vec"
+                | "std::boxed::Box"
+        ),
+        Some(
+            TyKind::Param(..)
+            | TyKind::Alias(..)
+            | TyKind::RigidTy(RigidTy::Dynamic(..)),
+        ) => true,
+        _ => false,
+    }
 }
 
 /// Whether `ty` is an ADT from outside the standard library
