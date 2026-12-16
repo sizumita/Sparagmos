@@ -13374,3 +13374,83 @@ and no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the standing
 performance debt, unchanged in kind.
+## 2026-12-17 — pass 134 (foreign `From` / `Into` conversions run their impl bodies)
+
+The four records that stood at the
+`Range<usize>`-to-`Span` decline after pass 132
+hit one disagreement: a conversion whose
+implementation is a foreign crate's own was
+judged by the conversion model's enumerated
+dispatch, which has no arm for it.
+
+The `From` / `Into` claim pre-empts body
+collection for every conversion pair, and the
+reach walk demanded the instance body only for
+the scalar pairs the model declines (pass 126).
+Every other pair fell to the model's dispatch,
+whose arms enumerate standard-library shapes —
+the identity conversion, the integer pairs, the
+string, path, box and counted-handle
+conversions, the trivial one-field guest-struct
+construction — and whose fallthrough stops the
+rest. An impl one side of which is a type
+defined outside the standard library is the
+defining crate's own by the orphan rule, so it
+is none of the enumerated shapes by
+construction: `From<Range<usize>>` for
+regex-automata's `Span`, the conversion the
+recipes' regex use stands on, stopped all four
+records at "is not runtime-supported".
+
+The reach walk now demands the instance body
+for exactly the foreign-involved pairs the
+dispatch does not serve, judged structurally
+(`foreign_from_needs_body`, the counterpart of
+the dispatch's served shapes where a foreign
+type is involved): the identity conversion
+keeps the model, as do a target among core's
+generic wrappers (`Box`, `Rc`, `Arc`, `Cell`,
+`RefCell`, `Pin` — core's own constructions
+for every pointee), the one-field guest-struct
+construction the model itself performs, and
+the named `CompletedProcess` conversion the
+recipes' process model serves. Every other
+pair whose head type on either side — leading
+references peeled, as the blanket reference
+impls forward to the pointee's impl — is an
+ADT defined outside the standard library
+collects its impl body, and call resolution
+binds the collected body as it does for any
+other instance. Under a MIR sysroot the claim
+retires wholesale, as before.
+
+All four records clear the `From` stop. They
+now stand together at a dereference of a
+reference into a freed allocation in the same
+regex region — a different family, recorded
+here, not this pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 132 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.96 s | 12.28 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.05 s | 10.55 s | 1.97x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.34 s | 1.67x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12458 12283 12224
+matmul_kernel: 10480 10550 10621
+loop_sum_s: 336 331 330 333 328
+matmul_kernel_s: 333 331 336 335 335
+vec_push_sum_s: 769 768 776 773 764
+string_concat_s: 298 311 322 296 296
