@@ -13246,3 +13246,76 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+
+## 2026-12-17 — pass 132 (one-element vectors of tuples: the rest of the walk judges the pun)
+
+The five records that stood at the uninitialised
+read in `regex_automata::util::primitives::
+SmallIndex::as_usize` after pass 131 hit one
+disagreement: a position whose stored form is a
+modelled vector holding exactly one element was
+read at the denomination of that element's own
+fields.
+
+A modelled `Vec` is the aggregate of its
+elements, so a vector holding exactly one pair
+is a one-field aggregate whose only field is a
+tuple — the same shape as a struct whose only
+field is an array, which the projection walks
+read through the single-array-field pun (the
+index step continues into the field's elements).
+The declared type decides that collision where
+evidence exists, but the measured reads run over
+the `Arc<GroupInfoInner>` allocation, which
+records no type: the walk had no evidence, the
+pun descended into the pair, and the field step
+behind the index read past the component's only
+field — reported as a read of an uninitialised
+place in `SmallIndex::as_usize` (the pair is
+`GroupInfoInner`'s `slot_ranges`, read by
+`group_len` through the handle).
+
+Where no type evidence exists, the rest of the
+walk now judges: both value walks complete the
+remaining projection under the pun reading, and
+when that completion fails with a shape error —
+an uninitialised read or a type mismatch, never
+a guest panic, which is the guest's own answer —
+they complete it under the element reading
+instead. When neither completion succeeds, the
+ordinary pun step reproduces the pun reading's
+own outcome, so a walk the pun serves keeps its
+result and its errors, and a walk with type
+evidence is untouched.
+
+All five records clear the `SmallIndex` stop.
+Four (the three linker-flag recipes and
+`weird-output-filenames`) now stand together at
+the `Range<usize>`-to-`Span` `From` decline in
+`regex_automata::util::search`; `const-trait-
+stable-toolchain` stands at the unconverted
+`memchr` availability call. `inline-always-
+many-cgu` stands where it stood, at its own
+uninitialised read in `meta::regex::Builder::
+build_many` — a different place and mechanism,
+recorded here, not this pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 131 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.24 s | 11.96 s | 2.00x |
+| matmul_kernel | 5.350 s | 10.34 s | 10.05 s | 1.88x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.67x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.32 s | 1.57x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.79 s | 2.82x |
+| string_concat_s | 0.267 s | 0.31 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

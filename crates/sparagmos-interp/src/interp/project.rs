@@ -3682,6 +3682,65 @@ pub(crate) fn project_value_ev(
                             Some(ty) if is_vec_adt_ty(ty)
                         ) =>
                 {
+                    // Without type evidence the shape alone
+                    // cannot decide the collision described
+                    // above: the value may be the
+                    // one-array-field wrapper the pun reads, or
+                    // a vector holding exactly one element that
+                    // is itself a tuple or a byte block, whose
+                    // element the index selects (a modelled
+                    // vector is the aggregate of its elements,
+                    // so a one-element vector of pairs has
+                    // exactly this shape). The rest of the walk
+                    // judges when it can: complete the walk
+                    // under the pun reading, and when that
+                    // completion fails with a shape error -- an
+                    // uninitialised read or a type mismatch,
+                    // never a guest panic, which is the guest's
+                    // own answer -- complete it under the
+                    // element reading instead. When neither
+                    // completion succeeds, the ordinary pun
+                    // step below reproduces the pun reading's
+                    // own outcome, so a walk the pun serves
+                    // keeps its result and its errors. The
+                    // judgment is confined to walks no
+                    // composition rewrite applies to, so the
+                    // completed walk prices the same steps the
+                    // step-by-step walk would.
+                    if step_base_ty.is_none()
+                        && pos + 1 < projection.len()
+                        && !projection_needs_composition(&projection[pos..])
+                        && fields.get(*idx).is_some()
+                    {
+                        match project_value_ev(
+                            program,
+                            None,
+                            fields[0].clone(),
+                            &projection[pos..],
+                            func,
+                            place,
+                        ) {
+                            Ok(v) => return Ok(v),
+                            Err(e) => {
+                                if matches!(
+                                    e,
+                                    InterpError::UninitializedRead { .. }
+                                        | InterpError::TypeMismatch { .. }
+                                ) {
+                                    if let Ok(v) = project_value_ev(
+                                        program,
+                                        None,
+                                        fields[*idx].clone(),
+                                        &projection[pos + 1..],
+                                        func,
+                                        place,
+                                    ) {
+                                        return Ok(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     project_value(
                         fields[0].clone(),
                         &[RefProj::Index(*idx)],
@@ -5598,6 +5657,61 @@ pub(crate) fn project_value_ref_ev<'a>(
                     // element aggregate instead (see
                     // `project_value_ev`), so the pun is gated
                     // on the evidence as there.
+                    // Without type evidence the shape alone
+                    // cannot decide the collision described in
+                    // `project_value_ev`: the value may be the
+                    // wrapper the pun reads, or a vector
+                    // holding exactly one element that is
+                    // itself a tuple or a byte block, whose
+                    // element the index selects. The rest of
+                    // the walk judges when it can, exactly as
+                    // there: complete the walk under the pun
+                    // reading, and when that completion fails
+                    // with a shape error (an uninitialised
+                    // read or a type mismatch, never a guest
+                    // panic), complete it under the element
+                    // reading instead; when neither succeeds,
+                    // the ordinary pun step below reproduces
+                    // the pun reading's own outcome.
+                    if step_base_ty.is_none()
+                        && !rest.is_empty()
+                        && fields.get(*idx).is_some()
+                    {
+                        let mut full: Vec<RefProj> =
+                            Vec::with_capacity(rest.len() + 1);
+                        full.push(step.clone());
+                        full.extend_from_slice(rest);
+                        if !projection_needs_composition(&full) {
+                            match project_value_ev(
+                                program,
+                                None,
+                                fields[0].clone(),
+                                &full,
+                                func,
+                                place,
+                            ) {
+                                Ok(v) => return Ok(Cow::Owned(v)),
+                                Err(e) => {
+                                    if matches!(
+                                        e,
+                                        InterpError::UninitializedRead { .. }
+                                            | InterpError::TypeMismatch { .. }
+                                    ) {
+                                        if let Ok(v) = project_value_ev(
+                                            program,
+                                            None,
+                                            fields[*idx].clone(),
+                                            rest,
+                                            func,
+                                            place,
+                                        ) {
+                                            return Ok(Cow::Owned(v));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     match project_value_ref(
                         &fields[0],
                         std::slice::from_ref(step),
