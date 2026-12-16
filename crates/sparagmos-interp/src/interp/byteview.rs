@@ -5345,6 +5345,48 @@ impl<'a> Interpreter<'a> {
     /// byte projection reads only one byte of it.) An element
     /// type with no scalar layout (an ADT, a reference, ...)
     /// never denotes the storage.
+    /// Whether the position a fat dereference left in
+    /// `target` is an ADT element itself while the slice's
+    /// element type is that ADT: the position the
+    /// `slice::from_ref` / `slice::from_mut` formation leaves,
+    /// whose base denotes the one element the slice holds --
+    /// the element step over it does not move the position,
+    /// exactly as for a scalar-backed slice's element (see
+    /// [`Self::fat_denotes_scalar_element`]). The judgement is
+    /// the value's shape against the element type's recorded
+    /// shape (see `value_matches_adt_shape`), gated on the
+    /// fat length: a base denoting an element of a longer
+    /// sequence denotes a position in that sequence, whose
+    /// following elements are the element's siblings, not the
+    /// element alone. A vector value in any of its forms is a
+    /// storage aggregate, never the element, and a shape the
+    /// tables do not record judges no element.
+    pub(crate) fn fat_denotes_adt_element(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        fat_len: u128,
+        elem_ty: Option<&Ty>,
+    ) -> bool {
+        if fat_len != 1 {
+            return false;
+        }
+        let Some(elem_ty) = elem_ty else {
+            return false;
+        };
+        if !matches!(elem_ty, Ty::Adt(_)) || is_vec_adt_ty(elem_ty) {
+            return false;
+        }
+        match self.read_resolved_peek(frames, target) {
+            Ok(value) => {
+                matches!(&*value, Value::Enum { .. })
+                    && crate::builtins::vec_real_aggregate_parts(&value).is_none()
+                    && value_matches_adt_shape(self.program(), &value, elem_ty, 0)
+            }
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn fat_denotes_scalar_element(
         &self,
         frames: &[Frame],

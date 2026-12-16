@@ -3562,7 +3562,6 @@ pub(crate) fn project_value_ev(
                     }
                 },
                 ref other => {
-
                     return Err(InterpError::type_mismatch(
                         format!("field projection on {place}"),
                         "tuple or ADT value",
@@ -3794,10 +3793,34 @@ pub(crate) fn project_value_ev(
                     // elements), not a shorter `Vec` aggregate --
                     // the window is a slice, and consumers that
                     // dispatch on the value's form (formatting,
-                    // pointer casts) read it as one.
+                    // pointer casts) read it as one. The declared
+                    // type in hand decides whether the enum in
+                    // hand is that aggregate at all: an enum the
+                    // evidence types as a non-vector ADT is the
+                    // ADT's own value, and a window over it is
+                    // the one-element view of the value itself --
+                    // the denomination a `slice::from_ref` window
+                    // over an ADT element carries, exactly as
+                    // for a scalar below. Without the type
+                    // evidence the aggregate reading stands, as
+                    // elsewhere.
                     Value::Enum { ref fields, .. } => {
-                        check_subslice(fields.len(), start, *len)?;
-                        Value::Tuple(fields[start..end].to_vec())
+                        if matches!(
+                            &step_base_ty,
+                            Some(ty) if matches!(ty, Ty::Adt(name) if !is_vec_adt_ty(ty)
+                                && name != "std::string::String"
+                                && name != "alloc::string::String")
+                        ) {
+                            check_subslice(1, start, *len)?;
+                            if *len == 1 {
+                                Value::Tuple(vec![value.clone()])
+                            } else {
+                                Value::Tuple(Vec::new())
+                            }
+                        } else {
+                            check_subslice(fields.len(), start, *len)?;
+                            Value::Tuple(fields[start..end].to_vec())
+                        }
                     }
                     // A sparse vector value (see
                     // `Value::SparseVec`): the window's elements
@@ -5172,7 +5195,6 @@ pub(crate) fn project_value_ref_ev<'a>(
     } else {
         projection
     };
-
     let mut cur: &'a Value = value;
     let mut cur_ty = root_ty;
     let mut rest = projection;
@@ -5479,7 +5501,6 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     }
                     other => {
-
                         return Err(InterpError::type_mismatch(
                             format!("field projection on {place}"),
                             "tuple or ADT value",
@@ -5671,8 +5692,27 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     },
                     Value::Enum { fields, .. } => {
-                        check_subslice(fields.len(), start, *len)?;
-                        Value::Tuple(fields[start..end].to_vec())
+                        // As in `project_value_ev`: the declared
+                        // type in hand decides whether the enum
+                        // is a vector aggregate at all; a
+                        // non-vector ADT value under a window is
+                        // the one-element view of itself.
+                        if matches!(
+                            &step_base_ty,
+                            Some(ty) if matches!(ty, Ty::Adt(name) if !is_vec_adt_ty(ty)
+                                && name != "std::string::String"
+                                && name != "alloc::string::String")
+                        ) {
+                            check_subslice(1, start, *len)?;
+                            if *len == 1 {
+                                Value::Tuple(vec![cur.clone()])
+                            } else {
+                                Value::Tuple(Vec::new())
+                            }
+                        } else {
+                            check_subslice(fields.len(), start, *len)?;
+                            Value::Tuple(fields[start..end].to_vec())
+                        }
                     }
                     Value::SparseVec {
                         elems,

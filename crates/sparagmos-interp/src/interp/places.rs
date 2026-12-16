@@ -6,6 +6,7 @@ use crate::error::{InterpError, InterpResult};
 use crate::value::{RefProj, RefTarget, Value};
 
 impl<'a> Interpreter<'a> {
+
     pub(crate) fn resolve_place(
         &self,
         frames: &[Frame],
@@ -569,6 +570,7 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
+                    let fat_len = fat_cap;
                     let via_fat = fat_cap.is_some_and(|cap| {
                         !self.deref_denotes_storage(frames, &cur, cap, fat_elem_ty.as_ref(), fat_elem_string)
                     });
@@ -611,11 +613,16 @@ impl<'a> Interpreter<'a> {
                             }
                             if via_fat
                                 && idx == 0
-                                && self.fat_denotes_scalar_element(
+                                && (self.fat_denotes_scalar_element(
                                     frames,
                                     &cur,
                                     elem_ty.as_ref(),
-                                )
+                                ) || self.fat_denotes_adt_element(
+                                    frames,
+                                    &cur,
+                                    fat_len.unwrap_or(0),
+                                    elem_ty.as_ref(),
+                                ))
                             {
                                 cur
                             } else {
@@ -744,6 +751,7 @@ impl<'a> Interpreter<'a> {
                             Err(e) => return Err(e),
                         },
                     };
+                    let fat_len = fat_cap;
                     let via_fat = fat_cap.is_some_and(|cap| {
                         !self.deref_denotes_storage(frames, &cur, cap, fat_elem_ty.as_ref(), fat_elem_string)
                     });
@@ -848,11 +856,16 @@ impl<'a> Interpreter<'a> {
                             }
                             if via_fat
                                 && idx == 0
-                                && self.fat_denotes_scalar_element(
+                                && (self.fat_denotes_scalar_element(
                                     frames,
                                     &cur,
                                     elem_ty.as_ref(),
-                                )
+                                ) || self.fat_denotes_adt_element(
+                                    frames,
+                                    &cur,
+                                    fat_len.unwrap_or(0),
+                                    elem_ty.as_ref(),
+                                ))
                             {
                                 cur
                             } else {
@@ -2176,6 +2189,28 @@ impl<'a> Interpreter<'a> {
         };
         if home_is_foreign_adt {
             return resolved;
+        }
+        // The same declared-type evidence one step removed: a
+        // place reached from its home local through field
+        // steps (a struct's vector field, the shape a `&mut`
+        // field borrow forms) has a declared type the
+        // field-type table names just as directly, and it
+        // outranks the stored form the same way. Without it a
+        // one-element vector's own value -- a one-field enum
+        // whose sole field is the element -- is read as a
+        // wrapper layer around that element whenever the
+        // element's own form passes the payload evidence
+        // below, and every later resolution of the position
+        // lands inside the element.
+        if let Resolved::Place { projection, .. } = &resolved {
+            if self
+                .target_denoted_ty(frames, &resolved, projection)
+                .is_some_and(|ty| {
+                    matches!(ty, Ty::Adt(_)) && !is_maybe_uninit_ty(&ty)
+                })
+            {
+                return resolved;
+            }
         }
         let Ok(stored) = self.read_resolved_peek(frames, &resolved) else {
             return resolved;
