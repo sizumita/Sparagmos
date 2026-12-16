@@ -13105,3 +13105,63 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 130 (Index/IndexMut: the builtin's claim now judges the index type as well as the receiver)
+
+The `Index` / `IndexMut` builtins serve the
+modelled receivers (slices, arrays, `Vec`,
+`String`) on the strength of the receiver
+type alone, and the reach walk demanded the
+instance body only when the receiver fell
+outside that set. But the canonical name
+covers every impl of the trait, and a foreign
+impl for a modelled receiver with its own
+index type — regex-automata's
+`IndexMut<StateID> for Vec<T>` and its
+`SmallIndex` siblings — is a different impl:
+its index arrives as the ID newtype's ADT
+value (`StateID(SmallIndex(u32))`, nested
+single-field wrappers over the integer), and
+`expect_index` stopped the call with "type
+mismatch in builtin
+std::ops::IndexMut::index_mut: expected
+integer index, found ADT value". The reach
+walk's judgement now covers the index type
+too: the body is demanded whenever the index
+type is not one the builtin serves — the
+integers and the `ops::Range` family, which
+are exactly core's own index types for the
+modelled receivers — and the collected impl
+body, which unwraps the ID and indexes again
+with the bare integer, is the execution, as
+for the `AsRef` view. The six run-make
+records that stood at this stop
+(`const-trait-stable-toolchain`, the three
+linker-flag recipes, `weird-output-filenames`,
+`inline-always-many-cgu`) all clear it: five
+now stand at a field-projection mismatch in
+the same region (a stored place read back in
+the unwrapped integer form where the
+projection expects the ADT form), and
+`inline-always-many-cgu` at an uninitialized
+read inside `regex_automata::meta` — the
+next families, recorded here, not this pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 129 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.20 s | 12.31 s | 2.06x |
+| matmul_kernel | 5.350 s | 10.35 s | 10.34 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.70x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.63x |
+| vec_push_sum_s | 0.279 s | 0.75 s | 0.77 s | 2.77x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.10x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
