@@ -5077,6 +5077,64 @@ class GuestArgForwardingTests(unittest.TestCase):
                          ("RUST_BACKTRACE",))
 
 
+class GuestExePathTests(unittest.TestCase):
+    """sparagmos_side names the guest's executable path.
+
+    The guest's `current_exe()` is the native run's binary:
+    the file `native_side` builds into the shared attempt
+    directory. Without the name the interpreter answers with
+    the driver process's own path, and a guest checking its
+    own binary's companion files (the msvc-strip pair looks
+    for the related `.pdb` beside the executable) fails on
+    a program that is not at fault. The JIT run names
+    nothing: it installs no process host and keeps the
+    standing process model.
+    """
+
+    def _argv(self, **kw):
+        captured = {}
+        orig = run.run_cmd
+
+        def stub(argv, *, timeout, cwd=None, env_extra=None,
+                 env_remove=(), mem_limit_mb=None):
+            captured["argv"] = list(argv)
+            return {"exit_code": 0, "stdout": "", "stderr": "",
+                    "timeout": False}
+
+        run.run_cmd = stub
+        try:
+            run.sparagmos_side(Path("t.rs"), "2021",
+                               Path("/fake/driver"), **kw)
+        finally:
+            run.run_cmd = orig
+        return captured["argv"]
+
+    def test_guest_exe_path_names_attempt_binary(self):
+        argv = self._argv(cwd=Path("/tmp/attempt"))
+        i = argv.index("--guest-exe-path")
+        self.assertEqual(argv[i + 1],
+                         str(Path("/tmp/attempt") / "prog"))
+
+    def test_guest_exe_path_windows_name(self):
+        orig = sys.platform
+        sys.platform = "win32"
+        try:
+            argv = self._argv(cwd=Path("/tmp/attempt"))
+        finally:
+            sys.platform = orig
+        i = argv.index("--guest-exe-path")
+        self.assertEqual(argv[i + 1],
+                         str(Path("/tmp/attempt") / "prog.exe"))
+
+    def test_no_guest_exe_path_without_attempt_dir(self):
+        argv = self._argv()
+        self.assertNotIn("--guest-exe-path", argv)
+
+    def test_no_guest_exe_path_for_jit(self):
+        argv = self._argv(cwd=Path("/tmp/attempt"), jit=True)
+        self.assertNotIn("--guest-exe-path", argv)
+
+
 class NativeRunBootstrapEnvTests(unittest.TestCase):
     """native_side runs the test binary with RUSTC_BOOTSTRAP=1.
 
