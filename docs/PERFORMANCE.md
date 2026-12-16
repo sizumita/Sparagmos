@@ -12984,3 +12984,54 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 128 (a spawn of the guest executable is judged by the configured path)
+
+Pass 125 named the guest executable in
+measured runs: `current_exe` hands the guest
+the path of the run's native stand-in. On the
+Windows measurement hosts a guest spawning
+that path was then refused -- the interpreter
+resolved the stand-in through the filesystem,
+and the resolution of the configured path did
+not come back as the path itself, so the
+host's self-run judgement did not recognise
+its own program and the parent guest's spawn
+failed with an I/O error. The five
+`tests/ui/process/win-*` records that
+re-execute `current_exe()` flipped at that
+head (Issue #1312);
+`win-command-curdir-no-verbatim` had been
+passing. A spawn whose program is the
+configured guest-exe path is the run's own
+program by construction, so the spawn gate
+now exempts it from the filesystem resolution
+-- the exemption interception-claimed
+programs already get -- and the spawn request
+resolves it to the configured path itself,
+the spelling the host compares against. Runs
+that configure no guest-exe path are
+unchanged, and pass 125's naming behaviour
+and its tests stand. The regression test is
+a self-spawn whose stand-in file is not
+executable: the gate refused it before, the
+child is interpreted now.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 124 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.18 s | 12.30 s | 2.06x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.48 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.36 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.36 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.31 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
