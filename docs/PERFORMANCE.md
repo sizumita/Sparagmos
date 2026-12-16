@@ -12816,3 +12816,44 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 124 (byte-view pricing of vector buffers, sparse-vector field writes, and slice-to-array reads)
+
+A place denominated as a byte position over an
+aggregate is now priced the way any other recorded
+view is priced. A pointer stepped in byte units
+over a vector's buffer records a view of the
+aggregate standing at that position, and the
+view's birth extent is the buffer's own byte
+extent: the vector's element count times its
+element size, the element being the one the
+birth's recorded instance names, or, where no
+instance is recorded, the one-byte element the
+stored values themselves denominate under the
+root's recorded element size. A field write into
+an element of a vector held in its sparse form
+now takes the sparse form's index discipline, the
+same step the field read already took. A slice
+reference read where an array of the same length
+is expected now yields the array, its elements
+the slice's stored elements, each normalised to
+the element type.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 121 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.37 s | 12.18 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.55 s | 10.38 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.36 s | 1.90x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.36 s | 1.79x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.81 s | 2.90x |
+| string_concat_s | 0.267 s | 0.30 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

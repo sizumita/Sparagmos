@@ -6601,6 +6601,25 @@ pub(crate) fn navigate_mut_grow<'x>(
                     stepped_field_ty_tagged(program, ty.as_ref(), variant, *idx),
                 );
             }
+            if matches!(&*slot, Value::SparseVec { .. }) {
+                // A sparse vector value (see
+                // `Value::SparseVec`): a field step addresses
+                // an element, as the drop glue's per-element
+                // walk denominates a vector's elements and
+                // the read direction in `project_value` reads
+                // them (the materialised aggregate form takes
+                // the `Enum` arm above; the sparse form is
+                // the same vector in its other storage form).
+                // The write continues as the index step the
+                // field step denotes, under the sparse index
+                // discipline of the `Index` arm below.
+                let mut full = Vec::with_capacity(rest.len() + 1);
+                full.push(RefProj::Index(*idx));
+                full.extend_from_slice(rest);
+                return navigate_mut_grow(
+                    slot, &full, func, place, grow, program, None,
+                );
+            }
             let sub_ty = if matches!(&*slot, Value::Tuple(_)) {
                 stepped_field_ty(program, ty.as_ref(), 0, *idx)
             } else {
