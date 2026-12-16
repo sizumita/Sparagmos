@@ -47,14 +47,14 @@
 //!   different iterator type whose step no configuration
 //!   serves; it has no claim and is outside this family.
 //! - Dropping a `BTreeMap` whose value type carries a
-//!   hand-written `Drop` impl stops on an unsupported
-//!   `Drop` terminator in both configurations, empty or
-//!   not: the map type's own drop glue is not served for
-//!   such elements. That is the drop-glue family, not
-//!   this one; the iterator's drop and the elements'
-//!   drops once removed from the map both run (see the
-//!   drop guest, which forgets the emptied map to stay
-//!   inside the family).
+//!   hand-written `Drop` impl is served in both
+//!   configurations: the map's own `Drop` impl drops it
+//!   through a real `btree_map::IntoIter` built with
+//!   `ptr::read`, and that state's glue dispatches on the
+//!   state's shape (`DropPlan::BTreeIntoIter`) -- the
+//!   modelled owned state drops its unyielded elements
+//!   directly, the real layout is dropped by the type's
+//!   own `Drop` impl body. See the drop guests below.
 //!
 //! The MIR sysroot is a host artifact, not a repo one:
 //! the tests locate it through `SPARAGMOS_MIR_SYSROOT`,
@@ -477,10 +477,9 @@ fn extend_keys() {
 /// Drop-bearing values: a partially consumed iterator
 /// drops mid-iteration, the elements are removed into a
 /// vector and drop there exactly once each, in key
-/// order. The emptied map is forgotten (see the module
-/// comment's remainder: the map type's own drop glue
-/// for hand-written-`Drop` elements is not served in
-/// either configuration).
+/// order. The emptied map is forgotten to keep this
+/// guest scoped to the iterator and element drops (the
+/// map's own drop is covered by `map_drop` below).
 const DROP_GUEST: &str = r#"use std::collections::BTreeMap;
 struct Dropper(u32);
 impl Drop for Dropper {
@@ -509,6 +508,101 @@ fn drop_forms() {
         "dropforms",
         DROP_GUEST,
         "first Some(0)\niter dropped\nmap empty true\ndrop 0\ndrop 1\ndrop 2\ndrop 3\ntaken dropped\n",
+    );
+}
+
+/// The map's own drop with drop-bearing values: the
+/// map's `Drop` impl reads the map out and drops it
+/// through a real `btree_map::IntoIter`, whose remaining
+/// elements drop exactly once each, in key order, in
+/// both configurations (the census family A8 shape: the
+/// real-layout iterator state used to be judged by the
+/// modelled owned state's plan and stopped the drop).
+const MAP_DROP_GUEST: &str = r#"use std::collections::BTreeMap;
+struct Dropper(u32);
+impl Drop for Dropper {
+    fn drop(&mut self) { println!("drop {}", self.0); }
+}
+fn main() {
+    let mut m = BTreeMap::new();
+    for i in 0..4 { m.insert(i, Dropper(i)); }
+    println!("built {}", m.len());
+    drop(m);
+    println!("map dropped");
+}
+"#;
+
+#[test]
+fn map_drop() {
+    assert_both(
+        "mapdrop",
+        MAP_DROP_GUEST,
+        "built 4\ndrop 0\ndrop 1\ndrop 2\ndrop 3\nmap dropped\n",
+    );
+}
+
+/// A partially consumed owning iterator, in both
+/// configurations: the yielded element drops once (by
+/// hand here), the iterator's own drop drops exactly the
+/// elements it still holds, in key order, and an empty
+/// map drops silently. In the default configuration the
+/// state is the modelled owned state; under the sysroot
+/// it is the real layout, dropped by the `IntoIter`
+/// type's own `Drop` impl body.
+const INTO_ITER_PARTIAL_GUEST: &str = r#"use std::collections::BTreeMap;
+struct Dropper(u32);
+impl Drop for Dropper {
+    fn drop(&mut self) { println!("drop {}", self.0); }
+}
+fn main() {
+    let mut m = BTreeMap::new();
+    for i in 0..5 { m.insert(i, Dropper(i)); }
+    let mut it = m.into_iter();
+    let first = it.next().unwrap();
+    println!("yielded {}", first.0);
+    drop(first.1);
+    println!("first dropped");
+    drop(it);
+    println!("iter dropped");
+    let empty: BTreeMap<u32, Dropper> = BTreeMap::new();
+    drop(empty);
+    println!("empty dropped");
+}
+"#;
+
+#[test]
+fn into_iter_partial_drop() {
+    assert_both(
+        "intoiterpartial",
+        INTO_ITER_PARTIAL_GUEST,
+        "yielded 0\ndrop 0\nfirst dropped\ndrop 1\ndrop 2\ndrop 3\ndrop 4\niter dropped\nempty dropped\n",
+    );
+}
+
+/// The set's own drop with drop-bearing elements, in
+/// both configurations: the elements drop exactly once
+/// each, in key order.
+const SET_DROP_GUEST: &str = r#"use std::collections::BTreeSet;
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Dropper(u32);
+impl Drop for Dropper {
+    fn drop(&mut self) { println!("drop {}", self.0); }
+}
+fn main() {
+    let mut s = BTreeSet::new();
+    for i in 0..3 { s.insert(Dropper(i)); }
+    println!("built {}", s.len());
+    drop(s);
+    println!("set dropped");
+}
+"#;
+
+#[test]
+fn set_drop() {
+    assert_both(
+        "setdrop",
+        SET_DROP_GUEST,
+        "built 3\ndrop 0\ndrop 1\ndrop 2\nset dropped\n",
     );
 }
 

@@ -1254,6 +1254,9 @@ pub(super) fn glue_calls_dtor(glue: &ir::DropGlue, key: &str) -> bool {
             P::OptionIntoIter { elem } => walk(elem, glue, key, seen),
             P::VecIntoIter { elem } => walk(elem, glue, key, seen),
             P::ArrayIntoIter { elem } => walk(elem, glue, key, seen),
+            P::BTreeIntoIter { elem, dtor } => {
+                dtor.as_deref() == Some(key) || walk(elem, glue, key, seen)
+            }
             P::Elided { plan, .. } => walk(plan, glue, key, seen),
             P::Fields { fields, .. } => {
                 fields.iter().any(|p| walk(p, glue, key, seen))
@@ -1345,6 +1348,15 @@ fn drop_glue_edges<'a>(glue: &'a ir::DropGlue, targets: &mut Vec<&'a str>) -> bo
                 walk(elem, adts, targets, seen)
             }
             ir::DropPlan::ArrayIntoIter { elem } => {
+                walk(elem, adts, targets, seen)
+            }
+            // The modelled shape's edges are the element
+            // plan's; the real shape's glue is the type's own
+            // destructor body, an edge like a `CallDtor`'s.
+            ir::DropPlan::BTreeIntoIter { elem, dtor } => {
+                if let Some(func) = dtor {
+                    targets.push(func.as_str());
+                }
                 walk(elem, adts, targets, seen)
             }
             ir::DropPlan::Elided { plan, .. } => walk(plan, adts, targets, seen),
