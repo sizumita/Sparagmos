@@ -186,18 +186,88 @@ impl<'a> Interpreter<'a> {
                 let count = match simd_tag_lane_count(vector) {
                     Some(n) => n,
                     None => {
-                        let (vsize, _) = self.layout_of(vector).ok_or_else(|| {
-                            unsupported("simd_splat vector size is not runtime-supported")
-                        })?;
-                        let (esize, _) = self.layout_of(scalar).ok_or_else(|| {
-                            unsupported("simd_splat element size is not runtime-supported")
-                        })?;
-                        if esize == 0 || vsize % esize != 0 {
-                            return Err(unsupported(
-                                "simd_splat lane count is not runtime-supported",
-                            ));
+                        // The vector tag renders the type
+                        // arguments only: a vector type whose
+                        // lane count is a const generic argument
+                        // (a `Simd<T, N>`) shares one tag -- and
+                        // one program-wide layout record -- across
+                        // its lane counts, so the layout fallback
+                        // below can price the wrong sibling. Two
+                        // witnesses name the instantiation this
+                        // call serves, in order: the executing
+                        // function's own instance name, recorded
+                        // in brackets after the generic name when
+                        // the function was collected as an
+                        // instance (the `Simd::<i8, 32>::splat`
+                        // frame of a `Simd::splat` call names the
+                        // vector itself as its Self type); and
+                        // the executing body's recorded instance
+                        // name for the vector's definition, when
+                        // the body mentions it under exactly one
+                        // instantiation.
+                        let bare = vector
+                            .split('<')
+                            .next()
+                            .unwrap_or(vector)
+                            .trim();
+                        let from_instance = frames.last().and_then(|frame| {
+                            let instance = frame
+                                .func
+                                .split_once(" [")?
+                                .1
+                                .trim_end_matches(']');
+                            let self_ty = instance
+                                .rsplit_once("::")
+                                .map(|(ty, _)| ty)
+                                .unwrap_or(instance);
+                            if self_ty
+                                .split('<')
+                                .next()
+                                .unwrap_or(self_ty)
+                                .trim()
+                                .trim_end_matches(':')
+                                != bare
+                            {
+                                return None;
+                            }
+                            simd_tag_lane_count(self_ty)
+                        });
+                        let from_body = from_instance.or_else(|| {
+                            frames.last().and_then(|frame| {
+                                let body = self
+                                    .program()
+                                    .functions
+                                    .get(&frame.func)?;
+                                body.adt_instance_names
+                                    .get(bare)
+                                    .and_then(|instance| {
+                                        simd_tag_lane_count(instance)
+                                    })
+                            })
+                        });
+                        match from_body {
+                            Some(n) => n,
+                            None => {
+                                let (vsize, _) =
+                                    self.layout_of(vector).ok_or_else(
+                                        || {
+                                            unsupported("simd_splat vector size is not runtime-supported")
+                                        },
+                                    )?;
+                                let (esize, _) =
+                                    self.layout_of(scalar).ok_or_else(
+                                        || {
+                                            unsupported("simd_splat element size is not runtime-supported")
+                                        },
+                                    )?;
+                                if esize == 0 || vsize % esize != 0 {
+                                    return Err(unsupported(
+                                        "simd_splat lane count is not runtime-supported",
+                                    ));
+                                }
+                                (vsize / esize) as usize
+                            }
                         }
-                        (vsize / esize) as usize
                     }
                 };
                 let lanes = vec![vals[0].clone(); count];

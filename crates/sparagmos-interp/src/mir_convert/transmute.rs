@@ -450,7 +450,13 @@ impl<'a> Converter<'a> {
     ///   representation does not carry (a `Simd<T, N>`
     ///   storage field) takes its element count from the
     ///   other side, the pair being size-equal by the
-    ///   transmute's own validity;
+    ///   transmute's own validity — also when both sides
+    ///   are such wrappers (the `Simd<T, N>` <-> arch
+    ///   vector pair, `__m256i` holding its lanes in one
+    ///   array field): the uncarried side's recorded count
+    ///   can be a sibling instance's, so a width
+    ///   disagreement is resolved in the carried side's
+    ///   favour;
     /// * fat pointer <-> pointer to a DST-wrapper struct
     ///   (an ADT whose last field is the slice / `str` /
     ///   `dyn` tail the metadata describes): the fat value
@@ -2420,6 +2426,35 @@ let inner = match (&src, target) {
         Some(ir::Rvalue::Reinterpret(v.clone(), from, to))
     }
 
+    /// Whether `ty` is a one-field ADT whose declared
+    /// storage field is an array whose length the type
+    /// representation does not carry (a const parameter —
+    /// the `Simd<T, N>` storage field). The instance
+    /// tables key such an ADT by its type arguments only,
+    /// so the recorded field length and layout size of an
+    /// instance can be a sibling instance's (a
+    /// `Simd<i8, 16>`'s 16 lanes recorded where a
+    /// `Simd<i8, 32>` is judged, or the reverse); neither
+    /// may be trusted for the instance at hand.
+    fn array_len_uncarried(&self, ty: &mir::Ty) -> bool {
+        let mir::Ty::Adt(def, _) = ty else {
+            return false;
+        };
+        let Some(shape) = self.adt_shapes.get(def) else {
+            return false;
+        };
+        if shape.variants.len() != 1 {
+            return false;
+        }
+        let fields = &shape.variants[0];
+        fields.len() == 1
+            && matches!(
+                &fields[0],
+                mir::Ty::Array(_, len)
+                    if !matches!(len, mir::ArrayLen::Known(_))
+            )
+    }
+
     /// The bit-stream reinterpretation shapes for a
     /// transmute pair: both sides decompose into scalar
     /// leaf streams of the same nonzero total width, and
@@ -2441,9 +2476,18 @@ let inner = match (&src, target) {
         // element count from the other side whenever the
         // other side's stream shape is known (see
         // `wrapped_array_stream_shape`); when neither side
-        // is such a wrapper — or both are, so neither total
-        // is independently known — the stream shapes stand
-        // as computed.
+        // is such a wrapper the stream shapes stand as
+        // computed. Both sides can be wrappers too — the
+        // `Simd<T, N>` <-> arch vector pair (`__m256i` holds
+        // its lanes in one array field) is — and then the
+        // side whose declared array length is not carried
+        // by its type (`array_len_uncarried`) still takes
+        // its count from the other side: its recorded count
+        // is not merely unknown but can be a sibling
+        // instance's, so a width disagreement is resolved
+        // in the carried side's favour. When both sides'
+        // lengths are uncarried, neither total is
+        // independently known and the shapes stand.
         let (from, to) = match (from, to) {
             (Some(f), Some(t)) => {
                 let f = if self.is_array_wrapper(src)
@@ -2461,6 +2505,27 @@ let inner = match (&src, target) {
                         .unwrap_or(t)
                 } else {
                     t
+                };
+                let (f, t) = if f.bits() != t.bits() {
+                    if self.array_len_uncarried(src)
+                        && !self.array_len_uncarried(target)
+                    {
+                        match self.wrapped_array_stream_shape(src, t.bits()) {
+                            Some(f2) => (f2, t),
+                            None => (f, t),
+                        }
+                    } else if self.array_len_uncarried(target)
+                        && !self.array_len_uncarried(src)
+                    {
+                        match self.wrapped_array_stream_shape(target, f.bits()) {
+                            Some(t2) => (f, t2),
+                            None => (f, t),
+                        }
+                    } else {
+                        (f, t)
+                    }
+                } else {
+                    (f, t)
                 };
                 (f, t)
             }

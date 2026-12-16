@@ -13035,3 +13035,73 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 129 (Simd/arch-vector transmutes: the uncarried lane count re-derived at conversion, the splat count taken from the executing instance)
+
+The instance tables key an ADT instance by
+its rendered tag, and the rendering carries
+the type arguments only: two lane counts of
+one `core::core_arch::simd::Simd<T, N>` share
+one record, and whichever sibling was
+recorded stands for both. Inside `std::arch`
+the `Simd` <-> arch-vector transmutes
+(`as_m256i`, `as_i8x32`, and their siblings)
+then met stream shapes whose widths
+disagreed by the sibling ratio -- the
+16-lane instance read as a 32-lane array
+against `__m256i`'s concrete field -- and
+conversion declined the cast as an
+unsupported `Cast Transmute`. The stream
+regrouping now re-derives the count of the
+one side whose declared storage field is an
+array whose length the type representation
+does not carry, when both sides are
+one-field array wrappers whose widths
+disagree and exactly one side is such a
+wrapper: the pair is size-equal by the
+transmute's own validity, and the carried
+side's count is concrete. The `simd_splat`
+model priced its lane count from the same
+shared record, so a splat for the losing
+sibling built a vector of the wrong length
+that the corrected transmute then rejected;
+the splat count is now taken first from
+the executing function's recorded instance
+name (a `Simd::splat` frame collected as an
+instance names the vector as its Self type)
+and from the executing body's recorded
+instance name for the definition, with the
+layout reading kept as the fallback. Six
+run-make records (the linker-flag recipes,
+`const-trait-stable-toolchain`,
+`weird-output-filenames`,
+`inline-always-many-cgu`) clear both stops
+and now stand at the next one, an
+`IndexMut` model mismatch in the same
+teddy region. Two remainders of the same
+root stay recorded: the scalar-shape `Simd`
+arm can still price a sibling's count for
+pairs inside the 128-bit budget, and a pair
+whose two sides both leave the length
+uncarried cannot be resolved from the pair
+at all; both want the instance tables keyed
+by const arguments.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 128 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.30 s | 12.20 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.48 s | 10.35 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.75 s | 2.69x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
