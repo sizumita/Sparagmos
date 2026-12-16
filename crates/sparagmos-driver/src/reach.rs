@@ -1792,9 +1792,10 @@ fn consumer_instance_needs_body(
     // The `Self` type is the call's first generic argument.
     //
     // The index type needs the same judgement: the builtins
-    // serve an integer index and the `ops::Range` family, which
-    // are the index types of core's own impls for the modelled
-    // receivers. A foreign impl for those same receivers with
+    // serve an integer index and the `ops::Range` family (and
+    // core's `(Bound, Bound)` pair keeps the builtin path),
+    // which are the index types of core's own impls for the
+    // modelled receivers. A foreign impl for those same receivers with
     // its own index type — regex-automata's `IndexMut<StateID>
     // for Vec<T>` above all, whose index arrives as the ID
     // newtype's ADT value and stops `expect_index` outright —
@@ -2503,8 +2504,13 @@ fn index_self_modelled(ty: &Ty) -> bool {
 /// the integers (read by `expect_index`) and the
 /// `ops::Range` family (read by the range branch), which
 /// are exactly the index types of core's impls for the
-/// modelled receivers. Judged on the index type of the
-/// indexing impl. A parameter or alias index type cannot
+/// modelled receivers. The `(Bound, Bound)` pair — core's
+/// remaining `SliceIndex` impl for those receivers — is
+/// judged the same way: the builtin path stays (it
+/// declines the pair at runtime in the default
+/// configuration, as `bound_pair_indexing` pins).
+/// Judged on the index type of the indexing impl.
+/// A parameter or alias index type cannot
 /// be judged here and keeps the builtin, as for the
 /// `AsRef` view.
 fn index_index_modelled(ty: &Ty) -> bool {
@@ -2513,6 +2519,19 @@ fn index_index_modelled(ty: &Ty) -> bool {
             TyKind::RigidTy(RigidTy::Uint(..))
             | TyKind::RigidTy(RigidTy::Int(..)),
         ) => true,
+        Some(TyKind::RigidTy(RigidTy::Tuple(elems))) => {
+            elems.len() == 2
+                && elems.iter().all(|elem| {
+                    matches!(
+                        guarded_ty_kind(elem),
+                        Some(TyKind::RigidTy(RigidTy::Adt(def, _)))
+                            if matches!(
+                                def.name().as_str(),
+                                "std::ops::Bound" | "core::ops::Bound"
+                            )
+                    )
+                })
+        }
         Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => matches!(
             def.name().as_str(),
             "std::ops::Range"
