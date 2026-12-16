@@ -1790,6 +1790,19 @@ fn consumer_instance_needs_body(
     // interpreter's impl-call resolution prefers a collected
     // body over the builtin, so the instance must be collected.
     // The `Self` type is the call's first generic argument.
+    //
+    // The index type needs the same judgement: the builtins
+    // serve an integer index and the `ops::Range` family (and
+    // core's `(Bound, Bound)` pair keeps the builtin path),
+    // which are the index types of core's own impls for the
+    // modelled receivers. A foreign impl for those same receivers with
+    // its own index type — regex-automata's `IndexMut<StateID>
+    // for Vec<T>` above all, whose index arrives as the ID
+    // newtype's ADT value and stops `expect_index` outright —
+    // is a different impl under the same canonical name, and
+    // its body (which indexes again with the unwrapped integer)
+    // is the only faithful execution. The index type is the
+    // call's second generic argument.
     if matches!(
         canonical,
         "std::ops::Index::index" | "std::ops::IndexMut::index_mut"
@@ -1797,7 +1810,13 @@ fn consumer_instance_needs_body(
         let Some(GenericArgKind::Type(ty)) = args.0.first() else {
             return false;
         };
-        return !index_self_modelled(ty);
+        if !index_self_modelled(ty) {
+            return true;
+        }
+        let Some(GenericArgKind::Type(idx)) = args.0.get(1) else {
+            return false;
+        };
+        return !index_index_modelled(idx);
     }
     // The comparison builtins (`PartialEq::eq` and family)
     // compare values structurally — the derived semantics.
@@ -2477,6 +2496,62 @@ fn index_self_modelled(ty: &Ty) -> bool {
             def.name().as_str(),
             "std::vec::Vec" | "alloc::vec::Vec" | "std::string::String"
         ),
+        _ => false,
+    }
+}
+
+/// The index types the `Index` builtins serve directly:
+/// the integers (read by `expect_index`) and the
+/// `ops::Range` family (read by the range branch), which
+/// are exactly the index types of core's impls for the
+/// modelled receivers. The `(Bound, Bound)` pair — core's
+/// remaining `SliceIndex` impl for those receivers — is
+/// judged the same way: the builtin path stays (it
+/// declines the pair at runtime in the default
+/// configuration, as `bound_pair_indexing` pins).
+/// Judged on the index type of the indexing impl.
+/// A parameter or alias index type cannot
+/// be judged here and keeps the builtin, as for the
+/// `AsRef` view.
+fn index_index_modelled(ty: &Ty) -> bool {
+    match guarded_ty_kind(ty) {
+        Some(
+            TyKind::RigidTy(RigidTy::Uint(..))
+            | TyKind::RigidTy(RigidTy::Int(..)),
+        ) => true,
+        Some(TyKind::RigidTy(RigidTy::Tuple(elems))) => {
+            elems.len() == 2
+                && elems.iter().all(|elem| {
+                    matches!(
+                        guarded_ty_kind(elem),
+                        Some(TyKind::RigidTy(RigidTy::Adt(def, _)))
+                            if matches!(
+                                def.name().as_str(),
+                                "std::ops::Bound" | "core::ops::Bound"
+                            )
+                    )
+                })
+        }
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => matches!(
+            def.name().as_str(),
+            "std::ops::Range"
+                | "core::ops::Range"
+                | "std::ops::RangeFrom"
+                | "core::ops::RangeFrom"
+                | "std::ops::RangeTo"
+                | "core::ops::RangeTo"
+                | "std::ops::RangeFull"
+                | "core::ops::RangeFull"
+                | "std::ops::RangeInclusive"
+                | "core::ops::RangeInclusive"
+                | "std::ops::RangeToInclusive"
+                | "core::ops::RangeToInclusive"
+        ),
+        Some(
+            TyKind::Param(..)
+            | TyKind::Alias(..)
+            | TyKind::RigidTy(RigidTy::Dynamic(..)),
+        ) => true,
         _ => false,
     }
 }
