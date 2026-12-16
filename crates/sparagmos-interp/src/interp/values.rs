@@ -489,6 +489,38 @@ fn adt_is_pointer_wrapper(program: &Program, name: &str) -> bool {
     !matches!(&fields[0], Some(t) if !matches!(t, Ty::Ref(_)))
 }
 
+/// The array form of a fat reference's base (see the
+/// `normalize_for_ty` arm for a slice stored into an array
+/// place): the element sequence the base holds, in the
+/// aggregate form an array place stores -- a tuple base's
+/// items, a byte base's bytes (the byte form an array of
+/// bytes itself stores as), a sparse vector's declared
+/// elements. A base that holds no element list of its own
+/// (a reference into place storage above all) returns
+/// `None`, and the store keeps its mismatch.
+fn fat_ref_array_value(base: &Value, len: u128) -> Option<Value> {
+    match base {
+        Value::Tuple(items) if items.len() as u128 == len => {
+            Some(Value::Tuple(items.clone()))
+        }
+        Value::Bytes(b) if b.len() as u128 == len => {
+            Some(Value::Bytes(b.clone()))
+        }
+        Value::Str(text) if text.len() as u128 == len => {
+            Some(Value::Bytes(text.as_bytes().to_vec()))
+        }
+        Value::SparseVec {
+            elems,
+            len: declared,
+            ..
+        } if *declared == len => {
+            let len = usize::try_from(len).ok()?;
+            elems.get(..len).map(|items| Value::Tuple(items.to_vec()))
+        }
+        _ => None,
+    }
+}
+
 impl<'a> Interpreter<'a> {
     /// Validate / wrap a value being stored into a typed direct local.
     pub(crate) fn normalize_for_ty(
@@ -1032,6 +1064,22 @@ impl<'a> Interpreter<'a> {
             }
             (Some(Ty::Int(IntTy::I8)), Value::Bytes(b)) if !b.is_empty() => {
                 Ok(Value::Int(i128::from(b[0] as i8)))
+            }
+            // A slice value over exactly the array's elements
+            // (the form a dereference of an array reference
+            // over a same-length slice yields -- `<&[T; N]>`
+            // formed from a chunk of a byte stream above
+            // all): the array the place declares is the
+            // slice's element sequence in aggregate form,
+            // which the base's own element forms supply
+            // directly (see `fat_ref_array_value`). A base
+            // with no element list of its own keeps the
+            // mismatch below.
+            (Some(Ty::Array(_, n)), Value::FatRef { base, len })
+                if *len == u128::from(*n)
+                    && fat_ref_array_value(base, *len).is_some() =>
+            {
+                Ok(fat_ref_array_value(base, *len).expect("guard checked"))
             }
             (Some(Ty::Slice(_)), Value::FatRef { .. }) => Ok(value),
             // Coroutine locals hold the state object itself. (A

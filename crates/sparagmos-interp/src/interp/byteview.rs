@@ -8111,6 +8111,40 @@ impl<'a> Interpreter<'a> {
         } else {
             ordinary
         };
+        // One more position the comparisons above misjudge:
+        // an aggregate pointee at a byte position. The
+        // position is an element of a byte sequence -- the
+        // stepped type is the byte itself, or the tables
+        // cannot step the root's element step at all (a
+        // `Vec` root, whose element the root local's
+        // recorded element size names as one byte) -- and
+        // the formation that produced the target (a `Pod`
+        // read over a byte slice, a cast of the slice's
+        // pointer to a struct pointer) regrouped the byte
+        // storage under the aggregate's shape: the steps
+        // that follow the dereference are the aggregate's
+        // own (its fields above all), which no element
+        // reading of the storage can price, exactly as a
+        // chunk cast's steps price through the chunk. The
+        // ordinary comparison declines the pair (a byte
+        // against an ADT is a mixed shape), so the
+        // denomination is recorded here and the byte view
+        // prices the steps. A pointee the byte layout does
+        // not price, or one no wider than the byte it would
+        // replace, keeps the decline: the structural
+        // readings serve those (a one-byte wrapper's field
+        // step is the byte itself under the projector's
+        // wrapper arms).
+        let byte_position = element_position
+            && matches!(pointee, Ty::Adt(_) | Ty::Tuple(_))
+            && self.byte_layout_of_ty(pointee).is_some()
+            && self.ty_size(pointee).is_some_and(|size| size > 1)
+            && (matches!(
+                pos_ty,
+                Some(Ty::Uint(UintTy::U8)) | Some(Ty::Int(IntTy::I8))
+            ) || (pos_ty.is_none()
+                && self.place_root_elem_size(frames, &resolved) == Some(1)));
+        let differ = differ || byte_position;
         if !differ && !chunk_regroup {
             return resolved;
         }
@@ -8369,6 +8403,16 @@ impl<'a> Interpreter<'a> {
                 .or_else(|| self.place_root_size(frames, target))?,
         )
         .ok()?;
+        // A `Vec` birth in its element form: the storage
+        // the projection ranges over is the buffer, whose
+        // extent is the element sequence's (see
+        // `sequence_birth_layout`), not the vector struct's
+        // own size the walk above prices.
+        let birth_size = match self.sequence_birth_layout(frames, target, &birth)
+        {
+            Some((_, extent)) => extent,
+            None => birth_size,
+        };
         let mut ty: Option<Ty> = Some(birth);
         let mut off: usize = 0;
         let mut size: Option<usize> = Some(birth_size);
@@ -8474,8 +8518,24 @@ impl<'a> Interpreter<'a> {
                     // whose root records no element size
                     // declines, as before.
                     if n == 0 && matches!(cur, Ty::Adt(_)) {
-                        if let Some(es) =
+                        // The root local's recorded element
+                        // size, or -- for a `Vec` birth whose
+                        // conversion recorded none -- the size
+                        // the birth's recorded instance names
+                        // for its element, under the same
+                        // agreement discipline (see
+                        // `sequence_birth_elem`).
+                        let root_elem_size =
                             self.place_root_elem_size(frames, target)
+                                .or_else(|| match cur {
+                                    Ty::Adt(name) => self
+                                        .sequence_birth_elem(
+                                            frames, target, name,
+                                        )
+                                        .map(|(_, size)| size),
+                                    _ => None,
+                                });
+                        if let Some(es) = root_elem_size
                         {
                             let es =
                                 usize::try_from(es).ok()?;
@@ -8673,12 +8733,135 @@ impl<'a> Interpreter<'a> {
     /// denominated in the buffer and identity domains; a
     /// view span denominates the header's own storage, whose
     /// layout is the instance's.)
+    /// The sequence form of a `Vec` birth (see
+    /// [`Self::view_birth_layout`]): a vector local's
+    /// positions are denominated in its buffer, not in the
+    /// value's own layout (see `byte_view_place_base_ty`),
+    /// and the value model holds the vector as its element
+    /// list, so the storage a view over the birth prices is
+    /// the element sequence itself -- its byte layout is
+    /// the sequence layout of the recorded element, and its
+    /// extent the element count times the element size.
+    /// The element is the one the birth's recorded instance
+    /// names (see `sequence_birth_elem`); the count is the
+    /// root value's own element count. A vector in its real
+    /// aggregate form (the bookkeeping fields materialised)
+    /// is not its buffer's storage and keeps the ADT
+    /// pricing, as does any evidence that disagrees.
+    /// The element type and size a `Vec` birth's recorded
+    /// instance names (see [`Self::sequence_birth_layout`]):
+    /// the instance the root's evidence resolves to, its
+    /// first generic argument read as a type, and that
+    /// type's size. The root local's recorded element size,
+    /// where conversion recorded one, must agree -- the two
+    /// evidences denominate the same buffer, and a
+    /// disagreement is a decline, as elsewhere in the view.
+    fn sequence_birth_elem(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        name: &str,
+    ) -> Option<(Ty, u64)> {
+        let instance = self.view_root_instance(frames, target, name);
+        if let Some(instance) = instance {
+            let elem_tag = tag_sequence_elem(&instance)?;
+            let elem_ty = ty_of_simple_tag(elem_tag)?;
+            let elem_size = self.ty_size(&elem_ty)?;
+            if elem_size == 0 {
+                return None;
+            }
+            if let Some(recorded) =
+                self.place_root_elem_size(frames, target)
+            {
+                if recorded != elem_size {
+                    return None;
+                }
+            }
+            return Some((elem_ty, elem_size));
+        }
+        self.sequence_birth_elem_from_value(frames, target)
+    }
+
+    /// The element evidence of last resort for a sequence
+    /// birth whose instance no record names: the root
+    /// value's own elements, under the root local's
+    /// recorded element size. Only a one-byte element is
+    /// unambiguous from the stored form alone -- an
+    /// unsigned-integer element of recorded size one is a
+    /// byte (a signed one a byte integer, a boolean element
+    /// a boolean); wider elements share their stored kind
+    /// across widths and stay unproven here, as does an
+    /// element list that mixes kinds or is empty.
+    fn sequence_birth_elem_from_value(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> Option<(Ty, u64)> {
+        if self.place_root_elem_size(frames, target) != Some(1) {
+            return None;
+        }
+        let root = self.target_root_value(frames, target)?;
+        let items: &[Value] = match &root {
+            Value::Enum { fields, .. } => fields,
+            Value::Tuple(items) => items,
+            Value::SparseVec { elems, .. } => elems,
+            _ => return None,
+        };
+        if items.is_empty() {
+            return None;
+        }
+        if items.iter().all(|v| matches!(v, Value::Uint(_))) {
+            return Some((Ty::Uint(UintTy::U8), 1));
+        }
+        if items.iter().all(|v| matches!(v, Value::Int(_))) {
+            return Some((Ty::Int(IntTy::I8), 1));
+        }
+        if items.iter().all(|v| matches!(v, Value::Bool(_))) {
+            return Some((Ty::Bool, 1));
+        }
+        None
+    }
+
+    fn sequence_birth_layout(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        birth: &Ty,
+    ) -> Option<(ByteLayout, usize)> {
+        let Ty::Adt(name) = birth else {
+            return None;
+        };
+        if name != "std::vec::Vec" && name != "alloc::vec::Vec" {
+            return None;
+        }
+        let root = self.target_root_value(frames, target)?;
+        if crate::builtins::vec_real_aggregate_parts(&root).is_some() {
+            return None;
+        }
+        let count = usize::try_from(root.len()?).ok()?;
+        let (elem_ty, elem_size) =
+            self.sequence_birth_elem(frames, target, name)?;
+        let elem_size = usize::try_from(elem_size).ok()?;
+        let elem_layout = self.byte_layout_of_ty(&elem_ty)?;
+        let extent = count.checked_mul(elem_size)?;
+        Some((
+            ByteLayout::Seq(Box::new(elem_layout), elem_size, count),
+            extent,
+        ))
+    }
+
     fn view_birth_layout(
         &self,
         frames: &[Frame],
         target: &Resolved,
         birth: &Ty,
     ) -> Option<ByteLayout> {
+        // A `Vec` birth in its element form prices as its
+        // buffer's sequence (see `sequence_birth_layout`).
+        if let Some((layout, _)) = self.sequence_birth_layout(frames, target, birth)
+        {
+            return Some(layout);
+        }
         let layout = self.byte_layout_of_ty(birth)?;
         let ByteLayout::Adt(name) = &layout else {
             return Some(layout);
