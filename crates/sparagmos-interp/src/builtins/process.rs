@@ -86,7 +86,13 @@ impl<'a> Interpreter<'a> {
         check_host_stdio(state)?;
         let files = self.stdio_files(state)?;
         let request =
-            process_spawn_request(state, output_captured, files, self.child_sigpipe());
+            process_spawn_request(
+                state,
+                output_captured,
+                files,
+                self.child_sigpipe(),
+                self.guest_exe_path(),
+            );
         match host.0.run(request) {
             Ok(outcome) => {
                 // The stderr entry is not closed here: a
@@ -296,7 +302,7 @@ impl<'a> Interpreter<'a> {
                 None => (entry.clone(), None),
             })
             .collect();
-        if let Some(error) = spawn_gate_error(self.tool_interception(), &state) {
+        if let Some(error) = spawn_gate_error(self.tool_interception(), &state, self.guest_exe_path()) {
             return self.execve_failed(frames, &error);
         }
         check_stdio_modelled(&state)?;
@@ -659,7 +665,13 @@ impl<'a> Interpreter<'a> {
         check_host_stdio(state)?;
         let files = self.stdio_files(state)?;
         let request =
-            process_spawn_request(state, false, files, self.child_sigpipe());
+            process_spawn_request(
+                state,
+                false,
+                files,
+                self.child_sigpipe(),
+                self.guest_exe_path(),
+            );
         match host.0.spawn(request) {
             Ok(spawned) => {
                 // A spawned stderr the host handed back is a
@@ -1302,9 +1314,18 @@ fn resolve_program(state: &crate::interp::CommandState) -> Result<std::path::Pat
 /// run is the guest's own program -- a source path, which the
 /// filesystem check would refuse as not executable even
 /// though the host runs it by re-interpreting the source.
+/// The run's configured guest executable is exempt for the
+/// same reason: the path `current_exe` hands the guest names
+/// the run's native stand-in, a file the guest never runs as
+/// itself -- the host carries a spawn of it as a self-run.
+/// Resolving that stand-in through the filesystem judges the
+/// wrong thing, and on the Windows measurement hosts the
+/// spawn was refused once the configured path replaced the
+/// driver path there (Issue #1312).
 pub(super) fn spawn_gate_error(
     interception: Option<&crate::interp::ToolInterception>,
     state: &crate::interp::CommandState,
+    guest_exe: Option<&[u8]>,
 ) -> Option<Value> {
     if let Some(error) = process_spawn_intrinsic_error(state) {
         return Some(error);
@@ -1313,6 +1334,9 @@ pub(super) fn spawn_gate_error(
         if interception.claims(&state.program) {
             return None;
         }
+    }
+    if guest_exe.is_some_and(|exe| exe == state.program.as_slice()) {
+        return None;
     }
     process_spawn_error(state)
 }
@@ -1712,6 +1736,7 @@ fn process_spawn_request(
     output_captured: bool,
     stdio_files: [Option<std::fs::File>; 3],
     child_sigpipe: u64,
+    guest_exe: Option<&[u8]>,
 ) -> crate::interp::ProcessSpawnRequest {
     use crate::interp::ProcessStdio;
     let [stdin_file, stdout_file, stderr_file] = stdio_files;
@@ -1748,10 +1773,24 @@ fn process_spawn_request(
         envs: state.envs.clone(),
         env_clear: state.env_clear,
         cwd: state.cwd.clone(),
-        resolved_program: resolve_program(state).ok().and_then(|path| {
-            crate::platform::os_str_bytes(path.as_os_str())
-                .map(|b| b.into_owned())
-        }),
+        // A spawn of the run's own guest executable resolves
+        // to the configured path itself, the spelling the
+        // host's self-run judgement compares against: the
+        // filesystem resolution of the native stand-in can
+        // come back spelled differently than the path the
+        // run configured (on Windows a backslash path goes
+        // through the PATH-search branch), and the host then
+        // does not recognise its own program (Issue #1312).
+        resolved_program: if guest_exe
+            .is_some_and(|exe| exe == state.program.as_slice())
+        {
+            Some(state.program.clone())
+        } else {
+            resolve_program(state).ok().and_then(|path| {
+                crate::platform::os_str_bytes(path.as_os_str())
+                    .map(|b| b.into_owned())
+            })
+        },
         stdin: wire(
             state.stdin_stdio,
             if output_captured {

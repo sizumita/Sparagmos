@@ -185,3 +185,64 @@ fn main() {
     let content = std::fs::read_to_string(&marker).unwrap();
     assert_eq!(content.trim(), "interpreted");
 }
+
+/// The same self-spawn, with the stand-in file not
+/// executable: the guest's spawn of its own program is the
+/// host's self-run whatever the file at the configured path
+/// is, so the spawn gate must not judge that file (a native
+/// stand-in the filesystem resolution refuses -- the shape
+/// the Windows measurement hosts hit in Issue #1312, where
+/// the resolution of the configured path did not come back
+/// as the path itself and the spawn failed in the parent).
+/// The child is interpreted, so the marker says so.
+#[cfg(unix)]
+#[test]
+fn guest_exe_self_spawn_with_unexecutable_stand_in() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = temp_dir("selfspawn-noexec");
+    let exe = dir.join("prog");
+    let marker = dir.join("marker.txt");
+    let script = format!(
+        "#!/bin/sh\necho host-binary > {}\n",
+        marker.display()
+    );
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644))
+        .unwrap();
+    let src = fixture(
+        &dir,
+        "guest.rs",
+        r#"
+fn main() {
+    let exe = std::env::current_exe().unwrap();
+    let marker = exe
+        .parent()
+        .unwrap()
+        .join("marker.txt");
+    if std::env::args().nth(1).as_deref() == Some("child") {
+        std::fs::write(&marker, "interpreted").unwrap();
+        return;
+    }
+    let status = std::process::Command::new(&exe)
+        .arg("child")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let content = std::fs::read_to_string(&marker).unwrap();
+    assert_eq!(content.trim(), "interpreted");
+}
+"#,
+    );
+    let exe_arg = exe.to_string_lossy().into_owned();
+    let out = run_driver_args(
+        &src,
+        &["--guest-process-host", "--guest-exe-path", &exe_arg],
+    );
+    assert!(
+        out.status.success(),
+        "guest run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let content = std::fs::read_to_string(&marker).unwrap();
+    assert_eq!(content.trim(), "interpreted");
+}

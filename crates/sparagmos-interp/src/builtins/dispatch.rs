@@ -2960,7 +2960,11 @@ impl<'a> Interpreter<'a> {
                 let state = self
                     .command_snapshot(id)
                     .ok_or_else(|| unsupported(format!("call to {name} on a stale command handle")))?;
-                match spawn_gate_error(self.tool_interception(), &state) {
+                match spawn_gate_error(
+                    self.tool_interception(),
+                    &state,
+                    self.guest_exe_path(),
+                ) {
                     Some(error) => Ok(err_result(error)),
                     None => {
                         // The command's `pre_exec` closures
@@ -3187,7 +3191,11 @@ impl<'a> Interpreter<'a> {
                 let state = self
                     .command_snapshot(id)
                     .ok_or_else(|| unsupported(format!("call to {name} on a stale command handle")))?;
-                match spawn_gate_error(self.tool_interception(), &state) {
+                match spawn_gate_error(
+                    self.tool_interception(),
+                    &state,
+                    self.guest_exe_path(),
+                ) {
                     Some(error) => Ok(err_result(error)),
                     None => {
                         // The `pre_exec` run (see
@@ -3289,7 +3297,11 @@ impl<'a> Interpreter<'a> {
                 let state = self
                     .command_snapshot(id)
                     .ok_or_else(|| unsupported(format!("call to {name} on a stale command handle")))?;
-                match spawn_gate_error(self.tool_interception(), &state) {
+                match spawn_gate_error(
+                    self.tool_interception(),
+                    &state,
+                    self.guest_exe_path(),
+                ) {
                     // `exec` returns the `io::Error` itself,
                     // not a `Result`: a failure to start the
                     // program is the call's normal return.
