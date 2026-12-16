@@ -12900,3 +12900,44 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 126 (scalar `From` / `Into` cast bodies collected where the conversion model declines)
+
+A `From::from` / `Into::into` conversion between
+two primitive scalar types is executed by the
+collected core body wherever the conversion
+model's dispatch does not serve the pair. The
+model serves the identity conversion and the
+integer-to-integer conversions, where the stored
+value already denotes the result; the remaining
+scalar pairs -- a `u8` to a `char`, a boolean to
+an integer, an integer to a float, a `char` to
+an integer, a narrower float to a wider one --
+are one-line `as` casts in core, and the reach
+walk now collects those instance bodies in the
+default configuration, as the retired claim
+already did under a MIR sysroot. A scalar source
+with a scalar target is always core's own impl,
+so no modelled conversion is displaced. The
+eight run-make records that stopped on the
+`u8`-to-`char` instance now run past it and stop
+on later blockers of other families.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 124 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.18 s | 12.28 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.28 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.36 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.36 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.31 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

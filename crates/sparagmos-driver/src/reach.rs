@@ -2030,6 +2030,45 @@ fn consumer_instance_needs_body(
         };
         return !write_fmt_self_served(ty);
     }
+    // `From::from` / `Into::into` between two primitive
+    // scalar types: the builtin model serves the identity
+    // conversion and the integer-to-integer conversions
+    // (the stored value already denotes the result), but
+    // the remaining scalar pairs -- a `u8` to a `char`, a
+    // boolean to an integer, an integer to a float, a
+    // narrower float to a wider one -- are plain `as`
+    // casts in core that the model declines. Those bodies
+    // are one-line casts that collect and convert like
+    // any other instance (under a MIR sysroot the whole
+    // claim retires and they run), so for exactly those
+    // pairs the instance body is the faithful execution
+    // and must be collected. A scalar source with a
+    // scalar target is always core's own impl (the orphan
+    // rule leaves no other), so no modelled conversion is
+    // displaced. `From` renders its generic arguments as
+    // [target, source]; `Into` (whose `Self` is the
+    // source) as [source, target].
+    if matches!(
+        canonical,
+        "std::convert::From::from"
+            | "core::convert::From::from"
+            | "std::convert::Into::into"
+            | "core::convert::Into::into"
+    ) {
+        let (target, source) = if canonical.ends_with("Into::into") {
+            (args.0.get(1), args.0.first())
+        } else {
+            (args.0.first(), args.0.get(1))
+        };
+        let (
+            Some(GenericArgKind::Type(target)),
+            Some(GenericArgKind::Type(source)),
+        ) = (target, source)
+        else {
+            return false;
+        };
+        return scalar_cast_needs_body(target, source);
+    }
     let iter_arg = match canonical {
         "std::iter::Iterator::count"
         | "std::iter::Iterator::fold"
@@ -2200,6 +2239,40 @@ fn consumer_instance_needs_body(
         return false;
     }
     true
+}
+
+/// Whether a `From` / `Into` conversion from `source` to
+/// `target` is one of the scalar cast pairs the conversion
+/// model does not serve (see the `From::from` arm of
+/// `consumer_instance_needs_body`): both types are
+/// primitive scalars, and the pair is neither the identity
+/// conversion nor an integer-to-integer conversion (the
+/// two shapes the model serves).
+fn scalar_cast_needs_body(target: &Ty, source: &Ty) -> bool {
+    #[derive(PartialEq)]
+    enum Scalar {
+        Bool,
+        Char,
+        Int(rustc_public::ty::IntTy),
+        Uint(UintTy),
+        Float(rustc_public::ty::FloatTy),
+    }
+    fn scalar(ty: &Ty) -> Option<Scalar> {
+        match guarded_ty_kind(ty) {
+            Some(TyKind::RigidTy(RigidTy::Bool)) => Some(Scalar::Bool),
+            Some(TyKind::RigidTy(RigidTy::Char)) => Some(Scalar::Char),
+            Some(TyKind::RigidTy(RigidTy::Int(i))) => Some(Scalar::Int(i)),
+            Some(TyKind::RigidTy(RigidTy::Uint(u))) => Some(Scalar::Uint(u)),
+            Some(TyKind::RigidTy(RigidTy::Float(f))) => Some(Scalar::Float(f)),
+            _ => None,
+        }
+    }
+    let (Some(t), Some(s)) = (scalar(target), scalar(source)) else {
+        return false;
+    };
+    let int_pair = matches!(t, Scalar::Int(_) | Scalar::Uint(_))
+        && matches!(s, Scalar::Int(_) | Scalar::Uint(_));
+    !(t == s || int_pair)
 }
 
 /// Whether this type is one of the core adapter types whose
