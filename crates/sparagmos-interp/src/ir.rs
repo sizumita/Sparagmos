@@ -1711,6 +1711,29 @@ pub enum DropPlan {
     /// derived from the range's start and none of the
     /// elements it still held.)
     ArrayIntoIter { elem: Box<DropPlan> },
+    /// The glue of a `btree_map::IntoIter` / `btree_set::IntoIter`
+    /// state, dispatched on the state's shape at run time (the
+    /// pattern of [`DropPlan::VecIntoIter`]): a state the
+    /// `IntoIterator` builtin built is the modelled owned state
+    /// (`Enum { fields: [Tuple(elements), Uint(cursor)] }`, see
+    /// `owned_iter_state`), whose unyielded elements are the
+    /// tuple's (yielded slots hold `Uninit`, which every plan
+    /// skips); a state a converted body built is the real layout
+    /// -- the leaf range, the length and the allocator -- whose
+    /// unyielded elements live in the tree's leaf nodes behind
+    /// the range's handles, in places only the type's own
+    /// `Drop` impl body can reach, so the real shape's glue is
+    /// that body (`dtor`, when the program has it), called on
+    /// the state. (Planning the real layout with the owned
+    /// state's `Each` plan ran the element glue against the
+    /// leaf range's front handle as if it were an element:
+    /// a `BTreeMap`'s own `Drop` impl, which drops the map
+    /// through a real `IntoIter` it builds with `ptr::read`,
+    /// stopped on the handle's field count.)
+    BTreeIntoIter {
+        elem: Box<DropPlan>,
+        dtor: Option<String>,
+    },
     /// The glue of one sequence element (an array / slice / `Vec`
     /// element) whose type has a single value, `value`. The store
     /// of a zero-sized element is elided in MIR, so a live element

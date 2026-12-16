@@ -12758,3 +12758,61 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+## 2026-12-16 — pass 123 (drop glue: btree owning-iterator states dispatch on shape; the no-impl certification cap no longer truncates large programs)
+
+Two drop-glue defects behind the census family A8
+(`unsupported terminator: Drop`) are fixed.
+
+The glue of a `btree_map::IntoIter` / `btree_set::IntoIter`
+state was planned with the modelled owned state's plan
+(the snapshot tuple's elements) regardless of the state's
+shape. A state a converted body builds has the real
+layout — the leaf range, the length and the allocator —
+and `BTreeMap`'s own `Drop` impl builds exactly such a
+state with `ptr::read` and drops it, so dropping any
+`BTreeMap` whose element type carries a destructor
+stopped the drop on the leaf range handle's field count
+(the range value was walked as if it were an element).
+The plan is now a shape dispatch
+(`DropPlan::BTreeIntoIter`), the pattern of the existing
+`VecIntoIter` dispatch: the modelled owned state drops
+its unyielded elements directly (yielded slots hold
+`Uninit`, which the element plan skips), and the real
+layout is dropped by the type's own converted `Drop`
+impl body. Elements drop exactly once, in key order, in
+both configurations, for the map, the set, and a
+partially consumed owning iterator.
+
+Separately, the driver's no-impl certification
+(`certify_drop_no_impl`) shared the 1,024-per-program
+cap of the compiler-query certifications. Its own work
+is a lookup in the collected impl-name table plus one
+type conversion per certified type, so the cap left the
+tail of a large program's candidate list uncertified —
+a run-make recipe binary drops some 1,900 distinct ADT
+instantiations through its dependency tree (regex,
+aho-corasick and the support library) — and every
+uncertified no-impl type's glue was refused, stopping
+the program on an unsupported `Drop` terminator. The
+certification now has its own cap (65,536, a sanity
+bound); the compiler-query certifications keep theirs.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 121 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.37 s | 12.20 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.55 s | 10.22 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.67x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.79 s | 2.84x |
+| string_concat_s | 0.267 s | 0.30 s | 0.32 s | 1.20x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.

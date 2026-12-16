@@ -49,6 +49,24 @@ fn vec_into_iter_plan(elem: ir::DropPlan) -> ir::DropPlan {
     }
 }
 
+/// The drop plan of a btree owning iterator state, dispatched
+/// on the state's shape at run time (see
+/// [`ir::DropPlan::BTreeIntoIter`]): the modelled owned state
+/// the builtin builds is dropped element by element; a state
+/// a converted body built has the real layout, whose glue is
+/// the type's own `Drop` impl body (`dtor`, when the program
+/// has it).
+fn btree_into_iter_plan(elem: ir::DropPlan, dtor: Option<String>) -> ir::DropPlan {
+    match elem {
+        ir::DropPlan::Trivial => ir::DropPlan::Trivial,
+        e => ir::DropPlan::BTreeIntoIter {
+            elem: Box::new(e),
+            dtor,
+        },
+    }
+}
+
+
 /// The drop plan of an `array::IntoIter` state: the element
 /// glue, dispatched on the state's shape at run time (see
 /// [`ir::DropPlan::ArrayIntoIter`]) -- the modelled owned
@@ -308,6 +326,23 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                 None => plan,
             },
         }
+    }
+
+    /// The converted `Drop` impl body of one ADT instance, by
+    /// the same two lookups the generic glue path makes: the
+    /// instance table first, then the impl name pattern.
+    fn instance_dtor(
+        &self,
+        def: mir::DefId,
+        name: &str,
+        args: &[mir::Ty],
+    ) -> Option<String> {
+        let conv = self.conv;
+        let ty_key = format!("{:?}", mir::Ty::Adt(def, args.to_vec()));
+        conv.dtor_bodies
+            .get(&ty_key)
+            .cloned()
+            .or_else(|| conv.dtor_body(name, args))
     }
 
     fn adt_plan(&mut self, def: mir::DefId, args: &[mir::Ty]) -> Option<ir::DropPlan> {
@@ -967,18 +1002,26 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
             | "alloc::collections::btree_set::IntoIter" => {
                 // The modelled state is the element snapshot plus
                 // the next index, like `vec::IntoIter` (see
-                // `owned_iter_plan`).
+                // `owned_iter_plan`); a state a converted body
+                // built has the real layout, whose glue is the
+                // type's own `Drop` impl body (see
+                // `btree_into_iter_plan`).
                 let elem = self.plan(args.first()?)?;
-                return Some(owned_iter_plan(elem));
+                let dtor = self.instance_dtor(def, &name, args);
+                return Some(btree_into_iter_plan(elem, dtor));
             }
             "std::collections::btree_map::IntoIter"
             | "alloc::collections::btree_map::IntoIter" => {
                 // The snapshot's elements are `(key, value)`
-                // tuples; their glue is the two components'.
+                // tuples; their glue is the two components'. A
+                // state a converted body built has the real
+                // layout, whose glue is the type's own `Drop`
+                // impl body (see `btree_into_iter_plan`).
                 let key = self.plan(args.first()?)?;
                 let value = self.plan(args.get(1)?)?;
                 let elem = collapse_fields(vec![key, value], true);
-                return Some(owned_iter_plan(elem));
+                let dtor = self.instance_dtor(def, &name, args);
+                return Some(btree_into_iter_plan(elem, dtor));
             }
             // Borrowing iterators own nothing: the references (and,
             // for `IterMut`, the container snapshot) inside the

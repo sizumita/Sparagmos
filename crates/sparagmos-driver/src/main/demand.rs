@@ -2604,7 +2604,7 @@ pub(crate) fn certify_drop_no_impl(
     let mut out = sparagmos_mir::FastSet::default();
     let mut queried = 0usize;
     for (ty, def, args) in candidates {
-        if queried >= MAX_DROP_CERTIFICATIONS {
+        if queried >= MAX_DROP_NO_IMPL_CERTIFICATIONS {
             break;
         }
         if args_mention_params(&args) {
@@ -2652,6 +2652,20 @@ pub(crate) fn certify_drop_no_impl(
 /// program dropping more distinct types than this keeps the
 /// uncertified (refused) treatment for the tail.
 const MAX_DROP_CERTIFICATIONS: usize = 1024;
+
+/// Cap on `certify_drop_no_impl`'s candidates per program,
+/// far above [`MAX_DROP_CERTIFICATIONS`]: that certification
+/// runs no compiler query -- a candidate is one lookup in the
+/// collected impl-name table plus, for the types it certifies,
+/// one type conversion -- so its cost grows with the
+/// candidate list the body scan already paid to build. The
+/// shared cap left the tail of a large program's list
+/// uncertified (a run-make recipe binary drops some 1,900
+/// distinct ADT instantiations through its dependency tree),
+/// and every uncertified no-impl type's drop glue is refused,
+/// which stops the program on an unsupported `Drop`
+/// terminator. The cap remains as a sanity bound only.
+const MAX_DROP_NO_IMPL_CERTIFICATIONS: usize = 65_536;
 
 /// The ADT instantiations among the types the collected bodies
 /// drop whose drop glue the compiler certifies empty, keyed by

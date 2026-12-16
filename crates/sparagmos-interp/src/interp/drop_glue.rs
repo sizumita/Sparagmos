@@ -1144,6 +1144,50 @@ impl<'a> Interpreter<'a> {
                             .push(std::mem::replace(&mut active, nested));
                         continue 'sessions;
                     }
+                    P::BTreeIntoIter { elem, dtor } => {
+                        // Judge the state's own shape (see
+                        // `DropPlan::BTreeIntoIter`): the
+                        // modelled owned state holds its
+                        // elements in the tuple at field 0, its
+                        // yielded slots holding `Uninit`, which
+                        // the element plan skips; the real
+                        // layout's remaining elements live in
+                        // the tree's leaf nodes behind the
+                        // range's handles, which only the
+                        // type's own destructor body can walk,
+                        // so that body is the real shape's glue.
+                        let Some(value) =
+                            self.read_at(frames, &active.root, &path)?
+                        else {
+                            continue;
+                        };
+                        if let Value::Enum { fields, .. } = &value {
+                            if fields.len() == 2 {
+                                if let Value::Tuple(items) = &fields[0] {
+                                    for i in (0..items.len()).rev() {
+                                        let mut sub = path.clone();
+                                        sub.push(RefProj::Field(0));
+                                        sub.push(RefProj::Index(i));
+                                        active.work.push((sub, (*elem).clone()));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        match dtor {
+                            Some(func) => {
+                                active.work
+                                    .push((path, P::CallDtor { func }));
+                            }
+                            None => {
+                                return Err(InterpError::type_mismatch(
+                                    "drop glue",
+                                    "a btree IntoIter state",
+                                    value.kind_name(),
+                                ));
+                            }
+                        }
+                    }
                     P::Elided { value, plan } => {
                         match self.read_at(frames, &active.root, &path)? {
                             Some(_) => {
