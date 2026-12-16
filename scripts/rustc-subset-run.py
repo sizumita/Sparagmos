@@ -3448,6 +3448,23 @@ def sparagmos_side(path, edition, driver_bin, cwd=None, rustc_args=(),
     if not jit and cwd is not None:
         guest_stderr_path = Path(cwd) / "guest-stderr.txt"
         argv += ["--guest-stderr-file", str(guest_stderr_path)]
+    if not jit and cwd is not None:
+        # The guest's executable identity is the native
+        # run's: the binary `native_side` built into this
+        # same attempt directory, so the guest's
+        # `std::env::current_exe()` names the path its
+        # native counterpart runs under, and the files
+        # that belong to that binary (its `.pdb` beside
+        # it on Windows) are the ones the guest finds
+        # there. Without the name the interpreter answers
+        # with the driver process's own executable path --
+        # a different file in a different directory, whose
+        # siblings are the driver's -- and a guest checking
+        # its own binary's companions (the msvc-strip
+        # pair looks for the related `.pdb`) fails on a
+        # program that is not at fault.
+        exe_name = "prog.exe" if _on_windows() else "prog"
+        argv += ["--guest-exe-path", str(Path(cwd) / exe_name)]
     # The native library the test's auxiliary crates link
     # (librust_test_helpers.a): the native auxiliary builds get
     # its directory as `-L native=` (test_helpers_args); the

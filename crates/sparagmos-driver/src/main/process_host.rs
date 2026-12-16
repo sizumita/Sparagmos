@@ -7,7 +7,9 @@
 /// child whose program is this driver executable itself --
 /// or a byte-identical copy of it, the shape a guest that
 /// copies its own `current_exe` and runs the copy produces --
-/// is the guest program re-executing: the child process is
+/// or the executable name the run gave the guest through
+/// `--guest-exe-path`, the name `current_exe()` returns
+/// there -- is the guest program re-executing: the child process is
 /// this driver running the same source with the child's
 /// arguments, environment and working directory, which is
 /// what a native re-execution of the test binary does. Any
@@ -310,6 +312,9 @@ impl DriverProcessHost {
         if self.is_input_program(path) {
             return true;
         }
+        if self.is_guest_exe_program(path) {
+            return true;
+        }
         let mine = self
             .exe_fingerprint
             .get_or_init(|| Self::fingerprint(&self.exe));
@@ -334,6 +339,33 @@ impl DriverProcessHost {
         match (
             std::fs::canonicalize(path),
             std::fs::canonicalize(input),
+        ) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// Whether `path` denotes the executable name this run
+    /// gave the guest (`--guest-exe-path`). A spawn naming
+    /// it is the guest re-executing itself under the name
+    /// it reads from `current_exe()` -- in a measured run
+    /// the file at that path is the native binary the
+    /// harness built, so starting it as itself would hand
+    /// the child to the oracle instead of interpreting it;
+    /// the invocation takes the `is_self_program`
+    /// treatment (the nested run replays the same guest
+    /// exe path, so the child's own `current_exe()` agrees).
+    fn is_guest_exe_program(&self, path: &std::path::Path) -> bool {
+        let Some(exe) = &self.guest_exe_path else {
+            return false;
+        };
+        let exe = std::path::Path::new(exe);
+        if path == exe {
+            return true;
+        }
+        match (
+            std::fs::canonicalize(path),
+            std::fs::canonicalize(exe),
         ) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,

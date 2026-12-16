@@ -12857,3 +12857,46 @@ no kernel movement is claimed.
 
 vec_push_sum_s remains above the gate, the
 standing performance debt, unchanged in kind.
+
+
+## 2026-12-16 — pass 125 (the guest's executable identity in measured runs)
+
+A measured run now names the guest's executable:
+the subset runner hands the driver the native
+run's binary — the file the native side builds
+into the shared attempt directory — as the guest
+exe path, so the guest's `std::env::current_exe()`
+answers with the path its native counterpart runs
+under, and the files that belong to that binary
+(its `.pdb` beside it on Windows) are the ones the
+guest finds there. Until now the answer was the
+driver process's own executable path, a different
+file in a different directory, and a guest
+checking its own binary's companions failed on a
+program that was not at fault. The process host's
+self-child judgement learns the same name: a
+guest re-executing itself under the name
+`current_exe()` returns is interpreted from the
+same source, with the exe path replayed to the
+child, rather than starting the file at that
+path — in a measured run that file is the native
+binary the harness built.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 124 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.18 s | 12.51 s | 2.09x |
+| matmul_kernel | 5.350 s | 10.38 s | 10.58 s | 1.98x |
+| loop_sum_s | 0.189 s | 0.36 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.36 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.78 s | 2.80x |
+| string_concat_s | 0.267 s | 0.31 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
