@@ -393,6 +393,36 @@ impl<'a> Interpreter<'a> {
                             other => other,
                         },
                     }
+                } else if matches!(value, Value::Enum { .. }) {
+                    // A named aggregate's clone clones each
+                    // field with the field's own tag, the
+                    // discipline `clone_typed_aggregate`
+                    // applies to the same value as a container
+                    // element: a counted field moves its
+                    // count, a boxed field re-boxes, a field
+                    // with a collected `Clone` body runs it.
+                    // The plain copy this arm used to keep
+                    // duplicated every owned field without
+                    // acquiring it, so the two copies' drops
+                    // released the same counted allocation
+                    // twice -- the second drop dereferenced a
+                    // handle the first drop had freed. A
+                    // shape the typed clone does not cover
+                    // keeps the copy.
+                    let source_ref = match arg {
+                        Value::Ref(target) => Some(target.clone()),
+                        _ => None,
+                    };
+                    match self.clone_typed_aggregate(
+                        frames,
+                        &value,
+                        source_ref.as_ref(),
+                        self_ty,
+                        receiver_glue,
+                    )? {
+                        Some(cloned) => cloned,
+                        None => value,
+                    }
                 } else {
                     value
                 };
