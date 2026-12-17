@@ -1315,6 +1315,39 @@ impl<'a> Interpreter<'a> {
     /// the old value. `None` when the span is not exactly
     /// one leaf's span under the layout, leaving the
     /// per-byte splice to judge the write.
+    /// Give an unwritten slot under a sequence or field
+    /// layout the layout's element form, every element
+    /// unwritten, so a byte write proceeds into it. The
+    /// scalar case already treats an unwritten slot as zero
+    /// storage for the byte being written (see
+    /// `splice_storage_byte`); an aggregate being filled
+    /// span by span -- a byte construction filling a whole
+    /// aggregate field, a vector type's array field inside
+    /// its skeleton -- is the same shape one level up, and
+    /// the elements the fill has not reached stay unwritten
+    /// rather than becoming observed zeros. An ADT layout
+    /// keeps the unwritten decline: its skeleton's variant
+    /// is the construction's own choice (see
+    /// `construct_from_bytes`), not the layout's.
+    fn materialize_unwritten_aggregate(
+        &self,
+        slot: &mut Value,
+        layout: &ByteLayout,
+    ) {
+        if !matches!(slot, Value::Uninit) {
+            return;
+        }
+        match layout {
+            ByteLayout::Seq(_, _, count) => {
+                *slot = Value::Tuple(vec![Value::Uninit; *count]);
+            }
+            ByteLayout::Fields(fields, _) => {
+                *slot = Value::Tuple(vec![Value::Uninit; fields.len()]);
+            }
+            _ => {}
+        }
+    }
+
     fn replace_storage_span(
         &self,
         slot: &mut Value,
@@ -1322,6 +1355,7 @@ impl<'a> Interpreter<'a> {
         pos: usize,
         bytes: &[u8],
     ) -> Option<Result<(), ByteVerdict>> {
+        self.materialize_unwritten_aggregate(slot, layout);
         match layout {
             ByteLayout::Scalar(kind) => {
                 if pos != 0 || bytes.len() != kind.width() {
@@ -1576,8 +1610,9 @@ impl<'a> Interpreter<'a> {
     /// `splice_scalar_storage_byte` already keeps: a buffer
     /// being filled byte by byte is written whole before it is
     /// read, so the bytes the fill has not reached are never
-    /// observed. An unwritten aggregate has no storage to
-    /// splice into and is left to the existing path.
+    /// observed. An unwritten aggregate under a sequence
+    /// or field layout takes the layout's element form
+    /// first (see `materialize_unwritten_aggregate`).
     fn splice_storage_byte(
         &self,
         slot: &mut Value,
@@ -1585,6 +1620,7 @@ impl<'a> Interpreter<'a> {
         pos: usize,
         byte: u8,
     ) -> Option<Result<(), ByteVerdict>> {
+        self.materialize_unwritten_aggregate(slot, layout);
         match layout {
             ByteLayout::Scalar(kind) => {
                 if pos >= kind.width() {
@@ -6860,6 +6896,26 @@ impl<'a> Interpreter<'a> {
         if let Some(pair) = self.target_birth(frames, target) {
             return Some(pair);
         }
+        // A value-carried fat reference (a `&str` or
+        // `&[u8]` argument's data, carried as the value
+        // itself rather than as a place) has no birth
+        // type from its target, but its base value's own
+        // form denominates it when the base is a tuple of
+        // plain byte scalars: the byte array of the
+        // tuple's length, the same denomination an
+        // element block of plain byte scalars takes (see
+        // `foreign_elem_block_birth`). An aggregate-wrapped
+        // unit is an element in its own right and keeps
+        // the decline, as there.
+        if let Resolved::Value(value, projection) = target {
+            let Value::FatRef { base, .. } = value else {
+                return None;
+            };
+            if let Some(birth) = Self::byte_tuple_birth(base) {
+                return Some((birth, projection.as_slice()));
+            }
+            return None;
+        }
         let Resolved::Alloc { id, projection } = target else {
             return None;
         };
@@ -6931,6 +6987,36 @@ impl<'a> Interpreter<'a> {
         // and keeps the birth: a recorded remainder, priced
         // as the byte stream its form names.)
 
+        Some(Ty::Array(
+            Box::new(Ty::Uint(UintTy::U8)),
+            items.len() as u64,
+        ))
+    }
+
+    /// The byte-array birth a tuple of plain byte scalars
+    /// denominates: the array of the tuple's length over
+    /// `u8`. The units must be plain scalars in byte
+    /// range -- the form byte storage's elements take;
+    /// an aggregate-wrapped unit, however small its
+    /// payload, is an element in its own right and
+    /// denominates nothing here (the judgement
+    /// `foreign_elem_block_birth` makes for element
+    /// blocks, applied to a value-carried base).
+    fn byte_tuple_birth(base: &Value) -> Option<Ty> {
+        let Value::Tuple(items) = base else {
+            return None;
+        };
+        if items.is_empty() || !items.iter().all(Self::byte_like_unit) {
+            return None;
+        }
+        if !items.iter().all(|item| {
+            matches!(
+                item,
+                Value::Uint(_) | Value::Int(_) | Value::Bool(_)
+            )
+        }) {
+            return None;
+        }
         Some(Ty::Array(
             Box::new(Ty::Uint(UintTy::U8)),
             items.len() as u64,
@@ -7214,12 +7300,16 @@ impl<'a> Interpreter<'a> {
     /// ordinary borrow is the birth type — and the access
     /// must fit inside the birth storage from the prefix's
     /// position. A
-    /// denomination step (`RefProj::View`) anywhere in the
-    /// projection keeps the decline for the prefix case: the
-    /// steps around it were formed against the view's type,
-    /// whose pricing the birth walk cannot reproduce, so such
+    /// denomination step (`RefProj::View`) in the projection
+    /// keeps the decline for the prefix case: the steps
+    /// around it were formed against the view's type, whose
+    /// pricing the birth walk cannot reproduce, so such
     /// accesses (a reference extracted from a transmuted view
-    /// and used elsewhere) keep the ordinary structural path.
+    /// and used elsewhere) keep the ordinary structural
+    /// path. The exception is a trailing denomination step
+    /// naming the accessing type itself, which contributes
+    /// no offset and names the access's own extent (see the
+    /// prefix case below).
     /// For a reference to the storage root itself the prefix
     /// is empty and the tail is the whole projection.
     fn foreign_span(
@@ -7234,8 +7324,8 @@ impl<'a> Interpreter<'a> {
         let projection: &[RefProj] = match target {
             Resolved::Place { projection, .. }
             | Resolved::Static { projection, .. }
-            | Resolved::Alloc { projection, .. } => projection,
-            Resolved::Value(..) => return None,
+            | Resolved::Alloc { projection, .. }
+            | Resolved::Value(_, projection) => projection,
         };
         let tail_len = place
             .projection
@@ -7264,14 +7354,24 @@ impl<'a> Interpreter<'a> {
             // the birth type's layouts, the tail through the
             // accessing type, and the access must fit inside
             // the birth storage from the prefix's position. A
-            // denomination step (`RefProj::View`) anywhere in
-            // the projection keeps the decline: the steps
-            // around it were formed against the view's type,
-            // whose pricing the birth walk cannot reproduce.
-            if projection
-                .iter()
-                .any(|s| matches!(s, RefProj::View(_)))
-            {
+            // denomination step (`RefProj::View`) in the
+            // projection keeps the decline: the steps around
+            // it were formed against the view's type, whose
+            // pricing the birth walk cannot reproduce. The
+            // one exception is a trailing denomination step
+            // naming the accessing type itself: a pointer
+            // formed at a position inside the birth storage
+            // and cast to the type this access dereferences
+            // (an array element pointer cast to the vector
+            // type a load reads through, the `_mm256_load`
+            // shape) records exactly that step last, and it
+            // contributes no offset of its own -- the steps
+            // before it price through the birth type, and
+            // the pointee it names is the access's own
+            // extent, which the fit check below prices.
+            if projection.iter().enumerate().any(|(i, step)| {
+                matches!(step, RefProj::View(view) if !(i + 1 == projection.len() && view == access_root))
+            }) {
                 return None;
             }
             if !matches!(access_root, Ty::Adt(_) | Ty::Tuple(_)) {
@@ -9592,7 +9692,21 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let size = value_size;
-        let root = self.target_root_value(frames, target)?;
+        // A value-carried fat reference's root value is
+        // its base: the pointee the reference denotes is
+        // the value itself (see `foreign_target_birth`).
+        // Any other target's root comes from its storage.
+        let root = match target {
+            Resolved::Value(value, _)
+                if matches!(value, Value::FatRef { .. }) =>
+            {
+                let Value::FatRef { base, .. } = value else {
+                    unreachable!()
+                };
+                (**base).clone()
+            }
+            _ => self.target_root_value(frames, target)?,
+        };
         if self.foreign_root_holds_typed(frames, target, &root, &birth, &place_ty) {
             return None;
         }

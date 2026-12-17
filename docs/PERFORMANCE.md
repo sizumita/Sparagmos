@@ -14104,6 +14104,87 @@ matmul_kernel_s: 338 330 328 323 356
 vec_push_sum_s: 792 796 793 799 791
 string_concat_s: 303 302 303 300 294
 
+## 2026-12-18 — pass 141 (a vector load through a cast byte pointer is the byte view's to serve)
+
+`tests/run-make/crate-loading-multiple-candidates`
+and `tests/run-make/duplicate-dependency` stopped
+at `type mismatch in assignment: expected
+Adt("std::arch::x86_64::__m256i"), found unsigned
+integer`, inside `std::arch::x86_64::_mm256_load_si256`
+on the teddy search's haystack loads. The load's
+dereference reads through a pointer formed at a
+position inside byte storage and cast to the vector
+type; three declines in the foreign byte view
+compounded, and the ordinary structural read
+answered with the byte at the position instead.
+
+The stored projection of such a pointer ends in the
+denomination step the cast recorded, and the span
+pricing declined any projection carrying one. It
+now admits the one denomination step that prices
+itself: a trailing step naming the accessing type,
+which contributes no offset and names the access's
+own extent, so the prefix prices through the birth
+type and the fit check prices the pointee. With the
+span priced, the byte construction spliced the
+gathered bytes into the vector skeleton, whose
+single field is an array held unwritten, and the
+splice declined an unwritten aggregate; an
+unwritten slot under a sequence or field layout now
+takes the layout's element form, every element
+unwritten — the aggregate form of the zero-storage
+convention the scalar splice already keeps. Over a
+haystack carried as a value (a `&str` argument's
+data, the shape the recipes' stderr matching
+presents), the load's target is the value itself,
+and the view refused value targets at every gate;
+a fat reference's base that is a tuple of plain
+byte scalars now denominates the byte array of its
+length — the denomination an element block of
+plain byte scalars already takes — the target's
+projection prices like any other target kind's, and
+the root value is the base itself.
+
+Both records leave the type-mismatch bucket: each
+recipe now runs to its output assertions and fails
+there (`recipe failed under sparagmos`), the
+recipe-output family, not this one. Two sibling
+shapes keep the stop and are recorded here as the
+remainders: a vector load over a constant byte
+string (the literal's static has no recorded birth
+type), and a load whose pointer resolves to a
+direct index into a modelled `String` value (the
+span pricing over a collection's own value is the
+MIR-sysroot configuration's, by the standing
+decline). Under the MIR sysroot the value-carried
+shape likewise presents through the allocation
+model and keeps its stop there.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 139 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.99 s | 12.31 s | 2.06x |
+| matmul_kernel | 5.350 s | 10.11 s | 10.46 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.74x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.10x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12368 12299 12309
+matmul_kernel: 10460 10351 10527
+loop_sum_s: 667 324 328 328 331
+matmul_kernel_s: 344 340 338 342 335
+vec_push_sum_s: 796 794 790 785 787
+string_concat_s: 312 295 295 295 304
+
 ## 2026-12-18 — pass 142 (`Iterator::size_hint` serves the adapter kinds it used to default)
 
 Five run-make records —
