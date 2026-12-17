@@ -13454,3 +13454,96 @@ loop_sum_s: 336 331 330 333 328
 matmul_kernel_s: 333 331 336 335 335
 vec_push_sum_s: 769 768 776 773 764
 string_concat_s: 298 311 322 296 296
+
+## 2026-12-17 — pass 135 (the modelled clone of a named aggregate clones its fields)
+
+The four records pass 134 left at a
+dereference of a reference into a freed
+allocation stood on one disagreement in the
+modelled `Clone`: the clone of a named
+aggregate kept the plain value copy.
+
+A `Clone::clone` call with no converted body
+is served by the model's clone
+(`clone_modelled_value`). For a tuple, an
+array, a closure, a `Vec` or a `Box` pointee
+the model clones each part with the part's
+own tag — a counted part moves its count, a
+boxed part re-boxes, a part with a collected
+`Clone` body runs it. A named aggregate (a
+struct value under its own tag) fell through
+every one of those arms to the plain copy:
+each owned field was duplicated without being
+acquired. In the recipes the value is
+`regex_automata::meta::regex::RegexInfo`,
+whose fields hold the shared `Arc` of the
+regex configuration: the clone duplicated the
+handle at count 1, the source copy's drop
+released the count to zero and freed the
+allocation, and the clone's own drop then
+released the handle again — the second
+release's count read is the dereference into
+the freed allocation all four records
+stopped on (measured on
+`pass-linker-flags`: the allocation's whole
+history is one handle birth, the one clone,
+and two strong releases from the two parent
+aggregates' drops, with no increment ever
+recorded).
+
+The modelled clone now routes a named
+aggregate value through the typed aggregate
+clone (`clone_typed_aggregate`) — the same
+discipline the container-element routes
+already applied to the same value as an
+element, where each field clones under its
+recorded field tag — and keeps the plain
+copy only for a shape that clone does not
+cover. The freed-dereference judgement is
+untouched: a handle genuinely minted twice
+over one count still stops there, pinned by
+the control guest in
+`driver_clone_aggregate_consume.rs`, whose
+three aggregate guests (an `Arc` field, a
+nested `Rc` field, a `Box` field, each cloned
+through the modelled `Cloned` adapter) fail
+on the base with the freed-allocation stop
+and run native-exact with this pass.
+
+All four records clear the freed-allocation
+stop. The three linker-flag recipes now run
+their recipes to the end and fail on their
+own output assertions (`rmake.rs:28`,
+`rmake.rs:78` and `rmake.rs:43` respectively)
+— the nested compiler's output the recipes
+match against diverges downstream, a
+different family. `weird-output-filenames`
+advances to a `DerefMut` stop on
+`regex_automata::util::pool::PoolGuard` —
+also a different family, recorded here, not
+this pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 134 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.28 s | 12.19 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.55 s | 10.23 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.70x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.32 s | 1.60x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.77 s | 2.77x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12188 12337 12187
+matmul_kernel: 10229 10130 10285
+loop_sum_s: 326 322 322 321 323
+matmul_kernel_s: 329 317 321 317 325
+vec_push_sum_s: 768 803 772 805 767
+string_concat_s: 298 293 293 293 293
