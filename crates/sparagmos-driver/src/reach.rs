@@ -1910,6 +1910,40 @@ fn consumer_instance_needs_body(
         };
         return !as_mut_view_served(ty);
     }
+    // `Deref::deref` / `DerefMut::deref_mut`: the builtins
+    // serve an enumerated list of receiver shapes (see
+    // `deref_self_served` / `deref_mut_self_served`). Any
+    // other `Self` type -- a foreign crate's guard above
+    // all (regex-automata's `PoolGuard`, whose `deref_mut`
+    // projects the pooled value out of the guard's own
+    // fields, is the measured case) -- has an impl body
+    // that means something no model computes, and the
+    // builtin stops the call outright, so the instance
+    // body is the only faithful execution and must be
+    // collected (conversion binds it in place of the
+    // builtin, exactly as for `AsRef`; for `Deref` the
+    // converter's value-demand pre-emption already passes
+    // a guest `Self` through to the body the same way).
+    // The `Self` type is the call's first generic
+    // argument.
+    if matches!(
+        canonical,
+        "std::ops::Deref::deref" | "core::ops::Deref::deref"
+    ) {
+        let Some(GenericArgKind::Type(ty)) = args.0.first() else {
+            return false;
+        };
+        return !deref_self_served(ty);
+    }
+    if matches!(
+        canonical,
+        "std::ops::DerefMut::deref_mut" | "core::ops::DerefMut::deref_mut"
+    ) {
+        let Some(GenericArgKind::Type(ty)) = args.0.first() else {
+            return false;
+        };
+        return !deref_mut_self_served(ty);
+    }
     // Hash-collection iteration: the `next` / `into_iter`
     // builtins model iterator states for sequences, not a raw
     // table's control-byte walk, so hash iterator and hash
@@ -3450,6 +3484,99 @@ fn as_mut_view_served(ty: &Ty) -> bool {
                 | "std::path::PathBuf" | "std::path::Path"
                 | "std::vec::Vec" | "alloc::vec::Vec"
                 | "std::boxed::Box"
+        ),
+        Some(
+            TyKind::Param(..)
+            | TyKind::Alias(..)
+            | TyKind::RigidTy(RigidTy::Dynamic(..)),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Whether the `Deref::deref` builtin serves a call with
+/// this `Self` type: the Stable MIR counterpart of the
+/// `Builtin::Deref` dispatch in sparagmos-interp, judged
+/// structurally. The dispatch serves an enumerated list of
+/// receiver shapes -- the string-like owning types, `Vec`,
+/// `Cow`, the refcount handles, the cell and lock guards,
+/// the one-field wrappers (`Pin`, `ManuallyDrop`,
+/// `ThinBox`, `AssertUnwindSafe`), `SmallVec` -- plus
+/// references themselves. A `Self` type this judgement
+/// cannot see into (a parameter, a projection, a `dyn`
+/// receiver) keeps the builtin, as in `as_ref_view_served`.
+fn deref_self_served(ty: &Ty) -> bool {
+    match guarded_ty_kind(ty) {
+        Some(TyKind::RigidTy(RigidTy::Ref(..))) => true,
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => matches!(
+            def.name().as_str(),
+            "std::string::String" | "alloc::string::String"
+                | "std::path::PathBuf"
+                | "std::ffi::OsString"
+                | "std::ffi::CString"
+                | "std::borrow::Cow" | "alloc::borrow::Cow"
+                | "std::vec::Vec" | "alloc::vec::Vec"
+                | "smallvec::SmallVec"
+                | "std::boxed::Box" | "alloc::boxed::Box"
+                | "std::boxed::ThinBox" | "alloc::boxed::ThinBox"
+                | "std::rc::Rc" | "alloc::rc::Rc"
+                | "std::sync::Arc" | "alloc::sync::Arc"
+                | "std::cell::Ref" | "core::cell::Ref"
+                | "std::cell::RefMut" | "core::cell::RefMut"
+                | "std::sync::MutexGuard"
+                | "std::sync::RwLockReadGuard"
+                | "std::sync::RwLockWriteGuard"
+                | "std::sync::MappedMutexGuard"
+                | "std::sync::MappedRwLockReadGuard"
+                | "std::sync::MappedRwLockWriteGuard"
+                | "std::sync::nonpoison::MappedMutexGuard"
+                | "std::sync::nonpoison::MappedRwLockReadGuard"
+                | "std::sync::nonpoison::MappedRwLockWriteGuard"
+                | "std::pin::Pin" | "core::pin::Pin"
+                | "std::mem::ManuallyDrop" | "core::mem::ManuallyDrop"
+                | "std::panic::AssertUnwindSafe"
+                | "core::panic::AssertUnwindSafe"
+        ),
+        Some(
+            TyKind::Param(..)
+            | TyKind::Alias(..)
+            | TyKind::RigidTy(RigidTy::Dynamic(..)),
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Whether the `DerefMut::deref_mut` builtin serves a
+/// call with this `Self` type: the mutable counterpart of
+/// `deref_self_served`, mirroring the `Builtin::DerefMut`
+/// dispatch in sparagmos-interp -- the same enumerated
+/// shapes minus the read-only ones (`PathBuf`, `Cow`,
+/// `Ref`, the read guards), which have no arm there.
+fn deref_mut_self_served(ty: &Ty) -> bool {
+    match guarded_ty_kind(ty) {
+        Some(TyKind::RigidTy(RigidTy::Ref(..))) => true,
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => matches!(
+            def.name().as_str(),
+            "std::string::String" | "alloc::string::String"
+                | "std::ffi::OsString"
+                | "std::ffi::CString"
+                | "std::vec::Vec" | "alloc::vec::Vec"
+                | "smallvec::SmallVec"
+                | "std::boxed::Box" | "alloc::boxed::Box"
+                | "std::boxed::ThinBox" | "alloc::boxed::ThinBox"
+                | "std::rc::Rc" | "alloc::rc::Rc"
+                | "std::sync::Arc" | "alloc::sync::Arc"
+                | "std::cell::RefMut" | "core::cell::RefMut"
+                | "std::sync::MutexGuard"
+                | "std::sync::RwLockWriteGuard"
+                | "std::sync::MappedMutexGuard"
+                | "std::sync::MappedRwLockWriteGuard"
+                | "std::sync::nonpoison::MappedMutexGuard"
+                | "std::sync::nonpoison::MappedRwLockWriteGuard"
+                | "std::pin::Pin" | "core::pin::Pin"
+                | "std::mem::ManuallyDrop" | "core::mem::ManuallyDrop"
+                | "std::panic::AssertUnwindSafe"
+                | "core::panic::AssertUnwindSafe"
         ),
         Some(
             TyKind::Param(..)

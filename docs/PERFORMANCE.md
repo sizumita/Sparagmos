@@ -13547,3 +13547,101 @@ loop_sum_s: 326 322 322 321 323
 matmul_kernel_s: 329 317 321 317 325
 vec_push_sum_s: 768 803 772 805 767
 string_concat_s: 298 293 293 293 293
+## 2026-12-17 — pass 136 (foreign `Deref` / `DerefMut` impls run their bodies)
+
+The one record pass 135 left at a
+`DerefMut` stop — `weird-output-filenames`,
+on `regex_automata::util::pool::PoolGuard`
+— stood on the deref claims: the `Deref` /
+`DerefMut` builtins serve an enumerated
+list of receiver shapes (the string-like
+owning types, `Vec`, `Cow`, the refcount
+handles, the cell and lock guards, the
+one-field wrappers, `SmallVec`), and the
+reach walk collected no body for any other
+`Self`, so a foreign guard's deref reached
+the dispatch with no body to bind and
+stopped at its fallthrough. The guard's own
+`deref_mut` projects the pooled value out
+of the guard's fields — semantics no
+enumerated model computes.
+
+The reach walk now judges the two calls the
+way it already judges `AsRef`, `Index` and
+`From`: new arms in
+`consumer_instance_needs_body` demand the
+instance body whenever the call's `Self`
+type is not one the dispatch serves, judged
+by `deref_self_served` /
+`deref_mut_self_served`, the structural
+Stable MIR counterparts of the two
+dispatches (the mutable list omits the
+read-only shapes — `PathBuf`, `Cow`, `Ref`,
+the read guards — which have no `DerefMut`
+arm). Modelled receivers keep the builtin
+exactly as before; neither dispatch
+changes. For `Deref` the converter's
+value-demand pre-emption already passed a
+guest `Self` through to a collected body;
+the demand now fires on direct calls as
+well. For `DerefMut` no pre-emption stood
+between the demand and the binding.
+
+The regression battery is
+`driver_deref_foreign.rs`: the three-crate
+shape (a dependency rlib holding a
+`PoolGuard` and a `BoxGuard` over a pooled
+value, a support rlib whose bodies read and
+mutate through the guards, a main crate
+calling the support library). On the base
+it fails with the record's own stop
+(`DerefMut::deref_mut for
+guard_holder::PoolGuard<guard_holder::Cache>
+is not runtime-supported`); with this pass
+it runs native-exact, and the modelled
+receivers through the same route (`String`,
+`Vec`, `Box`) are unchanged. The
+neighbouring batteries
+(`driver_asref_foreign`, `driver_index_foreign`,
+`driver_from_foreign`, `driver_from_scalar_cast`,
+`driver_assign_deref_denom`,
+`driver_bodyform_retire`,
+`driver_handle_consume`,
+`driver_rc_str_deref`,
+`driver_clone_aggregate_consume`) all pass.
+
+`weird-output-filenames` clears the
+`DerefMut` stop. It now stops at
+`unsupported terminator: Drop` — the
+drop-terminator family, a different
+mechanism, recorded here, not this pass. A
+survey of the settled official run's
+reasons found no other record stopping at
+the `Deref` / `DerefMut` runtime decline:
+at this stage of the chain the family is
+this one record.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 135 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.19 s | 12.13 s | 2.03x |
+| matmul_kernel | 5.350 s | 10.23 s | 10.23 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.72x |
+| matmul_kernel_s | 0.201 s | 0.32 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.77 s | 2.75x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.13x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 11970 12132 12269
+matmul_kernel: 10385 10213 10227
+loop_sum_s: 320 328 355 325 325
+matmul_kernel_s: 327 326 348 332 337
+vec_push_sum_s: 770 777 768 767 767
+string_concat_s: 302 302 299 296 301
