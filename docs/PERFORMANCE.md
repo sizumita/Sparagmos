@@ -13756,3 +13756,121 @@ loop_sum_s: 327 323 321 321 325
 matmul_kernel_s: 327 325 327 328 334
 vec_push_sum_s: 801 796 790 784 783
 string_concat_s: 292 300 303 292 300
+## 2026-12-17 — pass 138 (functions behind dispatch statics walk their chains)
+
+Five run-make records — the linker-flag
+recipes (`rust-lld`, `rust-lld-custom-target`,
+`rust-lld-x86_64-unknown-linux-gnu`) and
+`crate-loading-multiple-candidates` and
+`const-trait-stable-toolchain` — converged
+on one stop: `Call to
+memchr::arch::x86_64::avx2::memchr::One::is_available
+(no converted body)`. The call sits in
+memchr's `unsafe_ifunc!` resolver:
+`memchr_raw` holds a `static FN: AtomicPtr<()>`
+whose initial value is the resolver fn
+`detect`, and `detect` — referenced by no
+call anywhere, only by that constant — is
+the only caller of the per-architecture
+`is_available` probes.
+
+The mechanism was in the constant-function
+pass's contract with the fixpoint rounds.
+Conversion of `memchr_raw` materializes the
+`FnDef` constant in the static's initializer
+allocation; `collect_const_fn_instances`
+converts `detect`'s body from that mention;
+but the fixpoint rounds extended the reach
+walk with the constant-function bodies only
+under the MIR-std configuration. The stated
+premise — the entries behind such constants
+keep the builtin model and are never
+executed — holds for the entries a model
+claims (the `RawWakerVTable` entries are the
+canonical case) and fails for an unclaimed
+entry: `detect` has no model, its body is
+what the interpreter executes through the
+materialized pointer, and its callees were
+demanded by nobody. A miniature against the
+real memchr crate stopped one level deeper,
+at `std_detect::detect::cache::test` — the
+probe's own callee, stranded the same way;
+the fix completes that chain too.
+
+The fix: `collect_const_fn_instances`
+returns each converted body with its
+definition name, and the fixpoint rounds
+(and the alias sources) take the bodies no
+builtin model claims — judged by the same
+registry lookup the walk's pre-emption uses
+— in every configuration; under a MIR
+sysroot all of them join, as before.
+Claimed entries are untouched: no dispatch
+changes, no model changes.
+
+The regression battery is
+`driver_const_fn_dispatch.rs`: a dependency
+rlib holding the dispatch static, its
+resolver, and the probe / search fns only
+the resolver names; a support rlib whose
+body calls in; a guest main asserting the
+search results. On the base it fails with
+the records' own stop shape (`Call to
+dispatch_holder::Probe::is_available (no
+converted body)`); with this pass it runs
+native-exact. The neighbouring batteries
+(`driver_deref_foreign`, `driver_asref_foreign`,
+`driver_index_foreign`, `driver_from_foreign`,
+`driver_from_scalar_cast`,
+`driver_assign_deref_denom`,
+`driver_bodyform_retire`,
+`driver_handle_consume`,
+`driver_rc_str_deref`,
+`driver_clone_aggregate_consume`,
+`driver_waker_retire`, `driver_consts`,
+`driver_const_static_identity`,
+`driver_dyn_forwarding`,
+`driver_dyn_any_retire`,
+`driver_erased_consts`,
+`driver_instance_const`,
+`driver_anon_const_symbol`,
+`driver_assign_const_denom`) all pass.
+
+All five records clear the `is_available`
+stop (single-record repros, default
+configuration). Four now stop at
+`unsupported terminator: Drop` — the
+drop-terminator family, a different
+mechanism, recorded here, not this pass.
+`crate-loading-multiple-candidates` stops
+in conversion at a type mismatch in
+assignment (`expected Adt("std::arch::x86_64::__m256i"),
+found unsigned integer`) — the SIMD vector
+denomination family, also a different
+mechanism. The expected flip-diff outcome
+for the five is MOVED only.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 136 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.13 s | 12.24 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.23 s | 10.46 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.72x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.74 s | 2.66x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12236 12121 12709
+matmul_kernel: 10427 10542 10463
+loop_sum_s: 327 332 328 325 326
+matmul_kernel_s: 329 329 329 319 320
+vec_push_sum_s: 750 748 741 743 743
+string_concat_s: 294 297 327 298 294

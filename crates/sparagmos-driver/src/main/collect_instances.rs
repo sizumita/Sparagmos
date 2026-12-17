@@ -1316,7 +1316,12 @@ pub(crate) fn collect_const_closure_instances(
 /// the only mention, recorded by conversion itself (see
 /// `Converter::const_fn_mentions`), and constant evaluation has
 /// already resolved each mention to its monomorphic instance,
-/// so this pass converts exactly those instances. Routing and
+/// so this pass converts exactly those instances. The
+/// converted bodies are returned with their definition names:
+/// a caller deciding whether a body joins the reachability
+/// walk has to tell the entries a builtin model claims (their
+/// bodies are never executed) from the ones the interpreter
+/// executes through the materialized pointer. Routing and
 /// accounting mirror the constant-closure pass: a deferred
 /// (generic-context) local definition is accounted in the
 /// shared demand state, a local definition outside a generic
@@ -1332,7 +1337,7 @@ pub(crate) fn collect_const_fn_instances(
     local_defs: &sparagmos_mir::FastSet<rustc_public::DefId>,
     collected: &sparagmos_mir::FastSet<sparagmos_mir::DefId>,
     state: &mut InstanceDemandState,
-) -> Vec<rustc_public::mir::Body> {
+) -> Vec<(String, rustc_public::mir::Body)> {
     let InstanceDemandState {
         seen,
         unresolved_seen: _,
@@ -1355,7 +1360,7 @@ pub(crate) fn collect_const_fn_instances(
 
     let deferred_names: sparagmos_mir::FastMap<rustc_public::DefId, &str> =
         deferred.iter().map(|d| (d.def, d.name.as_str())).collect();
-    let mut converted_bodies: Vec<rustc_public::mir::Body> = Vec::new();
+    let mut converted_bodies: Vec<(String, rustc_public::mir::Body)> = Vec::new();
 
     // Converting one mentioned function's body decodes its own
     // constants, which can mention further functions; drain the
@@ -1514,7 +1519,7 @@ pub(crate) fn collect_const_fn_instances(
                 match convert_body_isolated(&mut *conv, &ibody) {
                     Ok(converted) => {
                         *taken += 1;
-                        converted_bodies.push(ibody.clone());
+                        converted_bodies.push((base_name.clone(), ibody.clone()));
                         let counts =
                             (ibody.blocks.len(), ibody.locals().len(), ibody.arg_locals().len());
                         let display = if plain_taken.insert(referenced) {

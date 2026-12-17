@@ -1135,13 +1135,13 @@ fn collect() -> ControlFlow<()> {
     let mut local_scan: Vec<rustc_public::mir::Body> = closure_seeds.clone();
     local_scan.extend(coroutine_seeds.iter().cloned());
     local_scan.extend(const_seeds.iter().cloned());
-    local_scan.extend(const_fn_seeds.iter().cloned());
+    local_scan.extend(const_fn_seeds.iter().map(|(_, body)| body.clone()));
     let mut reach_seeds = seed_bodies;
     reach_seeds.extend(instance_seeds);
     reach_seeds.extend(closure_seeds);
     reach_seeds.extend(coroutine_seeds);
     reach_seeds.extend(const_seeds);
-    reach_seeds.extend(const_fn_seeds);
+    reach_seeds.extend(const_fn_seeds.into_iter().map(|(_, body)| body));
 
     // Demand the vtable method bodies of the `dyn` values the
     // bodies scanned so far form (trait default methods reached
@@ -1395,13 +1395,29 @@ fn collect() -> ControlFlow<()> {
         local_scan.extend(new_coroutine_bodies.iter().cloned());
         local_scan.extend(new_dyn_bodies.iter().cloned());
         local_scan.extend(new_const_bodies.iter().cloned());
-        local_scan.extend(new_const_fn_bodies.iter().cloned());
+        local_scan.extend(new_const_fn_bodies.iter().map(|(_, body)| body.clone()));
         for id in &body_def_ids[ids_before..] {
             collected_ids.insert(*id);
         }
         if foreign_taken >= sparagmos_driver::reach::MAX_COLLECTED_BODIES {
             break;
         }
+        // The constant-function bodies the walk below may
+        // scan: under the MIR-std configuration all of them;
+        // under the default configuration only the ones no
+        // builtin model claims (see the note at the walk).
+        let walkable_const_fn_bodies: Vec<rustc_public::mir::Body> =
+            new_const_fn_bodies
+                .iter()
+                .filter(|(name, _)| {
+                    conv.mir_std
+                        || sparagmos_interp::builtins::lookup_qualified(
+                            &sparagmos_interp::builtins::canonical_name(name),
+                        )
+                        .is_none()
+                })
+                .map(|(_, body)| body.clone())
+                .collect();
         let mut reach_input = new_instances;
         reach_input.extend(new_closure_bodies.iter().cloned());
         reach_input.extend(new_coroutine_bodies.iter().cloned());
@@ -1418,17 +1434,22 @@ fn collect() -> ControlFlow<()> {
         // itself names (`SourceIter::as_inner` and the rest
         // of the in-place machinery) are demanded by walking
         // it here, as for the bodies of every other pass.
-        // Under the default configuration the walk is
-        // skipped: the entries behind such constants keep
-        // the builtin model there by design (the conversion
-        // pre-empts them on every route), so the bodies are
-        // never executed, and demanding their chains only
-        // puts real-layout bodies in the program where the
-        // modelled consumers' preference rules can bind
-        // them against modelled states.
-        if conv.mir_std {
-            reach_input.extend(new_const_fn_bodies.iter().cloned());
-        }
+        // Under the default configuration the walk covers
+        // only the entries no builtin model claims: a claimed
+        // entry keeps the builtin model there by design (the
+        // conversion pre-empts it on every route), so its
+        // body is never executed, and demanding its chain
+        // would only put real-layout bodies in the program
+        // where the modelled consumers' preference rules can
+        // bind them against modelled states. An unclaimed
+        // entry's body is what the interpreter executes
+        // through the materialized pointer -- the function
+        // behind a dispatch static is the standing case (a
+        // CPU-feature detection fn stored in an `AtomicPtr`
+        // by its resolver, whose callees no other body
+        // names) -- so its chain is demanded like any
+        // executed body's.
+        reach_input.extend(walkable_const_fn_bodies.iter().cloned());
         let reached = sparagmos_driver::reach::collect_reachable(
             &mut conv,
             &reach_input,
@@ -1446,9 +1467,7 @@ fn collect() -> ControlFlow<()> {
         alias_sources.extend(new_coroutine_bodies.iter().cloned());
         alias_sources.extend(new_dyn_bodies.iter().cloned());
         alias_sources.extend(new_const_bodies.iter().cloned());
-        if conv.mir_std {
-            alias_sources.extend(new_const_fn_bodies.iter().cloned());
-        }
+        alias_sources.extend(walkable_const_fn_bodies.iter().cloned());
         for ((name, body), (def_id, def_name)) in reached
             .bodies
             .into_iter()
@@ -1501,7 +1520,7 @@ fn collect() -> ControlFlow<()> {
         // for its own constant-pass conversions): scan them with
         // the closure demand too, and walk what it converts.
         let mut closure_scan = new_const_bodies.clone();
-        closure_scan.extend(new_const_fn_bodies.iter().cloned());
+        closure_scan.extend(new_const_fn_bodies.iter().map(|(_, body)| body.clone()));
         let new_closure_bodies = collect_closure_instances(
             &mut conv,
             &mut bodies,
@@ -1523,13 +1542,13 @@ fn collect() -> ControlFlow<()> {
             collected_ids.insert(*id);
         }
         alias_sources.extend(new_const_bodies.iter().cloned());
-        alias_sources.extend(new_const_fn_bodies.iter().cloned());
+        alias_sources.extend(new_const_fn_bodies.iter().map(|(_, body)| body.clone()));
         alias_sources.extend(new_closure_bodies.iter().cloned());
         if foreign_taken >= sparagmos_driver::reach::MAX_COLLECTED_BODIES {
             break;
         }
         let mut walk_seeds = new_const_bodies.clone();
-        walk_seeds.extend(new_const_fn_bodies.iter().cloned());
+        walk_seeds.extend(new_const_fn_bodies.iter().map(|(_, body)| body.clone()));
         walk_seeds.extend(new_closure_bodies.iter().cloned());
         let reached = sparagmos_driver::reach::collect_reachable(
             &mut conv,
