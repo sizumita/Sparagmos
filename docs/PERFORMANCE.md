@@ -13874,3 +13874,118 @@ loop_sum_s: 327 332 328 325 326
 matmul_kernel_s: 329 329 329 319 320
 vec_push_sum_s: 750 748 741 743 743
 string_concat_s: 294 297 327 298 294
+
+## 2026-12-17 — pass 139 (a zero byte displacement into an element block denotes its first element)
+
+`tests/run-make/weird-output-filenames`
+stopped intermittently at
+`unsupported terminator: Drop` — the
+split-off family pass 137 recorded: a
+runtime drop-glue `Fields` plan of one
+field against a stored two-element tuple
+value at an allocation root with
+projection `[ByteOffset(0), Field(0)]`,
+inside `std::ptr::drop_glue` for
+`(regex_automata::util::determinize::state::State, regex_automata::hybrid::id::LazyStateID)`.
+
+The plan was never wrong. The shim body
+drops `(*ptr).0` — the pair's first field,
+whose own glue is the one-field plan — and
+the session root is the bucket block
+allocation displaced to the element's
+bucket and stepped into its first field.
+The reading of that address is what
+split: an element of a hash table's
+bucket block is addressed by the byte
+displacement of its bucket, and the value
+projectors (`project_value_ev` and its
+borrowing mirror `project_value_ref_ev`)
+select the element at a displacement
+from the block's flat slot tuple — for
+every displacement except zero. The
+`ByteOffset` arm returned the value
+unchanged at displacement 0, so the
+field step after it read the block's
+first slot, which is the element itself:
+the one-field plan for the element's
+first field met the whole two-element
+pair. One plan node later the same
+misread surfaced as the reference-counted
+handle plan meeting the key value instead
+of its handle. Whether a run stopped
+turned on which bucket the pair landed
+in, which the guest's hash seed decides
+(`std::sys::random::hashmap_random_keys`):
+only the bucket-0 element is addressed
+at displacement 0.
+
+Both projectors now give a zero
+displacement the same element selection
+a nonzero one gets, gated the way the
+selection itself is gated (the next step
+is not an index step, the slot holds an
+aggregate) and told from a genuine tuple
+value by the declared type: a block's
+slot count never equals its element
+type's field count, while a genuine
+tuple's does, so the zero displacement
+stays the identity for a genuine tuple.
+The drop-glue field-count check itself
+is untouched: a stored value that
+genuinely disagrees with its plan still
+stops (the control test below).
+
+Per-record outcome:
+`weird-output-filenames` passes in three
+of three direct stage-3 runs with the
+fix (and shows no plan/value mismatch in
+any of them); on the base tree the same
+runs stop at the Drop about half the
+time, always at this shape. A minimal
+guest with the same shape (a one-field,
+`Rc`-carrying key and a trivial newtype
+value in a `HashMap`) failed the same
+way in about a third of runs on the base
+tree and passes sixteen of sixteen with
+the fix.
+
+Regression tests:
+`run_mode_hashmap_bucket_zero_element_drop`
+in
+`crates/sparagmos-driver/tests/driver_run/collections/hash.rs`
+— a constant-hash map whose bucket-0
+element is the shape above, deterministic
+on both trees (fails on the base tree,
+passes with the fix, and the printed
+drop count proves every destructor ran);
+and `run_mode_drop_plan_value_mismatch_still_stops`
+beside it — the control: a pair stored
+over a one-field struct's allocation and
+dropped as the struct still stops with
+the drop glue's explicit error on both
+trees (A/B verified).
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 137 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.41 s | 11.99 s | 2.00x |
+| matmul_kernel | 5.350 s | 10.45 s | 10.11 s | 1.89x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.77 s | 2.76x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 11886 11987 12158
+matmul_kernel: 10111 10116 10059
+loop_sum_s: 318 323 322 318 319
+matmul_kernel_s: 329 335 332 331 329
+vec_push_sum_s: 779 773 781 770 772
+string_concat_s: 287 298 286 295 296

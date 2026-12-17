@@ -4025,7 +4025,48 @@ pub(crate) fn project_value_ev(
             },
             RefProj::ByteOffset(disp) => {
                 if *disp == 0 {
-                    value
+                    // A zero displacement into an element block
+                    // denotes the block's first element, exactly
+                    // as a nonzero displacement denotes the
+                    // element at its offset (see the element
+                    // selection in the displaced arm below): the
+                    // block's storage is a flat tuple of slots,
+                    // whose item count the declared element type
+                    // does not share, and that mismatch is what
+                    // tells the block from a genuine tuple value
+                    // at the same address -- for a genuine tuple
+                    // the zero displacement is the identity it
+                    // is everywhere else. Without the selection
+                    // the step after this one (a field step into
+                    // the element, above all) reads the block's
+                    // first slot -- the element itself -- where
+                    // the element's own field was meant, and a
+                    // drop plan for that field meets the whole
+                    // element value.
+                    let elem = if !matches!(
+                        projection.get(step_idx),
+                        Some(RefProj::Index(_))
+                    ) {
+                        match (&value, step_base_ty.as_ref()) {
+                            (Value::Tuple(items), Some(Ty::Tuple(elem_tys)))
+                                if elem_tys.len() != items.len() =>
+                            {
+                                items
+                                    .first()
+                                    .filter(|elem| {
+                                        matches!(
+                                            elem,
+                                            Value::Enum { .. } | Value::Tuple(_)
+                                        )
+                                    })
+                                    .cloned()
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    elem.unwrap_or(value)
                 } else if *disp >= 0 {
                     // A byte-displaced pointer into an element
                     // block (an allocation's storage, whose
@@ -6028,7 +6069,37 @@ pub(crate) fn project_value_ref_ev<'a>(
                 )?));
             }
             RefProj::ByteOffset(disp) => {
-
+                // A zero displacement into an element block
+                // denotes the block's first element, as a
+                // nonzero one denotes the element at its offset
+                // (see the element-block selection in the
+                // displaced arm below); the declared type tells
+                // the block (a flat tuple of slots) from a
+                // genuine tuple value, for which the zero
+                // displacement is the identity the fall-through
+                // to the remaining steps applies.
+                if *disp == 0 && !matches!(rest.first(), Some(RefProj::Index(_))) {
+                    if let (Value::Tuple(items), Some(Ty::Tuple(elem_tys))) =
+                        (cur, step_base_ty.as_ref())
+                    {
+                        if elem_tys.len() != items.len() {
+                            if let Some(elem) = items
+                                .first()
+                                .filter(|elem| {
+                                    matches!(
+                                        elem,
+                                        Value::Enum { .. } | Value::Tuple(_)
+                                    )
+                                })
+                                .cloned()
+                            {
+                                return Ok(Cow::Owned(project_value(
+                                    elem, rest, func, place,
+                                )?));
+                            }
+                        }
+                    }
+                }
                 if *disp != 0 {
                     // A byte read through a pointer displaced into
                     // a scalar's storage, as in `project_value`:
