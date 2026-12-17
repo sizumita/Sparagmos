@@ -13645,3 +13645,114 @@ loop_sum_s: 320 328 355 325 325
 matmul_kernel_s: 327 326 348 332 337
 vec_push_sum_s: 770 777 768 767 767
 string_concat_s: 302 302 299 296 301
+
+## 2026-12-17 — pass 137 (a `Box` field no longer breaks the ADT shape judgement)
+
+The three `rust-lld` run-make records
+(`rust-lld`, `rust-lld-custom-target`,
+`rust-lld-x86_64-unknown-linux-gnu`) stopped
+at `unsupported terminator: Drop` inside
+`regex_syntax::hir::Hir`'s own drop: the
+drop glue's `Fields` plan expected two
+fields and the dropped `Hir` value held
+one — its `kind` field was missing, and the
+surviving field was its `props`.
+
+The value was formed upstream of the drop.
+The `Hir::drop` dance drains the `Vec<Hir>`
+inside a concat node's kind; the drain body
+builds its slice with `from_raw_parts` over
+the vector's buffer pointer and calls
+`iter()` on it, whose fat-to-thin `as_ptr`
+cast asks whether the fat base already
+denotes the first element or denotes the
+sequence's storage (`ptr_first_elem_value`).
+The base is the buffer pointer, ending in
+its element-0 step, so the answer turns on
+`deref_denotes_storage`, whose ADT-element
+judgement reads the element value against
+the element type's recorded shape
+(`value_matches_adt_shape`). For `Hir` that
+check failed on its `props` field: the
+declared record for `Box` carries two
+fields (the pointer and the allocator),
+but the model's box value is the pointer
+alone in a one-field aggregate — the
+allocator is a zero-sized marker the value
+form never materialises — so no modelled
+box can ever match the declared count, and
+every struct holding a `Box` field failed
+the shape check the same way. The storage
+judgement then fell back to counting the
+element's fields: a two-field element
+against a two-element slice is a
+coincidence, not a reading, and on that
+answer the cast appended a second element
+step to a base that already denoted
+element zero. The drain read the element's
+own fields as the slice's elements (the
+first drained "element" was the node's
+kind, the second its props), and the
+reconstructed node's drop stopped on the
+count.
+
+`value_matches_adt_shape` now judges `Box`
+the way it already judges `Vec`: by the
+model's own value form — the pointer, bare
+or in its one-field aggregate — instead of
+the declared field count. No soundness
+check is weakened: the shape check is the
+only change, and a drop that genuinely
+cannot be planned still stops. All three
+records now run past the drop and stop at
+the `memchr` `is_available` no-converted-body
+stop (the A1 family), measured by
+single-record stage-3 repros.
+
+Split-off, recorded here because it shares
+the headline signature but not the
+mechanism: `weird-output-filenames` still
+stops intermittently at
+`unsupported terminator: Drop` — in four
+direct stage-3 runs on this tree it passed
+once and stopped three times, always at
+the same distinct shape: a runtime
+`Fields` plan of one field against a
+stored two-element tuple value at an
+allocation root (`[ByteOffset(0),
+Field(0)]`). That plan/value denomination
+split is a separate defect family and is
+not part of this pass.
+
+Regression tests:
+`crates/sparagmos-driver/tests/driver_box_shape_drain.rs`
+— the Hir-shaped drop dance, the direct
+drain read of a variant-field vector, and
+a no-`Box` control; the first two fail on
+the base tree and all three pass with the
+fix (A/B verified).
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 136 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.13 s | 12.41 s | 2.07x |
+| matmul_kernel | 5.350 s | 10.23 s | 10.45 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.71x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.63x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12446 12407 12305
+matmul_kernel: 10448 10493 10435
+loop_sum_s: 327 323 321 321 325
+matmul_kernel_s: 327 325 327 328 334
+vec_push_sum_s: 801 796 790 784 783
+string_concat_s: 292 300 303 292 300

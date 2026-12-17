@@ -3818,6 +3818,29 @@ pub(crate) fn value_matches_adt_shape(
             Value::Enum { .. } | Value::SparseVec { .. }
         );
     }
+    if matches!(name.as_str(), "std::boxed::Box" | "alloc::boxed::Box") {
+        // The declared record carries the box's two fields
+        // (the pointer and the allocator), but the model's
+        // value is the pointer alone, bare or in the one-field
+        // aggregate a built box is stored as: the allocator
+        // is a zero-sized marker the value form never
+        // materialises, so the declared field count can
+        // never match a modelled box (the same gap the `Vec`
+        // arm above absorbs for the sparse form). A value of
+        // any other shape is not a box in this model.
+        return matches!(
+            value,
+            Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. }
+        ) || matches!(
+            value,
+            Value::Enum { fields, .. }
+                if fields.len() == 1
+                    && matches!(
+                        fields[0],
+                        Value::Ref(_) | Value::FatRef { .. } | Value::DynRef { .. }
+                    )
+        );
+    }
     let Value::Enum { variant, fields } = value else {
         return false;
     };
