@@ -1074,3 +1074,130 @@ fn run_mode_hashmap_get_with_stored_keys() {
         "string cross-map total=30\nvec cross-map total=300\n",
     );
 }
+
+// An element of a hash table's bucket block is addressed by
+// the byte displacement of its bucket, and the drop of one of
+// its fields composes that displacement with the field step.
+// Bucket 0 sits at displacement 0, where the projection used
+// to read the whole block instead of the element at it: the
+// field step after the zero displacement then read the
+// element itself (the whole pair) where the element's first
+// field was meant, and the field's drop plan -- one field,
+// for the Rc-carrying key -- met the two-element pair value
+// and stopped the drop (or, one plan node later, met the key
+// where its Rc handle was meant). The shape is what stopped
+// tests/run-make/weird-output-filenames intermittently: the
+// regex-automata cache's HashMap pair only lands in bucket 0
+// on some hash seeds. Here every key hashes to 0, so the
+// first element inserted occupies bucket 0 deterministically
+// and the rest probe forward from it; growing the table past
+// a hundred elements puts it in the layout class whose
+// bucket 0 is at displacement 0. The printed count proves
+// every destructor ran -- a drop silently skipped would
+// print less, and a drop that stops prints nothing.
+const HASHMAP_BUCKET_ZERO_DROP_SRC: &str = r#"
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+
+#[derive(PartialEq, Eq)]
+struct Key {
+    rc: Rc<Vec<u8>>,
+    tag: u32,
+}
+
+impl std::hash::Hash for Key {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u32(self.tag);
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Id(u32);
+
+#[derive(Default)]
+struct ConstHasher(u64);
+
+impl Hasher for ConstHasher {
+    fn write(&mut self, _bytes: &[u8]) {}
+    fn write_u32(&mut self, _n: u32) {}
+    fn write_u64(&mut self, _n: u64) {}
+    fn write_usize(&mut self, _n: usize) {}
+    fn finish(&self) -> u64 {
+        0
+    }
+}
+
+fn main() {
+    let mut map: HashMap<Key, Id, BuildHasherDefault<ConstHasher>> =
+        HashMap::default();
+    for i in 0..200u32 {
+        map.insert(Key { rc: Rc::new(vec![i as u8; 4]), tag: i }, Id(i));
+    }
+    map.clear();
+    println!("drops={}", DROPS.load(Ordering::SeqCst));
+}
+"#;
+
+#[test]
+fn run_mode_hashmap_bucket_zero_element_drop() {
+    run_ok(
+        "hashmap-bucket-zero-drop",
+        HASHMAP_BUCKET_ZERO_DROP_SRC,
+        "drops=200\n",
+    );
+}
+
+// The control for the bucket-zero drop above: a stored value
+// that genuinely disagrees with its drop plan's field count
+// must still stop, not run. A two-element tuple is written
+// over a one-field struct's allocation and the place is then
+// dropped as the struct; the drop glue reads the pair where
+// the struct's plan expects its single field's shape, and the
+// run ends in an explicit drop-glue error (exit 2).
+const DROP_PLAN_VALUE_MISMATCH_SRC: &str = r#"
+use std::rc::Rc;
+
+struct One {
+    rc: Rc<Vec<u8>>,
+}
+
+#[derive(Clone, Copy)]
+struct Id(u32);
+
+fn main() {
+    let b = Box::new(One { rc: Rc::new(vec![1, 2, 3]) });
+    let p = Box::into_raw(b) as *mut (One, Id);
+    unsafe {
+        std::ptr::write(p, (One { rc: Rc::new(vec![4, 5, 6]) }, Id(7)));
+        std::ptr::drop_in_place(p as *mut One);
+    }
+    println!("done");
+}
+"#;
+
+#[test]
+fn run_mode_drop_plan_value_mismatch_still_stops() {
+    let dir = temp_dir("drop-plan-value-mismatch");
+    let src_path = fixture(&dir, "case.rs", DROP_PLAN_VALUE_MISMATCH_SRC);
+    let out = run_driver(&src_path);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a genuinely mismatched drop must stop; stderr={stderr}"
+    );
+    assert!(
+        stderr.contains("drop glue"),
+        "the stop must be the drop glue's explicit error; stderr={stderr}"
+    );
+}
