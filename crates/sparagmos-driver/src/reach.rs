@@ -80,7 +80,7 @@ use rustc_public::mir::{self, AggregateKind, Operand, Rvalue, StatementKind, Ter
 use rustc_public::ty::{
     ClosureDef, GenericArgKind, GenericArgs, RigidTy, Ty, TyKind, UintTy,
 };
-use rustc_public::CrateDef;
+use rustc_public::{CrateDef, CrateDefType as _};
 
 use sparagmos_mir as sm;
 
@@ -2089,22 +2089,33 @@ fn consumer_instance_needs_body(
         };
         return !write_fmt_self_served(ty);
     }
-    // `From::from` / `Into::into` between two primitive
-    // scalar types: the builtin model serves the identity
-    // conversion and the integer-to-integer conversions
-    // (the stored value already denotes the result), but
-    // the remaining scalar pairs -- a `u8` to a `char`, a
-    // boolean to an integer, an integer to a float, a
-    // narrower float to a wider one -- are plain `as`
-    // casts in core that the model declines. Those bodies
-    // are one-line casts that collect and convert like
-    // any other instance (under a MIR sysroot the whole
+    // `From::from` / `Into::into`: the builtin model
+    // serves the identity conversion and the
+    // integer-to-integer conversions (the stored value
+    // already denotes the result), but the remaining
+    // scalar pairs -- a `u8` to a `char`, a boolean to
+    // an integer, an integer to a float, a narrower
+    // float to a wider one -- are plain `as` casts in
+    // core that the model declines. Those bodies are
+    // one-line casts that collect and convert like any
+    // other instance (under a MIR sysroot the whole
     // claim retires and they run), so for exactly those
     // pairs the instance body is the faithful execution
     // and must be collected. A scalar source with a
-    // scalar target is always core's own impl (the orphan
-    // rule leaves no other), so no modelled conversion is
-    // displaced. `From` renders its generic arguments as
+    // scalar target is always core's own impl (the
+    // orphan rule leaves no other), so no modelled
+    // conversion is displaced.
+    //
+    // The same holds for the foreign pairs (see
+    // `foreign_from_needs_body`): a conversion one
+    // side of which is a type defined outside the
+    // standard library is that crate's own impl --
+    // `From<Range<usize>>` for regex-automata's
+    // `Span` above all -- and the model's dispatch,
+    // an enumerated list of standard-library shapes,
+    // stops it at the fallthrough, so the instance
+    // body is again the only faithful execution.
+    // `From` renders its generic arguments as
     // [target, source]; `Into` (whose `Self` is the
     // source) as [source, target].
     if matches!(
@@ -2126,7 +2137,8 @@ fn consumer_instance_needs_body(
         else {
             return false;
         };
-        return scalar_cast_needs_body(target, source);
+        return scalar_cast_needs_body(target, source)
+            || foreign_from_needs_body(target, source);
     }
     let iter_arg = match canonical {
         "std::iter::Iterator::count"
@@ -2332,6 +2344,145 @@ fn scalar_cast_needs_body(target: &Ty, source: &Ty) -> bool {
     let int_pair = matches!(t, Scalar::Int(_) | Scalar::Uint(_))
         && matches!(s, Scalar::Int(_) | Scalar::Uint(_));
     !(t == s || int_pair)
+}
+
+/// Whether a `From` / `Into` conversion from `source`
+/// to `target` is a foreign implementation the
+/// conversion model does not serve (see the
+/// `From::from` arm of
+/// `consumer_instance_needs_body`): one side's head
+/// type -- leading references peeled, as the blanket
+/// reference impls forward to the pointee's impl --
+/// is an ADT defined outside the standard library,
+/// so the impl is that crate's own (the orphan rule
+/// leaves it nowhere else) and the model's dispatch,
+/// which serves an enumerated list of
+/// standard-library shapes, stops the pair at its
+/// fallthrough. The shapes the dispatch does serve
+/// for foreign-involved pairs are judged first and
+/// keep the model:
+///
+/// - the identity conversion: the reflexive impl is
+///   core's, and the model returns the value as-is;
+/// - a target among core's generic wrappers --
+///   `Box`, `Rc`, `Arc`, `Cell`, `RefCell`, `Pin` --
+///   whose `From` impls are core's own constructions
+///   for every pointee (the dispatch's box
+///   catch-all, counted-handle, cell and pin arms);
+/// - the trivial guest-struct construction the
+///   model itself performs (see `guest_struct_from`
+///   in sparagmos-interp): a foreign struct target
+///   whose single variant carries exactly one
+///   non-`PhantomData` field, filled with the
+///   source value;
+/// - the named `CompletedProcess` conversion, the
+///   one foreign pair the dispatch serves by name
+///   for the run-make recipes' process model.
+///
+/// Every other foreign-involved pair -- a core
+/// `Range` into a foreign crate's span type above
+/// all -- has its impl body as the only faithful
+/// execution.
+fn foreign_from_needs_body(target: &Ty, source: &Ty) -> bool {
+    if target == source {
+        return false;
+    }
+    if let Some(name) = from_head_adt_name(target) {
+        if matches!(
+            name.as_str(),
+            "std::boxed::Box"
+                | "alloc::boxed::Box"
+                | "std::rc::Rc"
+                | "alloc::rc::Rc"
+                | "std::sync::Arc"
+                | "alloc::sync::Arc"
+                | "std::cell::Cell"
+                | "core::cell::Cell"
+                | "std::cell::RefCell"
+                | "core::cell::RefCell"
+                | "std::pin::Pin"
+                | "core::pin::Pin"
+        ) {
+            return false;
+        }
+        if name == "run_make_support::CompletedProcess"
+            && from_head_adt_name(source)
+                == Some("std::process::Output".to_string())
+        {
+            return false;
+        }
+    }
+    if guest_struct_wrap_served(target) {
+        return false;
+    }
+    foreign_adt_ty(&peel_refs(target)) || foreign_adt_ty(&peel_refs(source))
+}
+
+/// The type with leading references peeled (the
+/// blanket `&T` / `&mut T` conversion impls forward
+/// to the pointee's impl, and the conversion model
+/// dispatches on the pointee's shape the same way).
+fn peel_refs(ty: &Ty) -> Ty {
+    let mut ty = ty.clone();
+    loop {
+        match guarded_ty_kind(&ty) {
+            Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) => {
+                ty = inner;
+            }
+            _ => return ty,
+        }
+    }
+}
+
+/// The name of the ADT at a conversion side's head
+/// (leading references peeled), when the head is an
+/// ADT at all.
+fn from_head_adt_name(ty: &Ty) -> Option<String> {
+    let peeled = peel_refs(ty);
+    match guarded_ty_kind(&peeled) {
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _))) => Some(def.name()),
+        _ => None,
+    }
+}
+
+/// Whether the conversion model itself constructs
+/// this target from the source value (see
+/// `guest_struct_from` in sparagmos-interp): a
+/// foreign struct with a single variant carrying
+/// exactly one non-`PhantomData` field.
+fn guest_struct_wrap_served(ty: &Ty) -> bool {
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty)
+    else {
+        return false;
+    };
+    if !foreign_adt_ty(ty) {
+        return false;
+    }
+    if !matches!(def.kind(), rustc_public::ty::AdtKind::Struct) {
+        return false;
+    }
+    let variants = def.variants();
+    let [variant] = variants.as_slice() else {
+        return false;
+    };
+    variant
+        .fields()
+        .into_iter()
+        .filter(|field| !phantom_data_ty(&field.ty()))
+        .count()
+        == 1
+}
+
+/// Whether `ty` is a `PhantomData` marker type.
+fn phantom_data_ty(ty: &Ty) -> bool {
+    matches!(
+        guarded_ty_kind(ty),
+        Some(TyKind::RigidTy(RigidTy::Adt(def, _)))
+            if matches!(
+                def.name().as_str(),
+                "std::marker::PhantomData" | "core::marker::PhantomData"
+            )
+    )
 }
 
 /// Whether this type is one of the core adapter types whose
