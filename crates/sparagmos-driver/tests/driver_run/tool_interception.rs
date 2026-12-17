@@ -3226,6 +3226,161 @@ fn run_mode_tool_interception_print_binds_scanned_dependencies() {
     assert_eq!(stdout, "print with dep guest ok\n", "stderr={stderr}");
 }
 
+const PRINT_LINK_ARGS_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) -> std::process::Output {
+    Command::new(rustc).args(args).output().unwrap()
+}
+
+fn assert_ordered(text: &str, needles: &[&str]) {
+    let mut at = 0;
+    for needle in needles {
+        match text[at..].find(needle) {
+            Some(pos) => at += pos + needle.len(),
+            None => panic!("missing or out-of-order {needle} in printed link args: {text}"),
+        }
+    }
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // The `-l` order of the invocation itself, CLI form
+    // (tests/run-make/pass-linker-flags): the printed link
+    // argument line names the libraries and the link-arg
+    // entries in the order they were given, rendered for
+    // the default (cc) flavor.
+    std::fs::write("empty.rs", "fn main() {}\n").unwrap();
+    let out = compile(
+        &rustc,
+        &[
+            "empty.rs",
+            "-Zunstable-options",
+            "-lstatic=l1",
+            "-llink-arg=a1",
+            "-lstatic=l2",
+            "-llink-arg=a2",
+            "-ldylib=d1",
+            "-llink-arg=a3",
+            "--print",
+            "link-args",
+        ],
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_ordered(&text, &["-ll1", "-Wl,a1", "-ll2", "-Wl,a2", "-ld1", "-Wl,a3"]);
+
+    // The same order from `#[link]` attributes in the
+    // source (the same test's attribute variant).
+    std::fs::write(
+        "attribute.rs",
+        "#![feature(link_arg_attribute)]
+
+#[link(kind = \"static\", name = \"l1\")]\n#[link(kind = \"link-arg\", name = \"a1\")]\n#[link(kind = \"static\", name = \"l2\")]\n#[link(kind = \"link-arg\", name = \"a2\")]\n#[link(kind = \"dylib\", name = \"d1\")]\n#[link(kind = \"link-arg\", name = \"a3\")]\nextern \"C\" {}\nfn main() {}\n",
+    )
+    .unwrap();
+    let out = compile(&rustc, &["attribute.rs", "--print", "link-args"]);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_ordered(&text, &["-ll1", "-Wl,a1", "-ll2", "-Wl,a2", "-ld1", "-Wl,a3"]);
+
+    // A bare-linker flavor renders link-arg entries
+    // verbatim, quoted (tests/run-make/pass-linker-flags-flavor).
+    let out = compile(
+        &rustc,
+        &[
+            "empty.rs",
+            "-Zunstable-options",
+            "-Clinker-flavor=ld",
+            "-lstatic=l1",
+            "-llink-arg=a1",
+            "-lstatic=l2",
+            "-llink-arg=a2",
+            "-ldylib=d1",
+            "-llink-arg=a3",
+            "--print",
+            "link-args",
+        ],
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_ordered(&text, &["l1", "\"a1\"", "l2", "\"a2\"", "d1", "\"a3\""]);
+
+    // A dependency's own `-l` entries, in its build's
+    // order, reach the consumer's printed line
+    // (tests/run-make/pass-linker-flags-from-dep).
+    std::fs::write("native_dep_1.rs", "pub fn f1() {}\n").unwrap();
+    std::fs::write("native_dep_2.rs", "pub fn f2() {}\n").unwrap();
+    let out = compile(&rustc, &["native_dep_1.rs", "--crate-type", "staticlib"]);
+    assert!(
+        out.status.success(),
+        "native_dep_1 build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = compile(&rustc, &["native_dep_2.rs", "--crate-type", "staticlib"]);
+    assert!(
+        out.status.success(),
+        "native_dep_2 build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write(
+        "rust_dep_flag.rs",
+        "extern \"C\" { pub fn foo(); }\npub fn f() { unsafe { foo() } }\n",
+    )
+    .unwrap();
+    let out = compile(
+        &rustc,
+        &[
+            "rust_dep_flag.rs",
+            "-Zunstable-options",
+            "-lstatic:-bundle=native_dep_1",
+            "-llink-arg=some_flag",
+            "-lstatic:-bundle=native_dep_2",
+            "--crate-type",
+            "lib",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "rust_dep_flag build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::write("main.rs", "fn main() { lib::f(); }\n").unwrap();
+    let out = compile(
+        &rustc,
+        &[
+            "main.rs",
+            "--extern",
+            "lib=librust_dep_flag.rlib",
+            "--crate-type",
+            "bin",
+            "--print",
+            "link-args",
+        ],
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_ordered(&text, &["native_dep_1", "some_flag", "native_dep_2"]);
+
+    println!("print link-args guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_print_link_args_content() {
+    let dir = temp_dir("tool-print-link-args");
+    let src = fixture(&dir, "print_link_args_guest.rs", PRINT_LINK_ARGS_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "print link-args guest ok\n", "stderr={stderr}");
+}
+
 const LS_INSPECTION_GUEST_SRC: &str = r##"
 use std::process::Command;
 

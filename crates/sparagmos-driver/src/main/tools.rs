@@ -1422,6 +1422,448 @@ fn ls_inspection_run(
     })
 }
 
+/// Whether the forwarded arguments ask for a `--print` kind
+/// whose text the real compiler computes only at its link
+/// stage: the linker argument line (`--print link-args`)
+/// and the native static library note (`--print
+/// native-static-libs`). The conversion session stops before
+/// any link stage and prints nothing for these kinds, so an
+/// invocation asking for one is served by a real-compiler
+/// run instead (see `print_inspection_run`).
+fn link_stage_print_requested(forward: &[String]) -> bool {
+    forward.windows(2).any(|w| {
+        w[0] == "--print" && (w[1] == "link-args" || w[1] == "native-static-libs")
+    })
+}
+
+/// The library name a `-l` option value names: the value's
+/// grammar is `kind[:modifiers]=name` or a bare `name`.
+/// Returns `None` for the `link-arg` kind (which names a
+/// linker argument, not a library) and for an empty name.
+fn link_option_library(value: &str) -> Option<String> {
+    let (kind, name) = match value.split_once('=') {
+        Some((kind, name)) => (kind.split(':').next().unwrap_or(""), name),
+        None => ("", value),
+    };
+    if kind == "link-arg" || name.is_empty() {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// The library names an artifact's producing invocation and
+/// source name without an `--extern` binding: its `-l`
+/// options (either spelling) and its source's `#[link]`
+/// attributes. A real rebuild of the artifact searches for
+/// these libraries, so the print inspection's closure must
+/// rebuild the recorded builds that produced them (see
+/// `print_inspection_run`).
+fn unbound_library_names(registry: &ToolRegistry, art: &ToolArtifact) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut separate_value = false;
+    for tok in &art.rustc_args {
+        if separate_value {
+            separate_value = false;
+            if let Some(name) = link_option_library(tok) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            continue;
+        }
+        if tok == "-l" {
+            separate_value = true;
+        } else if let Some(value) = tok.strip_prefix("-l") {
+            if let Some(name) = link_option_library(value) {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    let source = registry.effective_source(art);
+    let text = std::fs::read_to_string(&source).unwrap_or_default();
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("#[link(") {
+        rest = &rest[at + "#[link(".len()..];
+        let end = rest.find(')').unwrap_or(rest.len());
+        let attrs = &rest[..end];
+        if let Some(name_at) = attrs.find("name") {
+            let after = &attrs[name_at + "name".len()..];
+            if let Some(quote) = after.find('"') {
+                let value = &after[quote + 1..];
+                if let Some(close) = value.find('"') {
+                    let name = value[..close].to_string();
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Serve a `--print` invocation whose kind is computed only
+/// at the real compiler's link stage (see
+/// `link_stage_print_requested`) the way an `-Zls`
+/// inspection is served (see `ls_inspection_run`): rebuild
+/// the invocation's bound dependency closure with the real
+/// compiler into a scratch directory, then let the real
+/// compiler answer the invocation itself against the rebuilt
+/// libraries. The outcome is the real compiler's own -- its
+/// exit code and both of its streams, verbatim -- because
+/// the printed text is a function of the whole link stage
+/// (the ordered native libraries of every crate in the
+/// closure, the linker flavor's rendering of them, the
+/// failure to find a library the link must name), which no
+/// conversion session reaches.
+///
+/// The closure is the invocation's designated `--extern`
+/// closure widened with the recorded builds a member names
+/// only through a `-l` option or a `#[link]` attribute (a
+/// bundled staticlib above all): no `--extern` binds those,
+/// but a member's real build searches for them, and the
+/// scratch directory stands first on its search path, ahead
+/// of the placeholder files standing in the recipe's own
+/// directories. Every member is rebuilt replaying its
+/// producing invocation's forwarded arguments and
+/// environment, as the `-Zls` inspection replays its root's:
+/// a member's own `-l` options are part of what the printed
+/// answer reports.
+#[allow(clippy::too_many_arguments)]
+fn print_inspection_run(
+    registry: &ToolRegistry,
+    request: &sparagmos_interp::ToolRunRequest,
+    cwd: &std::path::Path,
+    input_abs: &std::path::Path,
+    edition: &Option<String>,
+    crate_name: &Option<String>,
+    sysroot: &Option<String>,
+    forward: &[String],
+    aux: &[String],
+    aux_pins: &[(std::path::PathBuf, SourceTree)],
+    top_level: &[(String, usize)],
+) -> Result<sparagmos_interp::ToolRunOutcome, String> {
+    let failure = |text: String| sparagmos_interp::ToolRunOutcome {
+        exit_code: 1,
+        stdout: Vec::new(),
+        stderr: text.into_bytes(),
+    };
+    let build_sysroot = match sysroot {
+        Some(dir) => absolutize(cwd, dir).display().to_string(),
+        None => std::env::var("SPARAGMOS_SYSROOT")
+            .unwrap_or_else(|_| env!("SPARAGMOS_BUILD_SYSROOT").to_string()),
+    };
+    let scratch =
+        std::env::temp_dir().join(format!("sparagmos-print-inspect-{}", std::process::id()));
+    if std::fs::create_dir_all(&scratch).is_err() {
+        return Ok(failure(format!(
+            "cannot create print inspection scratch directory {}\n",
+            scratch.display()
+        )));
+    }
+    register_process_scratch(&scratch);
+    let default_edition = edition.as_deref().unwrap_or("2015");
+
+    // The registry's entries in record order: a recipe
+    // builds a crate before naming it as an input, so record
+    // order is dependency order -- the order the closure
+    // rebuilds in.
+    let entries = registry.all();
+
+    // One closure member: the registry output path it stands
+    // under, the `--aux` spec its rebuild is described by
+    // (`None` while the member was gathered by name only and
+    // its spec is still to be written), and the recorded
+    // artifact itself.
+    type Member = (std::path::PathBuf, Option<String>, ToolArtifact);
+    let mut members: Vec<Member> = Vec::new();
+    // Add the designated `--extern` closure of `specs` (a
+    // bound list in `bind_artifact_with_deps` shape) to the
+    // member set: a designated spec's path is its pinned
+    // source, and the recorded entry standing at that source
+    // is the member.
+    let add_designated = |members: &mut Vec<Member>,
+                          specs: &[String],
+                          pins: &[(std::path::PathBuf, SourceTree)],
+                          top: &[(String, usize)]|
+     -> Result<(), String> {
+        let (designated, _binds) = registry.designated_aux_specs(specs, pins, top);
+        for spec_text in &designated {
+            let rest = spec_text.split_once('=').map(|(_, r)| r).unwrap_or("");
+            let pinned = rest.split(';').next().unwrap_or("");
+            let pinned_path = std::path::Path::new(pinned);
+            if members.iter().any(|(_, _, art)| {
+                art.source.as_path() == pinned_path
+                    || registry.effective_source(art).as_path() == pinned_path
+            }) {
+                continue;
+            }
+            let found = entries.iter().find(|(_, art)| {
+                art.source.as_path() == pinned_path
+                    || registry.effective_source(art).as_path() == pinned_path
+            });
+            match found {
+                Some((path, art)) => {
+                    members.push((path.clone(), Some(spec_text.clone()), cloned_artifact(art)));
+                }
+                None => {
+                    return Err(format!(
+                        "print inspection: the recorded dependency at {pinned} is not in the registry\n"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Err(text) = add_designated(&mut members, aux, aux_pins, top_level) {
+        return Ok(failure(text));
+    }
+    // Widen the closure, member by member: a member's own
+    // designated closure (a member gathered by name brings
+    // its recorded bindings with it), and the recorded
+    // builds a member names only through a `-l` option or a
+    // `#[link]` attribute. The candidate files are the ones
+    // a native library search names in the member's build
+    // directory.
+    let mut cursor = 0;
+    while cursor < members.len() {
+        let art = cloned_artifact(&members[cursor].2);
+        // The member's recorded roots, as in
+        // `ls_inspection_run`: the entries no other entry's
+        // build recorded as a dependency.
+        let mut is_dependency = vec![false; art.aux_specs.len()];
+        for (j, spec) in art.aux_specs.iter().enumerate() {
+            let deps: Vec<String> = art
+                .aux_pins
+                .get(j)
+                .and_then(|pin| registry.artifact_for_spec(spec, pin))
+                .map(|owner| owner.aux_specs.clone())
+                .unwrap_or_default();
+            for dep in &deps {
+                if let Some(k) = art.aux_specs.iter().position(|x| x == dep) {
+                    if k != j {
+                        is_dependency[k] = true;
+                    }
+                }
+            }
+        }
+        let roots: Vec<(String, usize)> = art
+            .aux_specs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !is_dependency[*i])
+            .map(|(i, spec)| (spec.split('=').next().unwrap_or("").to_string(), i))
+            .collect();
+        if let Err(text) =
+            add_designated(&mut members, &art.aux_specs, &art.aux_pins, &roots)
+        {
+            return Ok(failure(text));
+        }
+        for name in unbound_library_names(registry, &art) {
+            let candidates = [
+                format!("lib{name}.a"),
+                format!("{name}.a"),
+                format!("lib{name}.so"),
+                format!("{name}.so"),
+                name.clone(),
+            ];
+            for cand in &candidates {
+                let path = art.build_cwd.join(cand);
+                if members.iter().any(|(p, _, _)| *p == path) {
+                    continue;
+                }
+                if let Some((_, dep)) = entries.iter().find(|(p, _)| *p == path) {
+                    let dep = cloned_artifact(dep);
+                    members.push((path, None, dep));
+                }
+            }
+        }
+        cursor += 1;
+    }
+    // Write the spec of every member gathered by name only,
+    // as an inspection root's spec is written (see
+    // `ls_inspection_run`): its effective source and recorded
+    // attributes, with the dependency designations its own
+    // recorded bindings carry for the members of the closure.
+    let mut spec_texts: Vec<Option<String>> =
+        members.iter().map(|m| m.1.clone()).collect();
+    for idx in 0..members.len() {
+        if spec_texts[idx].is_some() {
+            continue;
+        }
+        let dep = cloned_artifact(&members[idx].2);
+        let mut spec_text = format!(
+            "{}={}",
+            dep.name,
+            registry.effective_source(&dep).display()
+        );
+        if let Some(edition) = &dep.edition {
+            spec_text.push_str(&format!(";edition={edition}"));
+        }
+        if let Some(crate_type) = &dep.crate_type {
+            spec_text.push_str(&format!(";crate-type={crate_type}"));
+        }
+        if carried_force_unstable(&dep.rustc_args) {
+            spec_text.push_str(";force-unstable=yes");
+        }
+        let mut is_dependency = vec![false; dep.aux_specs.len()];
+        for (j, spec) in dep.aux_specs.iter().enumerate() {
+            let deps: Vec<String> = dep
+                .aux_pins
+                .get(j)
+                .and_then(|pin| registry.artifact_for_spec(spec, pin))
+                .map(|owner| owner.aux_specs.clone())
+                .unwrap_or_default();
+            for d in &deps {
+                if let Some(k) = dep.aux_specs.iter().position(|x| x == d) {
+                    if k != j {
+                        is_dependency[k] = true;
+                    }
+                }
+            }
+        }
+        let roots: Vec<(String, usize)> = dep
+            .aux_specs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !is_dependency[*i])
+            .map(|(i, spec)| (spec.split('=').next().unwrap_or("").to_string(), i))
+            .collect();
+        let (dep_specs, _binds) =
+            registry.designated_aux_specs(&dep.aux_specs, &dep.aux_pins, &roots);
+        for dep_spec in &dep_specs {
+            let dep_rest = dep_spec.split_once('=').map(|(_, r)| r).unwrap_or("");
+            let dep_path = dep_rest.split(';').next().unwrap_or("");
+            let dep_name = dep_spec.split('=').next().unwrap_or("");
+            if members.iter().any(|(_, _, art)| {
+                registry.effective_source(art).as_path() == std::path::Path::new(dep_path)
+            }) {
+                spec_text.push_str(&format!(";need={dep_name}={dep_path}"));
+            }
+        }
+        spec_texts[idx] = Some(spec_text);
+    }
+    for (member, text) in members.iter_mut().zip(spec_texts) {
+        member.1 = text;
+    }
+    // Rebuild the closure in record order, each member
+    // replaying its producing invocation's forwarded
+    // arguments (its own `-l` options above all) and
+    // environment.
+    members.sort_by_key(|(path, _, _)| {
+        entries.iter().position(|(p, _)| p == path).unwrap_or(usize::MAX)
+    });
+    let mut previous: Vec<AuxBuilt> = Vec::new();
+    for (_, spec_text, art) in &members {
+        let spec_text = spec_text.as_deref().expect("every member's spec is written");
+        let mut spec = match parse_aux_spec(spec_text) {
+            Ok(spec) => spec,
+            Err(reason) => return Ok(failure(format!("{reason}\n"))),
+        };
+        let mut extra_args: Vec<String> = Vec::new();
+        let mut skip_next = false;
+        for token in &art.rustc_args {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if token == "--crate-type" {
+                skip_next = true;
+                continue;
+            }
+            if token.starts_with("--crate-type=") {
+                continue;
+            }
+            extra_args.push(token.clone());
+        }
+        spec.extra_args = extra_args;
+        spec.compile_envs = art
+            .compile_envs
+            .iter()
+            .map(|(name, value)| {
+                (
+                    String::from_utf8_lossy(name).into_owned(),
+                    value
+                        .as_ref()
+                        .map(|value| String::from_utf8_lossy(value).into_owned()),
+                )
+            })
+            .collect();
+        match compile_aux(
+            &build_sysroot,
+            default_edition,
+            &scratch,
+            &spec,
+            &previous,
+            &[],
+            &[],
+            Mode::Convert,
+        ) {
+            Ok(built) => previous.push(built),
+            Err(reason) => return Ok(failure(format!("{reason}\n"))),
+        }
+    }
+    // The invocation itself, answered by the real compiler:
+    // the rebuilt libraries stand first on its search path,
+    // its bound names bind the rebuilt artifacts, and every
+    // other forwarded argument stands as the guest spelled
+    // it. The consumed options the session path re-applies
+    // itself (the edition, the crate name, the sysroot) are
+    // re-applied here as the compiler's own.
+    let (_dep_specs, binds) = registry.designated_aux_specs(aux, aux_pins, top_level);
+    let rustc = std::path::Path::new(&build_sysroot).join("bin").join("rustc");
+    let mut rargs: Vec<String> = Vec::new();
+    rargs.push("-L".to_string());
+    rargs.push(format!("dependency={}", scratch.display()));
+    rargs.push("-L".to_string());
+    rargs.push(format!("native={}", scratch.display()));
+    rargs.push(input_abs.display().to_string());
+    if let Some(edition) = edition {
+        rargs.push("--edition".to_string());
+        rargs.push(edition.clone());
+    }
+    if let Some(name) = crate_name {
+        rargs.push("--crate-name".to_string());
+        rargs.push(name.clone());
+    }
+    rargs.push("--sysroot".to_string());
+    rargs.push(build_sysroot.clone());
+    for (name, source_path) in &binds {
+        let built = previous
+            .iter()
+            .find(|b| b.source.as_deref() == Some(source_path.as_str()));
+        if let Some(file) = built.and_then(|b| b.artifact.as_ref()) {
+            rargs.push("--extern".to_string());
+            rargs.push(format!("{name}={}", file.display()));
+        }
+    }
+    for tok in forward {
+        rargs.push(tok.clone());
+    }
+    // The guest's environment, with the bootstrap condition
+    // the auxiliary builds run under (see `compile_aux`): an
+    // explicit guest setting or removal of the name stands.
+    let mut envs: Vec<(Vec<u8>, Option<Vec<u8>>)> = request.envs.clone();
+    if !envs.iter().any(|(key, _)| key == b"RUSTC_BOOTSTRAP") {
+        envs.push((b"RUSTC_BOOTSTRAP".to_vec(), Some(b"1".to_vec())));
+    }
+    let (code, stdout, stderr) = run_tool_subprocess(
+        &rustc,
+        &rargs,
+        cwd,
+        request.env_clear,
+        &envs,
+        TOOL_RUN_TIMEOUT,
+    )?;
+    Ok(sparagmos_interp::ToolRunOutcome {
+        exit_code: code,
+        stdout,
+        stderr,
+    })
+}
+
 /// Run this driver binary as a subprocess (convert mode for a
 /// tool invocation, run mode for an artifact invocation) and
 /// collect (exit code, stdout, stderr). The guest command's
@@ -2464,6 +2906,35 @@ pub(crate) fn tool_run(
     }
 
     if informational {
+        // A `--print` kind the conversion session cannot
+        // answer (its text is computed only at the real
+        // compiler's link stage) is served by a real-compiler
+        // run over a rebuilt dependency closure, when the
+        // invocation names a source input (see
+        // `print_inspection_run`). An input standing in the
+        // registry is a recorded artifact's placeholder file,
+        // which no real compiler can read; those keep the
+        // session path below, as do invocations without an
+        // input.
+        if input.is_some() && link_stage_print_requested(&forward) {
+            if let Some(abs) = &input_abs {
+                if registry.get(abs).is_none() {
+                    return print_inspection_run(
+                        registry,
+                        request,
+                        &cwd,
+                        abs,
+                        &edition,
+                        &crate_name,
+                        &sysroot,
+                        &forward,
+                        &aux,
+                        &aux_pins,
+                        &top_level,
+                    );
+                }
+            }
+        }
         // `--print` / `--version` / `--explain` / the help
         // family: the convert session answers these itself
         // (the compiler skips conversion and reports
