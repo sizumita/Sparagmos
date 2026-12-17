@@ -14103,3 +14103,126 @@ loop_sum_s: 325 328 314 322 319
 matmul_kernel_s: 338 330 328 323 356
 vec_push_sum_s: 792 796 793 799 791
 string_concat_s: 303 302 303 300 294
+
+## 2026-12-18 — pass 142 (`Iterator::size_hint` serves the adapter kinds it used to default)
+
+Five run-make records —
+`tests/run-make/rust-lld`,
+`rust-lld-x86_64-unknown-linux-gnu`,
+`rust-lld-custom-target`,
+`codegen-options-parsing` and
+`print-target-cpus-native` — failed with a
+guest panic `capacity overflow` at
+`alloc/src/vec/mod.rs:4111` where native
+execution does not panic (the stage-3
+oracle side of the same runs passes all
+five; the panic is interpreter-caused).
+That line is the `else` branch of
+`Vec::extend_trusted`: a `TrustedLen`
+iterator whose `size_hint` reports no
+upper bound. The interpreter claims
+`Iterator::size_hint` as a builtin and
+answered the trait default `(0, None)` for
+every adapter kind it did not enumerate,
+and library code that grows a vector from
+such an iterator — regex-syntax extending
+a class-range vector from
+`iter::once(range)`, regex-automata
+filling DFA tables from `repeat(..).take(n)`
+— reads that `None` as an exact-capacity
+failure and panics.
+
+An instrumented run of the rust-lld guest
+logged the fallback hits: the last one
+before the panic was
+`Once<regex_syntax::hir::ClassUnicodeRange>`,
+with `Repeat<Transition>` and
+`Repeat<LazyStateID>` hits ahead of it
+(their `(usize::MAX, None)` answers were
+also defaulted). The model now serves
+the missing kinds with std's own
+formulas, read from the modelled state
+the step machine keeps: `Once` and
+`OnceWith` (the payload count of the
+wrapped `Option`), `Repeat`
+(`(usize::MAX, None)`), `RepeatN` (its
+remaining count), `Fuse` (the inner pair,
+or `(0, Some(0))` once fused out),
+`Inspect` (the inner pair unchanged),
+`StepBy` (the stepped division of the
+inner pair; over a specialised integer
+range, the range's rewritten yield
+count), `Peekable` (the inner pair
+adjusted by the peeked slot), `Cycle`
+(read from the original iterator:
+`(usize::MAX, None)` unless it is
+provably empty), and the
+`(0, inner upper)` family — `MapWhile`,
+`SkipWhile`, `Scan`, and `TakeWhile`
+before its flag trips. Every new arm
+keeps the trait default on a state shape
+it cannot read, so the change only ever
+improves an answer std gives exactly.
+`Successors` keeps the default by
+design: it is not `TrustedLen`, and its
+override only refines the lower bound.
+
+Single-record repros (the five-record
+survey, stage 3, one at a time): on the
+base tree all five fail at the
+`vec/mod.rs:4111` panic. With the fix
+the panic is gone in all five; the
+records now stop later, on separate
+mechanisms recorded as split-offs on
+the change (four at the uninitialized
+read inside
+`regex_automata::meta::regex::Builder::build_many`,
+one at an interp-conversion type
+mismatch in the teddy builder) — the
+family this pass targets is cleared in
+every record. A guest-level probe
+battery confirms the served answers are
+native-exact in both configurations;
+the one deliberate exception is
+`Successors` above.
+
+Regression tests:
+`crates/sparagmos-driver/tests/driver_size_hint_adapters.rs`
+— a guest printing the `size_hint` pair
+for every adapter kind the model serves
+(asserted equal to the native run of
+the same program; on the base tree
+exactly the thirteen newly served kinds
+print `(0, None)`), and a guest running
+the growth shapes through generic
+wrappers (`once` extend/collect,
+`repeat(..).take(n)` fills, stepped
+extend) asserting the contents. Both
+run in the default configuration and,
+when a MIR sysroot is available, the
+MIR configuration.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 140 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.93 s | 12.41 s | 2.07x |
+| matmul_kernel | 5.350 s | 10.36 s | 10.73 s | 2.01x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.77 s | 2.77x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.14x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12545 12324 12407
+matmul_kernel: 10738 10729 10586
+loop_sum_s: 340 325 329 330 332
+matmul_kernel_s: 343 339 343 340 336
+vec_push_sum_s: 775 772 780 770 760
+string_concat_s: 301 303 290 304 322

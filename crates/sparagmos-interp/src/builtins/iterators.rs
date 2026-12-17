@@ -7242,6 +7242,265 @@ impl<'a> Interpreter<'a> {
                 return Ok(hint(lower, upper));
             }
         }
+        if self_ty.starts_with("std::iter::Once<")
+            || self_ty.starts_with("std::iter::OnceWith<")
+        {
+            // `Once::size_hint` is its inner `Option`'s: the
+            // remaining count is one while the element (for
+            // `OnceWith`, the producer the same delegation
+            // reads through `Option::iter`) is still held, and
+            // zero once taken. Both are `TrustedLen`, so the
+            // fallback's `None` upper bound is a capacity
+            // overflow to the collected `extend_trusted`
+            // body -- the shape the run-make recipes hit
+            // inside `regex-syntax`, which extends a class
+            // range vector from `iter::once(range)`. A state
+            // shape this arm cannot read keeps the fallback
+            // below rather than failing the call.
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 1 {
+                    if let Ok(payload) = option_payload_ref(&fields[0]) {
+                        let n = if payload.is_some() { 1 } else { 0 };
+                        return Ok(hint(n, Some(n)));
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::Repeat<") {
+            // `Repeat::size_hint` is the constant
+            // `(usize::MAX, None)`: the iterator never ends.
+            // The fallback's `(0, None)` understated the
+            // lower bound every consumer of the pair read --
+            // the `Take` composition the DFA builders fill
+            // their transition tables through computes its
+            // own hint from this inner pair.
+            return Ok(hint(u128::from(u64::MAX), None));
+        }
+        if self_ty.starts_with("std::iter::RepeatN<") {
+            // `RepeatN::size_hint` is the exact remaining
+            // count its `len()` reads out of the state: one
+            // field holding an `Option` of the inner record,
+            // whose first field is the count in its `NonZero`
+            // wrapper; a spent iterator holds no record.
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 1 {
+                    match option_payload_ref(&fields[0]) {
+                        Ok(None) => return Ok(hint(0, Some(0))),
+                        Ok(Some(inner)) => {
+                            if let Ok(record) = iterator_fields(inner, self_ty) {
+                                if let Some(n) =
+                                    record.first().and_then(uint_through_wrappers)
+                                {
+                                    return Ok(hint(n, Some(n)));
+                                }
+                            }
+                        }
+                        Err(()) => {}
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::Fuse<") {
+            // `Fuse::size_hint` is the inner iterator's while
+            // the state still holds it, and the exact
+            // `(0, Some(0))` once the inner iterator has been
+            // dropped after exhaustion. The state is the one
+            // `Option` field.
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 1 {
+                    match option_payload_ref(&fields[0]) {
+                        Ok(None) => return Ok(hint(0, Some(0))),
+                        Ok(Some(inner)) => {
+                            let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                            if let Some((lower, upper)) = self
+                                .size_hint_parts(frames, inner_ty, inner.clone())
+                                .ok()
+                            {
+                                return Ok(hint(lower, upper));
+                            }
+                        }
+                        Err(()) => {}
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::Inspect<") {
+            // `Inspect::size_hint` is its inner iterator's,
+            // unchanged: the closure observes each item but
+            // neither adds nor drops any. (As with
+            // `Enumerate` above, the fallback's `None` upper
+            // bound is a capacity overflow to a `TrustedLen`
+            // consumer.)
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 2 {
+                    let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                    if let Some((lower, upper)) =
+                        self.size_hint_parts(frames, inner_ty, fields[0].clone()).ok()
+                    {
+                        return Ok(hint(lower, upper));
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::StepBy<") {
+            // `StepBy::size_hint` (core's default
+            // `StepByImpl::spec_size_hint`): the inner pair
+            // mapped through the original step -- with the
+            // first take still pending, a count `n` yields
+            // `1 + (n - 1) / step` (zero for zero); after it,
+            // `n / step`. For an integer range inner the
+            // constructor's specialisation has rewritten the
+            // inner state into (start, remaining count) --
+            // the state the `StepBy` step machine reads --
+            // and the hint is that exact remaining count.
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 3 {
+                    let step = match fields[1] {
+                        Value::Uint(v) => Some(v + 1),
+                        _ => None,
+                    };
+                    let first_take = match fields[2] {
+                        Value::Bool(b) => Some(b),
+                        _ => None,
+                    };
+                    if let (Some(step), Some(first_take)) = (step, first_take) {
+                        let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                        if step_by_spec_range_elem(inner_ty).is_some() {
+                            if let Ok(rfields) = iterator_fields(&fields[0], inner_ty) {
+                                if rfields.len() == 2 {
+                                    if let Some(n) = uint_through_wrappers(&rfields[1]) {
+                                        return Ok(hint(n, Some(n)));
+                                    }
+                                }
+                            }
+                        } else if let Some((lower, upper)) =
+                            self.size_hint_parts(frames, inner_ty, fields[0].clone()).ok()
+                        {
+                            let f = |n: u128| {
+                                if first_take {
+                                    if n == 0 {
+                                        0
+                                    } else {
+                                        1 + (n - 1) / step
+                                    }
+                                } else {
+                                    n / step
+                                }
+                            };
+                            return Ok(hint(f(lower), upper.map(f)));
+                        }
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::Peekable<") {
+            // `Peekable::size_hint`: a peeked `None` ends the
+            // iterator (`(0, Some(0))`); a peeked item adds
+            // one to both bounds of the inner pair (the upper
+            // bound saturating back to unknown on overflow);
+            // no peek yet forwards the inner pair unchanged.
+            // The state is (inner iterator, peeked).
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 2 {
+                    if let Ok(peeked) = option_payload_ref(&fields[1]) {
+                        let peek_len = match peeked {
+                            None => Some(0),
+                            Some(inner_opt) => match option_payload_ref(inner_opt) {
+                                Ok(Some(_)) => Some(1),
+                                Ok(None) => {
+                                    return Ok(hint(0, Some(0)));
+                                }
+                                Err(()) => None,
+                            },
+                        };
+                        if let Some(peek_len) = peek_len {
+                            let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                            if let Some((lower, upper)) = self
+                                .size_hint_parts(frames, inner_ty, fields[0].clone())
+                                .ok()
+                            {
+                                return Ok(hint(
+                                    lower.saturating_add(peek_len),
+                                    upper.and_then(|u| u.checked_add(peek_len)),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::Cycle<") {
+            // `Cycle::size_hint` reads the *original*
+            // iterator's pair (the state's first field): an
+            // exactly-empty original is `(0, Some(0))`, a
+            // possibly-empty one `(0, None)`, and anything
+            // else the infinite `(usize::MAX, None)`.
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 2 {
+                    let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                    if let Some(pair) =
+                        self.size_hint_parts(frames, inner_ty, fields[0].clone()).ok()
+                    {
+                        return Ok(match pair {
+                            (0, Some(0)) => hint(0, Some(0)),
+                            (0, _) => hint(0, None),
+                            _ => hint(u128::from(u64::MAX), None),
+                        });
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::MapWhile<")
+            || self_ty.starts_with("std::iter::SkipWhile<")
+            || self_ty.starts_with("std::iter::Scan<")
+        {
+            // These three report `(0, inner upper)`: the
+            // predicate / scan function may stop the stream
+            // at any point, so no lower bound is known, and
+            // no more items can come out than go in. The
+            // inner iterator is the first state field in
+            // each. (The fallback's `None` upper bound
+            // understated each: it is the exact upper bound
+            // the pair's consumers reserve against.)
+            let fields_len = if self_ty.starts_with("std::iter::MapWhile<") {
+                2
+            } else {
+                3
+            };
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == fields_len {
+                    let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                    if let Some((_, upper)) =
+                        self.size_hint_parts(frames, inner_ty, fields[0].clone()).ok()
+                    {
+                        return Ok(hint(0, upper));
+                    }
+                }
+            }
+        }
+        if self_ty.starts_with("std::iter::TakeWhile<") {
+            // `TakeWhile::size_hint` is the exact
+            // `(0, Some(0))` once its flag says the predicate
+            // has failed, and `(0, inner upper)` before that.
+            // The state is (inner iterator, flag, predicate).
+            if let Ok(fields) = iterator_fields(&state, self_ty) {
+                if fields.len() == 3 {
+                    match fields[1] {
+                        Value::Bool(true) => return Ok(hint(0, Some(0))),
+                        Value::Bool(false) => {
+                            let inner_ty = first_generic_arg(self_ty).unwrap_or("");
+                            if let Some((_, upper)) = self
+                                .size_hint_parts(frames, inner_ty, fields[0].clone())
+                                .ok()
+                            {
+                                return Ok(hint(0, upper));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         // Any other iterator: the trait default, `(0, None)`.
         // That pair is a valid `size_hint` answer for every
         // iterator — a lower bound of zero and no upper bound
@@ -13033,6 +13292,47 @@ fn rebuild_state(state: &Value, new_fields: Vec<Value>) -> Value {
             fields: new_fields,
         },
         _ => Value::Tuple(new_fields),
+    }
+}
+
+
+/// The payload of an `Option` value, read through the same
+/// one-field wrapper chain `take_option_payload` consumes:
+/// `Ok(Some(payload))` for the `Some` case, `Ok(None)` for
+/// the `None` case, and `Err(())` for a shape this reader
+/// cannot see through. The read-only counterpart the
+/// `size_hint` arms use: those arms keep the trait-default
+/// answer on `Err(())` instead of failing the call.
+fn option_payload_ref(value: &Value) -> Result<Option<&Value>, ()> {
+    match value {
+        Value::Enum {
+            variant: 1,
+            fields,
+        } if fields.len() == 1 => Ok(Some(&fields[0])),
+        Value::Enum { variant: 0, fields } if fields.is_empty() => Ok(None),
+        Value::Enum {
+            variant: 0,
+            fields,
+        } if fields.len() == 1 => option_payload_ref(&fields[0]),
+        Value::Tuple(items) if items.len() == 1 => option_payload_ref(&items[0]),
+        _ => Err(()),
+    }
+}
+
+/// An unsigned count read out of a state field, through the
+/// one-field wrappers the value model wraps newtype-shaped
+/// values in (a `NonZero<usize>` count is the shape the
+/// `RepeatN` and specialised-range `StepBy` arms read).
+/// `None` for a shape that carries no plain count.
+fn uint_through_wrappers(value: &Value) -> Option<u128> {
+    match value {
+        Value::Uint(v) => Some(*v),
+        Value::Int(v) if *v >= 0 => Some(*v as u128),
+        Value::Enum { fields, .. } if fields.len() == 1 => {
+            uint_through_wrappers(&fields[0])
+        }
+        Value::Tuple(items) if items.len() == 1 => uint_through_wrappers(&items[0]),
+        _ => None,
     }
 }
 
