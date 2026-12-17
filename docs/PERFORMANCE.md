@@ -13989,3 +13989,117 @@ loop_sum_s: 318 323 322 318 319
 matmul_kernel_s: 329 335 332 331 329
 vec_push_sum_s: 779 773 781 770 772
 string_concat_s: 287 298 286 295 296
+
+## 2026-12-17 — pass 140 (link-stage `--print` kinds are answered by the real compiler over the recorded closure)
+
+Three run-make records —
+`tests/run-make/pass-linker-flags`,
+`pass-linker-flags-flavor` and
+`pass-linker-flags-from-dep` — run their
+recipes to the recipes' own assertions on
+`rustc --print link-args` output and failed
+there (bucket `recipe failed under
+sparagmos`, official run 50041386608). The
+print is a link-stage product: the real
+compiler prints the full linker command
+line to stdout — `-Wl,-Bstatic`,
+`-ll1`, `-Wl,a1`, `-ll2`, `-Wl,a2`,
+`-Wl,-Bdynamic`, `-ld1`, `-Wl,a3` in
+invocation order for the pass-linker-flags
+inputs — and then still attempts the link.
+The driver's convert session never reaches
+a link stage, so its answer carried none
+of that content: the recipes' ordered
+regexes over the printed line had nothing
+to match. `--print native-static-libs`
+is the same shape (its
+`note: native-static-libs:` line is also
+emitted at link time).
+
+`tool_run` now routes an informational
+invocation asking for one of these two
+kinds, on an input with no recorded
+artifact, to an inspection run in the
+shape of the `ls` inspection: the input's
+designated `--extern` closure is rebuilt
+for real into a scratch directory —
+widened by each member's own designated
+closure and by recorded builds the
+members name only through `-l` options or
+`#[link(name = ...)]` attributes (the
+from-dep record's native libraries are
+named only from the dependency rlib's own
+build, so the print run must see that
+build's recorded arguments) — and the
+real compiler then runs on the input with
+the invocation's own forwarded arguments,
+its exit code and both streams becoming
+the outcome verbatim. Invocations whose
+input is a recorded artifact keep the
+session path, as do all other print
+kinds.
+
+Single-record repros (the nine-record
+bucket survey, stage 3, one at a time):
+on the base tree all nine fail at
+`recipe failed under sparagmos`, the three
+pass-linker records at their first
+link-args assertions (rmake.rs:28, :78 and
+:43). With the fix, `pass-linker-flags`
+and `pass-linker-flags-from-dep` pass end
+to end (305 s and 274 s);
+`pass-linker-flags-flavor` passes the same
+assertions — its eight print invocations
+are covered deterministically by the
+regression test below — but the recipe's
+full body exceeds the stage-3 600 s
+recipe budget on this host and lands in
+the timeout bucket, a fail-to-fail move.
+The remaining six records fail with the
+same reasons as on the base tree; they
+are separate mechanisms (the rust-lld
+recipes' guest panics inside `alloc`'s
+Vec growth before any output assertion;
+const-trait-stable-toolchain's nested
+diagnostic-text diffs; a-b-a-linker-guard's
+extern resolution of a rebuilt dylib;
+native-link-modifier-verbatim-linker's
+verbatim `-l` acceptance) and are
+recorded as split-offs on the change.
+
+Regression tests:
+`run_mode_tool_interception_print_link_args_content`
+in
+`crates/sparagmos-driver/tests/driver_run/tool_interception.rs`
+— a guest asserting the ordered printed
+content for the command-line form, the
+`#[link]` attribute form, the ld flavor's
+verbatim rendering, and the from-dep
+chain (a dependency rlib whose own
+recorded build names two bundled native
+libraries around a link-arg flag).
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 139 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.99 s | 11.93 s | 1.99x |
+| matmul_kernel | 5.350 s | 10.11 s | 10.36 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 11902 11933 12092
+matmul_kernel: 10796 10360 10250
+loop_sum_s: 325 328 314 322 319
+matmul_kernel_s: 338 330 328 323 356
+vec_push_sum_s: 792 796 793 799 791
+string_concat_s: 303 302 303 300 294
