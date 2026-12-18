@@ -14534,3 +14534,96 @@ loop_sum_s: 328 320 326 319 322
 matmul_kernel_s: 334 331 333 331 329
 vec_push_sum_s: 759 766 763 762 735
 string_concat_s: 282 298 303 299 299
+
+## 2026-12-18 — pass 145 (an invocation that asks for linker messages reaches a real link stage)
+
+run-make-support's linker helpers run a
+nested rustc invocation that is a full
+compile+link carrying `-Wlinker-messages`
+and `-Clink-arg=-Wl,-v`, and read the
+linker's own output back out of the
+compiler's stderr, where a real rustc
+wraps it as `warning: linker std(out|err):`
+lines. Tool interception never let such
+an invocation reach a link stage: it
+fabricated the outcome, the captured
+stderr was empty, and the helpers stopped
+at `src/linker.rs:8:5` over that empty
+stderr. The three rust-lld records
+(rust-lld, rust-lld-x86_64-unknown-linux-gnu,
+rust-lld-custom-target) all stopped there.
+
+`linker_messages_requested` now recognises
+the `linker-messages` lint being opted
+into through the `-W` / `-D` / `--warn` /
+`--deny` spellings; the real-compiler
+inspection run that serves the link-stage
+`--print` kinds is generalised
+(`link_stage_run`) so that, when asked to
+place outputs, its final real run
+re-applies the invocation's own `-o` /
+`--out-dir` (absolutised) and its `--emit`
+list verbatim; and a link-producing
+invocation that asks for linker messages
+over an unrecorded input is routed through
+that run, returning the real outcome
+verbatim and recording the outputs that
+actually stand — no placeholder files.
+
+Regression evidence (the subset runner,
+one record at a time, stage 3): the three
+rust-lld records still fail at
+`src/linker.rs:8:5`, but the stderr the
+assertion prints is now the real link
+output — it contains
+`warning: linker stdout: LLD 23.1.5 ...`,
+the version line the helpers look for.
+The records' remaining stop is the next
+check in the same helper: the regex strip
+of the `warning: linker std(out|err):`
+prefixes replaces nothing in guest
+execution, because an alternation of two
+or more branches inside a capture group
+matches the empty string there. That
+defect — a `Capture`-carrying `Hir` losing
+its boxed sub-expression across the
+by-value rebuild inside `Hir::concat` /
+`Hir::alternation`, its `HirKind` being
+niche-encoded — is characterised in this
+pass's PR and left as its own family. A
+new tool-interception guest test
+(`run_mode_tool_interception_linker_messages_run_the_link_stage`)
+pins this pass's serving: it fails on the
+base (empty stderr) and passes here, and
+the neighbouring `--print` interception
+tests are unchanged and pass.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. The two
+large kernels read above their pass 144
+readings this time on a host shared with
+other tenants (load average ~1.6); a
+repeat measurement read the same, and
+this pass changes only tool interception,
+which the kernels do not exercise. No
+kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 144 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.32 s | 13.35 s | 2.23x |
+| matmul_kernel | 5.350 s | 10.33 s | 11.19 s | 2.09x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.35 s | 1.84x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.35 s | 1.72x |
+| vec_push_sum_s | 0.279 s | 0.76 s | 0.80 s | 2.85x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.13x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 13353 13387 13333
+matmul_kernel: 11201 11173 11190
+loop_sum_s: 350 346 348 352 348
+matmul_kernel_s: 350 347 343 346 346
+vec_push_sum_s: 761 795 818 786 818
+string_concat_s: 305 299 301 299 304

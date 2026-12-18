@@ -1429,11 +1429,46 @@ fn ls_inspection_run(
 /// native-static-libs`). The conversion session stops before
 /// any link stage and prints nothing for these kinds, so an
 /// invocation asking for one is served by a real-compiler
-/// run instead (see `print_inspection_run`).
+/// run instead (see `link_stage_run`).
 fn link_stage_print_requested(forward: &[String]) -> bool {
     forward.windows(2).any(|w| {
         w[0] == "--print" && (w[1] == "link-args" || w[1] == "native-static-libs")
     })
+}
+
+/// Whether the forwarded arguments ask the compiler to
+/// surface the linker's own output as diagnostics: the
+/// `linker-messages` lint, requested with `-W` or `-D` in
+/// any of its spellings (glued, separate, or the long
+/// `--warn` / `--deny` forms). The messages are computed
+/// only at the real compiler's link stage -- they are the
+/// linker's stdout and stderr, wrapped by the compiler --
+/// and the conversion session never reaches a link stage,
+/// so an invocation asking for them is served by a
+/// real-compiler run instead (see `link_stage_run`). The
+/// explicit request is the gate, not linker noise in
+/// general: the lint is warn-by-default, but an invocation
+/// that never names it declares no interest in the text,
+/// and the fabricated outcome's silence stays faithful
+/// for the links whose linker prints nothing.
+fn linker_messages_requested(forward: &[String]) -> bool {
+    let mut lint_flag = false;
+    for tok in forward {
+        if lint_flag && tok == "linker-messages" {
+            return true;
+        }
+        lint_flag = matches!(tok.as_str(), "-W" | "-D" | "--warn" | "--deny");
+        if matches!(
+            tok.as_str(),
+            "-Wlinker-messages"
+                | "-Dlinker-messages"
+                | "--warn=linker-messages"
+                | "--deny=linker-messages"
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// The library name a `-l` option value names: the value's
@@ -1457,7 +1492,7 @@ fn link_option_library(value: &str) -> Option<String> {
 /// attributes. A real rebuild of the artifact searches for
 /// these libraries, so the print inspection's closure must
 /// rebuild the recorded builds that produced them (see
-/// `print_inspection_run`).
+/// `link_stage_run`).
 fn unbound_library_names(registry: &ToolRegistry, art: &ToolArtifact) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut separate_value = false;
@@ -1504,20 +1539,34 @@ fn unbound_library_names(registry: &ToolRegistry, art: &ToolArtifact) -> Vec<Str
     names
 }
 
-/// Serve a `--print` invocation whose kind is computed only
-/// at the real compiler's link stage (see
-/// `link_stage_print_requested`) the way an `-Zls`
+/// Serve an invocation whose answer is computed only at
+/// the real compiler's link stage, the way an `-Zls`
 /// inspection is served (see `ls_inspection_run`): rebuild
 /// the invocation's bound dependency closure with the real
 /// compiler into a scratch directory, then let the real
 /// compiler answer the invocation itself against the rebuilt
 /// libraries. The outcome is the real compiler's own -- its
 /// exit code and both of its streams, verbatim -- because
-/// the printed text is a function of the whole link stage
-/// (the ordered native libraries of every crate in the
-/// closure, the linker flavor's rendering of them, the
-/// failure to find a library the link must name), which no
-/// conversion session reaches.
+/// the answer is a function of the whole link stage (the
+/// ordered native libraries of every crate in the closure,
+/// the linker flavor's rendering of them, the failure to
+/// find a library the link must name), which no conversion
+/// session reaches.
+///
+/// Two kinds of invocation are served here. A `--print`
+/// invocation whose kind the link stage computes (see
+/// `link_stage_print_requested`): the printed text is the
+/// answer, and the invocation produces no artifacts, so
+/// `place_outputs` is false and its consumed output
+/// options stay unconsumed. And a link invocation that
+/// asks for the linker's own messages (see
+/// `linker_messages_requested`): the wrapped linker output
+/// in the real compiler's stderr is the answer, and the
+/// link's own artifacts are real outputs the caller
+/// records, so `place_outputs` is true and the argument
+/// parse's consumed output placement -- the `-o` file or
+/// the `--out-dir`, and the `--emit` list -- is re-applied
+/// to the real run verbatim, the way the guest spelled it.
 ///
 /// The closure is the invocation's designated `--extern`
 /// closure widened with the recorded builds a member names
@@ -1532,7 +1581,7 @@ fn unbound_library_names(registry: &ToolRegistry, art: &ToolArtifact) -> Vec<Str
 /// a member's own `-l` options are part of what the printed
 /// answer reports.
 #[allow(clippy::too_many_arguments)]
-fn print_inspection_run(
+fn link_stage_run(
     registry: &ToolRegistry,
     request: &sparagmos_interp::ToolRunRequest,
     cwd: &std::path::Path,
@@ -1544,6 +1593,10 @@ fn print_inspection_run(
     aux: &[String],
     aux_pins: &[(std::path::PathBuf, SourceTree)],
     top_level: &[(String, usize)],
+    out_dir: &Option<String>,
+    out_file: &Option<String>,
+    emits: &[(String, Option<String>)],
+    place_outputs: bool,
 ) -> Result<sparagmos_interp::ToolRunOutcome, String> {
     let failure = |text: String| sparagmos_interp::ToolRunOutcome {
         exit_code: 1,
@@ -1556,10 +1609,10 @@ fn print_inspection_run(
             .unwrap_or_else(|_| env!("SPARAGMOS_BUILD_SYSROOT").to_string()),
     };
     let scratch =
-        std::env::temp_dir().join(format!("sparagmos-print-inspect-{}", std::process::id()));
+        std::env::temp_dir().join(format!("sparagmos-link-stage-inspect-{}", std::process::id()));
     if std::fs::create_dir_all(&scratch).is_err() {
         return Ok(failure(format!(
-            "cannot create print inspection scratch directory {}\n",
+            "cannot create link-stage inspection scratch directory {}\n",
             scratch.display()
         )));
     }
@@ -1610,7 +1663,7 @@ fn print_inspection_run(
                 }
                 None => {
                     return Err(format!(
-                        "print inspection: the recorded dependency at {pinned} is not in the registry\n"
+                        "link-stage inspection: the recorded dependency at {pinned} is not in the registry\n"
                     ));
                 }
             }
@@ -1841,6 +1894,37 @@ fn print_inspection_run(
     }
     for tok in forward {
         rargs.push(tok.clone());
+    }
+    if place_outputs {
+        // The invocation's output placement, which the
+        // argument parse consumed (see `tool_run`): the
+        // `-o` file when it named one (a template when the
+        // invocation builds several outputs, applied by the
+        // compiler itself), else the `--out-dir`, else the
+        // working directory the run already stands in. The
+        // `--emit` list is re-applied the same way, in the
+        // spellings the guest gave.
+        match out_file {
+            Some(file) => {
+                rargs.push("-o".to_string());
+                rargs.push(absolutize(cwd, file).display().to_string());
+            }
+            None => {
+                rargs.push("--out-dir".to_string());
+                let base = match out_dir {
+                    Some(dir) => absolutize(cwd, dir),
+                    None => cwd.to_path_buf(),
+                };
+                rargs.push(base.display().to_string());
+            }
+        }
+        for (kind, path) in emits {
+            rargs.push("--emit".to_string());
+            rargs.push(match path {
+                Some(p) => format!("{kind}={p}"),
+                None => kind.clone(),
+            });
+        }
     }
     // The guest's environment, with the bootstrap condition
     // the auxiliary builds run under (see `compile_aux`): an
@@ -2911,7 +2995,7 @@ pub(crate) fn tool_run(
         // compiler's link stage) is served by a real-compiler
         // run over a rebuilt dependency closure, when the
         // invocation names a source input (see
-        // `print_inspection_run`). An input standing in the
+        // `link_stage_run`). An input standing in the
         // registry is a recorded artifact's placeholder file,
         // which no real compiler can read; those keep the
         // session path below, as do invocations without an
@@ -2919,7 +3003,7 @@ pub(crate) fn tool_run(
         if input.is_some() && link_stage_print_requested(&forward) {
             if let Some(abs) = &input_abs {
                 if registry.get(abs).is_none() {
-                    return print_inspection_run(
+                    return link_stage_run(
                         registry,
                         request,
                         &cwd,
@@ -2931,6 +3015,10 @@ pub(crate) fn tool_run(
                         &aux,
                         &aux_pins,
                         &top_level,
+                        &None,
+                        &None,
+                        &[],
+                        false,
                     );
                 }
             }
@@ -3156,6 +3244,86 @@ pub(crate) fn tool_run(
         &emits,
     );
     let mir_dump: Option<std::path::PathBuf> = outputs.mir.clone();
+
+    // A link invocation that asks the compiler to surface
+    // the linker's own output as diagnostics
+    // (`-Wlinker-messages`; see `linker_messages_requested`)
+    // is served by a real-compiler run over a rebuilt
+    // dependency closure (see `link_stage_run`): the
+    // messages are computed only at the real link stage,
+    // which the conversion session never reaches, so the
+    // session's fabricated outcome would answer with an
+    // empty stderr for an invocation whose observable
+    // contract is exactly that text (run-make's linker
+    // helpers assert on it). The outcome is the real
+    // compiler's own, verbatim. On its success the link's
+    // artifacts stand where the invocation named them --
+    // real files the real compiler wrote, not the
+    // placeholders a session success creates -- and the
+    // ones that stand are recorded the way a session
+    // success records them, so later invocations bind this
+    // build as they bind any other. An input standing in
+    // the registry is a recorded artifact's placeholder
+    // file, which no real compiler can read; those keep
+    // the session path below.
+    if link_output && linker_messages_requested(&forward) {
+        if registry.get(&input_abs).is_none() {
+            let outcome = link_stage_run(
+                registry,
+                request,
+                &cwd,
+                &input_abs,
+                &Some(edition.clone()),
+                &Some(crate_name.clone()),
+                &sysroot,
+                &forward,
+                &aux,
+                &aux_pins,
+                &top_level,
+                &out_dir,
+                &out_file,
+                &emits,
+                true,
+            )?;
+            if outcome.exit_code == 0 {
+                let record = |path: &std::path::Path,
+                              crate_type: Option<String>| {
+                    registry.record(
+                        path.to_path_buf(),
+                        ToolArtifact {
+                            name: crate_name.clone(),
+                            source: input_abs.clone(),
+                            source_tree: source_tree.clone(),
+                            build_cwd: cwd.clone(),
+                            edition: Some(edition.clone()),
+                            crate_type,
+                            compile_env_clear: request.env_clear,
+                            compile_envs: request.envs.clone(),
+                            aux_specs: aux.clone(),
+                            aux_pins: aux_pins.clone(),
+                            rustc_args: forward.clone(),
+                            emit_kinds: emits
+                                .iter()
+                                .map(|(kind, _)| kind.clone())
+                                .collect(),
+                            file_id: file_identity(path),
+                        },
+                    );
+                };
+                for (path, ty) in outputs.link.iter().zip(types.iter()) {
+                    if path.exists() {
+                        record(path, Some(ty.clone()));
+                    }
+                }
+                if let Some(p) = &outputs.metadata {
+                    if p.exists() {
+                        record(p, Some(types[0].clone()));
+                    }
+                }
+            }
+            return Ok(outcome);
+        }
+    }
 
     let mut tail = vec![
         input_abs.display().to_string(),

@@ -3381,6 +3381,74 @@ fn run_mode_tool_interception_print_link_args_content() {
     assert_eq!(stdout, "print link-args guest ok\n", "stderr={stderr}");
 }
 
+const LINKER_MESSAGES_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // run-make-support's linker helpers run a full compile+link
+    // with `-Wlinker-messages` and `-Clink-arg=-Wl,-v` and read
+    // the linker's own output back out of the compiler's stderr,
+    // wrapped as `warning: linker std(out|err): ...`. The
+    // invocation must therefore reach a real link stage: its
+    // stderr carries the wrapper lines and the named output
+    // binary stands and runs.
+    std::fs::write(
+        "hello.rs",
+        "fn main() { println!(\"hello from linked\"); }\n",
+    )
+    .unwrap();
+    let out = Command::new(&rustc)
+        .args([
+            "hello.rs",
+            "-Wlinker-messages",
+            "-Clink-arg=-Wl,-v",
+            "-o",
+            "hello",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "linker-messages compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        stderr.contains("warning: linker std"),
+        "no linker message wrapper in stderr: {stderr}"
+    );
+    let run = Command::new("./hello").output().unwrap();
+    assert!(
+        run.status.success(),
+        "linked binary failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "hello from linked\n");
+
+    println!("linker messages guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_linker_messages_run_the_link_stage() {
+    let dir = temp_dir("tool-linker-messages");
+    let src = fixture(&dir, "linker_messages_guest.rs", LINKER_MESSAGES_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "linker messages guest ok\n", "stderr={stderr}");
+}
+
 const LS_INSPECTION_GUEST_SRC: &str = r##"
 use std::process::Command;
 
