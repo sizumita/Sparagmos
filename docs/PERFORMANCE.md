@@ -14627,3 +14627,35 @@ loop_sum_s: 350 346 348 352 348
 matmul_kernel_s: 350 347 343 346 346
 vec_push_sum_s: 761 795 818 786 818
 string_concat_s: 305 299 301 299 304
+
+## 2026-12-18 — pass 146 (a typed whole-value store of a niche-encoded enum field leaves the foreign byte view)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. This
+pass changes only which path serves a
+whole-value store whose target already
+holds the written type in typed form;
+the kernels' stores are ordinary and
+their readings sit inside the recent
+passes' ranges. No kernel movement is
+claimed.
+
+| kernel | legacy ea7df229 | pass 145 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 13.35 s | 12.17 s | 2.03x |
+| matmul_kernel | 5.350 s | 11.19 s | 10.35 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.35 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.35 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.79 s | 2.82x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.13x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12209 12167 12139
+matmul_kernel: 10428 10289 10347
+loop_sum_s: 320 318 311 328 320
+matmul_kernel_s: 330 327 327 331 345
+vec_push_sum_s: 788 810 787 785 785
+string_concat_s: 298 302 308 298 302

@@ -9732,6 +9732,23 @@ impl<'a> Interpreter<'a> {
             || self.adt_is_union(name.split('<').next().unwrap_or(name))
     }
 
+    /// Whether the access's target root already holds, at
+    /// the target's own projection, a value of the accessed
+    /// place's type in typed form: the access is then the
+    /// ordinary path's own, however the root is denominated
+    /// -- the storage at the position is a value of exactly
+    /// the type being read or written, so a whole-value
+    /// read or store there needs no byte composition, and
+    /// composing one can only lose what the form carries
+    /// (a niche-encoded enum's written tag byte lands in
+    /// the value's retained image instead of re-forming
+    /// its variant, so a `mem::replace` of an enum field
+    /// through a mutable reference into its containing
+    /// struct silently kept the old variant -- the
+    /// corruption a destructuring method's trailing drop
+    /// then acted on). First measured for union births,
+    /// whose byte form is the case the guard was written
+    /// for; the judgement is the same for every birth.
     fn foreign_root_holds_typed(
         &self,
         frames: &[Frame],
@@ -9740,9 +9757,6 @@ impl<'a> Interpreter<'a> {
         birth: &Ty,
         place_ty: &Ty,
     ) -> bool {
-        if !self.foreign_birth_is_union(birth) {
-            return false;
-        }
         let Some((_, projection)) = self.target_birth(frames, target) else {
             return false;
         };
@@ -11376,5 +11390,199 @@ mod tests {
                 [Some(0), Some(1), Some(0), Some(0)].as_slice()
             );
         }
+    }
+
+    /// The fixture for the typed-store test: `Wrap`, a
+    /// struct holding a `Kind` and a counter, where `Kind`
+    /// is a niche-encoded enum in `HirKind`'s shape -- the
+    /// untagged variant (index 1) carries a word at offset
+    /// 0, and the niche variants are 0 (no fields) and 2
+    /// (a `Look` at offset 8), encoded in that word as
+    /// `niche_start + (variant - niche_variants.0)`.
+    fn wrap_program() -> Program {
+        let mut p = program();
+        p.adt_layouts.insert("Kind".to_string(), (40, 8));
+        p.adt_field_layouts.insert(
+            "Kind".to_string(),
+            vec![vec![], vec![(0, 8)], vec![(8, 4)]],
+        );
+        p.adt_niches.insert(
+            "Kind".to_string(),
+            sparagmos_mir::EnumNiche {
+                untagged_variant: 1,
+                niche_variants: (0, 2),
+                niche_start: 3,
+                tag_field: 0,
+                tag_bits: 64,
+                niche_offset: 0,
+            },
+        );
+        p.adt_field_tys.insert(
+            "Kind".to_string(),
+            vec![
+                vec![],
+                vec![Some(Ty::Uint(UintTy::U64))],
+                vec![Some(Ty::Adt("Look".to_string()))],
+            ],
+        );
+        // The field type tags the byte view's layout walk
+        // reads (`adt_field_tag` consults the debug
+        // shapes): without them the walk cannot price the
+        // `Kind` field's layout and declines the access
+        // before the mechanism under test.
+        let field = |ty: &str| sparagmos_mir::AdtDebugField {
+            name: None,
+            ty: ty.to_string(),
+        };
+        let variant = |name: &str, fields: Vec<sparagmos_mir::AdtDebugField>| {
+            sparagmos_mir::AdtDebugVariant {
+                name: name.to_string(),
+                fields,
+            }
+        };
+        p.adt_debug_shapes.insert(
+            "Look".to_string(),
+            sparagmos_mir::AdtDebugShape {
+                kind: sparagmos_mir::AdtShapeKind::Enum,
+                variants: vec![
+                    variant("A", vec![]),
+                    variant("B", vec![]),
+                    variant("C", vec![]),
+                ],
+            },
+        );
+        p.adt_debug_shapes.insert(
+            "Kind".to_string(),
+            sparagmos_mir::AdtDebugShape {
+                kind: sparagmos_mir::AdtShapeKind::Enum,
+                variants: vec![
+                    variant("Empty", vec![]),
+                    variant("Class", vec![field("u64")]),
+                    variant("Cap", vec![field("Look")]),
+                ],
+            },
+        );
+        p.adt_debug_shapes.insert(
+            "Wrap".to_string(),
+            sparagmos_mir::AdtDebugShape {
+                kind: sparagmos_mir::AdtShapeKind::Struct,
+                variants: vec![variant(
+                    "Wrap",
+                    vec![field("Kind"), field("u32")],
+                )],
+            },
+        );
+        p.adt_layouts.insert("Wrap".to_string(), (48, 8));
+        p.adt_field_layouts.insert(
+            "Wrap".to_string(),
+            vec![vec![(0, 40), (40, 4)]],
+        );
+        p.adt_field_tys.insert(
+            "Wrap".to_string(),
+            vec![vec![
+                Some(Ty::Adt("Kind".to_string())),
+                Some(Ty::Uint(UintTy::U32)),
+            ]],
+        );
+        p
+    }
+
+    /// A whole-value store of one variant of a
+    /// niche-encoded enum into a field of its containing
+    /// struct, through a mutable reference (the
+    /// `mem::replace(&mut self.kind, Kind::Empty)` inside
+    /// a by-value destructuring method): the storage at
+    /// the target position already holds a value of the
+    /// written type in typed form, so the store is the
+    /// ordinary path's. The byte view used to claim it
+    /// (the access's root type is the enum, the target's
+    /// birth is the struct) and splice the written tag
+    /// word into the value: the word covers no field of
+    /// the current variant, so it landed in the value's
+    /// retained image and the variant never changed --
+    /// the store silently kept the old variant, and the
+    /// method's trailing drop of the consumed `self` then
+    /// acted on the stale tree (the corruption that
+    /// emptied capture pointees in `regex-syntax`'s
+    /// `Hir::into_parts` rebuild).
+    #[test]
+    fn niche_enum_field_store_through_ref_replaces_the_variant() {
+        let mut program = wrap_program();
+        let body = Body::new(
+            "guest::into_kind",
+            0,
+            vec![
+                Ty::Unit,
+                Ty::Adt("Wrap".to_string()),
+                Ty::Ref(Box::new(Ty::Adt("Kind".to_string()))),
+            ],
+            vec![],
+        );
+        program.add_function(body.clone());
+        let interp = Interpreter::new(&program);
+        let frame = Frame {
+            id: 7,
+            func: "guest::into_kind".to_string(),
+            stack_base: 0,
+            layout_cache: None,
+            stack_bytes: 0,
+            block: 0,
+            stmt: 0,
+            return_dest: None,
+            return_block: None,
+            unwind_payload: None,
+            in_cleanup: false,
+            call_once_env_drop: None,
+            incoming_asm: None,
+        };
+        let mut frames = vec![frame];
+        let cap = Value::Enum {
+            variant: 2,
+            fields: vec![Value::Enum {
+                variant: 2,
+                fields: Vec::new(),
+            }],
+        };
+        let wrap = Value::Enum {
+            variant: 0,
+            fields: vec![cap, Value::Uint(0)],
+        };
+        interp
+            .store_local(&frames, &frames[0], 1, wrap)
+            .expect("store the Wrap local");
+        let reference = Value::Ref(crate::value::RefTarget::Place {
+            frame: 7,
+            local: 1,
+            projection: vec![crate::value::RefProj::Field(0)],
+        });
+        interp
+            .store_local(&frames, &frames[0], 2, reference)
+            .expect("store the reference local");
+        let place = Place {
+            local: Local(2),
+            projection: vec![ProjectionElem::Deref],
+        };
+        let empty = Value::Enum {
+            variant: 0,
+            fields: Vec::new(),
+        };
+        let target = Resolved::Place {
+            frame_pos: 0,
+            local: 1,
+            projection: vec![crate::value::RefProj::Field(0)],
+        };
+        interp
+            .write_place(&mut frames, &body, &place, empty.clone())
+            .expect("the store through the reference succeeds");
+        let stored = interp
+            .load_local(&frames[0], 1)
+            .expect("read the Wrap local back");
+        let Value::Enum { fields, .. } = &stored else {
+            panic!("the Wrap local must stay an aggregate: {stored:?}");
+        };
+        assert_eq!(
+            fields[0], empty,
+            "the field store must replace the variant, not retain the old one"
+        );
     }
 }
