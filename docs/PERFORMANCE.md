@@ -14307,3 +14307,99 @@ loop_sum_s: 340 325 329 330 332
 matmul_kernel_s: 343 339 343 340 336
 vec_push_sum_s: 775 772 780 770 760
 string_concat_s: 301 303 290 304 322
+## 2026-12-18 — pass 144 (a scalar newtype read over a carried value stays on the ordinary path)
+
+Three run-make records —
+`tests/run-make/pass-linker-flags`,
+`pass-linker-flags-from-dep` and
+`weird-output-filenames` — regressed at
+the pass 141 head from pass to `recipe
+failed under sparagmos` (official runs
+50140400740 and 50155804181 against the
+ee73952a runs; Issue #1330). All three
+assert on a compiler invocation's output
+text with a regex whose first literal is
+two bytes long. An instrumented run of
+the pass-linker-flags guest shows exactly
+one read in the whole run resolving to a
+value-carried target: a two-byte read at
+index 794 of the carried output string
+(the byte array of length 4367 the
+pass 141 denomination assigns it), at a
+place typed `std::ptr::Unaligned<u16>`,
+returning the byte-correct pair
+[108, 49] — `l1`, the pattern's first
+literal. Neutralising the value-carried
+route alone restored the pass, so the
+serving itself is the defect: the byte
+construction builds the newtype's wrapped
+form, `Enum { variant 0, [Uint(12652)] }`,
+while the value model stores a scalar
+newtype as the scalar leaf itself (the
+convention `field_byte_layout` records
+for single-field ADTs over a scalar).
+The scan's consumer holds the leaf form
+everywhere else, the wrapped form makes
+its two-byte comparison miss, and the
+match fails.
+
+`foreign_birth_ty` now declines a
+value-carried target when the accessing
+root is a scalar newtype — an ADT with a
+single variant of a single field whose
+own layout is a scalar, judged from the
+recorded field layouts by the new
+`scalar_newtype_layout`, the same
+judgement `field_byte_layout` makes. The
+read falls back to the ordinary path, as
+it did before pass 141. The carried-base
+denomination remains for the wide
+accesses it was added for: a vector
+load's root is a multi-field aggregate,
+not a scalar newtype.
+
+Regression evidence (the subset runner,
+one record at a time, stage 3, this
+head against the pass 141 head):
+pass-linker-flags, pass-linker-flags-from-dep
+and weird-output-filenames each flip
+from `recipe failed under sparagmos`
+back to pass; crate-loading-multiple-candidates
+and duplicate-dependency keep the
+pass 141 advance, failing at their
+recipe output assertions rather than at
+the interp-conversion type mismatch.
+The pass 141 battery
+`crates/sparagmos-driver/tests/driver_simd_cast_ptr_load.rs`
+(4 tests, including the value-carried
+vector load) still passes. No bin-crate
+guest reproduces the recipe's consumer
+at small scale — the scan bodies are
+the regex stack's — so the three
+records themselves, named in this PR's
+flip-diff population, are the pin.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 142 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.41 s | 12.32 s | 2.06x |
+| matmul_kernel | 5.350 s | 10.73 s | 10.33 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.70x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.76 s | 2.73x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12322 12320 12281
+matmul_kernel: 10333 10222 10535
+loop_sum_s: 328 320 326 319 322
+matmul_kernel_s: 334 331 333 331 329
+vec_push_sum_s: 759 766 763 762 735
+string_concat_s: 282 298 303 299 299

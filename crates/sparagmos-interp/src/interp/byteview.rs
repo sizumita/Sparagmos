@@ -7038,6 +7038,35 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Whether the type is a scalar newtype: an ADT with
+    /// a single variant of a single field whose own layout
+    /// is a scalar. The value model stores such a type as
+    /// the leaf itself (see `field_byte_layout`), never as
+    /// a wrapped aggregate, so a byte construction for it
+    /// would not be the value the ordinary paths hold.
+    fn scalar_newtype_layout(&self, ty: &Ty) -> bool {
+        let Ty::Adt(name) = ty else {
+            return false;
+        };
+        let key = self
+            .adt_instance_key(name)
+            .unwrap_or_else(|| name.clone());
+        let Some(rows) = self.program().adt_field_layouts.get(&key)
+        else {
+            return false;
+        };
+        if rows.len() != 1 || rows[0].len() != 1 {
+            return false;
+        }
+        let Some(tag) = self.adt_field_tag(&key, 0, 0) else {
+            return false;
+        };
+        matches!(
+            self.byte_layout_of_tag(&tag),
+            Some(ByteLayout::Scalar(_))
+        )
+    }
+
     fn foreign_birth_ty(
         &self,
         frames: &[Frame],
@@ -7054,6 +7083,24 @@ impl<'a> Interpreter<'a> {
         // The same type on both sides is the ordinary path's
         // own access, not a view over the storage.
         if access_root == &birth {
+            return None;
+        }
+        // A value-carried target read through a scalar
+        // newtype (see `scalar_newtype_layout`) is the
+        // ordinary path's own access too: the value model
+        // stores such a type as the scalar leaf itself, so
+        // a value constructed from the carried bytes would
+        // be the wrapped aggregate -- a form the consumer
+        // holds nowhere else, and the two-byte literal scan
+        // over a carried string answers wrong through it.
+        // The carried base's byte denomination exists for
+        // the wide accesses the ordinary path cannot price
+        // (a vector load over a string's data); a scalar
+        // newtype's read declines here, as it did before
+        // value targets had a birth at all.
+        if matches!(target, Resolved::Value(..))
+            && self.scalar_newtype_layout(access_root)
+        {
             return None;
         }
         match (access_root, &birth) {
