@@ -7647,11 +7647,30 @@ impl<'a> Interpreter<'a> {
                     if off + width > size {
                         return None;
                     }
-                    let mut bytes = vec![None; size];
-                    for i in 0..width {
-                        bytes[off + i] = Some((scalar >> (8 * i)) as u8);
+                    // The bare-word image is the whole value
+                    // only when there is no payload: a scalar
+                    // spelling of the type, or a variant with
+                    // no fields. An enum value carrying fields
+                    // has its payload at the fields' own spans
+                    // in the image, and returning the word
+                    // alone would drop those bytes -- a later
+                    // construction from the image then reads
+                    // the fields back uninitialised. Such a
+                    // value falls through to the general walk
+                    // below, which prices the payload field by
+                    // field and answers the niche window with
+                    // this same encoding.
+                    let fieldless = match value {
+                        Value::Enum { fields, .. } => fields.is_empty(),
+                        _ => true,
+                    };
+                    if fieldless {
+                        let mut bytes = vec![None; size];
+                        for i in 0..width {
+                            bytes[off + i] = Some((scalar >> (8 * i)) as u8);
+                        }
+                        return Some(bytes);
                     }
-                    return Some(bytes);
                 }
             }
         }
@@ -7802,17 +7821,101 @@ impl<'a> Interpreter<'a> {
                     {
                         let variant = niche.niche_variants.0
                             + u32::try_from(bits - niche.niche_start).ok()?;
-                        let fields = self
+                        // The niche word names the variant;
+                        // the variant's payload still lives in
+                        // the byte image at the recorded field
+                        // spans, so the fields are constructed
+                        // from those spans exactly as the
+                        // untagged variant's skeleton is filled
+                        // below. A field whose span the image
+                        // does not cover, whose type the
+                        // conversion did not record, or whose
+                        // own construction declines keeps the
+                        // uninitialised marker.
+                        let rows = self
                             .program()
                             .adt_field_layouts
                             .get(name)
-                            .and_then(|rows| rows.get(variant as usize))
-                            .map(|row| vec![Value::Uninit; row.len()])
-                            .unwrap_or_default();
+                            .and_then(|rows| rows.get(variant as usize));
+                        let tys = crate::interp::project::adt_field_tys_of(
+                            self.program(),
+                            name,
+                        )
+                        .and_then(|variants| variants.get(variant as usize));
+                        let fields: Vec<Value> = match rows {
+                            Some(row) => row
+                                .iter()
+                                .enumerate()
+                                .map(|(i, &(off, size))| {
+                                    let fty = tys
+                                        .and_then(|tys| tys.get(i))
+                                        .and_then(|t| t.as_ref());
+                                    let span = (|| {
+                                        let off = usize::try_from(off).ok()?;
+                                        let size = usize::try_from(size).ok()?;
+                                        bytes.get(off..off + size)
+                                    })();
+                                    match (fty, span) {
+                                        (Some(fty), Some(span)) => self
+                                            .construct_from_bytes(fty, span)
+                                            .unwrap_or(Value::Uninit),
+                                        _ => Value::Uninit,
+                                    }
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        };
                         return Some(Value::Enum { variant, fields });
                     }
                     if judged {
                         skeleton_variant = niche.untagged_variant;
+                    }
+                }
+                // A directly tagged enum whose tag bytes the
+                // image fully determines starts from the
+                // variant the tag names. The byte-at-a-time
+                // splice below re-forms a variant only when
+                // every intermediate tag pattern names one,
+                // which a multi-byte tag's first byte need
+                // not: a discriminant of 256 spliced over a
+                // skeleton at discriminant 1 passes through
+                // 0, which names no variant, and the
+                // construction declines. With the skeleton
+                // already at the named variant, the tag
+                // bytes splice as the no-ops they are and
+                // the payload bytes land in that variant's
+                // own fields.
+                if let Some(tag) = self.program().adt_tag_layouts.get(name) {
+                    let off = usize::try_from(tag.offset).ok()?;
+                    let size = usize::try_from(tag.size).ok()?;
+                    if size > 0 && size <= 16 {
+                        let mut bits: u128 = 0;
+                        let mut judged = true;
+                        for i in 0..size {
+                            match bytes.get(off + i) {
+                                Some(Some(b)) => {
+                                    bits |= u128::from(*b) << (8 * i);
+                                }
+                                _ => {
+                                    judged = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if judged {
+                            let mask: u128 = if size >= 16 {
+                                u128::MAX
+                            } else {
+                                (1u128 << (8 * size)) - 1
+                            };
+                            if let Some(v) = tag
+                                .discriminants
+                                .iter()
+                                .position(|d| d & mask == bits)
+                            {
+                                skeleton_variant = u32::try_from(v).ok()?;
+                            }
+                        }
                     }
                 }
                 let rows = self.program().adt_field_layouts.get(name)?;
@@ -11128,4 +11231,150 @@ fn vec_elem_tag(tag: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::UintTy;
+
+    /// The two-ADT fixture the byte-construction tests run
+    /// on: `Look`, a fieldless enum under a four-byte direct
+    /// tag whose discriminants are 1 / 2 / 256, and `Kind`,
+    /// a niche-encoded enum whose untagged variant carries
+    /// a word at offset 0 and whose one niche variant
+    /// carries a `Look` at offset 8 (the shape of
+    /// `regex_syntax::hir::HirKind` reduced to the fields
+    /// that matter here).
+    fn program() -> Program {
+        let mut p = Program::default();
+        p.adt_layouts.insert("Look".to_string(), (4, 4));
+        p.adt_field_layouts.insert(
+            "Look".to_string(),
+            vec![vec![], vec![], vec![]],
+        );
+        p.adt_tag_layouts.insert(
+            "Look".to_string(),
+            sparagmos_mir::EnumTag {
+                offset: 0,
+                size: 4,
+                discriminants: vec![1, 2, 256],
+            },
+        );
+        p.adt_field_tys.insert(
+            "Look".to_string(),
+            vec![vec![], vec![], vec![]],
+        );
+        p.adt_layouts.insert("Kind".to_string(), (16, 8));
+        p.adt_field_layouts.insert(
+            "Kind".to_string(),
+            vec![vec![(0, 8)], vec![(8, 4)]],
+        );
+        p.adt_niches.insert(
+            "Kind".to_string(),
+            sparagmos_mir::EnumNiche {
+                untagged_variant: 0,
+                niche_variants: (1, 1),
+                niche_start: 3,
+                tag_field: 0,
+                tag_bits: 64,
+                niche_offset: 0,
+            },
+        );
+        p.adt_field_tys.insert(
+            "Kind".to_string(),
+            vec![
+                vec![Some(Ty::Uint(UintTy::U64))],
+                vec![Some(Ty::Adt("Look".to_string()))],
+            ],
+        );
+        p
+    }
+
+    /// A fieldless enum's value is its tag: constructing it
+    /// from a byte image whose tag names the third variant
+    /// (discriminant 256, bytes 0,1,0,0) must produce that
+    /// variant. The byte-at-a-time splice alone cannot get
+    /// there -- the first byte it lays over the skeleton's
+    /// discriminant 1 passes through 0, which names no
+    /// variant -- so the construction judges the tag as a
+    /// whole first.
+    #[test]
+    fn construct_fieldless_enum_from_multi_byte_tag() {
+        let program = program();
+        let interp = Interpreter::new(&program);
+        let bytes: Vec<Option<u8>> =
+            vec![Some(0), Some(1), Some(0), Some(0)];
+        assert_eq!(
+            interp.construct_from_bytes(&Ty::Adt("Look".to_string()), &bytes),
+            Some(Value::Enum {
+                variant: 2,
+                fields: Vec::new(),
+            }),
+        );
+    }
+
+    /// A niche variant's payload lives in the byte image
+    /// at its field spans: constructing the niche-encoded
+    /// `Kind` from an image holding the niche word (3) and
+    /// the `Look` tag (256) at offset 8 must produce the
+    /// variant with its field constructed, not the
+    /// uninitialised marker the niche arm used to return
+    /// for every field.
+    #[test]
+    fn construct_niche_variant_fields_from_spans() {
+        let program = program();
+        let interp = Interpreter::new(&program);
+        let mut bytes: Vec<Option<u8>> = vec![None; 16];
+        for (i, b) in 3u64.to_le_bytes().iter().enumerate() {
+            bytes[i] = Some(*b);
+        }
+        bytes[8] = Some(0);
+        bytes[9] = Some(1);
+        bytes[10] = Some(0);
+        bytes[11] = Some(0);
+        assert_eq!(
+            interp.construct_from_bytes(&Ty::Adt("Kind".to_string()), &bytes),
+            Some(Value::Enum {
+                variant: 1,
+                fields: vec![Value::Enum {
+                    variant: 2,
+                    fields: Vec::new(),
+                }],
+            }),
+        );
+    }
+
+    /// The write side of the same round trip: the byte
+    /// image of a niche variant carrying a payload must
+    /// never be the bare niche word alone -- an image
+    /// with only the word determined leaves every later
+    /// construction of the value with uninitialised
+    /// fields. The walk may decline the image (the
+    /// access then falls to the ordinary path), but an
+    /// image it does produce holds the payload's bytes
+    /// at their spans alongside the niche word.
+    #[test]
+    fn written_image_of_niche_variant_keeps_payload() {
+        let program = program();
+        let interp = Interpreter::new(&program);
+        let value = Value::Enum {
+            variant: 1,
+            fields: vec![Value::Enum {
+                variant: 2,
+                fields: Vec::new(),
+            }],
+        };
+        if let Some(image) =
+            interp.written_value_bytes(&value, &Ty::Adt("Kind".to_string()), 16)
+        {
+            let word: Vec<Option<u8>> =
+                3u64.to_le_bytes().iter().map(|b| Some(*b)).collect();
+            assert_eq!(&image[0..8], word.as_slice());
+            assert_eq!(
+                &image[8..12],
+                [Some(0), Some(1), Some(0), Some(0)].as_slice()
+            );
+        }
+    }
 }
