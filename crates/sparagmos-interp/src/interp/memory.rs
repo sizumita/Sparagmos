@@ -969,6 +969,197 @@ impl<'a> Interpreter<'a> {
         Some((out, init))
     }
 
+    /// The `n` bytes a byte-granular copy moves out of
+    /// the storage a source target denotes, read from the
+    /// target root's own byte image at the target's offset
+    /// within it (see `value_byte_image` and
+    /// `value_projection_byte_offset`): the sequence paths
+    /// price the copy's units as elements of the sequence
+    /// the source's projection spells -- a window into
+    /// wider storage, or an element of one, denominates
+    /// its units in the window's elements, so a byte unit
+    /// inside an element has no sequence position and the
+    /// copy stops at the sequence's length -- while the
+    /// pointer the copy moves from denotes a position in
+    /// the root storage, whose bytes the image composes.
+    /// `None` when the root does not read, the target's
+    /// offset or the root's image is not value-determined
+    /// (a bare scalar leaf in a mixed aggregate, whose
+    /// width is the type's to say, not the value's), a
+    /// leaf on the way is uninitialised (the copy's own
+    /// paths keep the uninitialised verdict), or the
+    /// range leaves the root's image (a copy ranging past
+    /// the storage keeps its error there).
+    fn copy_source_root_bytes(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        n: usize,
+    ) -> Option<Vec<u8>> {
+        let (root, projection) = match target {
+            Resolved::Place {
+                frame_pos,
+                local,
+                projection,
+            } => (
+                self.read_resolved(
+                    frames,
+                    &Resolved::Place {
+                        frame_pos: *frame_pos,
+                        local: *local,
+                        projection: Vec::new(),
+                    },
+                )
+                .ok()?,
+                projection,
+            ),
+            Resolved::Static { name, projection } => {
+                (self.static_value(name).ok()?, projection)
+            }
+            Resolved::Alloc { id, projection } => {
+                (self.alloc_value(*id)?, projection)
+            }
+            Resolved::Value(base, projection) => {
+                (base.clone(), projection)
+            }
+        };
+        let offset = Self::value_projection_byte_offset(&root, projection)?;
+        let image = Self::value_byte_image(&root)?;
+        image.get(offset..offset.checked_add(n)?).map(<[u8]>::to_vec)
+    }
+
+    /// The byte image of a stored value whose layout the
+    /// value itself determines: byte arrays and the
+    /// aggregates built from them, whose leaves in storage
+    /// order are the value's bytes. A bare scalar leaf of
+    /// a mixed aggregate has no value-determined width (a
+    /// `u32` field's stored value does not say it spans
+    /// four bytes), so such an aggregate declines, as
+    /// does any value holding an uninitialised leaf.
+    fn value_byte_image(value: &Value) -> Option<Vec<u8>> {
+        fn byte_of(value: &Value) -> Option<u8> {
+            match value {
+                Value::Uint(b) if *b <= 0xFF => Some(*b as u8),
+                Value::Int(b) if (0..=255).contains(b) => {
+                    Some(*b as u8)
+                }
+                Value::Bool(b) => Some(u8::from(*b)),
+                _ => None,
+            }
+        }
+        if let Some(byte) = byte_of(value) {
+            return Some(vec![byte]);
+        }
+        match value {
+            Value::Tuple(items) | Value::Enum { fields: items, .. } => {
+                // An all-byte aggregate is a byte array:
+                // its image is its elements in order. A
+                // mixed aggregate's image is the
+                // concatenation of its fields' images, and
+                // a bare scalar field has none of its own
+                // (see the width note above).
+                if items.iter().all(|item| byte_of(item).is_some()) {
+                    items.iter().map(&byte_of).collect()
+                } else {
+                    let mut out = Vec::new();
+                    for item in items {
+                        if byte_of(item).is_some() {
+                            return None;
+                        }
+                        out.extend(Self::value_byte_image(item)?);
+                    }
+                    Some(out)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The byte offset a projection denotes within the
+    /// byte image of the value it projects into (see
+    /// `value_byte_image`): the fields and elements
+    /// before the denoted position contribute their
+    /// images' lengths. `None` when a step's displacement
+    /// the values do not determine -- a step other than a
+    /// field, element, window or final byte displacement,
+    /// or a sibling with no byte image.
+    fn value_projection_byte_offset(
+        value: &Value,
+        projection: &[RefProj],
+    ) -> Option<usize> {
+        let elem_image_len = |items: &[Value]| -> Option<usize> {
+            let len = Self::value_byte_image(items.first()?)?.len();
+            if items.iter().any(|item| {
+                Self::value_byte_image(item)
+                    .is_none_or(|image| image.len() != len)
+            }) {
+                return None;
+            }
+            Some(len)
+        };
+        let mut offset = 0usize;
+        let mut current = value;
+        let mut window_base = 0usize;
+        for (at, step) in projection.iter().enumerate() {
+            match step {
+                RefProj::Field(i) => {
+                    if window_base != 0 {
+                        return None;
+                    }
+                    let fields = match current {
+                        Value::Tuple(items) => items,
+                        Value::Enum { fields, .. } => fields,
+                        _ => return None,
+                    };
+                    for field in fields.iter().take(*i) {
+                        offset += Self::value_byte_image(field)?.len();
+                    }
+                    current = fields.get(*i)?;
+                }
+                RefProj::Index(k) => {
+                    let Value::Tuple(items) = current else {
+                        return None;
+                    };
+                    let len = elem_image_len(items)?;
+                    offset += k.checked_mul(len)?;
+                    current = items.get(window_base + k)?;
+                    window_base = 0;
+                }
+                RefProj::Subslice {
+                    offset: start, ..
+                } => {
+                    let Value::Tuple(items) = current else {
+                        return None;
+                    };
+                    let len = elem_image_len(items)?;
+                    if *start > items.len() {
+                        return None;
+                    }
+                    offset += start.checked_mul(len)?;
+                    window_base = *start;
+                }
+                RefProj::Downcast(v) => {
+                    match current {
+                        Value::Enum { variant, .. }
+                            if *variant == *v =>
+                        {
+                            window_base = 0;
+                        }
+                        _ => return None,
+                    }
+                }
+                RefProj::ByteOffset(d) => {
+                    if at + 1 != projection.len() || *d < 0 {
+                        return None;
+                    }
+                    offset += usize::try_from(*d).ok()?;
+                }
+                _ => return None,
+            }
+        }
+        Some(offset)
+    }
+
     /// As `copy_bytes_into_elem_block`, reporting the byte
     /// position the image landed at alongside the outcome.
     fn copy_bytes_into_elem_block_at(
@@ -1402,6 +1593,29 @@ impl<'a> Interpreter<'a> {
                                 }
                             }
                         };
+                        // A source the sequence reads cannot
+                        // price -- a window into wider storage
+                        // spells the target as an element of
+                        // the window, so a byte unit inside the
+                        // element has no sequence position --
+                        // still gives up its bytes from the
+                        // storage the pointer denotes: the
+                        // source root's own byte image at the
+                        // target's offset within it, which the
+                        // copy's range is judged against.
+                        let mut bytes_from_root_image = false;
+                        let bytes = match bytes {
+                            Some(bytes) => Some(bytes),
+                            None => match self.copy_source_root_bytes(
+                                frames, &src_target, n,
+                            ) {
+                                Some(bytes) => {
+                                    bytes_from_root_image = true;
+                                    Some(bytes)
+                                }
+                                None => None,
+                            },
+                        };
                         if let Some(bytes) = bytes {
                             if let Some(tree) = &dst_tree {
                                 if let Some(patched) = byte_patch_tree(tree, &bytes) {
@@ -1606,6 +1820,30 @@ impl<'a> Interpreter<'a> {
                                     )?;
                                     return Ok(());
                                 }
+                            }
+                            if bytes_from_root_image {
+                                // The bytes came from the
+                                // source root's own image (see
+                                // `copy_source_root_bytes`):
+                                // a partial image of a wider
+                                // value, which no structured
+                                // consumer above denominates
+                                // (the one-slot write stores
+                                // whole values, the block write
+                                // whole elements). The copy is
+                                // priced in bytes, so the
+                                // destination takes the bytes
+                                // as its own byte units.
+                                for (i, byte) in bytes.iter().enumerate() {
+                                    self.write_seq_at_with_elem(
+                                        frames,
+                                        &dst_target,
+                                        i,
+                                        Value::Uint(u128::from(*byte)),
+                                        elem,
+                                    )?;
+                                }
+                                return Ok(());
                             }
                             byte_image = Some(bytes);
                         }

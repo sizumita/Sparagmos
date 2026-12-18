@@ -14734,3 +14734,68 @@ loop_sum_s: 321 317 322 322 320
 matmul_kernel_s: 325 335 326 326 325
 vec_push_sum_s: 787 791 789 778 778
 string_concat_s: 301 290 298 292 296
+
+
+## 2026-12-19 — pass 149 (a byte copy at a windowed element position is served from the root storage's byte image)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. This
+pass gives `exec_copy_nonoverlapping` a
+last byte source for the copies its
+sequence paths cannot price: when a bulk
+byte copy's source spells an element of a
+window into wider storage (the
+`array::map` storage shape; a vector load
+at a mask builder's start in teddy's
+`SlimMaskBuilder::build` is the census
+instance), the sequence composition
+denominates the copy's byte units in the
+window's elements, so a unit inside one
+element stops at the window's length. The
+fallback reads the copy's range from the
+source root's own byte image -- the root
+value's byte leaves in storage order, at
+the target's value-determined offset
+within the root -- and, when no structured
+consumer takes the bytes, writes them as
+the destination's byte units. A value
+whose image the values do not determine
+(a bare scalar leaf in a mixed aggregate,
+an uninitialised leaf) declines, and a
+range past the root's image keeps the
+copy's own error. The kernels' readings
+sit a few percent above pass 148's
+medians, inside the spread the shared
+host produces across passes; the fallback
+runs only on copies the established
+sources already failed, and no kernel
+movement is claimed. The change's
+measured effect is on the run-make
+recipe path: the codegen-options-parsing
+record's first stop was this copy ("index
+2 past the end of the stored value
+(length 2)" inside
+`SlimMaskBuilder::from_teddy`'s closure);
+the copy is now served and the run
+advances to a later, different stop (an
+uninitialised read in the same closure).
+
+| kernel | legacy ea7df229 | pass 148 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.10 s | 12.38 s | 2.07x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.46 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.74x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.67x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.79 s | 2.85x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12423 12375 12217
+matmul_kernel: 10457 10358 10497
+loop_sum_s: 328 328 325 325 329
+matmul_kernel_s: 336 335 335 336 339
+vec_push_sum_s: 798 797 784 794 783
+string_concat_s: 308 299 296 294 296
