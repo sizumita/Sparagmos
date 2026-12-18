@@ -398,6 +398,13 @@ impl<'a> Interpreter<'a> {
         )
     }
 
+    pub(crate) fn adt_is_struct(&self, name: &str) -> bool {
+        matches!(
+            self.debug_shape_for_def(name),
+            Some(shape) if shape.kind == sparagmos_mir::AdtShapeKind::Struct
+        )
+    }
+
     /// The storage image of a union value: one entry per
     /// byte of the union's recorded size, `Some` where the
     /// byte is initialised. Every field of a union sits at
@@ -9732,6 +9739,17 @@ impl<'a> Interpreter<'a> {
             || self.adt_is_union(name.split('<').next().unwrap_or(name))
     }
 
+    /// Whether the birth type is a struct, under its instance
+    /// name or its definition's name (as
+    /// `foreign_birth_is_union`).
+    fn foreign_birth_is_struct(&self, birth: &Ty) -> bool {
+        let Ty::Adt(name) = birth else {
+            return false;
+        };
+        self.adt_is_struct(name)
+            || self.adt_is_struct(name.split('<').next().unwrap_or(name))
+    }
+
     /// Whether the access's target root already holds, at
     /// the target's own projection, a value of the accessed
     /// place's type in typed form: the access is then the
@@ -9746,9 +9764,29 @@ impl<'a> Interpreter<'a> {
     /// through a mutable reference into its containing
     /// struct silently kept the old variant -- the
     /// corruption a destructuring method's trailing drop
-    /// then acted on). First measured for union births,
-    /// whose byte form is the case the guard was written
-    /// for; the judgement is the same for every birth.
+    /// then acted on).
+    ///
+    /// The decline is scoped to union and struct births --
+    /// the births whose own projection the projection
+    /// evidence can judge. A union's projection reaches its
+    /// held field (the case the guard was written for), and
+    /// a struct's field steps always denote a stored field,
+    /// so a value of the accessed type found there is
+    /// genuinely held at the position. An enum birth's
+    /// projection is a storage-layout projection instead:
+    /// its field steps name storage positions (the tag
+    /// position above all), not fields of the variant the
+    /// root currently holds, so the walk can return the
+    /// root itself for a position that holds no field of
+    /// the accessed type at all -- a fieldless variant's
+    /// field 0 projects to the whole enum value, which then
+    /// "fits" a parallel tag enum by variant numbering
+    /// alone, and declining on that evidence routed a tag
+    /// store through a transmuted repr view to the ordinary
+    /// path, which left the variant unchanged (the
+    /// cross-field repr-view regression). Other births keep
+    /// the view's judgement, as they did before the guard
+    /// was generalised.
     fn foreign_root_holds_typed(
         &self,
         frames: &[Frame],
@@ -9757,6 +9795,11 @@ impl<'a> Interpreter<'a> {
         birth: &Ty,
         place_ty: &Ty,
     ) -> bool {
+        if !self.foreign_birth_is_union(birth)
+            && !self.foreign_birth_is_struct(birth)
+        {
+            return false;
+        }
         let Some((_, projection)) = self.target_birth(frames, target) else {
             return false;
         };
