@@ -938,19 +938,23 @@ pub enum Rvalue {
         /// aggregate is built. `None` for every other aggregate.
         units_from: Option<(u64, usize)>,
         /// A pointer-payload field-0 retarget (see
-        /// [`Rvalue::PtrField`] and [`Rvalue::PtrFieldBase`]):
-        /// when a wrapper-to-wrapper transmute retargets the
-        /// payload pointer at a pointee that stands in a prefix
-        /// relation to the source pointee (the target pointee is
-        /// the source pointee's first field, or the reverse), the
-        /// payload field (the operand index in the third element)
-        /// has the second element's field-0 entries appended to
-        /// its projection (the first element true: an entry) or
-        /// removed from it (false: an exit) as the aggregate is
-        /// built -- the same retarget the cast conversion applies
-        /// to a bare pointer of the payload's type. `None` for
-        /// every other aggregate.
-        payload_entry: Option<(bool, u32, usize)>,
+        /// [`Rvalue::PtrField`], [`Rvalue::PtrFieldBase`] and
+        /// [`Rvalue::PtrFieldFirstElem`]): when a transmute
+        /// retargets the payload pointer at a pointee the source
+        /// pointee's field-0 peel reaches (the target pointee is
+        /// the source pointee's first field, the payload of a
+        /// transparent wrapper it holds, or the first element of
+        /// an array so reached -- or the reverse for an exit),
+        /// the payload field (the operand index in the fourth
+        /// element) has the second element's field-0 entries
+        /// appended to its projection (the first element true:
+        /// an entry) or removed from it (false: an exit) as the
+        /// aggregate is built, followed, when the third element
+        /// is set, by the first-element entry the peel ends in --
+        /// the same retarget the cast conversion applies to a
+        /// bare pointer of the payload's type. `None` for every
+        /// other aggregate.
+        payload_entry: Option<(bool, u32, bool, usize)>,
     },
     /// Build a closure value: the closure body's name plus the
     /// captured environment values (the aggregate's operands, in

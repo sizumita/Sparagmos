@@ -14799,3 +14799,71 @@ loop_sum_s: 328 328 325 325 329
 matmul_kernel_s: 336 335 335 336 339
 vec_push_sum_s: 798 797 784 794 783
 string_concat_s: 308 299 296 294 296
+
+## 2026-12-19 — pass 150 (a pointer wrapped at a retargeted pointee keeps the cast's field-0 peel and first-element entry)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. This
+pass is a conversion fix, not a speed
+change: a transmute that wraps a bare
+pointer into a pointer-chain ADT
+(`NonNull` / `Unique` / `Box`) or a
+transparent wrapper -- the fused form of
+a bare-pointer cast followed by the wrap,
+the shape the inlined `NonNull::cast` +
+`new_unchecked` sequence reaches
+conversion in -- rebuilt the wrapper
+around the verbatim pointer and dropped
+the retarget the cast denotes. When the
+chain's bottom pointee is reached from
+the source pointee by a field-0 peel
+that continues into the first element of
+an array (a cast from
+`*mut ManuallyDrop<[T; N]>` to `*mut T`,
+the element pointer `array::map`'s
+`Drain` is built from), the wrapped
+pointer kept denoting the wrapper place,
+and the map machinery's closure received
+the whole `ManuallyDrop` aggregate as
+the element: its first field read as the
+array and its second as uninitialised.
+The wrap conversions now carry the peel
+on the aggregate's payload entry (a
+first-element flag joins the entry's
+field-0 depth), judged by the same
+`cast_entry_depth` the bare-pointer cast
+conversion applies. The kernels' readings
+sit inside the spread the shared host
+produces across passes; the conversion
+judges one transmute shape per body and
+no kernel movement is claimed. The
+change's measured effect is on the
+run-make recipe path: the
+codegen-options-parsing record's stop
+was this hand-off ("read of
+uninitialized place _2.1" inside
+`SlimMaskBuilder::from_teddy`'s
+closure); the elements are now delivered
+whole and the run advances to a later,
+different stop (an iterator
+runtime-support gate in the NFA walk).
+
+| kernel | legacy ea7df229 | pass 149 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.38 s | 11.95 s | 2.00x |
+| matmul_kernel | 5.350 s | 10.46 s | 10.20 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.80 s | 2.87x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 11948 11782 12042
+matmul_kernel: 10405 10161 10203
+loop_sum_s: 323 322 322 321 323
+matmul_kernel_s: 326 332 329 325 328
+vec_push_sum_s: 779 809 793 796 798
+string_concat_s: 304 307 303 313 300
