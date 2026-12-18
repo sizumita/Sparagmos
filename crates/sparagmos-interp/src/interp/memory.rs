@@ -10766,6 +10766,18 @@ fn truncate_to_declared_array(
                 }
             }
         }
+        // An array-typed read at the base of a modelled
+        // vector's storage (see
+        // `array_value_at_vec_storage`): the storage position
+        // the target denotes is the vector's element sequence
+        // itself, whose array the declared type names.
+        if let Some(Ty::Array(elem, n)) = &place_ty {
+            if let Some(value) =
+                self.array_value_at_vec_storage(frames, &target, elem, *n)
+            {
+                return Ok(value);
+            }
+        }
         // Read through the borrowing form: a projected read lends
         // the denoted value out of the frame's storage, so only
         // the projected part is cloned into the owned result,
@@ -10779,6 +10791,139 @@ fn truncate_to_declared_array(
             place,
             place_ty.as_ref(),
         ))
+    }
+
+    /// An array-typed read at the base of a modelled
+    /// vector's storage: the value a `Vec` place holds is its
+    /// element list (a sparse element list, or the aggregate
+    /// whose fields are the elements -- see
+    /// `vec_place_array_ty`), and a raw pointer formed over
+    /// the vector (`Vec::as_ptr` and its kin) resolves to the
+    /// vector's own place, with no projection or with the
+    /// single element step the buffer pointer's denomination
+    /// carries (the pointer names element 0, the step every
+    /// element access through it consumes). A read of the
+    /// whole array the pointer was cast to -- the
+    /// `ptr::read` at the heart of
+    /// `<[T; N] as TryFrom<Vec<T>>>::try_from`, above all --
+    /// denotes the element sequence the position starts, not
+    /// the stored form the ordinary walk answers with (the
+    /// element-fields aggregate itself, or its first element
+    /// under the carried step), so the read is the sequence's
+    /// first `n` elements in array form. The judgement is
+    /// the storage's own: the target's root type must be a
+    /// `Vec` (the position is a vector's buffer, not another
+    /// aggregate's base), the position must be the
+    /// sequence's start, the stored form must be a sequence
+    /// form holding at least `n` elements, and every one of
+    /// the first `n` must fit the declared element type.
+    /// The sparse form's stored elements past its length are
+    /// the buffer's contents the length no longer claims --
+    /// exactly what the native read reads after the
+    /// `set_len(0)` the conversion performs -- so the stored
+    /// list, not the length, is the sequence judged. Any
+    /// other shape keeps the ordinary read, as before.
+    fn array_value_at_vec_storage(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        elem: &Ty,
+        n: u64,
+    ) -> Option<Value> {
+        let (root_ty, projection): (Ty, &[RefProj]) = match target {
+            Resolved::Place {
+                frame_pos,
+                local,
+                projection,
+            } => {
+                let frame = frames.get(*frame_pos)?;
+                let ty = self
+                    .program()
+                    .get(&frame.func)
+                    .and_then(|body| body.local_ty(Local(*local)))
+                    .cloned()?;
+                (ty, projection)
+            }
+            Resolved::Static { name, projection } => {
+                (self.static_ty(name)?, projection)
+            }
+            _ => return None,
+        };
+        if !is_vec_adt_ty(&root_ty) {
+            return None;
+        }
+        // The position must be the sequence's start: no
+        // steps at all, or the buffer pointer's own element
+        // step alone.
+        if !(projection.is_empty()
+            || matches!(projection, [RefProj::Index(0)]))
+        {
+            return None;
+        }
+        let root = match target {
+            Resolved::Place {
+                frame_pos, local, ..
+            } => self.local_value_opt(frames.get(*frame_pos)?, *local)?,
+            Resolved::Static { name, .. } => self.static_value(name).ok()?,
+            _ => return None,
+        };
+        let count = usize::try_from(n).ok()?;
+        let items: Vec<Value> = match &root {
+            Value::SparseVec { elems, .. } => {
+                if elems.len() < count {
+                    return None;
+                }
+                elems[..count].to_vec()
+            }
+            Value::Enum { variant: 0, fields } => {
+                // The aggregate-prefixed form is not the
+                // element list: its first fields are the
+                // vector's own bookkeeping (the `RawVec`
+                // record, then the length), a form the
+                // builtin writers maintain and read
+                // themselves (see `vec_modelled_to_real_form`).
+                let aggregate_prefixed = fields.len() >= 2
+                    && matches!(&fields[1], Value::Uint(_))
+                    && matches!(
+                        &fields[0],
+                        Value::Enum {
+                            fields: buf_fields,
+                            ..
+                        } if buf_fields.len() == 2
+                            && matches!(
+                                &buf_fields[0],
+                                Value::Enum {
+                                    fields: inner_fields,
+                                    ..
+                                } if inner_fields.len() == 3
+                            )
+                    );
+                if aggregate_prefixed || fields.len() < count {
+                    return None;
+                }
+                fields[..count].to_vec()
+            }
+            Value::Tuple(items) => {
+                if items.len() < count {
+                    return None;
+                }
+                items[..count].to_vec()
+            }
+            Value::Repeated { len, .. } => {
+                if *len < u128::from(n) {
+                    return None;
+                }
+                (0..count)
+                    .map(|i| root.repeated_at(i as u128))
+                    .collect::<Option<Vec<_>>>()?
+            }
+            _ => return None,
+        };
+        if items.iter().all(|v| value_fits_ty(v, elem)) {
+            Some(Value::Tuple(items))
+        } else {
+            None
+        }
     }
 
     pub(crate) fn write_place(

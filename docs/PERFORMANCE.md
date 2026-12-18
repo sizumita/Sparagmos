@@ -14659,3 +14659,34 @@ loop_sum_s: 320 318 311 328 320
 matmul_kernel_s: 330 327 327 331 345
 vec_push_sum_s: 788 810 787 785 785
 string_concat_s: 298 302 308 298 302
+
+## 2026-12-18 — pass 147 (a whole-array read at a vector's storage answers in array form)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. This
+pass changes only the denomination of a
+whole-array read at the base of a modelled
+vector's storage; the kernels do not
+exercise that read, and their readings sit
+inside the recent passes' ranges. No
+kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 146 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.17 s | 12.21 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.35 s | 10.43 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.72x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.63x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.78 s | 2.78x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12117 12211 12285
+matmul_kernel: 10426 10563 10285
+loop_sum_s: 326 341 325 326 322
+matmul_kernel_s: 328 328 334 329 328
+vec_push_sum_s: 776 772 781 776 781
+string_concat_s: 294 293 298 306 302
