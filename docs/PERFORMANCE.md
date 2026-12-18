@@ -14307,6 +14307,137 @@ loop_sum_s: 340 325 329 330 332
 matmul_kernel_s: 343 339 343 340 336
 vec_push_sum_s: 775 772 780 770 760
 string_concat_s: 301 303 290 304 322
+
+## 2026-12-18 — pass 143 (Byte images of niche enums keep their payloads)
+
+Five records stopped at `read of
+uninitialized place` inside
+`regex_automata::meta::regex::Builder::build_many`:
+`tests/run-make/rust-lld`,
+`rust-lld-x86_64-unknown-linux-gnu`,
+`rust-lld-custom-target`,
+`tests/run-make/print-target-cpus-native` and
+`tests/ui/run-make/inline-always-many-cgu` (the
+last one's stop at the same site is recorded
+since PR #1319). The place the read stopped on
+is the first pattern's first `Hir`'s kind --
+`hirs[0].kind`, a `Concat` whose first child's
+kind is the `Look` variant of
+`regex_syntax::hir::HirKind`. `HirKind` is
+niche-encoded: the untagged variant is the
+class payload, the tag lives in that payload's
+first word (niche start 2, so the `Look`
+variant's word is 5), and the `Look` variant's
+only field is the fieldless `hir::Look` enum at
+offset 8 under a four-byte tag whose
+discriminants are powers of two (1, 2, 4, ...,
+131072).
+
+The value went bad where
+`regex_syntax::hir::Hir::into_parts` moves the
+kind out with `mem::replace`: the replacement's
+read reconstructed the kind from its byte image
+(the image was complete -- niche word 5, then
+the `Look` tag 256 at offset 8), and the byte
+view's construction for a niche-encoded enum
+returned the variant with every field
+uninitialised instead of constructing the
+fields from their spans. The field's own
+construction declined as well: building a
+tagged enum spliced the tag bytes one at a
+time over a skeleton variant, and splicing the
+first byte of 256 over the skeleton's
+discriminant 1 passes through 0, a value that
+names no variant. The write side had the
+mirror defect: pricing a field-carrying niche
+variant produced the bare tag word's image,
+dropping the payload bytes every later read
+would need.
+
+The byte view now constructs a niche variant's
+fields from the recorded field spans and field
+types, recursing per field (a field stays
+uninitialised only when its span is
+uncovered, its type unrecorded, or its own
+construction declines); prices a
+field-carrying enum value by the general walk
+instead of the bare-word shortcut (the
+shortcut remains for fieldless spellings); and,
+for an ADT under a direct tag layout whose
+image fully determines the tag word, solves
+the skeleton variant from the whole tag before
+splicing, so the tag bytes splice as no-ops
+and the payload bytes land in the named
+variant's fields.
+
+Single-record repros (stage 3, one at a
+time): on the base tree all five stop at the
+`build_many` uninitialized read. With the
+fix, `inline-always-many-cgu` passes; the
+three `rust-lld` records clear the
+uninitialized read and run their linker
+checks, stopping later at an assertion in
+`run_make_support`'s linker helpers; and
+`print-target-cpus-native` clears the
+uninitialized read, its stage-3 run now
+exceeding the runner's 600-second cap. The
+two later stops are separate mechanisms,
+recorded as split-offs on the change. A
+hand-run battery over the support library's
+regex entry point shows the same split: every
+pattern builds and anchored matches answer
+correctly, while an unanchored multi-char
+literal search (the meta prefilter) returns
+no match for e.g. `call` on `call` -- a
+further separate mechanism, not this family.
+
+Regression tests: three unit tests in
+`crates/sparagmos-interp/src/interp/byteview.rs`
+pin the round trip on a reduced fixture (a
+fieldless enum under a four-byte tag with
+discriminants 1 / 2 / 256, and a niche-encoded
+enum carrying it) -- constructing the
+fieldless enum from its multi-byte tag,
+constructing a niche variant's fields from
+their spans, and the written image of a
+field-carrying niche variant never being the
+bare word alone; all three fail on the base
+tree and pass with the fix.
+`crates/sparagmos-driver/tests/driver_niche_enum_fieldless_payload.rs`
+runs the guest-level shape (a niche-encoded
+enum whose `Look` variant holds a fieldless
+enum with discriminants 1 / 2 / 256 / 512,
+travelled through a `RefCell` stack, a `Vec`
+collect and an `into_parts` built on
+`mem::replace`), asserted equal to the native
+run, in the default configuration and, when
+a MIR sysroot is available, the MIR
+configuration.
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver: all
+kernels read in their standing ranges and
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 142 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.41 s | 11.92 s | 1.99x |
+| matmul_kernel | 5.350 s | 10.73 s | 9.97 s | 1.86x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.77 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 11782 11920 12140
+matmul_kernel: 9973 10228 9908
+loop_sum_s: 333 338 325 324 328
+matmul_kernel_s: 332 332 329 331 326
+vec_push_sum_s: 784 800 788 786 777
+string_concat_s: 303 298 297 295 295
 ## 2026-12-18 — pass 144 (a scalar newtype read over a carried value stays on the ordinary path)
 
 Three run-make records —
