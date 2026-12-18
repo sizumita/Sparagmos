@@ -1213,7 +1213,7 @@ impl<'a> Interpreter<'a> {
                 format!("{} arguments", arg_values.len()),
             ));
         }
-        let codec = Codec::new(self.program());
+        let codec = &self.codec;
         let mut arg_types = Vec::with_capacity(arg_values.len());
         for ty in &sig.inputs {
             if matches!(ty, Ty::FnPtr) {
@@ -1388,7 +1388,7 @@ impl<'a> Interpreter<'a> {
             let (plan, slot) = match sig.inputs.get(i) {
                 Some(ty) => self.ffi_arg_plan(
                     frames,
-                    &Codec::new(self.program()),
+                    &self.codec,
                     symbol,
                     i,
                     ty,
@@ -1426,7 +1426,7 @@ impl<'a> Interpreter<'a> {
         // writes it per the platform's aggregate-return
         // convention.
         let ret_carve = if is_aggregate_ty(&sig.output) {
-            let size = Codec::new(self.program())
+            let size = self.codec
                 .size_of(&sig.output)
                 .ok_or_else(|| {
                 named(format!(
@@ -1436,7 +1436,7 @@ impl<'a> Interpreter<'a> {
                     sig.output
                 ))
             })?;
-            let align = Codec::new(self.program())
+            let align = self.codec
                 .align_of(&sig.output)
                 .unwrap_or(1);
             let id = self
@@ -1560,7 +1560,7 @@ impl<'a> Interpreter<'a> {
             {
                 let now = self.memory.borrow().read_bytes_maybe(scratch, size)?;
                 if now != snapshot {
-                    let value = Codec::new(self.program())
+                    let value = self.codec
                         .load(&self.memory.borrow(), scratch, &pointee)?;
                     self.write_resolved(frames, &resolved, value)?;
                 }
@@ -1569,7 +1569,7 @@ impl<'a> Interpreter<'a> {
         // The return value's shape.
         if let Some((carve, size)) = ret_carve {
             self.memory.borrow_mut().mark_init(carve, size);
-            return Codec::new(self.program())
+            return self.codec
                 .load(&self.memory.borrow(), carve, &sig.output);
         }
         let value = ffi_return_value(&sig.output, retbuf)?;
@@ -1683,7 +1683,7 @@ impl<'a> Interpreter<'a> {
                 FfiSlot::Ptr(std::ptr::null_mut()),
             )),
             Value::Ref(target) => {
-                let codec = Codec::new(self.program());
+                let codec = &self.codec;
                 let pointee = self.tail_pointee_ty(frames, target);
                 if let Some(pointee) = &pointee {
                     if let Ok(resolved) = self.deref_value(frames, value) {
@@ -2085,7 +2085,7 @@ impl<'a> Interpreter<'a> {
         if matches!(pointee, Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8)) {
             return Some((info.base, info.size));
         }
-        match Codec::new(self.program()).size_of(pointee) {
+        match self.codec.size_of(pointee) {
             Some(size) if size > 0 => Some((addr, size)),
             _ => Some((info.base, info.size)),
         }
@@ -2132,7 +2132,7 @@ impl<'a> Interpreter<'a> {
                 return;
             }
         }
-        let codec = Codec::new(self.program());
+        let codec = &self.codec;
         let Some(size) = foreign_extent_size(addr, pointee, &codec) else {
             return;
         };
@@ -2319,7 +2319,7 @@ impl<'a> Interpreter<'a> {
                      signature is unknown"
                 )));
             };
-        let codec = Codec::new(self.program());
+        let codec = &self.codec;
         let mut arg_types = Vec::with_capacity(inputs.len());
         for ty in &inputs {
             arg_types.push(self.callback_ffi_type(&codec, ty).ok_or_else(|| {
@@ -2544,7 +2544,7 @@ impl<'a> Interpreter<'a> {
             return Ok(Value::Ref(RefTarget::Address(word)));
         }
         if is_aggregate_ty(ty) {
-            let codec = Codec::new(self.program());
+            let codec = &self.codec;
             let size = codec.size_of(ty).ok_or_else(|| {
                 named(format!(
                     "real FFI callback: an aggregate argument of type \
@@ -2698,7 +2698,7 @@ impl<'a> Interpreter<'a> {
                 Ok(())
             }
             _ if is_aggregate_ty(ty) => {
-                let codec = Codec::new(self.program());
+                let codec = &self.codec;
                 let size = codec.size_of(ty).ok_or_else(|| {
                     named(format!(
                         "real FFI callback: the return type {ty:?} has \
@@ -2754,7 +2754,7 @@ impl<'a> Interpreter<'a> {
                 // The remaining scalar returns (the
                 // integers and bool): the value's bits at
                 // the type's width.
-                let size = Codec::new(self.program()).size_of(ty).unwrap_or(8);
+                let size = self.codec.size_of(ty).unwrap_or(8);
                 let word = match value {
                     Value::Bool(b) => Some(u64::from(*b)),
                     Value::Int(v) => Some(*v as u64),

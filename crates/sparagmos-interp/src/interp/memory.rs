@@ -4690,7 +4690,7 @@ impl<'a> Interpreter<'a> {
         };
         let id = *id;
         let addr = self.alloc_addrs.borrow().get(&id).copied()?;
-        let codec = crate::interp::codec::Codec::lenient(&self.program());
+        let codec = &self.codec_lenient;
         // A byte-displaced position (the target's own first
         // step, before the element-block translation): the
         // displacement denominates in bytes over the block's
@@ -7008,7 +7008,7 @@ impl<'a> Interpreter<'a> {
         }
         let (at, leaf_ty) = self.mirror_position(frames, target)?;
         let denominated = self.denominate_value(frames, value, None)?;
-        let codec = crate::interp::codec::Codec::new(&self.program());
+        let codec = &self.codec;
         if !codec.encodable(&leaf_ty, &denominated) {
             return None;
         }
@@ -7665,7 +7665,7 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let addr = self.alloc_addrs.borrow().get(&id).copied()?;
-        let codec = crate::interp::codec::Codec::new(&self.program());
+        let codec = &self.codec;
         // A byte-displaced position (the target's own first
         // step, before the element-block translation).
         if let Some(RefProj::ByteOffset(d)) = original.first() {
@@ -7703,7 +7703,7 @@ impl<'a> Interpreter<'a> {
                     return None;
                 }
                 let mut element =
-                    crate::interp::codec::Codec::lenient(&self.program())
+                    self.codec_lenient
                         .load(&self.memory.borrow(), at, &t)
                         .ok()?;
                 let place_desc = format!("allocation #{id}");
@@ -8347,7 +8347,7 @@ impl<'a> Interpreter<'a> {
         // A position inside the element: load the element,
         // assign into it, store it back.
         let t = elem_ty?;
-        let mut element = crate::interp::codec::Codec::lenient(&self.program())
+        let mut element = self.codec_lenient
             .load(&self.memory.borrow(), at, &t)
             .ok()?;
         let place_desc = format!("allocation #{id}");
@@ -9493,9 +9493,7 @@ impl<'a> Interpreter<'a> {
                                 .borrow()
                                 .get(id)
                                 .copied()?;
-                            crate::interp::codec::Codec::lenient(
-                                &self.program(),
-                            )
+                            self.codec_lenient
                             .load(&self.memory.borrow(), addr, &t)
                             .ok()
                             .or_else(|| Some(Self::type_hole(&t)))
@@ -12014,7 +12012,7 @@ impl<'a> Interpreter<'a> {
         if self.ty_size_full(ty).is_none_or(|size| size > 4096) {
             return;
         }
-        let codec = crate::interp::codec::Codec::new(self.program());
+        let codec = &self.codec;
         let mut mem = self.memory.borrow_mut();
         let _ = codec.store(&mut mem, addr, ty, value);
     }

@@ -14690,3 +14690,47 @@ loop_sum_s: 326 341 325 326 322
 matmul_kernel_s: 328 328 334 329 328
 vec_push_sum_s: 776 772 781 776 781
 string_concat_s: 294 293 298 306 302
+
+## 2026-12-18 — pass 148 (layout-key resolutions are memoised on the interpreter's codecs)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. This
+pass memoises the codec's recorded-layout
+key resolution (`layout_key_sized`), whose
+uncached form scans the layout and
+debug-shape tables' keys once per ADT node
+a load or store decodes, and keeps the
+interpreter's two codecs for the whole run
+so the memo survives across accesses. The
+kernels' readings sit inside the recent
+passes' ranges; no kernel movement is
+claimed. The change's measured effect is
+on the run-make recipe path: the
+print-check-cfg record (issue #1336),
+which PR #1334's typed-hold guard had
+slowed from 343.6/345.9 s to 417.0/416.4 s
+by routing its accesses through codec
+loads, runs in 205.8/205.1 s with this
+pass. The guard's semantics are unchanged;
+the loads it routes to no longer re-derive
+their layout keys per node.
+
+| kernel | legacy ea7df229 | pass 147 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.21 s | 12.10 s | 2.02x |
+| matmul_kernel | 5.350 s | 10.43 s | 10.20 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.70x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.78 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12102 12386 12032
+matmul_kernel: 10196 9891 10356
+loop_sum_s: 321 317 322 322 320
+matmul_kernel_s: 325 335 326 326 325
+vec_push_sum_s: 787 791 789 778 778
+string_concat_s: 301 290 298 292 296

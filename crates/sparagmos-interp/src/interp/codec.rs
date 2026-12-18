@@ -64,6 +64,21 @@ pub(crate) struct Codec<'p> {
     /// does not poison its aggregate — the per-field uninit
     /// semantics the legacy local store had.
     lenient: bool,
+    /// Memoised `layout_key_sized` resolutions: the
+    /// resolution is a pure function of the program's
+    /// recorded layout tables, which do not change over
+    /// a run, but an uncached resolution scans both
+    /// tables' keys, and a load of one aggregate walks
+    /// the scan once per ADT node it decodes -- a hot
+    /// load path (a hash table's bucket array, say)
+    /// otherwise re-scans the tables per element. The
+    /// interpreter keeps its codecs for the whole run
+    /// (see the `Interpreter` codec fields), so the memo
+    /// survives across loads there; a codec built
+    /// standalone starts empty and simply re-derives.
+    layout_keys: std::cell::RefCell<
+        sparagmos_mir::FastMap<(String, Option<u64>), Option<String>>,
+    >,
 }
 
 impl<'p> Codec<'p> {
@@ -71,6 +86,9 @@ impl<'p> Codec<'p> {
         Codec {
             program,
             lenient: false,
+            layout_keys: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
         }
     }
 
@@ -80,6 +98,9 @@ impl<'p> Codec<'p> {
         Codec {
             program,
             lenient: true,
+            layout_keys: std::cell::RefCell::new(
+                sparagmos_mir::FastMap::default(),
+            ),
         }
     }
 
@@ -1094,8 +1115,25 @@ impl<'p> Codec<'p> {
     /// The recorded-layout key for an ADT name: the name
     /// itself when the tables hold it, else the unique
     /// instance key whose base name it is (the rule
-    /// `adt_instance_key` applies, without its cache).
+    /// `adt_instance_key` applies). Memoised on the
+    /// codec (see the `layout_keys` field): the scan
+    /// below is a pure function of the program's tables.
     fn layout_key_sized(&self, name: &str, size: Option<u64>) -> Option<String> {
+        let cache_key = (name.to_string(), size);
+        if let Some(hit) = self.layout_keys.borrow().get(&cache_key) {
+            return hit.clone();
+        }
+        let resolved = self.layout_key_sized_scan(name, size);
+        self.layout_keys
+            .borrow_mut()
+            .insert(cache_key, resolved.clone());
+        resolved
+    }
+
+    /// The `layout_key_sized` resolution itself: a scan
+    /// of the layout and debug-shape tables' keys for
+    /// the instances of the definition `name` denotes.
+    fn layout_key_sized_scan(&self, name: &str, size: Option<u64>) -> Option<String> {
         let program = self.program;
         if program.adt_layouts.contains_key(name) || program.adt_debug_shapes.contains_key(name) {
             return Some(name.to_string());

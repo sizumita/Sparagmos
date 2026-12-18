@@ -261,7 +261,7 @@ impl<'a> Interpreter<'a> {
                         _ => Value::Bool(buf[0] != 0),
                     }),
                     Some(InitSpan::Mixed) => {
-                        Codec::lenient(self.program()).load(&mem, addr, ty)
+                        self.codec_lenient.load(&mem, addr, ty)
                     }
                 }
             }
@@ -306,13 +306,13 @@ impl<'a> Interpreter<'a> {
                             .collect(),
                     )),
                     Some(InitSpan::Mixed) => {
-                        Codec::lenient(self.program()).load(&mem, addr, ty)
+                        self.codec_lenient.load(&mem, addr, ty)
                     }
                 }
             }
             _ => match mem.init_span(addr, size) {
                 Some(InitSpan::AllUninit) | None => Ok(Value::Uninit),
-                Some(_) => Codec::lenient(self.program()).load(&mem, addr, ty),
+                Some(_) => self.codec_lenient.load(&mem, addr, ty),
             },
         }
     }
@@ -694,7 +694,7 @@ impl<'a> Interpreter<'a> {
             .flatten()
         {
             if let Some((addr, ty, size, shared)) = slot4 {
-                if size > 0 && Codec::new(self.program()).encodable(ty, &denominated) {
+                if size > 0 && self.codec.encodable(ty, &denominated) {
                     // Slot colouring shares this slot with
                     // other locals; when one of them currently
                     // lives in the slot's bytes, writing ours
@@ -719,7 +719,7 @@ impl<'a> Interpreter<'a> {
                         };
                     if !blocked {
                         self.local_handles.borrow_mut().remove(&key);
-                        Codec::new(self.program()).store(
+                        self.codec.store(
                             &mut self.memory.borrow_mut(),
                             addr,
                             ty,

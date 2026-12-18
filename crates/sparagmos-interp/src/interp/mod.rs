@@ -587,6 +587,15 @@ pub(crate) struct AllocSnapshot {
 pub struct Interpreter<'a> {
     program: &'a Program,
     config: InterpConfig,
+    /// The run's byte codecs over the program's layout
+    /// tables, one strict and one lenient (the frame
+    /// store's mode): they live on the interpreter
+    /// rather than being built per access so their
+    /// layout-key memoisation (see
+    /// `Codec::layout_key_sized`) survives across the
+    /// run's loads and stores.
+    codec: Codec<'a>,
+    codec_lenient: Codec<'a>,
     steps: usize,
     /// Coverage counting state: for each record of the program's
     /// coverage mapping table, the physical counter values the
@@ -2006,6 +2015,8 @@ impl<'a> Interpreter<'a> {
         let interp = Interpreter {
             program,
             config,
+            codec: Codec::new(program),
+            codec_lenient: Codec::lenient(program),
             steps: 0,
             coverage_counts: std::cell::RefCell::new(
                 program

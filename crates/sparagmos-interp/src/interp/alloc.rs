@@ -415,7 +415,7 @@ impl<'a> Interpreter<'a> {
                     ty,
                     Ty::Slice(_) | Ty::Str | Ty::Dynamic(_) | Ty::Foreign(_) | Ty::Never
                 ) {
-                    let codec = crate::interp::codec::Codec::new(&self.program());
+                    let codec = &self.codec;
                     if codec.encodable(&ty, &value) {
                         let addr = self.static_address(name);
                         let stored = {
@@ -471,7 +471,7 @@ impl<'a> Interpreter<'a> {
         let Some(ty) = self.static_ty(name) else {
             return Err(self.missing_static(name));
         };
-        crate::interp::codec::Codec::lenient(&self.program())
+        self.codec_lenient
             .load(&self.memory.borrow(), addr, &ty)
     }
 
@@ -786,7 +786,7 @@ impl<'a> Interpreter<'a> {
         let Some(denominated) = self.denominate_value(frames, &value, None) else {
             return;
         };
-        let codec = crate::interp::codec::Codec::new(&self.program());
+        let codec = &self.codec;
         if !codec.encodable(&ty, &denominated) {
             return;
         }
@@ -918,7 +918,7 @@ impl<'a> Interpreter<'a> {
         // element sequence above, or the byte string below.
         if !info.elem_block {
             if let Some(ty) = info.ty {
-                if let Ok(value) = crate::interp::codec::Codec::lenient(&self.program())
+                if let Ok(value) = self.codec_lenient
                     .load(&self.memory.borrow(), addr, &ty)
                 {
                     return Some(value);
@@ -1072,7 +1072,7 @@ impl<'a> Interpreter<'a> {
         if elem_size == 0 {
             return None;
         }
-        let codec = crate::interp::codec::Codec::lenient(&self.program());
+        let codec = &self.codec_lenient;
         let mem = self.memory.borrow();
         let mut slots = vec![Value::Uninit; extent];
         let mut pos = 0usize;
@@ -1243,7 +1243,7 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let count = info.size as usize / elem_size;
-        let codec = crate::interp::codec::Codec::lenient(&self.program());
+        let codec = &self.codec_lenient;
         let mem = self.memory.borrow();
         let mut out = Vec::with_capacity(count);
         for k in 0..count {
