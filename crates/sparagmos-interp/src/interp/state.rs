@@ -366,9 +366,18 @@ pub(crate) struct ToolChildState {
     /// The bytes the guest has written to the child's stdin
     /// pipe so far, collected by the drain thread on the
     /// pipe's read end: the invocation's input, complete once
-    /// the last write end closes. Empty when the stdin was
-    /// not piped.
+    /// the last write end has closed and the drain thread
+    /// has been joined at the settling observation (see
+    /// `stdin_drain`). Empty when the stdin was not piped.
     pub input: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// The stdin drain thread's handle: the settling
+    /// observation joins it once the last write end has
+    /// closed, so the collected `input` is complete there
+    /// -- a snapshot taken while the thread still holds
+    /// unread pipe bytes would settle a truncated input.
+    /// None when the stdin was not piped, and taken out
+    /// by the joining observation.
+    pub stdin_drain: Option<std::thread::JoinHandle<()>>,
     /// The duplicate of the file a command wired as its stdin
     /// (`StdioConfig::File`), taken at spawn as a native spawn
     /// dups the descriptor: the invocation's input is read

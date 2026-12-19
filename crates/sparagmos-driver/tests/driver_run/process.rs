@@ -2815,6 +2815,67 @@ fn run_mode_process_spawn_tool_child_serves_stdin_compile() {
     assert_eq!(stdout, "tool spawn ok\n", "stderr={stderr}");
 }
 
+const TOOL_SPAWN_DRAIN_SRC: &str = r#"
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // The deferred tool child's stdin is collected by a
+    // drain thread on the pipe's read end; the observation
+    // that settles the invocation must join that thread
+    // once the write end has closed, or its snapshot can
+    // settle a truncated -- here empty -- input and the
+    // compile fails with E0601 (`main` function not found
+    // in crate `rust_out`): the failure shape of
+    // tests/run-make/llvm-outputs under host load. Loop
+    // the spawn/write/close/wait cycle so a lost race in
+    // any round fails the run.
+    for round in 0..48 {
+        let mut child = Command::new(&rustc)
+            .arg("--edition=2021")
+            .arg("-")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"fn main() {}\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "round {round}: stdin compile failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    println!("tool spawn stdin drain ok");
+}
+"#;
+
+#[test]
+fn run_mode_process_spawn_tool_child_stdin_drain_settles_complete_input() {
+    let dir = temp_dir("proc-spawn-tool-child-drain");
+    let src = fixture(&dir, "tool_spawn_drain.rs", TOOL_SPAWN_DRAIN_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "tool spawn stdin drain ok\n", "stderr={stderr}");
+}
+
 const TOOL_SPAWN_UNCLAIMED_SRC: &str = r#"
 fn main() {
     let _ = std::process::Command::new("/bin/true")
