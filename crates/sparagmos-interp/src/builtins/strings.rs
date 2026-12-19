@@ -1480,6 +1480,7 @@ pub(crate) fn str_search_lookup(canonical: &str) -> Option<Builtin> {
         "std::str::pattern::StrSearcher::new" => Builtin::StrSearcherNew,
         "core::slice::memchr::memchr" => Builtin::Memchr { reverse: false },
         "core::slice::memchr::memrchr" => Builtin::Memchr { reverse: true },
+        "core::slice::memchr::memrchr_aligned" => Builtin::Memchr { reverse: true },
         "core::slice::index::RangeError::report" => Builtin::RangeErrorReport,
         _ => return None,
     })
