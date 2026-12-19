@@ -1163,7 +1163,7 @@ impl<'a> Interpreter<'a> {
             name_bytes.pop();
         }
         let full_path = pathbuf_value(&path_push_bytes(&root_bytes, &name_bytes));
-        Some((full_path, os_string_value(&name_bytes)))
+        Some((full_path, self.os_string_value(&name_bytes)))
     }
 }
 
