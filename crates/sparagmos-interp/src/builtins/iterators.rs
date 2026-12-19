@@ -4706,6 +4706,32 @@ impl<'a> Interpreter<'a> {
             // them.
             return self.iterator_next_state(frames, self_ty, state.clone());
         }
+        if self_ty.starts_with("std::vec::Drain<")
+            || self_ty.starts_with("alloc::vec::Drain<")
+        {
+            // The drain step lives in `drain_next_state`
+            // (the step `iterator_next_state` performs for
+            // the place-based entry, and `next_back_on_state`
+            // for the back step); it belongs here too
+            // because the adapter arms below step their
+            // inner iterators through this entry (a `Take`
+            // or `Zip` over a `vec::Drain` reaches the
+            // drain's storage only from here). The step is
+            // the same one in every entry: it reads the
+            // element at the inner slice iterator's current
+            // pointer in the source vector's storage, marks
+            // the slot moved out, and leaves the source
+            // length and the tail move to the drain value's
+            // own destructor body, exactly as the
+            // place-based step does.
+            return self.drain_next_state(
+                frames,
+                state.clone(),
+                false,
+                drain_elem_size(self, self_ty),
+                first_generic_arg(self_ty),
+            );
+        }
         if self_ty.starts_with("std::iter::FlatMap<")
             || self_ty.starts_with("std::iter::Flatten<")
             || self_ty.starts_with("std::iter::adapters::flatten::FlattenCompat<")
