@@ -3172,6 +3172,17 @@ def build_native_aux(spec, edition, auxdir, lib, helpers, workdir,
     if not aux_no_pd and not any(
             "prefer-dynamic" in f for f in aux_flags):
         cmd += ["-C", "prefer-dynamic"]
+    if spec.cfg:
+        # The revision `--cfg` the spec was stamped with
+        # (stamp_revision_cfg): compiletest compiles a revised
+        # test's auxiliary crates with the test's own compile
+        # arguments, revision cfg included, and an incremental
+        # test's auxiliary crate selects its revision's
+        # definitions through it (its function0 changes signature
+        # between rpass1 and rpass2). The driver's own auxiliary
+        # builds apply the same pair (aux_build.rs).
+        cmd += ["--cfg", spec.cfg,
+                "--check-cfg", f"cfg({spec.cfg})"]
     for prev_binding, prev_artifact in prev_built:
         if prev_artifact is not None:
             cmd += ["--extern",
@@ -7275,7 +7286,8 @@ def _sets_incremental(args):
 
 def stage2_attempt(rec, view, path, driver_bin, revision, all_revisions,
                    rust_dir, aux_specs=(), aux_per_revision=False,
-                   jit=False, incr_dir=None, lint_args=None):
+                   jit=False, incr_dir=None, lint_args=None,
+                   native_incr_dir=None):
     """Judge one directive view of a compile-check record.
 
     `revision` is the revision name this view belongs to (None for a
@@ -7286,7 +7298,12 @@ def stage2_attempt(rec, view, path, driver_bin, revision, all_revisions,
     set instead. `incr_dir`, when given, is the incremental
     directory the record's revisions share as sequential sessions
     (see incremental_sequential_sessions); the conversion then runs
-    with `-C incremental=<incr_dir>`. Returns a dict with
+    with `-C incremental=<incr_dir>`. `native_incr_dir`, given
+    alongside it, is the native chain's shared incremental
+    directory: every revision also compiles natively over it (see
+    native_dep_graph_verdict), so a conversion failure resting
+    solely on dep-graph assertions can be adjudicated against the
+    reference-demand chain. Returns a dict with
     status/reason/bucket, plus the expectation and driver details
     when the conversion ran. A "not-attempted" result carries the
     bucket that says why; the "out of environment" bucket is kept
@@ -7502,24 +7519,50 @@ def stage2_attempt(rec, view, path, driver_bin, revision, all_revisions,
             lambda src: _pretty_rerun(src, False))
         if refined is not None:
             verdict, reason, bucket = refined
-    if incr_dir is not None and conv["compilation_failed"] and \
-            mir_only_assertion_failure(conv["stderr"]):
-        # The revision's outcome rests solely on clean assertions
-        # over MIR dep nodes, whose coloring under conversion is
-        # the harness's demand pattern rather than the reference
-        # session's (see MIR_DEMAND_LABELS): whether the revision
-        # compiled or failed, the verdict would report the harness,
-        # not the test. Withhold it, in either direction.
-        verdict = "not-attempted"
-        bucket = "out of stage-2 scope (incremental dep-graph assertions)"
-        reason = ("the revision's compilation errors are solely "
-                  "dep-graph clean assertions on MIR dep nodes "
-                  "(optimized_mir/promoted_mir), whose clean/dirty "
-                  "coloring under conversion reflects which bodies "
-                  "conversion demands -- every definition in the "
-                  "crate -- rather than the reference session's "
-                  "codegen-driven demand, so the assertion outcome "
-                  "is not the test's")
+    if incr_dir is not None and native_incr_dir is not None:
+        # The native chain runs for every revision of a sequential
+        # record, pass or fail, so its dep graph advances in
+        # lockstep with the conversion chain's; only its verdict
+        # is consulted (below), and only for assertion outcomes.
+        native = native_dep_graph_verdict(
+            path, edition, args, specs, native_incr_dir, revision,
+            expectation, view, env_extra=cenv, env_remove=cunset)
+        if verdict == "fail" and conv["compilation_failed"] and \
+                dep_graph_assertion_failure(conv["stderr"]):
+            # The conversion's failure rests solely on dep-graph
+            # clean/dirty assertions, whose coloring over the
+            # conversion chain's graph is the harness's demand
+            # pattern, not the reference session's (see
+            # native_dep_graph_verdict): the native chain's
+            # outcome for this revision is the test's verdict.
+            if native is None:
+                # The reference compilation could not be run:
+                # withhold, as before adjudication existed.
+                verdict = "not-attempted"
+                bucket = ("out of stage-2 scope (incremental "
+                          "dep-graph assertions)")
+                reason = ("the revision's compilation errors are "
+                          "solely dep-graph clean/dirty assertions, "
+                          "whose coloring under conversion reflects "
+                          "the conversion chain's demand pattern "
+                          "rather than the reference session's, and "
+                          "the native reference session could not "
+                          "be run to adjudicate them")
+            elif native[0]:
+                verdict = "pass"
+                reason = ""
+                bucket = ""
+            else:
+                # The reference compilation fails this revision
+                # too: the failure is the test's, and the reason
+                # is the reference's own first error. (Reachable
+                # for a success-expecting revision; a
+                # failure-expecting revision's assertion failure
+                # is already a pass under judge_compile.)
+                reason = ("expected compile success, but the "
+                          "native reference compilation failed: "
+                          f"{native[1]}")
+                bucket = "expected success but compilation failed"
     res["status"] = verdict
     res["reason"] = reason
     res["bucket"] = bucket
@@ -7692,6 +7735,22 @@ def stage2_run_attempt(rec, view, path, driver_bin, res, edition,
 # An assertion inside an auxiliary crate stays out of scope: the
 # runner hands aux crates to the driver per conversion and cannot
 # chain the aux crate's own sessions.
+#
+# One correction to that picture, measured 2026-12-19: the
+# conversion chain's graph is demand-shifted (conversion forces
+# MIR bodies for every definition; the reference compilation
+# forces them only for the items its own demand reaches), so a
+# revision whose conversion failure rests solely on dep-graph
+# assertions has not been judged by the conversion chain at all.
+# Such a failure is adjudicated by a native chain: the pinned
+# rustc compiles every revision of the record, in order, over
+# its own shared incremental directory with compiletest's own
+# arguments (native_dep_graph_verdict), and that chain's outcome
+# for the revision is the verdict. When the native session
+# cannot be run, the revision is withheld as it was before
+# adjudication existed. See native_dep_graph_verdict for the
+# measurements (the struct_add_field rlib/bin pair and the
+# hashes/call_expressions stale-graph case).
 #
 # Assertions are collected from comment-stripped sources: a
 # commented-out annotation (e.g. `//? #[rustc_clean(...)]`) is not
@@ -7898,34 +7957,143 @@ def incremental_cross_session_blocker(test_path, text):
 _ASSERTION_ERROR_RE = re.compile(
     r"^error: `(\w+)\(.*\)` should be (?:clean|dirty) but is not$")
 
-# The dep nodes whose forcing depends on the compilation's own
-# demand pattern: the reference compilation forces MIR bodies only
-# for codegen-reached items, while conversion forces them for
-# every definition in the crate (that is what conversion is), so a
-# MIR node's clean/dirty coloring under conversion is not the
-# reference session's coloring.
-MIR_DEMAND_LABELS = ("optimized_mir", "promoted_mir")
-
-
-def mir_only_assertion_failure(stderr):
+def dep_graph_assertion_failure(stderr):
     """Whether a failed compilation's errors are all dep-graph
-    clean/dirty assertions on MIR dep nodes (see MIR_DEMAND_LABELS),
-    i.e. the failure is fully explained by the demand artifact and
-    carries no signal about the test itself."""
+    clean/dirty assertions (on any dep node), i.e. the failure
+    carries no signal beyond the assertion outcomes themselves:
+    every error line is an assertion error or the aborting line
+    that counts them."""
     saw = False
     for line in stderr.splitlines():
         if not line.startswith("error"):
             continue
-        m = _ASSERTION_ERROR_RE.match(line)
-        if m:
-            if m.group(1) not in MIR_DEMAND_LABELS:
-                return False
+        if _ASSERTION_ERROR_RE.match(line):
             saw = True
         elif line.startswith("error: aborting due to"):
             continue
         else:
             return False
     return saw
+
+
+def native_dep_graph_verdict(path, edition, args, aux_specs,
+                             native_incr_dir, revision, expectation,
+                             view, env_extra=None, env_remove=()):
+    """The reference compilation's outcome for one revision of a
+    sequential incremental record, or None when it cannot be run.
+
+    The pinned native rustc compiles the revision with the same
+    arguments the conversion session received -- the view's
+    compile-flags, the revision `--cfg`, the sequence-wide lint
+    levels -- over the native chain's own shared incremental
+    directory, with the revision's auxiliary crates built
+    natively (build_native_aux), compiletest's
+    `-C prefer-dynamic` (unless the view opts out) and
+    compiletest's emit for the revision kind (cpass compiles
+    `--emit metadata`; bfail/bpass/rpass compile with the
+    default emit, compiletest's Emit::None). The caller runs the
+    revisions in declaration order, so the sessions chain over
+    `native_incr_dir` exactly as compiletest's do, and the dep
+    graph the assertions compare against is the one a
+    reference-demand chain produces.
+
+    The conversion chain's own graph cannot serve as that
+    reference: conversion forces MIR bodies for every definition
+    in the crate (that is what conversion is), where the
+    reference compilation forces them only for the items its own
+    demand reaches, so nodes exist under conversion that the
+    reference graph never holds and their clean/dirty coloring
+    is the harness's demand pattern, not the test's. Measured on
+    tests/incremental/struct_add_field.rs: a native rlib build --
+    whose metadata encoder forces the same MIR nodes conversion
+    does -- fails rpass2 with the conversion's exact
+    `optimized_mir(..) should be clean but is not` errors, while
+    the native bin build (compiletest's shape) passes; and a
+    conversion session that fails its assertions leaves the
+    chain's later revisions judging a stale graph
+    (tests/incremental/hashes/call_expressions.rs bpass3's
+    `hir_owner(..)` error, which the native chain passes).
+
+    Returns (matched, first_error): whether the native outcome
+    matches `expectation` ("success": exit 0; "failure": a clean
+    rejection -- the native analogue of convert_side's
+    compilation_failed), with the native compilation's first
+    error line for the caller's reason text. None when the
+    session could not be run at all (an auxiliary build failed
+    or the compile timed out): the caller then falls back to
+    withholding the revision, as it did before adjudication.
+    """
+    if expectation not in ("success", "failure"):
+        return None
+    lib = sysroot_lib()
+    helpers = test_helpers_args(path)
+    with tempfile.TemporaryDirectory(
+            prefix="subset-incr-native-") as td:
+        externs = []
+        auxdir = Path(td) / "auxlibs"
+        if aux_specs:
+            auxdir.mkdir()
+            built = []
+            for spec in aux_specs:
+                pair, err = build_native_aux(spec, edition, auxdir,
+                                             lib, helpers, td, built)
+                if err:
+                    return None
+                built.append(pair)
+                if pair[1] is not None:
+                    externs += ["--extern", f"{pair[0]}={pair[1]}"]
+        n_args = []
+        saw_incr = False
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a.startswith(("-Cincremental", "--incremental")):
+                n_args.append(f"-Cincremental={native_incr_dir}")
+                saw_incr = True
+            elif a == "-C" and i + 1 < len(args) and \
+                    args[i + 1].startswith("incremental"):
+                n_args.append(f"-Cincremental={native_incr_dir}")
+                saw_incr = True
+                i += 1
+            else:
+                n_args.append(a)
+            i += 1
+        if not saw_incr:
+            n_args.append(f"-Cincremental={native_incr_dir}")
+        cmd = rustc_cmd() + ["--edition", edition]
+        if lib:
+            cmd += ["-L", lib]
+        if aux_specs:
+            cmd += ["-L", f"dependency={auxdir}"]
+        cmd += helpers
+        cmd += externs
+        cmd += sysroot_extern_args(path, n_args)
+        if not view.has("no-prefer-dynamic") and not any(
+                "prefer-dynamic" in a for a in n_args):
+            cmd += ["-C", "prefer-dynamic"]
+        if revision is not None and revision.startswith("cpass"):
+            # compiletest's IncrRevKind: a cpass revision is a
+            # check build (`--emit metadata`); the other kinds
+            # build with the default emit.
+            cmd += ["--emit", "metadata"]
+        cmd += n_args
+        cmd += ["--out-dir", td, str(path)]
+        env = dict(BOOTSTRAP_ENV)
+        if env_extra:
+            env.update(env_extra)
+        build = run_cmd(cmd, timeout=NATIVE_COMPILE_TIMEOUT,
+                        env_extra=env, env_remove=env_remove)
+        if build["timeout"] or build["exit_code"] is None:
+            return None
+        first = first_error_line(build["stderr"])
+        if expectation == "success":
+            return (build["exit_code"] == 0, first)
+        rejected = build["exit_code"] != 0 and bool(
+            re.search(r"^error: aborting due to", build["stderr"],
+                      re.M)
+            or any(line.startswith("error")
+                   for line in build["stderr"].splitlines()))
+        return (rejected, first)
 
 
 def incremental_sequential_sessions(test_path, text):
@@ -8186,6 +8354,15 @@ def fill_result_stage2(rec, rust_dir, driver_bin, out, jit=False):
             seq_lint_args = []
     incr_ctx = (tempfile.TemporaryDirectory(prefix="subset-incr-")
                 if sequential else None)
+    # A sequential record also gets a native chain directory: the
+    # pinned rustc compiles every revision over it in the same
+    # order (see native_dep_graph_verdict), so a conversion
+    # failure resting solely on dep-graph assertions can be
+    # adjudicated against the graph a reference-demand chain
+    # produces. It is dropped with the record, like the
+    # conversion chain's directory.
+    native_incr_ctx = (tempfile.TemporaryDirectory(
+        prefix="subset-incr-native-chain-") if sequential else None)
     try:
         per_rev = {}
         for rev in revs:
@@ -8193,10 +8370,14 @@ def fill_result_stage2(rec, rust_dir, driver_bin, out, jit=False):
                 rec, header.view(rev), path, driver_bin, rev, revs,
                 rust_dir, aux_specs, aux_per_revision, jit=jit,
                 incr_dir=incr_ctx.name if incr_ctx else None,
-                lint_args=seq_lint_args)
+                lint_args=seq_lint_args,
+                native_incr_dir=(native_incr_ctx.name
+                                 if native_incr_ctx else None))
     finally:
         if incr_ctx is not None:
             incr_ctx.cleanup()
+        if native_incr_ctx is not None:
+            native_incr_ctx.cleanup()
     out["revisions"] = {
         rev: {k: r[k] for k in ("status", "reason", "bucket",
                                 "expectation") if r.get(k)}
