@@ -3366,6 +3366,37 @@ impl<'a> Interpreter<'a> {
         if let Some(view) = self.union_shaped_load(frames, target, shape) {
             return Some(view);
         }
+        // A shaped load over a sequence header's place spelled
+        // as a leading element step followed only by views
+        // (the pointer-arithmetic form over a `Vec` local):
+        // the step denominates in the buffer the header heads,
+        // whose elements the typed paths own (the vec-storage
+        // span judgements), while this view's flat price walks
+        // the header value's own storage under the header's
+        // layout -- a composition of the header's bytes, not
+        // the buffer's. Decline to the typed paths, the same
+        // priority the address walk gives this spelling (see
+        // `byte_view_position`'s header denomination, which
+        // stands for the accesses the buffer reading does not
+        // judge).
+        if let Resolved::Place { projection, .. }
+        | Resolved::Value(_, projection) = target
+        {
+            if projection.len() > 1
+                && matches!(projection.first(), Some(RefProj::Index(_)))
+                && projection[1..]
+                    .iter()
+                    .all(|s| matches!(s, RefProj::View(_)))
+            {
+                if let Some((_, _, base_ty, _, _)) =
+                    self.byte_view_base(frames, target)
+                {
+                    if is_vec_adt_ty(&base_ty) {
+                        return None;
+                    }
+                }
+            }
+        }
         let width = (shape.bits() / 8) as usize;
         if width == 0 || width > 16 {
             return None;

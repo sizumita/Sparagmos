@@ -42,6 +42,55 @@ fn code_int(seed: u64, offset: usize, bits: u32) -> u128 {
 /// so the two shapes stay apart exactly where they disagree.
 /// A range inside the first element is the packed form's
 /// bytes under either reading and does not count as evidence.
+/// The storage size in bytes of a scalar type, from the
+/// width its tag records.
+fn ty_scalar_size(ty: &Ty) -> Option<usize> {
+    match ty {
+        Ty::Int(t) => Some((t.bits() / 8) as usize),
+        Ty::Uint(t) => Some((t.bits() / 8) as usize),
+        Ty::Float(t) => Some((t.bits() / 8) as usize),
+        Ty::Bool => Some(1),
+        _ => None,
+    }
+}
+
+/// The element a byte-displaced index step over a
+/// materialised window denotes: an index step followed
+/// by a byte displacement (the shape a displaced
+/// element pointer's read leaves, `p.add(k)` priced in
+/// bytes) selects the element at the combined byte
+/// position, when the read's own type is a scalar whose
+/// size the position divides. Any other shape is not
+/// this fold's to price.
+fn byte_displaced_window_element(
+    window: &Value,
+    suffix: &[RefProj],
+    elem_size: Option<usize>,
+) -> Option<Value> {
+    let Value::Tuple(items) = window else {
+        return None;
+    };
+    let (index, disp) = match suffix {
+        [RefProj::Index(k), RefProj::ByteOffset(d)] => (*k, *d),
+        [RefProj::ByteOffset(d)] => (0, *d),
+        _ => return None,
+    };
+    if disp < 0 {
+        return None;
+    }
+    let size = elem_size?;
+    if size == 0 {
+        return None;
+    }
+    let byte_pos = index
+        .checked_mul(size)?
+        .checked_add(usize::try_from(disp).ok()?)?;
+    if byte_pos % size != 0 {
+        return None;
+    }
+    items.get(byte_pos / size).cloned()
+}
+
 fn packed_scalar_form(items: &[Value], slot: usize, n: usize) -> bool {
     if items.len() < 2 || n <= slot {
         return false;
@@ -3125,6 +3174,60 @@ impl<'a> Interpreter<'a> {
     /// the result is the vector value at that length (see
     /// `crate::builtins::vec_with_len`). `None` when the value
     /// is not in the real form.
+    /// The elements of the window `offset..offset + count`
+    /// over the buffer a header value names, when `header`
+    /// is a buffer header in one of its real forms: a
+    /// vector in the real aggregate form, a one-field
+    /// wrapper around one (a `String`), or the buffer
+    /// header field itself (a `RawVec`, which stores a
+    /// capacity rather than a length, so the window's own
+    /// end bounds the read there). `None` when the value
+    /// is no such header -- a modelled vector (its elements
+    /// as its fields) above all, whose windows the ordinary
+    /// projections serve -- or when the window runs past
+    /// the buffer's elements.
+    pub(crate) fn header_buffer_window(
+        &self,
+        frames: &[Frame],
+        header: &Value,
+        offset: usize,
+        count: usize,
+    ) -> Option<InterpResult<Vec<Value>>> {
+        let window_end = offset.saturating_add(count);
+        let resolved_ptr = Self::real_vec_buffer_ptr(header)
+            .and_then(|ptr| {
+                crate::interp::vec_value_len(header)
+                    .map(|total| (ptr, total))
+            })
+            .or_else(|| {
+                let Value::Enum { fields, .. } = header else {
+                    return None;
+                };
+                if fields.len() != 1 {
+                    return None;
+                }
+                let inner = &fields[0];
+                let ptr = Self::real_vec_buffer_ptr(inner)?;
+                crate::interp::vec_value_len(inner).map(|total| (ptr, total))
+            })
+            .or_else(|| {
+                let ptr = crate::interp::header_rawvec_buffer_ptr(header)?;
+                Some((ptr, window_end as u128))
+            });
+        let (ptr, total) = resolved_ptr?;
+        let view = Value::FatRef {
+            base: Box::new(ptr),
+            len: total,
+        };
+        match self.slice_elements(frames, &view) {
+            Ok((elems, _)) if window_end <= elems.len() => {
+                Some(Ok(elems[offset..window_end].to_vec()))
+            }
+            Ok(_) => None,
+            Err(e) => Some(Err(e)),
+        }
+    }
+
     pub(crate) fn real_vec_buffer_ptr(value: &Value) -> Option<Value> {
         let (buf, _) = crate::builtins::vec_real_aggregate_parts(value)?;
         let Value::Enum {
@@ -6246,6 +6349,168 @@ impl<'a> Interpreter<'a> {
         found.cloned()
     }
 
+    /// The array value an array-typed read over an
+    /// element-entry target denotes (see the call in
+    /// `read_resolved_typed_impl`): the array's elements of
+    /// the sequence the projection's prefix denotes, starting
+    /// at the entry index, as the array's tuple form. The
+    /// projection may carry the read's own view steps over
+    /// the entry (the denomination the array cast and deref
+    /// record); they are stripped for the judgement. `None`
+    /// when the target does not have that shape -- its
+    /// projection does not end (past any such view steps) in
+    /// a bare index step, the prefix denotes no sequence
+    /// value, the span runs past the sequence's end, or the
+    /// spanned elements are not homogeneous (a typed pun
+    /// over unlike elements is not this reading) -- and the
+    /// ordinary paths judge it.
+    fn array_span_over_entry(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        array_ty: &Ty,
+    ) -> Option<InterpResult<Value>> {
+        let Ty::Array(_, count) = array_ty else {
+            return None;
+        };
+        let count = *count;
+        let projection = match target {
+            Resolved::Place { projection, .. }
+            | Resolved::Static { projection, .. }
+            | Resolved::Alloc { projection, .. }
+            | Resolved::Value(_, projection) => projection,
+        };
+        // The read's own denomination steps trail the entry:
+        // the cast that formed the array pointer and the
+        // deref that reads through it each record the array
+        // as a view step over the entry. They name this very
+        // read's type, so they are stripped for the shape
+        // judgement; a view step naming another type is a
+        // different reinterpretation and declines.
+        let mut end = projection.len();
+        while end > 0 {
+            match &projection[end - 1] {
+                RefProj::View(view_ty) if view_ty == array_ty => end -= 1,
+                _ => break,
+            }
+        }
+        let projection = &projection[..end];
+        let Some(RefProj::Index(first)) = projection.last() else {
+            return None;
+        };
+        let first = *first;
+        let prefix = &projection[..projection.len() - 1];
+        let prefix_target = match target {
+            Resolved::Place {
+                frame_pos, local, ..
+            } => Resolved::Place {
+                frame_pos: *frame_pos,
+                local: *local,
+                projection: prefix.to_vec(),
+            },
+            Resolved::Static { name, .. } => Resolved::Static {
+                name: name.clone(),
+                projection: prefix.to_vec(),
+            },
+            Resolved::Alloc { id, .. } => Resolved::Alloc {
+                id: *id,
+                projection: prefix.to_vec(),
+            },
+            Resolved::Value(value, _) => {
+                Resolved::Value(value.clone(), prefix.to_vec())
+            }
+        };
+        // The span reading is for an entry into a sequence
+        // whose elements the array spans. When the entered
+        // value's own type is the array type itself -- the
+        // index entered a container whose element is the
+        // array (a `Vec<[i32; 2]>` indexed at 0) -- the read
+        // is that element, and the span would serve the
+        // whole container's elements in its place. The
+        // entered type is the target's root type stepped
+        // across the entry's projection; without that
+        // evidence the historical reading stands.
+        let root: Option<Ty> = match target {
+            Resolved::Place {
+                frame_pos, local, ..
+            } => {
+                let frame = frames.get(*frame_pos)?;
+                self.program()
+                    .get(&frame.func)
+                    .and_then(|body| {
+                        body.local_ty(crate::ir::Local(*local))
+                    })
+                    .cloned()
+            }
+            Resolved::Static { name, .. } => self.static_ty(name),
+            Resolved::Alloc { id, .. } => self.alloc_ty(*id),
+            Resolved::Value(..) => None,
+        };
+        let entered_ty = crate::interp::step_ty_across(
+            Some(self.program()),
+            root,
+            projection,
+        );
+        if let Some(entered) = &entered_ty {
+            if entered == array_ty {
+                return None;
+            }
+        }
+        let container = match self.read_resolved(frames, &prefix_target) {
+            Ok(v) => v,
+            Err(_) => return None,
+        };
+        let elements: Vec<Value> = match &container {
+            Value::Tuple(items) => items.clone(),
+            Value::Enum { fields, .. } => fields.clone(),
+            Value::Bytes(b) => {
+                b.iter().map(|byte| Value::Uint(*byte as u128)).collect()
+            }
+            Value::Str(s) => s
+                .as_bytes()
+                .iter()
+                .map(|byte| Value::Uint(*byte as u128))
+                .collect(),
+            Value::SparseVec { elems, len, .. } => {
+                let len = usize::try_from(*len).unwrap_or(usize::MAX);
+                if len > elems.len() {
+                    return None;
+                }
+                elems[..len].to_vec()
+            }
+            _ => return None,
+        };
+        let count = usize::try_from(count).ok()?;
+        // Without type evidence (a value-rooted target),
+        // the element's own shape is the only witness: an
+        // element that is itself a sequence of the array's
+        // length is the array the read names, not a span of
+        // it, and the element reading below owns it.
+        if entered_ty.is_none() {
+            if let Some(elem) = elements.get(first) {
+                let elem_is_the_array = matches!(
+                    elem,
+                    Value::Tuple(_)
+                        | Value::Enum { .. }
+                        | Value::SparseVec { .. }
+                        | Value::Repeated { .. }
+                ) && elem.len() == Some(count as u128);
+                if elem_is_the_array {
+                    return None;
+                }
+            }
+        }
+        let end = first.checked_add(count)?;
+        let span = elements.get(first..end)?;
+        if let Some((head, rest)) = span.split_first() {
+            let kind = head.kind_name();
+            if rest.iter().any(|elem| elem.kind_name() != kind) {
+                return None;
+            }
+        }
+        Some(Ok(Value::Tuple(span.to_vec())))
+    }
+
     fn read_resolved_typed_impl(
         &self,
         frames: &[Frame],
@@ -6280,6 +6545,115 @@ impl<'a> Interpreter<'a> {
         // paths below judge unchanged.
         if let Some(read) = self.bytes_storage_read(target, ty) {
             return read;
+        }
+        // A target whose projection ends in a bare element
+        // entry (an index step with nothing after it: the
+        // denomination a fat pointer's data pointer takes
+        // after raw-pointer arithmetic into a sequence, as the
+        // converted `chunks_exact` constructor leaves its
+        // stored slices) denotes the elements from that entry
+        // on, not the entered element alone. An array-typed
+        // read over it -- the `ptr.read()` of a `[T; N]` a
+        // `chunk.try_into()` performs over a `chunks_exact`
+        // item -- reads the entry's span of the array's
+        // length out of the value the projection's prefix
+        // denotes. Any other shape keeps the paths below.
+        if let Some(array_ty @ Ty::Array(..)) = ty {
+            if let Some(read) = self.array_span_over_entry(frames, target, array_ty) {
+                return read;
+            }
+        }
+        // A target whose projection holds a run of
+        // sub-slice steps over a buffer header's place
+        // (the spelling range windows over a place-held
+        // vector leave their results in, the chunk family
+        // steps' remaining slices above all: each window
+        // appends its step to the base the previous one
+        // left) denotes the composed window of the
+        // header's buffer, with the steps after the run
+        // applied to that window. The structural
+        // projection below applies the steps to the
+        // header's aggregate value, whose fields are the
+        // header's own parts (its buffer header and
+        // length), not the buffer's elements, so the
+        // window is read through the value the run's
+        // prefix denotes: through the buffer when that
+        // value is a header (see `header_buffer_window`),
+        // and through the plain projection when it is
+        // already the sequence the window cuts (a
+        // materialised element value, a modelled
+        // aggregate). A run that does not compose, a
+        // prefix the readings decline, and a following
+        // step the window value cannot serve all keep
+        // the paths below.
+        if let Some((prefix, offset, sub_len, suffix)) =
+            crate::interp::split_subslice_run(target)
+        {
+            if let Ok(prefix_value) = self.read_resolved(frames, &prefix) {
+                let window = self
+                    .header_buffer_window(
+                        frames,
+                        &prefix_value,
+                        offset,
+                        sub_len,
+                    )
+                    .map(|read| read.map(Value::Tuple))
+                    .or_else(|| {
+                        // The plain projection over an
+                        // aggregate prefix windows its
+                        // fields, which for a header are
+                        // not its elements (and the window
+                        // arithmetic panics outside them);
+                        // only a prefix whose fields are
+                        // its elements, or no aggregate at
+                        // all, may take it.
+                        let fields_fit = match &prefix_value {
+                            Value::Enum { fields, .. } => {
+                                crate::builtins::vec_real_aggregate_parts(
+                                    &prefix_value,
+                                )
+                                .is_none()
+                                    && offset + sub_len <= fields.len()
+                            }
+                            _ => true,
+                        };
+                        if !fields_fit {
+                            return None;
+                        }
+                        project_value(
+                            prefix_value,
+                            &[RefProj::Subslice {
+                                offset,
+                                len: sub_len,
+                            }],
+                            "subslice window",
+                            "subslice window",
+                        )
+                        .ok()
+                        .map(Ok)
+                    });
+                if let Some(read) = window {
+                    let window = read?;
+                    if suffix.is_empty() {
+                        return Ok(window);
+                    }
+                    if let Some(value) = byte_displaced_window_element(
+                        &window,
+                        &suffix,
+                        ty.and_then(ty_scalar_size),
+                    ) {
+                        return Ok(value);
+                    }
+                    if let Ok(value) = project_value(
+                        window,
+                        &suffix,
+                        "subslice window step",
+                        "subslice window step",
+                    ) {
+                        return Ok(value);
+                    }
+                }
+            }
         }
         match target {
             Resolved::Value(base, projection) => {
@@ -11012,6 +11386,17 @@ fn truncate_to_declared_array(
                 self.array_value_at_vec_storage(frames, &target, elem, *n)
             {
                 return Ok(value);
+            }
+        }
+        // An array-typed read over an element-entry target
+        // (see `array_span_over_entry`): the span of elements
+        // the entry denotes, where the borrowing read below
+        // returns the entered element alone.
+        if let Some(array_ty @ Ty::Array(..)) = &place_ty {
+            if let Some(value) =
+                self.array_span_over_entry(frames, &target, array_ty)
+            {
+                return value;
             }
         }
         // Read through the borrowing form: a projected read lends

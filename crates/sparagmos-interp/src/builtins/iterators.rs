@@ -1078,9 +1078,10 @@ impl<'a> Interpreter<'a> {
     /// step is core's `finish`: the whole remainder is
     /// yielded once, as the stored slice value itself, and
     /// the state is marked finished. The yielded and
-    /// remaining slices are snapshots in the denomination
-    /// the `Windows` step's windows use (see `tail_slice`
-    /// there).
+    /// remaining slices are denominated as windows over the
+    /// stored slice whenever it has a windowable root (see
+    /// `window_or_snapshot`), the denomination the
+    /// `Windows` step's windows use.
     fn slice_split_step(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -1127,26 +1128,32 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let sub_slice = |part: &[Value]| Value::FatRef {
-            base: Box::new(Value::Tuple(part.to_vec())),
-            len: part.len() as u128,
+        let sub_slice = |start: usize, part: &[Value]| -> InterpResult<Value> {
+            self.window_or_snapshot(
+                frames,
+                &fields[0],
+                start,
+                part,
+                elems.len(),
+                "slice split step",
+            )
         };
         let (new_fields, result) = match found {
             Some(idx) if back => (
                 vec![
-                    sub_slice(&elems[..idx]),
+                    sub_slice(0, &elems[..idx])?,
                     fields[1].clone(),
                     Value::Bool(false),
                 ],
-                some_value(sub_slice(&elems[idx + 1..])),
+                some_value(sub_slice(idx + 1, &elems[idx + 1..])?),
             ),
             Some(idx) => (
                 vec![
-                    sub_slice(&elems[idx + 1..]),
+                    sub_slice(idx + 1, &elems[idx + 1..])?,
                     fields[1].clone(),
                     Value::Bool(false),
                 ],
-                some_value(sub_slice(&elems[..idx])),
+                some_value(sub_slice(0, &elems[..idx])?),
             ),
             None => (
                 vec![fields[0].clone(), fields[1].clone(), Value::Bool(true)],
@@ -1199,18 +1206,24 @@ impl<'a> Interpreter<'a> {
                 break;
             }
         }
-        let sub_slice = |part: &[Value]| Value::FatRef {
-            base: Box::new(Value::Tuple(part.to_vec())),
-            len: part.len() as u128,
+        let sub_slice = |start: usize, part: &[Value]| -> InterpResult<Value> {
+            self.window_or_snapshot(
+                frames,
+                &fields[0],
+                start,
+                part,
+                elems.len(),
+                "slice split inclusive step",
+            )
         };
         let new_fields = vec![
-            sub_slice(&elems[idx..]),
+            sub_slice(idx, &elems[idx..])?,
             fields[1].clone(),
             Value::Bool(idx == elems.len()),
         ];
         Ok((
             rebuild_state(state, new_fields),
-            some_value(sub_slice(&elems[..idx])),
+            some_value(sub_slice(0, &elems[..idx])?),
         ))
     }
 
@@ -3229,25 +3242,34 @@ impl<'a> Interpreter<'a> {
             // does, and the `windows` builtin's [slice, size,
             // next index] snapshot.
             let fields = iterator_fields(&state, self_ty)?;
-            // A yielded window is a snapshot: the step
-            // materialised exactly the window's elements, so
-            // the fat reference's base is that element tuple
-            // itself -- the denomination `index_range`'s
-            // materialised sub-slices use (see
-            // `SliceElems::sub_snapshot`). Denominating the
-            // base as an element position inside the tuple
-            // (a reference to the tuple at index 0) instead
-            // makes an index step through the window compose
-            // onto that position and land inside the first
-            // element whenever the element is itself a
-            // sequence, so `window[0]` over a
-            // `Vec<Vec<usize>>` read the inner vector's first
-            // element rather than the vector.
-            let tail_slice = |elems: &[Value]| {
-                Value::FatRef {
-                    base: Box::new(Value::Tuple(elems.to_vec())),
-                    len: elems.len() as u128,
-                }
+            // A yielded window is denominated as a window
+            // over the state's slice whenever that slice has
+            // a root a window can denominate over (see
+            // `window_or_snapshot`), so the window and the
+            // whole price as one allocation. The denomination
+            // is the subslice step `index_range` appends, NOT
+            // an element position inside a materialised
+            // tuple (a reference to the tuple at index 0): an
+            // index step through such a position composes
+            // onto it and lands inside the first element
+            // whenever the element is itself a sequence, so
+            // `window[0]` over a `Vec<Vec<usize>>` would read
+            // the inner vector's first element rather than
+            // the vector. Only a slice with no windowable
+            // root keeps the snapshot form, whose base is
+            // the window's element tuple itself.
+            let tail_slice = |start: usize,
+                              part: &[Value],
+                              receiver_len: usize|
+             -> InterpResult<Value> {
+                self.window_or_snapshot(
+                    frames,
+                    &fields[0],
+                    start,
+                    part,
+                    receiver_len,
+                    "window step",
+                )
             };
             let size_of = |f: &Value| -> InterpResult<usize> {
                 // `NonZero<usize>` arrives as nested one-field
@@ -3279,10 +3301,13 @@ impl<'a> Interpreter<'a> {
                 if size == 0 || elems.len() < size {
                     return Ok((state, none_value()));
                 }
-                let item = tail_slice(&elems[..size]);
+                let item = tail_slice(0, &elems[..size], elems.len())?;
                 let new_state = Value::Enum {
                     variant: 0,
-                    fields: vec![tail_slice(&elems[1..]), fields[1].clone()],
+                    fields: vec![
+                        tail_slice(1, &elems[1..], elems.len())?,
+                        fields[1].clone(),
+                    ],
                 };
                 return Ok((new_state, some_value(item)));
             }
@@ -3309,7 +3334,8 @@ impl<'a> Interpreter<'a> {
             if size == 0 || index + size > elems.len() {
                 return Ok((state, none_value()));
             }
-            let item = tail_slice(&elems[index..index + size]);
+            let item =
+                tail_slice(index, &elems[index..index + size], elems.len())?;
             let new_state = Value::Enum {
                 variant: 0,
                 fields: vec![
@@ -3475,19 +3501,19 @@ impl<'a> Interpreter<'a> {
     /// chunk at the tail), `RChunks` anchored at the back
     /// (short chunk at the head), and a back step of either
     /// takes that short chunk first. The yielded
-    /// sub-slices are snapshot fat references, the form the
-    /// `Windows` step above yields: the chunk family
-    /// modelled here yields shared slices, whose reads the
-    /// snapshot serves exactly. A `Mut` variant's chunk must
-    /// instead alias the storage the remaining slice
-    /// denotes, or writes through it are lost: when the
-    /// state's slice is backed by live storage, the chunk
-    /// and the remaining slice are denominated as windows
-    /// over that storage, exactly as a range index over the
-    /// slice denominates its result (see `index_range`);
-    /// only a slice with no live storage behind it keeps
-    /// the snapshot form, whose elements are the only
-    /// storage the model has for it.
+    /// sub-slices are denominated as windows over the
+    /// state's slice whenever that slice has a root a
+    /// window can denominate over (see
+    /// `window_or_snapshot`), exactly as a range index over
+    /// the slice denominates its result (see
+    /// `index_range`): a `Mut` variant's chunk must alias
+    /// the storage the remaining slice denotes or writes
+    /// through it are lost, and a shared chunk must price
+    /// inside the same allocation or a guest measuring
+    /// pointer distances within one buffer observes
+    /// unrelated allocations. Only a slice with no
+    /// windowable root keeps the snapshot form, whose
+    /// elements are the only storage the model has for it.
     fn chunk_step_state(
         &mut self,
         frames: &mut Vec<Frame>,
@@ -3550,35 +3576,25 @@ impl<'a> Interpreter<'a> {
         if size == 0 || len == 0 {
             return Ok((state.clone(), none_value()));
         }
-        // A yielded chunk is a snapshot, denominated
-        // exactly as the `Windows` step's windows are (see
-        // `tail_slice` there): the base is the chunk's
-        // materialised element tuple itself. For a `Mut`
-        // variant the denomination is the window over the
-        // state's own slice base when that base is live
-        // storage (see the doc comment above), so `start`
-        // -- the part's offset within the remaining slice --
-        // is carried as well.
+        // A yielded chunk is denominated as a window over
+        // the state's own slice whenever that slice has a
+        // root a window can denominate over (see
+        // `window_or_snapshot` and the doc comment above),
+        // for the shared variants as much as for the `Mut`
+        // ones, so `start` -- the part's offset within the
+        // remaining slice -- is carried as well. Only a
+        // slice with no windowable root keeps the snapshot
+        // form, whose base is the chunk's materialised
+        // element tuple itself.
         let sub_slice = |start: usize, part: &[Value]| -> InterpResult<Value> {
-            if mutable {
-                if let Some(base) = self.range_view_base(
-                    frames,
-                    slice_field,
-                    start,
-                    part.len(),
-                    len,
-                    "chunk step",
-                )? {
-                    return Ok(Value::FatRef {
-                        base: Box::new(base),
-                        len: part.len() as u128,
-                    });
-                }
-            }
-            Ok(Value::FatRef {
-                base: Box::new(Value::Tuple(part.to_vec())),
-                len: part.len() as u128,
-            })
+            self.window_or_snapshot(
+                frames,
+                slice_field,
+                start,
+                part,
+                len,
+                "chunk step",
+            )
         };
         // The plain variants' short chunk sits at the end
         // the primary direction yields last: a front step

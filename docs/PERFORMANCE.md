@@ -15337,3 +15337,68 @@ loop_sum_s: 324 325 322 323 324
 matmul_kernel_s: 328 336 336 332 332
 vec_push_sum_s: 804 813 806 792 812
 string_concat_s: 301 299 302 295 317
+
+## 2026-12-19 — pass 160 (sub-slice windows denominated over their own allocation)
+
+The five records the `ptr_offset_from` pass advanced
+to the serde_json sub-slice panic share one family: a
+window cut from a slice (a `chunks_exact` chunk, a
+range rest-slice) was denominated as a materialised
+snapshot or as an unrelated allocation, so pointer
+differences inside one buffer — `SliceRead`'s
+`offset_from` index arithmetic over a
+`target-spec-json` document — priced as unrelated
+addresses and the reader panicked at `read.rs:539`.
+The window denominations now root at the storage they
+were cut from: the iterator steps denominate their
+yields and remainders as windows over the stored
+slice; the address walk prices a fat pointer's
+element positions from its base at any length, with
+the type cursor's element size outranking the leaf
+fallback; a shaped load over a vector header's
+element-entry spelling declines to the typed paths;
+and the `str` range shortcut is gated to string
+selves, so a byte slice over string storage keeps its
+fat reference. A window over a buffer header's place
+— the spelling a range window over a place-held
+vector leaves, the chunk steps' remaining slices
+under the MIR sysroot above all — reads through the
+header's buffer, composed sub-slice runs included,
+with a byte-displaced index over the materialised
+window priced by the read's own scalar type; an
+element-entry window over a buffer header composes
+as a subslice over the container instead of advancing
+the entry, and the entry judgement itself no longer
+mistakes a header's array element for the span when
+their lengths coincide. The array-span read over an
+element entry declines when the entered value's own
+type is the array type (or, without type evidence,
+when the element is a sequence of the array's
+length). In the five-record repro, musl-default-linking
+passes; libtest-json, requires-consistent-cpu-no-native
+and the unstable-feature-usage-metrics pair advance
+past the panic to later stops. The regression guests
+(`driver_subslice_identity`, 5 tests) pin the
+constant, vector-backed and struct-held shapes and
+the MIR chunk windows; the vec-literal battery (23
+tests) pins the span evidence. One recorded
+remainder: a window over a modelled `String`'s bytes
+still misprices by the modelled aggregate's stride,
+its `as_bytes` base and its range windows pricing
+from different roots.
+
+| kernel | legacy ea7df229 | pass 150 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.95 s | 12.13 s | 2.03x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.32 s | 1.93x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.75x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.66x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.79 s | 2.82x |
+| string_concat_s | 0.267 s | 0.30 s | 0.31 s | 1.15x |
+
+loop_sum: 12022 12130 12221
+matmul_kernel: 10317 10528 10275
+loop_sum_s: 330 329 344 330 328
+matmul_kernel_s: 339 332 331 335 333
+vec_push_sum_s: 786 791 851 777 787
+string_concat_s: 314 305 303 309 308

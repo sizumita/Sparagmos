@@ -365,8 +365,16 @@ fn value_fingerprint(value: &Value) -> u64 {
             .layout_of(tag)
             .map(|(size, _)| size)
             .filter(|size| *size > 0)? as i128;
-        let a = self.pointer_address(frames, x, None)?;
-        let b = self.pointer_address(frames, y, None)?;
+        // The intrinsic's element type denominates the
+        // address walk: a position over a value tree whose
+        // elements carry no width of their own (a constant
+        // array's integer elements above all) prices only
+        // from the pointee type the caller names, and
+        // without it the walk declines and each pointer
+        // falls back to an unrelated identity address.
+        let leaf = ty_from_tag(tag);
+        let a = self.pointer_address(frames, x, leaf.as_ref())?;
+        let b = self.pointer_address(frames, y, leaf.as_ref())?;
         let bytes = (a as i128).wrapping_sub(b as i128);
         if bytes % size != 0 {
             return None;

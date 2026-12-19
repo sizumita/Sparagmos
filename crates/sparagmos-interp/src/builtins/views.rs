@@ -280,6 +280,43 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
+        // A fat pointer whose base denotes a window over a
+        // body-built collection's buffer header -- the base
+        // target ends in a sub-slice step over the header's
+        // own place (the spelling a range window over the
+        // header's slice leaves, the chunk family steps'
+        // remaining slices above all) -- denotes the window
+        // of the header's buffer the step selects. The plain
+        // resolution below projects the step onto the
+        // header's aggregate value, whose fields are the
+        // header's own parts (its buffer header and length),
+        // not the buffer's elements, so the window is read
+        // through the buffer the header names, as for the
+        // element-entry spelling above (see
+        // `header_buffer_window`).
+        if let Value::FatRef { base, len } = value {
+            if let Value::Ref(_) = &**base {
+                if let Ok(resolved) = self.deref_value(frames, base) {
+                    if let Some((prefix, offset, _)) =
+                        crate::interp::composed_trailing_subslice(
+                            &resolved,
+                        )
+                    {
+                        if let Ok(header) =
+                            self.read_resolved(frames, &prefix)
+                        {
+                            let count = usize::try_from(*len)
+                                .unwrap_or(usize::MAX);
+                            if let Some(elems) = self.header_buffer_window(
+                                frames, &header, offset, count,
+                            ) {
+                                return Ok((elems?, *len));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let (elems, len) = self.slice_elements_ref(frames, value)?;
         // An owned copy of a sparse sequence's elements would
         // materialise its uninitialised tail: past the
@@ -1382,7 +1419,26 @@ impl<'a> Interpreter<'a> {
         let Some((container_proj, start, _)) = element_entry_suffix(projection) else {
             return false;
         };
-        let container = resolved_with_projection(target, container_proj);
+        self.entry_denotes_elements(frames, target, &container_proj, start, fat_len)
+    }
+
+    /// The judgement under [`entry_suffix_denotes_elements`],
+    /// over an explicit split of the base's projection into
+    /// the container the entry sits in and the entry's index:
+    /// the container holds at least `start + fat_len`
+    /// elements, and the entered value is not itself the
+    /// sequence of the fat length (the direct reading's
+    /// shape, where the entry enters the sequence value
+    /// rather than one of its elements).
+    fn entry_denotes_elements(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        container_proj: &[RefProj],
+        start: usize,
+        fat_len: u128,
+    ) -> bool {
+        let container = resolved_with_projection(target, container_proj.to_vec());
         let Ok(container) = self.read_resolved(frames, &container) else {
             return false;
         };
@@ -1396,7 +1452,20 @@ impl<'a> Interpreter<'a> {
             return false;
         };
         // A target value that is itself a sequence of exactly
-        // the fat length is the direct reading's shape.
+        // the fat length is the direct reading's shape. A
+        // buffer-header container does not except its entry
+        // from this judgement: an element that is itself a
+        // sequence of the fat length (a `Vec` row of a
+        // `Vec<Vec<T>>` whose length coincides with the
+        // window's, an array element of the window's length)
+        // is the sequence a window over the entry cuts, and
+        // serving it as one of the container buffer's
+        // elements composes the window over the container
+        // instead -- the range windows over a nested row
+        // showed the composed window's elements under the
+        // element type. The span an array-typed read over an
+        // entry denotes is `array_span_over_entry`'s own
+        // judgement, not this one's.
         let target_is_the_sequence = matches!(
             value,
             Value::Tuple(_)
@@ -1518,6 +1587,7 @@ impl<'a> Interpreter<'a> {
         receiver: &Value,
         index: &Value,
         idx_tag: &str,
+        self_tag: &str,
     ) -> InterpResult<Value> {
         // The bounds as stored in the range value: `Range` and
         // `RangeInclusive` carry [start, end], `RangeFrom` [start],
@@ -1562,7 +1632,24 @@ impl<'a> Interpreter<'a> {
         // length is in bytes, as range indices on strings are byte
         // indices.
         let resolved = self.resolve_value(frames, receiver)?;
-        if let Value::Str(text) = &resolved {
+        // The `str` shortcut below serves a receiver whose
+        // indexed type is a string (`str`, `String`): its
+        // result is a `str` value. A byte slice backed by
+        // string storage (`String::as_bytes`, `str::as_bytes`)
+        // resolves to the same `Str` value, but its indexed
+        // type is `[u8]`, and its result must stay a fat
+        // reference over the storage -- handing it the
+        // detached substring value priced every window over
+        // it as an unrelated allocation, which guests
+        // measuring distances inside the buffer (serde_json's
+        // string scanner over the slice's `chunks_exact`)
+        // cannot survive. With no Self tag to judge by, the
+        // historical reading stands.
+        let string_self = self_tag.is_empty()
+            || self_tag == "str"
+            || self_tag.ends_with("string::String");
+        if string_self {
+            if let Value::Str(text) = &resolved {
             // A `str` range is judged by core's own
             // `slice_error_fail`, not the slice wording: take
             // the raw extent and let its branch order speak.
@@ -1574,6 +1661,7 @@ impl<'a> Interpreter<'a> {
                     text, start, end,
                 ))),
             };
+            }
         }
         // A vector in the real aggregate form (see
         // `vec_real_aggregate_parts`): the window is over the
@@ -1652,6 +1740,48 @@ impl<'a> Interpreter<'a> {
         Ok(Value::FatRef {
             base: Box::new(elems.sub_snapshot(start, end)),
             len: sub_len as u128,
+        })
+    }
+
+    /// A sub-slice value over `part`, the elements of
+    /// `receiver` starting at `start`: denominated as a
+    /// window over the receiver itself whenever the receiver
+    /// has a root a window can denominate over (see
+    /// [`range_view_base`]), so the part and the whole price
+    /// as one allocation and address arithmetic between them
+    /// (pointer differences, `offset_from`, casts to integer)
+    /// observes the true displacement. Only a receiver with
+    /// no such root keeps the materialised snapshot of the
+    /// part's elements, the form whose base is the element
+    /// tuple itself; a snapshot prices as an unrelated
+    /// allocation, which guests measuring distances inside
+    /// one buffer (serde_json's string scanner over
+    /// `chunks_exact` is one) cannot survive.
+    pub(super) fn window_or_snapshot(
+        &self,
+        frames: &[Frame],
+        receiver: &Value,
+        start: usize,
+        part: &[Value],
+        receiver_len: usize,
+        name: &str,
+    ) -> InterpResult<Value> {
+        if let Some(base) = self.range_view_base(
+            frames,
+            receiver,
+            start,
+            part.len(),
+            receiver_len,
+            name,
+        )? {
+            return Ok(Value::FatRef {
+                base: Box::new(base),
+                len: part.len() as u128,
+            });
+        }
+        Ok(Value::FatRef {
+            base: Box::new(Value::Tuple(part.to_vec())),
+            len: part.len() as u128,
         })
     }
 
@@ -1750,12 +1880,19 @@ impl<'a> Interpreter<'a> {
         }
         if let Value::FatRef { base: fat_base, .. } = receiver {
             if sequence_view_value(fat_base) {
-                // The window's root is the fat value itself,
-                // not its aggregate base: the whole slice's
-                // data address is the fat value's carve, and
-                // the window must denominate over the same
-                // root the whole prices from.
-                let root = Value::Ref(RefTarget::value(receiver.clone()));
+                // The window's root is the fat reference's
+                // aggregate base itself, not the fat value:
+                // the whole slice's data pointer prices from
+                // its base (a fat pointer flattens to its
+                // base's address), so a window rooted at the
+                // fat value interned as a different constant
+                // than the base and priced the part and the
+                // whole as unrelated allocations -- the
+                // failure serde_json's string scanner hits
+                // over a constant string's bytes, whose slice
+                // is a fat reference over the constant's
+                // element tuple.
+                let root = Value::Ref(RefTarget::value(fat_base.as_ref().clone()));
                 return Ok(Some(subslice_ref(&root, start, sub_len, name)?));
             }
         }
@@ -1783,6 +1920,64 @@ impl<'a> Interpreter<'a> {
     /// window's start and no subslice step is appended — a
     /// subslice step after the entry steps would window the
     /// first entered element rather than the sequence.
+    /// Whether the container a base's element entry sits
+    /// in (the base's projection up to `container_proj`)
+    /// is a buffer header -- a `Vec` or a `String` -- whose
+    /// elements live in the buffer it heads rather than in
+    /// the place's own storage. Judged by the container's
+    /// stepped type, the one denomination fact the value
+    /// shapes cannot give (a modelled vector's fields are
+    /// its elements, a real one's are its header parts,
+    /// and a plain aggregate shares the first shape).
+    fn container_is_buffer_header(
+        &self,
+        frames: &[Frame],
+        base: &Value,
+        container_proj: &[RefProj],
+    ) -> bool {
+        let root: Option<crate::ir::Ty> = match base {
+            Value::Ref(RefTarget::Place {
+                frame, local, ..
+            }) => {
+                let Ok(frame_pos) = self.frame_pos(frames, *frame) else {
+                    return false;
+                };
+                let Some(frame) = frames.get(frame_pos) else {
+                    return false;
+                };
+                self.program()
+                    .get(&frame.func)
+                    .and_then(|body| {
+                        body.local_ty(crate::ir::Local(*local))
+                    })
+                    .cloned()
+            }
+            Value::Ref(RefTarget::Static { name, .. }) => {
+                self.static_ty(name)
+            }
+            Value::Ref(RefTarget::Alloc { id, .. }) => {
+                self.alloc_ty(*id)
+            }
+            _ => None,
+        };
+        let Some(ty) = crate::interp::step_ty_across(
+            Some(self.program()),
+            root,
+            container_proj,
+        ) else {
+            return false;
+        };
+        if crate::interp::is_vec_adt_ty(&ty) {
+            return true;
+        }
+        matches!(
+            &ty,
+            crate::ir::Ty::Adt(name)
+                if name == "alloc::string::String"
+                    || name == "std::string::String"
+        )
+    }
+
     fn windowed_base(
         &self,
         frames: &[Frame],
@@ -1816,6 +2011,80 @@ impl<'a> Interpreter<'a> {
                     }
                 }
             }
+                // A base ending in a bare element entry (an
+                // index step with no field steps after it):
+                // the shape raw-pointer arithmetic into a
+                // place-held sequence leaves a fat pointer's
+                // base in -- the converted `chunks_exact`
+                // constructor's `split_at`, built on pointer
+                // adds, leaves its stored slices in it. The
+                // entry denotes the fat reference's first
+                // element inside the container the prefix
+                // denotes, so the window advances the entry
+                // exactly as the field-entered shape above:
+                // appending a subslice step after the entry
+                // would window the entered element (a scalar,
+                // for an element slice) rather than the
+                // sequence, and priced the part as an
+                // unrelated allocation. The judgement is the
+                // shared one over the bare split; a base
+                // whose entered value is itself the sequence
+                // (a row of a nested structure) is not this
+                // shape and keeps the subslice composition.
+                if let Some(RefProj::Index(first)) = projection.last() {
+                    let first = *first;
+                    if let Ok(target) = self.deref_value(frames, base) {
+                        let container_proj =
+                            &projection[..projection.len() - 1];
+                        if self.entry_denotes_elements(
+                            frames,
+                            &target,
+                            container_proj,
+                            first,
+                            receiver_len as u128,
+                        ) {
+                            // A container that is a vector or
+                            // string header: the entry enters
+                            // the header's buffer, whose elements
+                            // are not the place's own storage,
+                            // and the advanced entry target
+                            // prices as the header place itself
+                            // (the header's address is its
+                            // buffer's), so an array read over
+                            // the window reads the header value
+                            // instead of the buffer's elements.
+                            // The window over a header place is
+                            // the subslice step over the
+                            // container, the denomination the
+                            // range windows over such a place
+                            // take: compose it over the
+                            // container instead of advancing the
+                            // entry.
+                            if self.container_is_buffer_header(
+                                frames,
+                                base,
+                                container_proj,
+                            ) {
+                                if let Some(off) = first.checked_add(start) {
+                                    let mut windowed =
+                                        container_proj.to_vec();
+                                    windowed.push(RefProj::Subslice {
+                                        offset: off,
+                                        len: sub_len,
+                                    });
+                                    return Ok(ref_with_projection(
+                                        base, windowed,
+                                    ));
+                                }
+                            }
+                            if let Some(idx) = first.checked_add(start) {
+                                let mut advanced = container_proj.to_vec();
+                                advanced.push(RefProj::Index(idx));
+                                return Ok(ref_with_projection(base, advanced));
+                            }
+                        }
+                    }
+                }
             }
         }
         subslice_ref(base, start, sub_len, name)
