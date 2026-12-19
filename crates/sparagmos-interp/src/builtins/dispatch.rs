@@ -915,7 +915,7 @@ impl<'a> Interpreter<'a> {
                     // conversion does).
                     match String::from_utf8(arg.clone()) {
                         Ok(text) => items.push(Value::Str(text)),
-                        Err(_) => items.push(os_string_value(arg)),
+                        Err(_) => items.push(self.os_string_value(arg)),
                     }
                 }
                 let common_args = Value::Enum {
@@ -968,8 +968,8 @@ impl<'a> Interpreter<'a> {
                             )
                         })?;
                     items.push(Value::Tuple(vec![
-                        os_string_value(&key_bytes),
-                        os_string_value(&value_bytes),
+                        self.os_string_value(&key_bytes),
+                        self.os_string_value(&value_bytes),
                     ]));
                 }
                 let common_env = Value::Enum {
@@ -4450,7 +4450,7 @@ impl<'a> Interpreter<'a> {
                     first = false;
                     joined.extend_from_slice(&bytes);
                 }
-                Ok(ok_result(os_string_value(&joined)))
+                Ok(ok_result(self.os_string_value(&joined)))
             }
             Builtin::EnvSplitPaths => {
                 arity(1)?;
@@ -4486,7 +4486,7 @@ impl<'a> Interpreter<'a> {
                             Ok(s) => ok_result(Value::Str(s.to_string())),
                             Err(_) => err_result(Value::Enum {
                                 variant: 1,
-                                fields: vec![os_string_value(&bytes)],
+                                fields: vec![self.os_string_value(&bytes)],
                             }),
                         }
                     }
@@ -4508,7 +4508,7 @@ impl<'a> Interpreter<'a> {
                                     "getenv: the host value has no byte form on this platform",
                                 )
                             })?;
-                        some_value(os_string_value(&bytes))
+                        some_value(self.os_string_value(&bytes))
                     }
                     None => none_value(),
                 })
@@ -4678,7 +4678,7 @@ impl<'a> Interpreter<'a> {
                         ]);
                         err_result(Value::Enum {
                             variant: 0,
-                            fields: vec![byte_vec_value(&bytes), utf8_error],
+                            fields: vec![self.byte_buffer_value(&bytes), utf8_error],
                         })
                     }
                 })
@@ -4705,7 +4705,7 @@ impl<'a> Interpreter<'a> {
                 }
                 Ok(io_result_from_host(
                     std::fs::read(host_path(&bytes)?)
-                        .map(|data| byte_vec_value(&data)),
+                        .map(|data| self.byte_buffer_value(&data)),
                 ))
             }
             Builtin::FsWriteInner => {
@@ -4894,7 +4894,7 @@ impl<'a> Interpreter<'a> {
                         variant: 0,
                         fields: vec![
                             Value::Uint(i as u128),
-                            byte_vec_value(&bytes),
+                            self.byte_buffer_value(&bytes),
                         ],
                     }),
                     None => ok_result(self.c_string_value(bytes)),
@@ -4969,7 +4969,7 @@ impl<'a> Interpreter<'a> {
                 let bytes = self.path_bytes(frames, &vals[0])?;
                 let lowered: Vec<u8> =
                     bytes.iter().map(|b| b.to_ascii_lowercase()).collect();
-                Ok(os_string_value(&lowered))
+                Ok(self.os_string_value(&lowered))
             }
             Builtin::OsStrMakeAsciiCase(upper) => {
                 arity(1)?;
@@ -5012,7 +5012,7 @@ impl<'a> Interpreter<'a> {
                 let rewritten = if boxed_bytes {
                     Value::Bytes(bytes)
                 } else {
-                    os_string_value(&bytes)
+                    self.os_string_value(&bytes)
                 };
                 self.write_resolved(frames, &target, rewritten)?;
                 Ok(Value::Unit)
@@ -5298,7 +5298,7 @@ impl<'a> Interpreter<'a> {
                     match self.unbox_take(&value) {
                         Some(pointee) => {
                             let bytes = self.os_str_bytes(frames, &pointee)?;
-                            Ok(os_string_value(&bytes))
+                            Ok(self.os_string_value(&bytes))
                         }
                         _ => Err(InterpError::type_mismatch(
                             "From::from to OsString",
@@ -5418,7 +5418,7 @@ impl<'a> Interpreter<'a> {
                 {
                     // `OsString: From<&str>` likewise.
                     match self.resolve_value(frames, &value)? {
-                        Value::Str(s) => Ok(os_string_value(s.as_bytes())),
+                        Value::Str(s) => Ok(self.os_string_value(s.as_bytes())),
                         other => Err(InterpError::type_mismatch(
                             "From::from to OsString",
                             "string value",
@@ -5441,14 +5441,14 @@ impl<'a> Interpreter<'a> {
                 } else if target == "std::ffi::OsString" && source == "std::string::String" {
                     // `OsString: From<String>` likewise.
                     let text = self.resolve_string(frames, &value)?;
-                    Ok(os_string_value(text.as_bytes()))
+                    Ok(self.os_string_value(text.as_bytes()))
                 } else if target == "std::ffi::OsString"
                     && (source == "&std::ffi::OsStr" || source == "std::ffi::OsStr")
                 {
                     // `OsString: From<&OsStr>` clones the byte
                     // string into an owned buffer.
                     let bytes = self.os_str_bytes(frames, &value)?;
-                    Ok(os_string_value(&bytes))
+                    Ok(self.os_string_value(&bytes))
                 } else if target == "std::ffi::OsString" && source == "std::path::PathBuf" {
                     // `OsString: From<PathBuf>` is std's
                     // `PathBuf::into_os_string`: the path's
@@ -5469,7 +5469,7 @@ impl<'a> Interpreter<'a> {
                             None => self.path_bytes_of(frames, &value)?.0,
                         },
                     };
-                    Ok(os_string_value(&bytes))
+                    Ok(self.os_string_value(&bytes))
                 } else if target == "std::ffi::OsString"
                     && (source == "&std::path::Path" || source == "std::path::Path")
                 {
@@ -5478,14 +5478,14 @@ impl<'a> Interpreter<'a> {
                     // an OS string's bytes, read by the
                     // `&OsStr` reader.
                     let bytes = self.os_str_bytes(frames, &value)?;
-                    Ok(os_string_value(&bytes))
+                    Ok(self.os_string_value(&bytes))
                 } else if target == "std::ffi::OsString"
                     && (source == "&std::string::String" || source == "&alloc::string::String")
                 {
                     // `OsString: From<&String>` clones the
                     // text into an owned buffer.
                     let s = self.resolve_string(frames, &value)?;
-                    Ok(os_string_value(s.as_bytes()))
+                    Ok(self.os_string_value(s.as_bytes()))
                 } else if target == "std::ffi::OsString"
                     && (source.starts_with("std::borrow::Cow<")
                         || source.starts_with("alloc::borrow::Cow<"))
@@ -5502,7 +5502,7 @@ impl<'a> Interpreter<'a> {
                         Value::Enum { mut fields, .. } if fields.len() == 1 => {
                             let held = fields.pop().expect("len checked");
                             let bytes = self.os_str_bytes(frames, &held)?;
-                            Ok(os_string_value(&bytes))
+                            Ok(self.os_string_value(&bytes))
                         }
                         other => Err(InterpError::type_mismatch(
                             "From::from to OsString",
@@ -11578,7 +11578,7 @@ impl<'a> Interpreter<'a> {
                 match generic_args.first().map(String::as_str) {
                     Some("std::ffi::OsStr") => {
                         let bytes = self.os_str_bytes(frames, &vals[0])?;
-                        return Ok(os_string_value(&bytes));
+                        return Ok(self.os_string_value(&bytes));
                     }
                     Some("std::path::Path") => {
                         let bytes = self.os_str_bytes(frames, &vals[0])?;

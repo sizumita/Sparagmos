@@ -949,6 +949,139 @@ impl<'a> Interpreter<'a> {
         Ok(())
     }
 
+    /// Append raw `bytes` to the vector the target denotes:
+    /// the bulk form of `vec_append_resolved` for host byte
+    /// ingress (`Read::read_to_end` and its kin), which
+    /// never builds the per-byte element list the item form
+    /// would. A destination in the real aggregate form
+    /// takes the bytes into its buffer block (see
+    /// `vec_append_bytes_real_form`); a modelled element-list
+    /// destination whose combined length stays under the
+    /// aggregate limit takes the ordinary item append, and
+    /// one that crosses it is converted to the aggregate
+    /// form whole -- its elements and the new bytes together
+    /// in one byte block (see `byte_buffer_value`) -- rather
+    /// than growing the element list past the limit. Any
+    /// other shape takes the ordinary item append, whose
+    /// errors are the standing ones.
+    pub(super) fn vec_append_bytes_resolved(
+        &self,
+        frames: &mut Vec<Frame>,
+        target: &Resolved,
+        bytes: &[u8],
+        op: &str,
+    ) -> InterpResult<()> {
+        // The plan is settled from the peeked value first:
+        // the peek borrows the frames the writes below need
+        // mutably, so it is dropped before any of them run.
+        enum Plan {
+            RealForm(Value),
+            Convert(Vec<u8>),
+            Ordinary,
+        }
+        let plan = if bytes.is_empty() {
+            Plan::Ordinary
+        } else {
+            let current = self.read_resolved_peek(frames, target)?;
+            if vec_real_aggregate_parts(&current).is_some() {
+                Plan::RealForm(current.into_owned())
+            } else {
+                match modelled_byte_elements(&current) {
+                    Some(existing)
+                        if existing.len() + bytes.len()
+                            > BYTE_BUFFER_AGGREGATE_LIMIT =>
+                    {
+                        Plan::Convert(existing)
+                    }
+                    _ => Plan::Ordinary,
+                }
+            }
+        };
+        match plan {
+            Plan::RealForm(mut value) => {
+                vec_ensure_capacity(
+                    self,
+                    &mut value,
+                    bytes.len(),
+                    false,
+                    &Value::Uint(0),
+                    1,
+                );
+                if self.vec_append_bytes_real_form(
+                    frames, &mut value, bytes, op,
+                )? {
+                    self.write_resolved(frames, target, value)?;
+                    return Ok(());
+                }
+                // The capacity growth above ran on the
+                // detached copy, which is dropped here; the
+                // ordinary append below re-reads the target
+                // as it stands and speaks for the outcome.
+            }
+            Plan::Convert(existing) => {
+                let mut combined = existing;
+                combined.extend_from_slice(bytes);
+                let value = self.byte_buffer_value(&combined);
+                self.write_resolved(frames, target, value)?;
+                return Ok(());
+            }
+            Plan::Ordinary => {}
+        }
+        let items: Vec<Value> = bytes
+            .iter()
+            .map(|b| Value::Uint(u128::from(*b)))
+            .collect();
+        self.vec_append_resolved(
+            frames,
+            target,
+            &items,
+            op,
+            &Value::Uint(0),
+            1,
+        )
+    }
+
+    /// The byte form of `vec_append_real_form`: the bytes
+    /// are written into the storage the buffer pointer
+    /// denotes, one element write per byte (the storage
+    /// itself is the dense byte block, so no element list
+    /// is built), and the length field advances past them.
+    /// Returns `false`, leaving the value untouched, when
+    /// it is not in the real form.
+    fn vec_append_bytes_real_form(
+        &self,
+        frames: &mut Vec<Frame>,
+        slot: &mut Value,
+        bytes: &[u8],
+        op: &str,
+    ) -> InterpResult<bool> {
+        let Some((_, len)) = vec_real_aggregate_parts(slot) else {
+            return Ok(false);
+        };
+        if !bytes.is_empty() {
+            let ptr = Self::real_vec_buffer_ptr(slot).ok_or_else(|| {
+                unsupported(format!(
+                    "{op} on a vector whose buffer pointer is not a reference value"
+                ))
+            })?;
+            let seq = self.deref_value(frames, &ptr)?;
+            for (offset, byte) in bytes.iter().enumerate() {
+                self.write_seq_at(
+                    frames,
+                    &seq,
+                    len + offset,
+                    Value::Uint(u128::from(*byte)),
+                )?;
+            }
+        }
+        if let Value::Enum { fields, .. } = slot {
+            if let Some(len_slot) = fields.get_mut(1) {
+                *len_slot = Value::Uint((len + bytes.len()) as u128);
+            }
+        }
+        Ok(true)
+    }
+
     /// Grow the capacity of the vector a resolved target
     /// denotes, when the target holds the real aggregate
     /// form, on a detached copy of the value, written back
@@ -1005,6 +1138,36 @@ impl<'a> Interpreter<'a> {
         vec_ensure_capacity(self, slot, additional, exact, uninit_elem, elem_size);
         self.write_resolved(frames, target, value)?;
         Ok(true)
+    }
+}
+
+/// The bytes of a modelled byte vector's element list:
+/// the plain element aggregate (every field a byte value)
+/// or a sparse vector whose stored elements cover its
+/// whole length. `None` for any other shape -- a sparse
+/// vector with unmaterialised elements among them: the
+/// bytes past its stored prefix are not the prefix's to
+/// give.
+fn modelled_byte_elements(value: &Value) -> Option<Vec<u8>> {
+    fn bytes_of(elems: &[Value]) -> Option<Vec<u8>> {
+        elems
+            .iter()
+            .map(|e| match e {
+                Value::Uint(n) if *n <= 0xFF => Some(*n as u8),
+                _ => None,
+            })
+            .collect()
+    }
+    match value {
+        Value::Enum { fields, .. } => bytes_of(fields),
+        Value::SparseVec { elems, len, .. } => {
+            let len = usize::try_from(*len).ok()?;
+            if len > elems.len() {
+                return None;
+            }
+            bytes_of(&elems[..len])
+        }
+        _ => None,
     }
 }
 

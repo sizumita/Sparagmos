@@ -2290,8 +2290,11 @@ pub(super) fn cow_str_value(bytes: &[u8]) -> Value {
     }
 }
 
-/// A `Vec<u8>` value: the element-list aggregate the
-/// interpreter uses for vectors.
+/// A `Vec<u8>` value in the element-list form: one
+/// interpreter `Value` per byte. This is the small-buffer
+/// form; a host-supplied buffer past
+/// `BYTE_BUFFER_AGGREGATE_LIMIT` takes the real aggregate
+/// form instead (see `Interpreter::byte_buffer_value`).
 pub(super) fn byte_vec_value(bytes: &[u8]) -> Value {
     Value::Enum {
         variant: 0,
@@ -2299,16 +2302,21 @@ pub(super) fn byte_vec_value(bytes: &[u8]) -> Value {
     }
 }
 
-/// An `OsString` value in std's shape: `OsString { inner: Buf {
-/// inner: Vec<u8> } }`, the same nesting `pathbuf_value` builds
-/// for the `OsString` inside a `PathBuf`.
-pub(super) fn os_string_value(bytes: &[u8]) -> Value {
-    Value::Enum {
-        variant: 0,
-        fields: vec![Value::Enum {
+impl<'a> Interpreter<'a> {
+    /// An `OsString` value in std's shape: `OsString { inner: Buf {
+    /// inner: Vec<u8> } }`, the same nesting `pathbuf_value` builds
+    /// for the `OsString` inside a `PathBuf`. The inner vector is
+    /// the shared host-ingress byte-buffer value (see
+    /// `byte_buffer_value`): a long path or environment value
+    /// takes the aggregate form, not the element list.
+    pub(super) fn os_string_value(&self, bytes: &[u8]) -> Value {
+        Value::Enum {
             variant: 0,
-            fields: vec![byte_vec_value(bytes)],
-        }],
+            fields: vec![Value::Enum {
+                variant: 0,
+                fields: vec![self.byte_buffer_value(bytes)],
+            }],
+        }
     }
 }
 
@@ -2448,11 +2456,17 @@ pub(super) fn stdio_route(
     }
 }
 
-/// The largest collected stream the element-list form
-/// (`byte_vec_value`) may carry: past this many bytes the
-/// collected bytes take the real aggregate form instead
-/// (see `Interpreter::collected_bytes_value`).
-const COLLECTED_BYTES_AGGREGATE_LIMIT: usize = 4096;
+/// The largest byte buffer the element-list form
+/// (`byte_vec_value`) may carry: past this many bytes a
+/// host-supplied buffer takes the real aggregate form
+/// instead (see `Interpreter::byte_buffer_value`). The
+/// rule covers every host-ingress site -- a collected
+/// child stream, a file read, an `OsString`'s bytes, the
+/// byte vector an error value carries -- because the
+/// disease is the same at each of them: the element list
+/// stores one interpreter `Value` per byte, and every
+/// clone of the value multiplies them.
+pub(super) const BYTE_BUFFER_AGGREGATE_LIMIT: usize = 4096;
 
 impl<'a> Interpreter<'a> {
     /// A `std::process::Output` value over a collected
@@ -2474,28 +2488,41 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// The `Vec<u8>` value of one collected child stream.
+    /// The `Vec<u8>` value of one collected child stream:
+    /// the shared host-ingress byte-buffer value (see
+    /// `byte_buffer_value`).
+    fn collected_bytes_value(&self, bytes: &[u8]) -> Value {
+        self.byte_buffer_value(bytes)
+    }
+
+    /// The `Vec<u8>` value of a host-supplied byte buffer:
+    /// the value every host-ingress site builds -- a
+    /// collected child stream, a file read, an `OsString`'s
+    /// bytes, the byte vector an error value carries.
     ///
-    /// Small streams take the element-list form
+    /// Small buffers take the element-list form
     /// (`byte_vec_value`), as they always have. A large
-    /// stream cannot: the element list stores one
+    /// buffer cannot: the element list stores one
     /// interpreter `Value` per byte (tens of bytes each), so
-    /// a collected output of tens of megabytes -- the
+    /// a buffer of tens of megabytes -- the
     /// `io-stdout-blocking-writes` record collects
-    /// 20 x 100 x 32 KiB = 62.5 MiB of child stdout --
-    /// materialised gigabytes in the parent, and every
-    /// clone of the `Output` value (a move, a field read, an
+    /// 20 x 100 x 32 KiB = 62.5 MiB of child stdout, and
+    /// `parallel-reproducible-build` reads ~5 MiB binaries
+    /// and compares them -- materialised gigabytes in the
+    /// parent (the read-and-compare cycle of that record
+    /// peaked the driver near 9.5 GB of RSS), and every
+    /// clone of the value (a move, a field read, an
     /// iteration step) multiplied them, blowing the
     /// driver's per-record memory limit many times over
-    /// (measured past 20 GB of RSS for that record). A
-    /// large stream therefore takes the vector's real
+    /// (measured past 20 GB of RSS for the stdout record).
+    /// A large buffer therefore takes the vector's real
     /// aggregate form instead: the bytes live once, as a
     /// byte block in a fresh allocation, the value is the
     /// `[RawVec, len]` pair pointing at it, and cloning the
     /// value is O(1) -- the same shape the guest's own
     /// vector bodies build and consume.
-    fn collected_bytes_value(&self, bytes: &[u8]) -> Value {
-        if bytes.len() <= COLLECTED_BYTES_AGGREGATE_LIMIT {
+    pub(super) fn byte_buffer_value(&self, bytes: &[u8]) -> Value {
+        if bytes.len() <= BYTE_BUFFER_AGGREGATE_LIMIT {
             return byte_vec_value(bytes);
         }
         let len = bytes.len();

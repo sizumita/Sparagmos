@@ -258,24 +258,22 @@ impl<'a> Interpreter<'a> {
         bytes: &[u8],
     ) -> InterpResult<()> {
         let target = self.deref_value(frames, arg)?;
-        // The append goes through the shared vector append:
-        // it appends into the buffer of a vector in the real
-        // aggregate form and onto the element list of a
-        // modelled one. Extending the value's own fields
-        // here would hand a real aggregate's bookkeeping out
-        // as its first elements and strand the appended
-        // bytes behind them.
-        let items: Vec<Value> = bytes
-            .iter()
-            .map(|b| Value::Uint(*b as u128))
-            .collect();
-        self.vec_append_resolved(
+        // The append goes through the shared bulk byte
+        // append: it appends into the buffer of a vector in
+        // the real aggregate form and onto the element list
+        // of a modelled one (converting the destination to
+        // the aggregate form when the combined length
+        // crosses the aggregate limit), so a large read
+        // never builds the per-byte element list here.
+        // Extending the value's own fields here would hand
+        // a real aggregate's bookkeeping out as its first
+        // elements and strand the appended bytes behind
+        // them.
+        self.vec_append_bytes_resolved(
             frames,
             &target,
-            &items,
+            bytes,
             "read_to_end destination",
-            &Value::Uint(0),
-            1,
         )
     }
 

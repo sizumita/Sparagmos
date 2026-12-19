@@ -15564,3 +15564,98 @@ verdict batteries at 6 and 5 passed / 0 failed.
 No kernel movement is claimed: the change is in the
 driver's tool interception and its conversion
 callbacks, and no bench table is appended.
+
+## 2026-12-20 — pass 164 (host byte ingress takes the aggregate form: file reads, OsString bytes, error vectors, bulk appends)
+
+Every host byte ingress built the element-list form
+-- one interpreter `Value` per byte -- whatever the
+buffer's size: `std::fs::read`, the byte vector a
+`String::from_utf8` or `CString::new` error carries,
+an `OsString`'s inner vector, and the appends
+`Read::read_to_end` performs, which first built a
+`Vec<Value>` of the read bytes and then grew a
+modelled destination's element list by them. The
+collected child streams already knew the cure (the
+`io-stdout-blocking-writes` blowup measured past
+20 GB of RSS in that form): past 4096 bytes the bytes
+live once, as a `Value::Bytes` block in a fresh
+allocation, and the vector value is the `[RawVec,
+len]` pair pointing at it, so clones are O(1). That
+helper is now the shared `Interpreter::byte_buffer_value`
+under the shared `BYTE_BUFFER_AGGREGATE_LIMIT`, and
+every ingress site builds it: `FsReadInner`, the two
+error paths, and `os_string_value` -- a method now,
+so it can build the form (the `Args`/`ArgsOs` back
+step takes the interpreter as a parameter for its
+one call). The appends go through a bulk arm,
+`vec_append_bytes_resolved`: a destination in the
+real aggregate form takes the bytes into its buffer
+block after the shared capacity growth; a modelled
+element-list destination whose combined length
+crosses the limit is converted to the aggregate form
+whole, its elements and the new bytes together in
+one block; under the limit, and for every other
+shape, the ordinary item append stands with its
+standing errors. `Read::read` fills are unchanged:
+they write into storage the guest already owns, and
+their whole-value path already splices a `Bytes`
+block densely.
+
+No consumer needed a new case: element reads, slice
+windows, equality and hashing over the aggregate
+form already resolve through the byte block and the
+byteview machinery -- the shapes a collected stream
+has carried all along -- and `String::from_utf8`'s
+arm already read the block directly. The fs battery
+pins the agreement end to end in both
+configurations: a read past the limit round-trips
+byte-identically through indexing across the limit
+boundary, slicing, iteration, equality and hashing
+against a guest-built vector of the same bytes, and
+`read_to_end` onto a small modelled destination
+(converted whole, prefix intact), onto an
+aggregate-form destination (block extended, head
+unchanged), and `Write::write_all` onto a `Vec<u8>`
+across the limit. The MIR-sysroot read guest omits
+the guest-built twin: building it through std's own
+bodies costs minutes under the interpreter (the
+reads and comparisons take ~30 seconds), and the
+twin's form is the default configuration's subject.
+
+Measured on this host with a debug driver build,
+the `parallel-reproducible-build` shape reduced to
+a guest -- two `fs::read`s of a 6,000,000-byte file,
+an `assert_eq!` of them, an `Rc` wrap, a clone and
+a second `assert_eq!`: peak RSS 2,738,720 KB before,
+869,436 KB after, output identical. The record
+itself peaked the driver at 9,498 MB in the
+element-list form (the Issue #1352 triage) against
+the 5,120 MB per-record cap; its live bytes are now
+blocks at ~1 host byte per guest byte, and only the
+transient cost of one comparison walk remains.
+Counted flips: 1 (`parallel-reproducible-build`,
+whose only stop this was) plus 1 jointly with the
+pod-denomination lane (`symbols-all-mangled`: its
+archive ingress is aggregate now; the parse still
+waits on that lane's fix). The guest-built dense
+arrays of `driftsort-off-by-one-issue-136103` are a
+different ingress and stay out of scope.
+
+Batteries: fs retire 13 passed / 1 failed -- the
+failure is `dir_entry_accessors_std_mir`, which
+fails identically on the pristine base in the same
+session (a conversion type mismatch in the
+dir-entry guest; this change does not touch that
+path, and the default-configuration accessor test
+passes). Stdout memory 3 / 0, slice form
+denomination 3 / 0, window byte copy 3 / 0,
+sub-slice identity 5 / 0, symbol/object
+materialisation 3 / 0, vec literal 23 / 0, const
+views 10 / 0. The interp library suite stands at
+175 passed / 1 failed: the failure is guestmem's
+resident-pages test under parallel load (it passes
+alone; that file is untouched here). No JIT kernel
+movement is claimed and no bench table is appended:
+the change is in the interpreter's builtin value
+construction, and its measure is the RSS figure
+above.

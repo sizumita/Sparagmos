@@ -51,6 +51,19 @@
 //! absent (CI has none, and its behaviour must stay
 //! the default one). The default-configuration tests
 //! need no sysroot and always run.
+//!
+//! The large-buffer guests at the end pin the host
+//! byte-ingress forms: a file read past the aggregate
+//! limit (4096 bytes) takes the vector's real aggregate
+//! form (one byte block in an allocation) rather than
+//! the per-byte element list, and `read_to_end` /
+//! `Write for Vec<u8>` appends cross the same limit
+//! without building an element list either -- onto a
+//! modelled destination by converting it whole, onto an
+//! aggregate destination by extending its block. The
+//! guests assert the bytes agree across the forms:
+//! indexing, slicing, iteration, equality against a
+//! guest-built vector of the same bytes, and hashing.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -568,5 +581,210 @@ fn dir_entry_accessors_default_config() {
         setup_dir_entry,
         DIR_ENTRY_GUEST,
         DIR_ENTRY_EXPECTED,
+    );
+}
+
+fn setup_large_read(dir: &Path) {
+    let big: Vec<u8> = (0..8_001usize)
+        .map(|i| ((i * 31 + 7) % 251) as u8)
+        .collect();
+    std::fs::write(dir.join("big.bin"), &big).unwrap();
+}
+
+fn setup_large_append(dir: &Path) {
+    setup_large_read(dir);
+    let small: Vec<u8> = (0..5_000usize)
+        .map(|i| ((i * 17 + 3) % 241) as u8)
+        .collect();
+    std::fs::write(dir.join("small.bin"), &small).unwrap();
+}
+
+const LARGE_READ_GUEST: &str = r##"use std::collections::hash_map::DefaultHasher;
+use std::fs;
+use std::hash::{Hash, Hasher};
+
+fn pat(i: usize) -> u8 {
+    ((i * 31 + 7) % 251) as u8
+}
+
+fn digest(v: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn main() {
+    let a = fs::read("big.bin").unwrap();
+    let b = fs::read("big.bin").unwrap();
+    assert_eq!(a.len(), 8_001);
+    assert_eq!(a, b);
+    for i in [0usize, 1, 4095, 4096, 4097, 8_000] {
+        assert_eq!(a[i], pat(i), "index {i}");
+    }
+    assert_eq!(&a[100..200], &b[100..200]);
+    assert_eq!(&a[4090..4100], &b[4090..4100]);
+    let window: u64 = a[5000..6000].iter().map(|x| *x as u64).sum();
+    let expect_window: u64 = (5000..6000).map(|i| pat(i) as u64).sum();
+    assert_eq!(window, expect_window);
+    let total: u64 = a.iter().map(|x| *x as u64).sum();
+    let expect_total: u64 = (0..8_001).map(|i| pat(i) as u64).sum();
+    assert_eq!(total, expect_total);
+    // A guest-built vector of the same bytes, in the
+    // guest's own form: the two forms must compare and
+    // hash as one.
+    let mut v: Vec<u8> = Vec::new();
+    v.extend((0..8_001).map(|i| pat(i)));
+    assert_eq!(v, a);
+    assert_eq!(digest(&v), digest(&a));
+    // A clone is a second handle on the same bytes.
+    let c = a.clone();
+    assert_eq!(c, a);
+    println!("large-read ok total={total}");
+}
+"##;
+
+
+// The MIR-sysroot variant of the large-read guest: the
+// same reads and byte assertions, without the
+// guest-built twin. Building 8,001 elements through
+// std's own MIR bodies (the `extend` in the default
+// guest) costs minutes under the interpreter --
+// measured past a 120-second timeout, where the reads
+// and comparisons below take ~30 seconds -- and the
+// twin's form is the default configuration's subject,
+// not this one's: under the sysroot both vectors are
+// std-body products, and what this variant pins is
+// that the retired fs bodies deliver the same bytes.
+const LARGE_READ_MIR_GUEST: &str = r##"use std::fs;
+
+fn pat(i: usize) -> u8 {
+    ((i * 31 + 7) % 251) as u8
+}
+
+fn main() {
+    let a = fs::read("big.bin").unwrap();
+    let b = fs::read("big.bin").unwrap();
+    assert_eq!(a.len(), 8_001);
+    assert_eq!(a, b);
+    for i in [0usize, 1, 4095, 4096, 4097, 8_000] {
+        assert_eq!(a[i], pat(i), "index {i}");
+    }
+    assert_eq!(&a[100..200], &b[100..200]);
+    assert_eq!(&a[4090..4100], &b[4090..4100]);
+    let window: u64 = a[5000..6000].iter().map(|x| *x as u64).sum();
+    let expect_window: u64 = (5000..6000).map(|i| pat(i) as u64).sum();
+    assert_eq!(window, expect_window);
+    let total: u64 = a.iter().map(|x| *x as u64).sum();
+    let expect_total: u64 = (0..8_001).map(|i| pat(i) as u64).sum();
+    assert_eq!(total, expect_total);
+    println!("large-read ok total={total}");
+}
+"##;
+
+const LARGE_APPEND_GUEST: &str = r##"use std::fs::File;
+use std::io::{Read, Write};
+
+fn pat(i: usize) -> u8 {
+    ((i * 31 + 7) % 251) as u8
+}
+
+fn pat2(i: usize) -> u8 {
+    ((i * 17 + 3) % 241) as u8
+}
+
+fn main() {
+    // read_to_end onto a small modelled destination: the
+    // combined length crosses the aggregate limit, so the
+    // destination converts whole; its prefix survives.
+    let mut f = File::open("big.bin").unwrap();
+    let mut buf = vec![1u8, 2, 3];
+    let n = f.read_to_end(&mut buf).unwrap();
+    assert_eq!(n, 8_001);
+    assert_eq!(buf.len(), 8_004);
+    assert_eq!(buf[0], 1);
+    assert_eq!(buf[1], 2);
+    assert_eq!(buf[2], 3);
+    for i in [0usize, 4093, 4096, 8_000] {
+        assert_eq!(buf[3 + i], pat(i), "rte index {i}");
+    }
+    // read_to_end onto an aggregate-form destination
+    // (the fs::read result): the bytes land in its block
+    // and the head is unchanged.
+    let mut g = File::open("small.bin").unwrap();
+    let mut buf2 = std::fs::read("big.bin").unwrap();
+    let n2 = g.read_to_end(&mut buf2).unwrap();
+    assert_eq!(n2, 5_000);
+    assert_eq!(buf2.len(), 13_001);
+    assert_eq!(buf2[0], pat(0));
+    assert_eq!(buf2[8_000], pat(8_000));
+    for i in [0usize, 1, 4_999] {
+        assert_eq!(buf2[8_001 + i], pat2(i), "rte2 index {i}");
+    }
+    // Write::write_all onto a Vec<u8> across the limit.
+    let mut v: Vec<u8> = Vec::new();
+    let chunk: Vec<u8> = (0..5_000).map(|i| pat2(i)).collect();
+    v.write_all(&chunk).unwrap();
+    v.write_all(&chunk).unwrap();
+    assert_eq!(v.len(), 10_000);
+    assert_eq!(v[4_999], pat2(4_999));
+    assert_eq!(v[5_000], pat2(0));
+    assert_eq!(v[9_999], pat2(4_999));
+    let total: u64 = buf.iter().map(|x| *x as u64).sum();
+    println!("large-append ok total={total}");
+}
+"##;
+
+fn large_read_expected() -> String {
+    let total: u64 = (0..8_001usize)
+        .map(|i| ((i * 31 + 7) % 251) as u64)
+        .sum();
+    format!("large-read ok total={total}\n")
+}
+
+fn large_append_expected() -> String {
+    let total: u64 = 1 + 2 + 3
+        + (0..8_001usize)
+            .map(|i| ((i * 31 + 7) % 251) as u64)
+            .sum::<u64>();
+    format!("large-append ok total={total}\n")
+}
+
+#[test]
+fn large_read_roundtrip_default_config() {
+    assert_default_output(
+        "large-read-default",
+        setup_large_read,
+        LARGE_READ_GUEST,
+        &large_read_expected(),
+    );
+}
+
+#[test]
+fn large_read_roundtrip_std_mir() {
+    assert_mir_output(
+        "large-read-mir",
+        setup_large_read,
+        LARGE_READ_MIR_GUEST,
+        &large_read_expected(),
+    );
+}
+
+#[test]
+fn large_append_roundtrip_default_config() {
+    assert_default_output(
+        "large-append-default",
+        setup_large_append,
+        LARGE_APPEND_GUEST,
+        &large_append_expected(),
+    );
+}
+
+#[test]
+fn large_append_roundtrip_std_mir() {
+    assert_mir_output(
+        "large-append-mir",
+        setup_large_append,
+        LARGE_APPEND_GUEST,
+        &large_append_expected(),
     );
 }

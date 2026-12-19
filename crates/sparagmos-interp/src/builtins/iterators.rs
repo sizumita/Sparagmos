@@ -1969,7 +1969,7 @@ impl<'a> Interpreter<'a> {
                 }
             }
         }
-        let (new_state, item) = match iterator_next_back_state(&state, self_ty) {
+        let (new_state, item) = match iterator_next_back_state(self, &state, self_ty) {
             Ok(step) => step,
             Err(e) => {
                 let fields = iterator_fields(&state, self_ty)?;
@@ -3143,7 +3143,7 @@ impl<'a> Interpreter<'a> {
             }
             let item = if self_ty_is(self_ty, "std::env::ArgsOs") {
                 item.map(|value| match value {
-                    Value::Str(text) => os_string_value(text.as_bytes()),
+                    Value::Str(text) => self.os_string_value(text.as_bytes()),
                     other => other,
                 })
             } else if self_ty_is(self_ty, "std::env::Args") {
@@ -9375,6 +9375,7 @@ fn vars_pair_to_strings(item: Value) -> InterpResult<Value> {
 /// serves whose back step is a state transition of the same
 /// kind; anything else stays an explicit unsupported error.
 fn iterator_next_back_state(
+    interp: &Interpreter,
     state: &Value,
     self_ty: &str,
 ) -> InterpResult<(Value, Option<Value>)> {
@@ -9409,7 +9410,7 @@ fn iterator_next_back_state(
         }
         let item = if self_ty_is(self_ty, "std::env::ArgsOs") {
             item.map(|value| match value {
-                Value::Str(text) => os_string_value(text.as_bytes()),
+                Value::Str(text) => interp.os_string_value(text.as_bytes()),
                 other => other,
             })
         } else if self_ty_is(self_ty, "std::env::Args") {
