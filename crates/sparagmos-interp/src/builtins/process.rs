@@ -452,11 +452,24 @@ impl<'a> Interpreter<'a> {
         match state.stdin_stdio {
             Some(crate::interp::StdioConfig::File(id)) => {
                 let read = self.with_file(id, |file| {
-                    use std::io::Read as _;
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    // The content is a snapshot for the tool
+                    // request, not a read the guest made: the
+                    // descriptor's position is put back
+                    // afterwards, because the process host may
+                    // still serve this invocation over the same
+                    // descriptor, and the guest's own later
+                    // reads share its position. A descriptor
+                    // whose position cannot be taken cannot be
+                    // restored either, so it settles no stdin
+                    // and keeps the standing treatment.
+                    let position = file.stream_position().ok()?;
                     let mut buf = Vec::new();
-                    file.read_to_end(&mut buf).map(|_| buf)
+                    let read = file.read_to_end(&mut buf).map(|_| buf).ok();
+                    let _ = file.seek(SeekFrom::Start(position));
+                    read
                 });
-                Ok(Some(read.and_then(|r| r.ok()).unwrap_or_default()))
+                Ok(read.flatten())
             }
             _ => Ok(None),
         }
