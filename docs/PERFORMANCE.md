@@ -15203,3 +15203,87 @@ loop_sum_s: 326 327 329 328 328
 matmul_kernel_s: 360 336 337 339 361
 vec_push_sum_s: 802 802 788 784 794
 string_concat_s: 307 308 299 312 315
+
+## 2026-12-19 — pass 158 (tool-intercepted compilations' inspected artifacts are materialised by a real compiler run)
+
+The tool interception answered a guest recipe's
+compiler invocations with a conversion session and
+left zero-length placeholder files at the planned
+output paths. Everything the registry serves by
+identity (execution, `--extern` bindings) is
+unaffected by the bytes, but a recipe that reads
+an artifact's bytes as data — the run-make
+symbol-inspection family reads the produced
+objects with the `object` crate — saw an empty
+file and stopped at the parse. In `tool_run`'s
+success path, an intercepted compilation whose
+products are of the kinds such an inspection reads
+(a link product other than an rlib or a
+proc-macro library, or an object/text emit) is now
+also served by a real-compiler run over the
+rebuilt closure — the `link_stage_run` route of
+PRs #1327 and #1333 with output placement: the
+planned output paths are cleared first, the
+invocation is re-run with the real compiler, and
+the placeholder writer leaves any file the run
+produced standing. The conversion session's
+outcome remains the invocation's verdict; the
+real run's outcome is discarded, and on its
+failure the placeholders stand exactly as before.
+Kinds whose bytes only the registry serves (rlib,
+rmeta, proc-macro) keep the placeholder treatment,
+and the dep-info content the driver writes is
+unchanged (it is written after the materialisation
+and overwrites any the real run produced). A
+hand-formed minimal object was rejected: the
+recipes assert the true symbol sets of the actual
+compilations, including absences, weak symbols,
+the hashed mangling version and share-generics
+semantics, which only the real compiler's output
+carries.
+
+Single-record repros (serial, stage 3): the
+adjacent tests/run-make/symbols-include-type-name
+passes — its inspection reads the `--emit asm`
+text, now served genuinely. The family's eight
+counted records advance one stop: with real bytes
+served (verified byte-identical to a native
+compile for tests/run-make/used), the recipes'
+in-guest `object` parsing stops at the ELF header
+check, reporting "Unsupported ELF header" for a
+valid ELF — an interpreter denomination defect
+over byte-viewed structs with endian-wrapper
+fields (minimal repro in the PR body), recorded
+as the family's remaining mechanism and not fixed
+here. tests/run-make/symbols-all-mangled's stop
+changes to the per-record memory limit, reached
+with the real archive's symbol table in hand. The
+driver regression tests pin the materialisation
+and the two registry servings it must not
+disturb. No kernel movement is claimed: the
+change is in the driver's tool interception, and
+the large kernels read at the level of host load
+from parallel lanes.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver.
+
+| kernel | legacy ea7df229 | pass 155 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.43 s | 14.33 s | 2.39x |
+| matmul_kernel | 5.350 s | 11.03 s | 10.27 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.32 s | 1.59x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.29 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 14412 14326 11859
+matmul_kernel: 10220 10402 10268
+loop_sum_s: 328 319 318 318 320
+matmul_kernel_s: 330 321 322 321 323
+vec_push_sum_s: 809 785 792 789 791
+string_concat_s: 302 303 294 294 293
