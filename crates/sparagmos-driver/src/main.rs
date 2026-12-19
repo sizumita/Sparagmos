@@ -1065,6 +1065,7 @@ fn driver_main_inner() {
     let mut real_ffi = false;
     let mut compiletest_check_mode = false;
     let mut dep_info_verdict = false;
+    let mut dep_info_dump: Option<String> = None;
     let mut coverage_color = false;
     let mut coverage_counts_out: Option<String> = None;
     let mut doc_test_path: Option<String> = None;
@@ -1255,6 +1256,13 @@ fn driver_main_inner() {
             "--dep-info-verdict" => {
                 dep_info_verdict = true;
             }
+            "--dep-info-dump" => {
+                i += 1;
+                dep_info_dump = Some(argv.get(i).cloned().unwrap_or_else(|| {
+                    eprintln!("--dep-info-dump needs a path");
+                    exit_process(2);
+                }));
+            }
             "--coverage-color" => {
                 coverage_color = true;
             }
@@ -1312,7 +1320,7 @@ fn driver_main_inner() {
                 }));
             }
             "-h" | "--help" => {
-    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--rustdoc-program <path>] [--guest-process-host] [--real-ffi] [--compiletest-check-mode] [--dep-info-verdict] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
+    println!("usage: sparagmos-driver [run|run-jit|jit-compile|debug] <file.rs> [--aux <name>=<file.rs>[;crate-type=<type>][;edition=<ed>]] [--aux-lib <name>=<rlib>[;collect=no]] [--aux-native-lib <dir>] [--aux-env-scrub <name>] [--tool-program <path>] [--rustdoc-program <path>] [--guest-process-host] [--real-ffi] [--compiletest-check-mode] [--dep-info-verdict] [--dep-info-dump <path>] [--coverage-color] [--coverage-counts-out <path>] [--doc-test-path <path> --doc-test-line <n>] [--rustc-arg <arg>] [--guest-arg <arg>] [--guest-args-file <path>] [--dump <path>] [--compiler-stdout <path>] [--guest-stderr-file <path>] [--edition <ed>] [--sysroot <path>] [--mir-sysroot <path>] [--debug-script <path>] [--debug-dialect <gdb|lldb>]");
                 return;
             }
             other if input.is_none() && !other.starts_with('-') => {
@@ -1873,6 +1881,10 @@ fn driver_main_inner() {
     let stack_protector = session_stack_protector(&args);
     let sigpipe = session_sigpipe(&args);
     let entry_shim_visible = session_entry_shim_visible(&args);
+    // A `--dep-info-dump` run: the sessions below capture
+    // their dep-info data set to the named file at expansion
+    // (see `capture_dep_info_dump` in collect.rs).
+    set_dep_info_dump_path(dep_info_dump.as_ref().map(std::path::PathBuf::from));
     if dep_info_verdict && mode == Mode::Convert {
         // A dep-info verdict run (see `run_resolution_verdict`
         // in collect.rs): the session the arguments assembled
