@@ -3697,3 +3697,96 @@ fn run_mode_tool_interception_output_refusals() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "output refusal guest ok\n", "stderr={stderr}");
 }
+
+const EMIT_NAMING_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) {
+    let out = Command::new(rustc).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn main() {
+    // The harness passes the tool program's path as the first
+    // guest argument; every compile request below is answered
+    // by the driver's own conversion machinery (the tool
+    // interception), never by a real child process.
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // Text emits are named from the output stem (the input
+    // file's stem verbatim, hyphens kept), not from the
+    // underscored crate name: the reference compiler writes
+    // `foo-bar.s` for `foo-bar.rs`.
+    std::fs::write("foo-bar.rs", "fn main() { println!(\"x\"); }\n").unwrap();
+    compile(&rustc, &["--emit", "asm", "foo-bar.rs"]);
+    assert!(std::path::Path::new("foo-bar.s").exists(), "asm emit missing under its stem name");
+    assert!(!std::path::Path::new("foo_bar.s").exists(), "asm emit written under the crate name");
+
+    // The library artifact keeps the crate-name spelling.
+    compile(&rustc, &["--crate-type", "lib", "foo-bar.rs"]);
+    assert!(std::path::Path::new("libfoo_bar.rlib").exists(), "rlib missing under the crate name");
+
+    // Dep-info is named from the stem plus the build's
+    // extra-filename suffix; the metadata emit beside it
+    // keeps the lib-prefixed crate name with the same
+    // suffix.
+    std::fs::write("dash-separated.rs", "pub fn f() -> u32 { 1 }\n").unwrap();
+    compile(
+        &rustc,
+        &[
+            "--emit",
+            "metadata,dep-info",
+            "--crate-type",
+            "lib",
+            "-Cextra-filename=_something-extra",
+            "dash-separated.rs",
+        ],
+    );
+    assert!(
+        std::path::Path::new("dash-separated_something-extra.d").exists(),
+        "dep-info missing under stem + extra-filename"
+    );
+    assert!(
+        std::path::Path::new("libdash_separated_something-extra.rmeta").exists(),
+        "metadata missing under the crate name"
+    );
+
+    // A `-Zunpretty` run prints and stops: with the
+    // `expanded` print the dep-info is still written (under
+    // the stem name, naming the input); with the `normal`
+    // print -- which runs right after parsing, before the
+    // dep-info write -- it is not.
+    std::fs::write("with-dep.rs", "fn main() {}\n").unwrap();
+    compile(&rustc, &["--emit", "dep-info", "-Zunpretty=expanded", "with-dep.rs"]);
+    assert!(std::path::Path::new("with-dep.d").exists(), "dep-info missing after the expanded print");
+    let dep = std::fs::read_to_string("with-dep.d").unwrap();
+    assert!(dep.contains("with-dep.rs"), "dep-info does not name the input");
+    std::fs::remove_file("with-dep.d").unwrap();
+    compile(&rustc, &["--emit", "dep-info", "-Zunpretty=normal", "with-dep.rs"]);
+    assert!(!std::path::Path::new("with-dep.d").exists(), "dep-info written after the normal print");
+
+    println!("emit naming guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_emit_naming() {
+    let dir = temp_dir("tool-emit-naming");
+    let src = fixture(&dir, "emit_naming_guest.rs", EMIT_NAMING_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "emit naming guest ok\n", "stderr={stderr}");
+}
