@@ -3106,6 +3106,18 @@ impl<'a> Interpreter<'a> {
                                 }
                                 return Ok(result);
                             }
+                            // A program the tool
+                            // interception answers for
+                            // spawns as a tool child (see
+                            // `tool_spawn`): a `Child`
+                            // handle over real pipes, its
+                            // invocation deferred to the
+                            // child's end.
+                            if let Some(result) =
+                                self.tool_spawn(&state, &pre)?
+                            {
+                                return Ok(result);
+                            }
                         }
                         Err(unsupported(format!(
                             "spawning program `{}` is not runtime-supported (the process model does not start child processes)",
@@ -3329,6 +3341,7 @@ impl<'a> Interpreter<'a> {
                             self.tool_interception(),
                             &state,
                             false,
+                            self.command_stdin(&state)?,
                         )? {
                             Some(outcome) => Some(Ok(outcome)),
                             None => self.host_outcome(&state, false)?,
@@ -3444,6 +3457,16 @@ impl<'a> Interpreter<'a> {
                 // gone; std's `kill` on an exited child reports
                 // success, and the host entry is already reaped.
                 if live.1 {
+                    return Ok(io_result_ok(Value::Unit));
+                }
+                // A tool child (see `tool_spawn`) has no
+                // host process to signal: the kill ends it
+                // in the model, before its invocation runs.
+                if self
+                    .with_child(id, |state| state.tool.is_some())
+                    .unwrap_or(false)
+                {
+                    self.tool_child_kill(id);
                     return Ok(io_result_ok(Value::Unit));
                 }
                 let host = self.process_host().cloned().ok_or_else(|| {

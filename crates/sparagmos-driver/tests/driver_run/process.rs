@@ -2713,3 +2713,130 @@ fn run_mode_process_host_raw_fd_child_writes() {
         "raw-fd-child-writes-ok\n"
     );
 }
+
+// ---- Tool children (spawn of a tool-intercepted program) ----
+// A `Command::spawn` of a program the tool interception
+// claims by name is answered with a child handle over real
+// pipes: the invocation is deferred to the child's end and
+// runs over the bytes the guest fed the child's stdin.
+
+const TOOL_SPAWN_SRC: &str = r#"
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn main() {
+    // The harness passes the tool program's path as the first
+    // guest argument; spawns of it are answered by the tool
+    // interception as tool children (see the module comment).
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // spawn + piped stdin + wait_with_output: the invocation
+    // runs when the child ends, fed with the written source,
+    // and its artifact lands as a file input's would.
+    let mut child = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("--crate-type=rlib")
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"pub fn f() -> u32 { 7 }\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stdin compile failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        std::path::Path::new("librust_out.rlib").exists(),
+        "stdin artifact missing"
+    );
+
+    // A failing source through the same shape: exit code 1
+    // and the diagnostics on the child's stderr.
+    let mut child = Command::new(&rustc)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"fn main() { let _x: i32 = \"s\"; }\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(!out.stderr.is_empty(), "diagnostics missing");
+
+    // try_wait reports the child still running while its
+    // stdin is open; kill ends it, unanswered, by a signal.
+    let mut child = Command::new(&rustc)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "child ended before its stdin closed"
+    );
+    child.kill().unwrap();
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+
+    println!("tool spawn ok");
+}
+"#;
+
+#[test]
+fn run_mode_process_spawn_tool_child_serves_stdin_compile() {
+    let dir = temp_dir("proc-spawn-tool-child");
+    let src = fixture(&dir, "tool_spawn.rs", TOOL_SPAWN_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "tool spawn ok\n", "stderr={stderr}");
+}
+
+const TOOL_SPAWN_UNCLAIMED_SRC: &str = r#"
+fn main() {
+    let _ = std::process::Command::new("/bin/true")
+        .stdin(std::process::Stdio::piped())
+        .spawn();
+    println!("must not reach here");
+}
+"#;
+
+#[test]
+fn run_mode_process_spawn_unclaimed_still_declines_with_tool_programs() {
+    // The control: with tool programs configured, a spawn of
+    // a resolvable program the interception does not claim
+    // by name keeps the process model's standing decline.
+    let dir = temp_dir("proc-spawn-unclaimed");
+    let src = fixture(&dir, "spawn_unclaimed.rs", TOOL_SPAWN_UNCLAIMED_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(&src, &["--tool-program", driver]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("does not start child processes"),
+        "stderr={stderr}"
+    );
+}

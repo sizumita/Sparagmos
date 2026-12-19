@@ -306,7 +306,8 @@ impl<'a> Interpreter<'a> {
             return self.execve_failed(frames, &error);
         }
         check_stdio_modelled(&state)?;
-        let outcome = match tool_outcome(self.tool_interception(), &state, false)? {
+        let stdin = self.command_stdin(&state)?;
+        let outcome = match tool_outcome(self.tool_interception(), &state, false, stdin)? {
             Some(outcome) => Some(Ok(outcome)),
             None => self.host_outcome(&state, false)?,
         };
@@ -434,12 +435,53 @@ impl<'a> Interpreter<'a> {
     /// rejection of a program it does not know is not --
     /// with no host configured it stands as the run's
     /// unsupported error, exactly as before.
+    /// The stdin content the process model settles for a
+    /// run-to-completion invocation of this command (see
+    /// `ToolRunRequest::stdin`): the content of the file the
+    /// command wired as its stdin, read from the position
+    /// the wiring stands at, as the child would read the
+    /// shared descriptor; `None` for every other wiring (a
+    /// piped stdin gives the guest no handle at these entry
+    /// points, so it is empty by construction, and an
+    /// inherited or nulled stream keeps the runner's
+    /// standing treatment).
+    pub(super) fn command_stdin(
+        &self,
+        state: &crate::interp::CommandState,
+    ) -> InterpResult<Option<Vec<u8>>> {
+        match state.stdin_stdio {
+            Some(crate::interp::StdioConfig::File(id)) => {
+                let read = self.with_file(id, |file| {
+                    use std::io::{Read as _, Seek as _, SeekFrom};
+                    // The content is a snapshot for the tool
+                    // request, not a read the guest made: the
+                    // descriptor's position is put back
+                    // afterwards, because the process host may
+                    // still serve this invocation over the same
+                    // descriptor, and the guest's own later
+                    // reads share its position. A descriptor
+                    // whose position cannot be taken cannot be
+                    // restored either, so it settles no stdin
+                    // and keeps the standing treatment.
+                    let position = file.stream_position().ok()?;
+                    let mut buf = Vec::new();
+                    let read = file.read_to_end(&mut buf).map(|_| buf).ok();
+                    let _ = file.seek(SeekFrom::Start(position));
+                    read
+                });
+                Ok(read.flatten())
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub(super) fn tool_or_host_outcome(
         &self,
         state: &crate::interp::CommandState,
         output_captured: bool,
     ) -> InterpResult<Option<Result<crate::interp::ToolRunOutcome, Value>>> {
-        match tool_outcome(self.tool_interception(), state, output_captured) {
+        let stdin = self.command_stdin(state)?;
+        match tool_outcome(self.tool_interception(), state, output_captured, stdin) {
             Ok(Some(outcome)) => Ok(Some(Ok(outcome))),
             Ok(None) => self.host_outcome(state, output_captured),
             Err(e) => {
@@ -651,6 +693,7 @@ impl<'a> Interpreter<'a> {
             stdout: pre.stdout.clone(),
             stderr: pre.stderr.clone(),
             drains: Vec::new(),
+            tool: None,
         });
         Some(ok_result(child_value(id, None, None, None)))
     }
@@ -720,6 +763,7 @@ impl<'a> Interpreter<'a> {
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     drains: Vec::new(),
+                    tool: None,
                 });
                 Ok(Some(ok_result(child_value(
                     id,
@@ -735,6 +779,277 @@ impl<'a> Interpreter<'a> {
                 Err(unsupported(reason))
             }
         }
+    }
+
+    /// Start a child for a program the run's tool
+    /// interception claims by name -- a named tool program
+    /// or a documentation program -- in the shape
+    /// `Command::spawn` needs: a
+    /// `Child` handle whose piped streams are real host
+    /// pipe ends in the file table, as a process-host
+    /// child's are. The runner's answer is a run to
+    /// completion, so the invocation does not run here: it
+    /// runs when the child's end is first observed with its
+    /// input complete (see `tool_child_observe`), over the
+    /// bytes the guest writes to the child's stdin in the
+    /// meantime, collected by a drain thread on the pipe's
+    /// read end. `None` when no interception is configured
+    /// or none answers for this program (the caller keeps
+    /// the standing answer).
+    pub(super) fn tool_spawn(
+        &self,
+        state: &crate::interp::CommandState,
+        pre: &PreExecOutcome,
+    ) -> InterpResult<Option<Value>> {
+        let Some(interception) = self.tool_interception() else {
+            return Ok(None);
+        };
+        // Only a program claimed by name spawns: the
+        // fallback registry answers invocations of artifacts
+        // this run produced, whose programs are not known
+        // until they are built -- a Child handle for one
+        // cannot be promised at spawn time, so those keep
+        // the standing decline here (their output / status
+        // entry points are unchanged).
+        if !interception.claims(&state.program) {
+            return Ok(None);
+        }
+        check_host_stdio(state)?;
+        // Every file-form wiring must name an entry this
+        // run holds, as on the host path; the duplicates
+        // settle the file-wired stdin's source below.
+        let mut files = self.stdio_files(state)?;
+        let input =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut stdin_source = None;
+        let mut stdin_file = None;
+        match state.stdin_stdio {
+            Some(crate::interp::StdioConfig::Piped) => {
+                let (reader, writer) = tool_pipe_pair()?;
+                let collected = input.clone();
+                let mut reader = reader;
+                std::thread::spawn(move || {
+                    use std::io::Read as _;
+                    let mut chunk = [0u8; 8192];
+                    loop {
+                        match reader.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => collected
+                                .lock()
+                                .unwrap()
+                                .extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+                stdin_file = Some(self.register_file(writer));
+            }
+            Some(crate::interp::StdioConfig::File(_)) => {
+                stdin_source = files[0].take();
+            }
+            _ => {}
+        }
+        // The streams the invocation writes: a pipe the
+        // guest reads for a piped stream (its write end
+        // held in the child until the answer), the child's
+        // collected buffers for every other wiring, which
+        // the end's relay routes as it routes a host
+        // child's.
+        let mut stdout_file = None;
+        let mut stderr_file = None;
+        let mut stdout_write = None;
+        let mut stderr_write = None;
+        if state.stdout_stdio
+            == Some(crate::interp::StdioConfig::Piped)
+        {
+            let (reader, writer) = tool_pipe_pair()?;
+            stdout_file = Some(self.register_file(reader));
+            stdout_write = Some(writer);
+        }
+        if state.stderr_stdio
+            == Some(crate::interp::StdioConfig::Piped)
+        {
+            let (reader, writer) = tool_pipe_pair()?;
+            stderr_file = Some(self.register_file(reader));
+            stderr_write = Some(writer);
+        }
+        let stdin_slot = (state.stdin_stdio
+            == Some(crate::interp::StdioConfig::Piped))
+        .then_some(stdin_file)
+        .flatten();
+        let stdout_slot = (state.stdout_stdio
+            == Some(crate::interp::StdioConfig::Piped))
+        .then_some(stdout_file)
+        .flatten();
+        let stderr_slot = (state.stderr_stdio
+            == Some(crate::interp::StdioConfig::Piped))
+        .then_some(stderr_file)
+        .flatten();
+        let id = self.new_child(crate::interp::ChildState {
+            host_id: 0,
+            pid: std::process::id().wrapping_add(1),
+            stdout_stdio: state.stdout_stdio,
+            stderr_stdio: state.stderr_stdio,
+            stdin_file,
+            stdout_file,
+            stderr_file,
+            finished: None,
+            relayed: false,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            drains: Vec::new(),
+            tool: Some(crate::interp::ToolChildState {
+                command: state.clone(),
+                stdin_piped: state.stdin_stdio
+                    == Some(crate::interp::StdioConfig::Piped),
+                input,
+                stdin_source,
+                stdout_write,
+                stderr_write,
+                prefix_stdout: pre.stdout.clone(),
+                prefix_stderr: pre.stderr.clone(),
+            }),
+        });
+        Ok(Some(ok_result(child_value(
+            id,
+            stdin_slot,
+            stdout_slot,
+            stderr_slot,
+        ))))
+    }
+
+    /// Drive a tool child's deferred invocation (see
+    /// `tool_spawn`): the invocation runs at the first
+    /// observation of the child's end with its input
+    /// complete -- every write end of its stdin pipe
+    /// closed -- or at a blocking observation, which
+    /// settles for the bytes written so far (a guest that
+    /// waits while still holding the child's stdin open
+    /// has, natively, written an interaction that
+    /// deadlocks or races the child's own reading of its
+    /// input; the model answers it as the completed prefix
+    /// rather than hang the run). The outcome's bytes go
+    /// where a host child's go: into the pipes for piped
+    /// streams (written on writer threads, then the ends
+    /// close), into the collected buffers for the rest,
+    /// which the end's relay routes. A runner refusal is
+    /// the observation's own error, as at the
+    /// run-to-completion entry points. Returns whether the
+    /// child stands finished.
+    fn tool_child_observe(
+        &mut self,
+        id: u64,
+        block: bool,
+    ) -> InterpResult<bool> {
+        let Some((command, piped_input, complete)) = self
+            .with_child(id, |state| {
+                let tool = state.tool.as_ref()?;
+                let piped_input = tool
+                    .stdin_piped
+                    .then(|| tool.input.lock().unwrap().clone());
+                let complete = match state.stdin_file {
+                    None => true,
+                    Some(file) => !self.has_file(file),
+                };
+                Some((tool.command.clone(), piped_input, complete))
+            })
+            .flatten()
+        else {
+            return Ok(true);
+        };
+        if !block && !complete {
+            return Ok(false);
+        }
+        // A file-wired stdin is read at the observation,
+        // from the duplicate taken at spawn.
+        let stdin = match piped_input {
+            Some(bytes) => Some(bytes),
+            None => {
+                let source = self
+                    .with_child(id, |state| {
+                        state.tool.as_mut()?.stdin_source.take()
+                    })
+                    .flatten();
+                source.map(|mut file| {
+                    use std::io::Read as _;
+                    let mut buf = Vec::new();
+                    let _ = file.read_to_end(&mut buf);
+                    buf
+                })
+            }
+        };
+        let outcome = match tool_outcome(
+            self.tool_interception(),
+            &command,
+            false,
+            stdin,
+        )? {
+            Some(outcome) => outcome,
+            None => {
+                return Err(unsupported(format!(
+                    "spawning program `{}` is not runtime-supported (the process model does not start child processes)",
+                    String::from_utf8_lossy(&command.program)
+                )));
+            }
+        };
+        // Distribute the outcome's bytes and settle the
+        // end: a piped stream's bytes go into its pipe, a
+        // stream wired any other way collects in the
+        // child's buffers behind its `pre_exec` prefix,
+        // exactly what the end's relay routes.
+        let (out_write, err_write) = self
+            .with_child(id, |state| {
+                state.finished = Some(outcome.exit_code);
+                let tool = state.tool.as_mut()?;
+                if tool.stdout_write.is_none() {
+                    let mut bytes =
+                        std::mem::take(&mut tool.prefix_stdout);
+                    bytes.extend_from_slice(&outcome.stdout);
+                    state.stdout = bytes;
+                }
+                if tool.stderr_write.is_none() {
+                    let mut bytes =
+                        std::mem::take(&mut tool.prefix_stderr);
+                    bytes.extend_from_slice(&outcome.stderr);
+                    state.stderr = bytes;
+                }
+                Some((tool.stdout_write.take(), tool.stderr_write.take()))
+            })
+            .flatten()
+            .unwrap_or((None, None));
+        if let Some(mut file) = out_write {
+            let bytes = outcome.stdout.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = file.write_all(&bytes);
+            });
+        }
+        if let Some(mut file) = err_write {
+            let bytes = outcome.stderr.clone();
+            std::thread::spawn(move || {
+                use std::io::Write as _;
+                let _ = file.write_all(&bytes);
+            });
+        }
+        Ok(true)
+    }
+
+    /// End a tool child whose invocation has not been
+    /// answered (see `tool_spawn`): the kill lands before
+    /// its program completes, so the invocation never runs
+    /// and the child stands ended by the signal, as a host
+    /// child's kill settles it; the held write ends drop
+    /// with the payload, giving the guest's reads their end
+    /// of stream.
+    pub(super) fn tool_child_kill(&mut self, id: u64) {
+        self.with_child(id, |state| {
+            if state.finished.is_none() {
+                state.finished = Some(-9);
+                if let Some(tool) = state.tool.as_mut() {
+                    tool.stdout_write = None;
+                    tool.stderr_write = None;
+                }
+            }
+        });
     }
 
     /// Resolve the host files a command's file-form stdio
@@ -1082,6 +1397,24 @@ impl<'a> Interpreter<'a> {
                 self.file_handle_closed(stdin_file);
             }
         }
+        // A tool child (see `tool_spawn`) has no host
+        // process to observe: its end is the deferred
+        // invocation's answer, driven by the observation
+        // itself. Once answered it stands finished, and
+        // its streams collect exactly as a host child's do.
+        let finished = if finished.is_none()
+            && self
+                .with_child(id, |state| state.tool.is_some())
+                .unwrap_or(false)
+        {
+            if !self.tool_child_observe(id, block)? {
+                return Ok(ChildWait::Running);
+            }
+            self.with_child(id, |state| state.finished)
+                .unwrap_or(None)
+        } else {
+            finished
+        };
         if let Some(code) = finished {
             self.child_start_drains(id, slots, true);
             self.child_pump_drains(id, block);
@@ -1380,6 +1713,29 @@ fn process_spawn_error(state: &crate::interp::CommandState) -> Option<Value> {
     }
 }
 
+/// One host pipe for a tool child's stream, as the two
+/// `File`s the file model carries (the platform seam makes
+/// the same transfer as for `pipe(2)`; see
+/// `exec_libc_pipe`): a host that cannot make the transfer
+/// declines the spawn rather than inventing an end.
+fn tool_pipe_pair() -> InterpResult<(std::fs::File, std::fs::File)> {
+    let (reader, writer) = std::io::pipe().map_err(|e| {
+        unsupported(format!(
+            "spawning a tool child: cannot create a pipe: {e}"
+        ))
+    })?;
+    match (
+        crate::platform::file_from_pipe_reader(reader),
+        crate::platform::file_from_pipe_writer(writer),
+    ) {
+        (Some(read_file), Some(write_file)) => Ok((read_file, write_file)),
+        _ => Err(unsupported(
+            "spawning a tool child: pipe is not modelled on this host platform"
+                .to_string(),
+        )),
+    }
+}
+
 /// The OS error function table the model answers for
 /// `get_os_functions`: std's unix entries, by name (all three
 /// entries are the builtins above).
@@ -1579,6 +1935,7 @@ pub(super) fn tool_outcome(
     interception: Option<&crate::interp::ToolInterception>,
     state: &crate::interp::CommandState,
     output_captured: bool,
+    stdin: Option<Vec<u8>>,
 ) -> InterpResult<Option<crate::interp::ToolRunOutcome>> {
     let Some(interception) = interception else {
         return Ok(None);
@@ -1616,6 +1973,7 @@ pub(super) fn tool_outcome(
         cwd: state.cwd.clone(),
         resolved_program,
         output_captured,
+        stdin,
     };
     match (runner.0)(&request) {
         Ok(outcome) => Ok(Some(outcome)),

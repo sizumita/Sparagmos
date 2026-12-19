@@ -340,6 +340,55 @@ pub(crate) struct ChildState {
     /// starving a child that fills its pipes. Finished drains
     /// move their bytes into `stdout` / `stderr`.
     pub drains: Vec<(bool, std::thread::JoinHandle<Vec<u8>>)>,
+    /// The tool-child payload when this child is a tool
+    /// interception's deferred invocation rather than a host
+    /// process (see [`ToolChildState`]); `host_id` is unused
+    /// then.
+    pub tool: Option<ToolChildState>,
+}
+
+/// One child of the tool interception (see `tool_spawn` in
+/// `builtins::process`): an invocation of a program the host
+/// side answers for, deferred from the guest's `spawn` to the
+/// first observation of the child's end, because the runner's
+/// answer is a run to completion. The pipe ends are real host
+/// pipes, exactly as a process-host child's are; what differs
+/// is only who stands at the other end, and when.
+pub(crate) struct ToolChildState {
+    /// The spawn's command snapshot: the invocation the tool
+    /// runner answers when the child's end is observed.
+    pub command: CommandState,
+    /// Whether the spawn piped its stdin (the invocation's
+    /// input is the collected pipe bytes then); the child's
+    /// own state keeps no stdin configuration, as a host
+    /// child's does not.
+    pub stdin_piped: bool,
+    /// The bytes the guest has written to the child's stdin
+    /// pipe so far, collected by the drain thread on the
+    /// pipe's read end: the invocation's input, complete once
+    /// the last write end closes. Empty when the stdin was
+    /// not piped.
+    pub input: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    /// The duplicate of the file a command wired as its stdin
+    /// (`StdioConfig::File`), taken at spawn as a native spawn
+    /// dups the descriptor: the invocation's input is read
+    /// from it when the child's end is observed.
+    pub stdin_source: Option<std::fs::File>,
+    /// The write ends of the child's stdout/stderr pipes,
+    /// held until the invocation is answered: the outcome's
+    /// bytes are written into them (on writer threads) and
+    /// the ends then dropped, so the guest's reads and the
+    /// wait collection see the bytes and then the stream's
+    /// end, exactly as a host child's pipes behave.
+    pub stdout_write: Option<std::fs::File>,
+    pub stderr_write: Option<std::fs::File>,
+    /// The stream bytes the spawn's `pre_exec` closures wrote
+    /// (see `run_pre_exec` in `builtins::process`), which
+    /// precede the invocation's own bytes on the streams the
+    /// child's end relays; a piped stream's prefix is not
+    /// modelled, as on the process-host path.
+    pub prefix_stdout: Vec<u8>,
+    pub prefix_stderr: Vec<u8>,
 }
 
 /// One host socket behind a guest `std::net` handle value
