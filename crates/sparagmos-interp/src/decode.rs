@@ -189,7 +189,7 @@ pub(crate) enum DRvalue {
         operands: Box<[DSrc]>,
         field_index: Option<u32>,
         units_from: Option<(u64, usize)>,
-        payload_entry: Option<(bool, u32, usize)>,
+        payload_entry: Option<(bool, u32, bool, usize)>,
     },
     ClosureAggregate {
         def: String,
@@ -904,11 +904,29 @@ impl<'a> Interpreter<'a> {
                         );
                     }
                 }
-                if let Some((enter, depth, payload_pos)) = payload_entry {
+                if let Some((enter, depth, first_elem, payload_pos)) =
+                    payload_entry
+                {
                     if let Some(field) = fields.get_mut(*payload_pos) {
                         let taken = std::mem::replace(field, Value::Unit);
                         *field = if *enter {
-                            self.ptr_field_value(frames, body, taken, *depth)?
+                            let entered = self.ptr_field_value(
+                                frames,
+                                body,
+                                taken,
+                                *depth,
+                            )?;
+                            if *first_elem {
+                                self.ptr_first_elem_value(
+                                    frames,
+                                    body,
+                                    entered,
+                                    None,
+                                    None,
+                                )?
+                            } else {
+                                entered
+                            }
                         } else {
                             self.ptr_field_base_value(taken, *depth)?
                         };

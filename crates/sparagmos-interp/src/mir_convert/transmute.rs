@@ -1490,13 +1490,35 @@ let inner = match (&src, target) {
                 let entry = self
                     .ptr_chain_entry_index(def, args)
                     .expect("guard checked");
+                // The wrap is the fused form of a cast of the
+                // bare pointer to the chain's bottom pointer type
+                // followed by the wrapping (the inlined
+                // `NonNull::cast` + `new_unchecked` sequence):
+                // when that cast retargets the pointer -- the
+                // bottom pointee is reached from the source
+                // pointee by a field-0 peel, possibly continuing
+                // into the first element of an array the peel
+                // reaches, as a cast from a
+                // `ManuallyDrop<[T; N]>` pointer to an element
+                // pointer does -- the payload must carry the
+                // same retarget, or it keeps denoting the source
+                // pointee's position while every reader takes
+                // it for the bottom pointee's.
+                let payload_entry = self
+                    .ptr_chain_bottom_ty(def, args)
+                    .and_then(|bottom| {
+                        self.cast_entry_depth(s, &bottom)
+                    })
+                    .map(|(depth, first_elem)| {
+                        (true, depth, first_elem, entry)
+                    });
                 if entry == 0 {
                     ir::Rvalue::AggregateAdt {
                         variant: 0,
                         operands: vec![v.clone()],
                         field_index: None,
                         units_from: None,
-                        payload_entry: None,
+                        payload_entry,
                     }
                 } else {
                     let fields = match self.instantiated_field_tys(def, args, 0) {
@@ -1520,7 +1542,7 @@ let inner = match (&src, target) {
                         operands,
                         field_index: None,
                         units_from: None,
-                        payload_entry: None,
+                        payload_entry,
                     }
                 }
             }
@@ -1568,7 +1590,27 @@ let inner = match (&src, target) {
                         let payload_entry = self
                             .prefix_retarget(s, &shape.payload_ty)
                             .map(|(enter, depth)| {
-                                (enter, depth, shape.payload_index)
+                                (enter, depth, false, shape.payload_index)
+                            })
+                            .or_else(|| {
+                                // The array-element continuation
+                                // of an entry peel has no prefix
+                                // counterpart, but the wrapped
+                                // pointer denotes it exactly as
+                                // the bare cast does (see the
+                                // pointer-chain wrap above).
+                                match self.cast_entry_depth(
+                                    s,
+                                    &shape.payload_ty,
+                                ) {
+                                    Some((depth, true)) => Some((
+                                        true,
+                                        depth,
+                                        true,
+                                        shape.payload_index,
+                                    )),
+                                    _ => None,
+                                }
                             });
                         ir::Rvalue::AggregateAdt {
                             variant: 0,
@@ -1694,15 +1736,30 @@ let inner = match (&src, target) {
                         // as the wrapper is built (see
                         // `cast_entry_depth` / `cast_exit_depth`).
                         // The array-element continuation of an
-                        // entry has no payload counterpart and
-                        // keeps the verbatim carry.
+                        // entry is carried by the same entry with
+                        // its first-element flag set (the fallback
+                        // below), as on a bare pointer.
                         let payload_entry = self
                             .prefix_retarget(
                                 &src_shape.payload_ty,
                                 &dst_shape.payload_ty,
                             )
                             .map(|(enter, depth)| {
-                                (enter, depth, dst_shape.payload_index)
+                                (enter, depth, false, dst_shape.payload_index)
+                            })
+                            .or_else(|| {
+                                match self.cast_entry_depth(
+                                    &src_shape.payload_ty,
+                                    &dst_shape.payload_ty,
+                                ) {
+                                    Some((depth, true)) => Some((
+                                        true,
+                                        depth,
+                                        true,
+                                        dst_shape.payload_index,
+                                    )),
+                                    _ => None,
+                                }
                             });
                         ir::Rvalue::AggregateAdt {
                             variant: 0,
