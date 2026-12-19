@@ -653,6 +653,42 @@ on push and schedule runs, and on dispatch runs when the
   process outcomes of produced binaries stay the
   interpreter's own exit code and output, as the stage-3
   bullet above describes.
+- One stage-2 verdict is not the conversion's own either,
+  but it is measurement adjudication, not delegation: it
+  lives in the runner (`scripts/rustc-subset-run.py`), not
+  in the driver's tool interception, and it serves no
+  guest execution. For a sequential incremental record
+  (the `incremental` bullet below), the pinned rustc also
+  compiles every revision natively, in declaration order,
+  over its own shared incremental directory, with
+  compiletest's arguments -- the view's compile-flags, the
+  revision `--cfg`, the sequence-wide lint levels, the
+  auxiliary crates built natively, compiletest's
+  `-C prefer-dynamic` and its emit for the revision kind
+  -- so the native chain's dep graph advances in lockstep
+  with the conversion chain's. The chain is consulted for
+  exactly one failure shape: a revision whose conversion
+  failed and whose every error is a dep-graph clean/dirty
+  assertion error (`dep_graph_assertion_failure`). Such a
+  failure is not a judgement of the test: the conversion
+  chain's graph is demand-shifted (conversion forces MIR
+  bodies for every definition in the crate; the reference
+  compilation forces them only for the items its own
+  demand reaches), so the assertions' coloring under
+  conversion reports the harness's demand pattern, in
+  either direction. The native chain's outcome for the
+  revision is the verdict: the revision passes when the
+  native outcome matches its expectation, and fails with
+  the native compilation's first error when it does not.
+  When the native session cannot be run at all (an
+  auxiliary build failed, or the compile timed out), the
+  revision is withheld -- not attempted, under the bucket
+  `out of stage-2 scope (incremental dep-graph assertions)`.
+  Nothing else is adjudicated: a failure carrying any
+  non-assertion error keeps the conversion verdict, the
+  conversion itself is unchanged (the native chain's
+  products are never used), and no other stage's verdict
+  is re-taken this way.
 - Metric 3 runs in its own job (`metric3`), alongside the shards:
   `scripts/std-coverage.py --survey-json` takes the stage-1
   candidates (exec, single-file, ui / ui-fulldeps) from the survey
@@ -792,13 +828,15 @@ on push and schedule runs, and on dispatch runs when the
   that the previous session's cache is loaded at startup
   (`-Zassert-incr-state=loaded`), which the shared directory
   satisfies by construction. A revision whose compilation
-  fails solely on clean assertions over MIR dep nodes
-  (`optimized_mir` / `promoted_mir`) is not attempted:
-  conversion forces MIR bodies for every definition in the
-  crate, the reference compilation only for codegen-reached
-  items, so those nodes' coloring under conversion reports
-  the harness's demand pattern rather than the test, in
-  either direction. Records carrying a codegen-partition
+  fails and whose every error is a dep-graph clean/dirty
+  assertion error is adjudicated by the native chain the
+  measurement-adjudication bullet above describes -- the
+  conversion chain's graph is demand-shifted, so its
+  coloring reports the harness's demand pattern rather
+  than the test -- and only when the native session
+  cannot be run is the revision withheld, not attempted,
+  under the same bucket as the partition records below.
+  Records carrying a codegen-partition
   assertion (`#![rustc_partition_reused]` /
   `#![rustc_partition_codegened]`, in the test file or in an
   auxiliary crate) are not attempted under the bucket
