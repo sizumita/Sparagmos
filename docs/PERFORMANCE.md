@@ -15147,3 +15147,59 @@ loop_sum_s: 321 314 320 316 323
 matmul_kernel_s: 362 331 332 331 330
 vec_push_sum_s: 799 795 806 804 799
 string_concat_s: 302 355 300 312 337
+
+## 2026-12-19 — pass 157 (a sequential incremental record's dep-graph assertions are adjudicated by a native chain)
+
+The stage-2 runner's verdict for a sequential
+incremental record whose conversion failure rests
+solely on dep-graph clean/dirty assertions is now
+the native chain's outcome for that revision: the
+pinned rustc compiles every revision of the record,
+in order, over its own shared incremental directory
+with compiletest's own arguments, and
+`build_native_aux` honours the revision `--cfg` a
+spec was stamped with. The conversion chain's graph
+is demand-shifted -- conversion forces MIR bodies
+for every definition, the reference compilation
+only for the items its own demand reaches -- so its
+assertion colouring is the harness's demand pattern,
+not the test's (measured: a native rlib build, whose
+metadata encoder forces the same MIR nodes, fails
+`struct_add_field` rpass2 with the conversion's
+exact errors; the native bin build passes). Ten
+records of the dep-graph family flip from withheld
+to pass: callee_caller_cross_crate,
+hashes/call_expressions, hashes/indexing_expressions,
+ich_method_call_trait_scope, ich_resolve_results,
+struct_add_field, struct_change_field_type,
+struct_change_field_type_cross_crate,
+struct_remove_field, type_alias_cross_crate. The
+full incremental suite (180 records) re-run stage-2
+against the official run's outcomes shows no other
+change. The change is in the measurement runner
+only; the kernels never take it, and no kernel
+movement is claimed.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3, small
+median of 5), measured directly with the release
+driver; parallel lanes were loading the host during
+the run, and the readings sit in the standing ranges.
+
+| kernel | legacy ea7df229 | pass 154 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 12.97 s | 2.17x |
+| matmul_kernel | 5.350 s | 10.22 s | 10.85 s | 2.03x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.74x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.69x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.79 s | 2.85x |
+| string_concat_s | 0.267 s | 0.30 s | 0.31 s | 1.15x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12220 12966 13068
+matmul_kernel: 10846 10888 10421
+loop_sum_s: 326 327 329 328 328
+matmul_kernel_s: 360 336 337 339 361
+vec_push_sum_s: 802 802 788 784 794
+string_concat_s: 307 308 299 312 315

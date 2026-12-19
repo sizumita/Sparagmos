@@ -2554,20 +2554,27 @@ class ProcessStage2Tests(unittest.TestCase):
             return conv()
 
         orig = run.convert_side
+        orig_native = run.native_dep_graph_verdict
         run.convert_side = stub
+        run.native_dep_graph_verdict = \
+            lambda *a, **kw: (True, "")
         try:
             res = run.process_test(rec, self.rust_dir,
                                    Path("/fake/driver"), stage2=True)
         finally:
             run.convert_side = orig
+            run.native_dep_graph_verdict = orig_native
         self.assertEqual(res["status"], "pass")
         self.assertEqual(len(calls), 2)
         return calls
 
-    def run_incremental_stubbed(self, rec, by_rev):
+    def run_incremental_stubbed(self, rec, by_rev, native=(True, "")):
         """Process an incremental record with a convert_side stub
         returning the given result per revision; returns
-        (result, per-call rustc_args)."""
+        (result, per-call rustc_args). `native` is the
+        native_dep_graph_verdict stub's outcome: a (matched,
+        first_error) tuple, None (the native session could not
+        be run), or a per-revision dict of those."""
         calls = []
 
         def stub(path, edition, driver_bin, rustc_args=(),
@@ -2581,13 +2588,23 @@ class ProcessStage2Tests(unittest.TestCase):
                     return res
             raise AssertionError(f"no stub for {rustc_args}")
 
+        def native_stub(path, edition, args, aux_specs,
+                        native_incr_dir, revision, expectation,
+                        view, env_extra=None, env_remove=()):
+            if isinstance(native, dict):
+                return native[revision]
+            return native
+
         orig = run.convert_side
+        orig_native = run.native_dep_graph_verdict
         run.convert_side = stub
+        run.native_dep_graph_verdict = native_stub
         try:
             res = run.process_test(rec, self.rust_dir,
                                    Path("/fake/driver"), stage2=True)
         finally:
             run.convert_side = orig
+            run.native_dep_graph_verdict = orig_native
         return res, calls
 
     def test_incremental_dep_graph_assertion_judged_sequentially(self):
@@ -2608,13 +2625,14 @@ class ProcessStage2Tests(unittest.TestCase):
         self.assertTrue(all(len(i) == 1 for i in incrs))
         self.assertEqual(incrs[0], incrs[1])
 
-    def test_incremental_mir_only_assertion_failure_not_attempted(self):
-        # A revision whose compilation fails solely on clean
-        # assertions over MIR dep nodes reports the harness's
-        # demand pattern -- conversion forces MIR bodies for every
+    def test_incremental_mir_assertion_failure_adjudicated_pass(self):
+        # A revision whose conversion fails solely on dep-graph
+        # assertions reports the conversion chain's demand
+        # pattern -- conversion forces MIR bodies for every
         # definition in the crate, the reference compilation only
-        # for codegen-reached items -- not the test, so the record
-        # is not attempted for that reason.
+        # for the items its own demand reaches -- not the test,
+        # so the native chain adjudicates: when the reference
+        # compilation passes the revision, the record passes.
         rec = self.write_test(
             "//@ revisions: rpass1 rpass2\n"
             "#![feature(rustc_attrs)]\n"
@@ -2627,14 +2645,62 @@ class ProcessStage2Tests(unittest.TestCase):
                    "is not\n"
                    "error: aborting due to 1 previous error\n")
         res, _calls = self.run_incremental_stubbed(
-            rec, {"rpass1": conv(), "rpass2": failed})
+            rec, {"rpass1": conv(), "rpass2": failed},
+            native=(True, ""))
+        self.assertEqual(res["status"], "pass")
+
+    def test_incremental_mir_assertion_failure_adjudicated_fail(self):
+        # When the native reference compilation fails the
+        # revision too, the failure is the test's and the record
+        # fails with the reference's own first error.
+        rec = self.write_test(
+            "//@ revisions: rpass1 rpass2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"rpass2\")]\n"
+            "pub fn f() {}\nfn main() {}\n",
+            suite="incremental")
+        failed = conv(
+            exit_code=1, compilation_failed=True, converted=None,
+            stderr="error: `optimized_mir(f)` should be clean but "
+                   "is not\n"
+                   "error: aborting due to 1 previous error\n")
+        res, _calls = self.run_incremental_stubbed(
+            rec, {"rpass1": conv(), "rpass2": failed},
+            native=(False, "error: `optimized_mir(f)` should be "
+                           "clean but is not"))
+        self.assertEqual(res["status"], "fail")
+        self.assertIn("native reference compilation",
+                      res["reason"])
+        self.assertIn("optimized_mir(f)", res["reason"])
+
+    def test_incremental_assertion_failure_native_unavailable(self):
+        # When the native reference session cannot be run, an
+        # assertion-only conversion failure is withheld, as it
+        # was before adjudication existed.
+        rec = self.write_test(
+            "//@ revisions: rpass1 rpass2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"rpass2\")]\n"
+            "pub fn f() {}\nfn main() {}\n",
+            suite="incremental")
+        failed = conv(
+            exit_code=1, compilation_failed=True, converted=None,
+            stderr="error: `optimized_mir(f)` should be clean but "
+                   "is not\n"
+                   "error: aborting due to 1 previous error\n")
+        res, _calls = self.run_incremental_stubbed(
+            rec, {"rpass1": conv(), "rpass2": failed}, native=None)
         self.assertEqual(res["status"], "not-attempted")
         self.assertIn("dep-graph", res["bucket"])
-        self.assertIn("MIR dep nodes", res["reason"])
 
-    def test_incremental_mixed_assertion_failure_is_judged(self):
-        # A failure that also involves a non-MIR dep node is a
-        # genuine assertion outcome and stays judged.
+    def test_incremental_mixed_assertion_failure_adjudicated(self):
+        # A failure involving a non-MIR dep node alongside MIR
+        # nodes is adjudicated the same way: a failed conversion
+        # session leaves its chain's later revisions judging a
+        # stale graph (measured on hashes/call_expressions
+        # bpass3's hir_owner error, which the native chain
+        # passes), so no assertion label is trusted from the
+        # conversion chain.
         rec = self.write_test(
             "//@ revisions: rpass1 rpass2\n"
             "#![feature(rustc_attrs)]\n"
@@ -2649,7 +2715,27 @@ class ProcessStage2Tests(unittest.TestCase):
                    "not\n"
                    "error: aborting due to 2 previous errors\n")
         res, _calls = self.run_incremental_stubbed(
-            rec, {"rpass1": conv(), "rpass2": failed})
+            rec, {"rpass1": conv(), "rpass2": failed},
+            native=(True, ""))
+        self.assertEqual(res["status"], "pass")
+
+    def test_incremental_non_assertion_failure_not_adjudicated(self):
+        # A conversion failure that is not solely dep-graph
+        # assertions is the driver's own outcome and stands,
+        # whatever the native chain says.
+        rec = self.write_test(
+            "//@ revisions: rpass1 rpass2\n"
+            "#![feature(rustc_attrs)]\n"
+            "#[rustc_clean(cfg=\"rpass2\")]\n"
+            "pub fn f() {}\nfn main() {}\n",
+            suite="incremental")
+        failed = conv(
+            exit_code=1, compilation_failed=True, converted=None,
+            stderr="error[E0308]: mismatched types\n"
+                   "error: aborting due to 1 previous error\n")
+        res, _calls = self.run_incremental_stubbed(
+            rec, {"rpass1": conv(), "rpass2": failed},
+            native=(True, ""))
         self.assertEqual(res["status"], "fail")
 
     def test_incremental_sequence_shares_lint_levels(self):
