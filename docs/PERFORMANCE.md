@@ -15418,3 +15418,68 @@ bullet's stale sentence -- such a revision "is not
 attempted" -- is corrected: it is withheld only
 when the native session cannot be run. No code
 changed, and no kernel movement is claimed.
+
+## 2026-12-20 — pass 162 (a repeated intercepted build materialises on every build: declarations bind by whole token, and the rebuild closure never contains the invocation's own build)
+
+Pass 158's materialisation served only the first of
+two identical builds of one crate: the second build's
+product stayed a zero-length placeholder, and
+tests/run-make/reproducible-build-2 -- which compiles
+a fat-LTO binary twice and compares the products --
+failed its comparison in official run 50504467285
+(pass -> recipe failed under sparagmos). The chain
+had two links. In `tool_run`, the scan that binds
+recorded artifacts an input declares through
+`extern crate` items matched the declaration as a
+text prefix: a source declaring
+`extern crate reproducible_build_aux;` also
+"declared" `reproducible_build`, so the second
+build took its own first build up as a bound
+auxiliary. The materialisation's rebuild closure
+(`link_stage_run`) then rebuilt that member under
+the auxiliary build, replaying the invocation's own
+recorded arguments; a fat-LTO build rebuilt as a
+library under the auxiliary build's prefer-dynamic
+is refused ("cannot prefer dynamic linking when
+performing LTO"), the refusal answered for the
+whole materialisation, and the placeholder stood.
+Both links are cut: declarations now bind by whole
+token (`declares_extern_crate` -- the name must not
+continue as a longer identifier), and the closure
+drops any member that is a build of the invocation's
+own input, under either spelling of its root (a
+crate is never its own dependency, however the
+member was gathered). The two products of the
+reproducibility shape are now both real and
+byte-identical, as a native pair is. A driver
+regression test pins the shape (one crate named by
+prefixing its auxiliary's, built twice with fat
+LTO); the materialisation battery and the
+tool-interception battery stand green.
+
+The same official run's second loss,
+tests/run-make/parallel-reproducible-build (pass ->
+memory limit), is a different mechanism and is not
+fixed here; it is recorded on Issue #1352 with its
+measurements. The record passes with the per-record
+bound raised: the process that crosses the bound is
+the driver itself (peak ~9.5 GB serving the recipe;
+the conversion subprocesses peak at ~160 MB and the
+materialisation's real-compiler runs are negligible
+in the tree). A guest `Vec<u8>` in this model is an
+element list -- one `Value` per byte
+(`byte_vec_value`) -- so the recipe's reads of the
+now-real 4.5 MB binaries, and its byte comparisons
+over them, cost hundreds of megabytes per read
+through the interpreter, where the zero-length
+placeholders before pass 158 made the same reads
+empty. Ten build/read/compare rounds ratchet the
+driver past the 5120 MB bound. That is the
+interpreter's byte-buffer denomination cost, not
+the materialisation's footprint, and it belongs to
+the byte-view workstream.
+
+No kernel movement is claimed: the change is in the
+driver's tool interception (the declaration scan and
+the link-stage closure), and no bench table is
+appended.
