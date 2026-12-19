@@ -14867,3 +14867,58 @@ loop_sum_s: 323 322 322 321 323
 matmul_kernel_s: 326 332 329 325 328
 vec_push_sum_s: 779 809 793 796 798
 string_concat_s: 304 307 303 313 300
+## 2026-12-19 — pass 151 (the closure-state and unmodelled-adapter iterators convert through their own `next` bodies)
+
+End-to-end driver runs (`sparagmos-driver
+run`, release, gpu-3070; large kernels
+median of 3, small median of 5), measured
+directly with the release driver. This
+pass is a coverage change, not a speed
+change: the interpreter's
+`IntoIterator::into_iter` model answered
+from an enumeration of the iterator types
+whose conversion it performs, and the
+types the modelled state machine does not
+serve -- the closure-state sources
+`FromFn`, `Successors` and `OnceWith`, and
+the adapters `RepeatN`, `Fuse`, `Inspect`,
+`Cycle`, `MapWhile`, `Scan` and
+`TakeWhile` -- were absent, so a `for` loop
+over any of them stopped at the claim
+(the stop that ended the
+codegen-options-parsing record inside
+aho-corasick's NFA walk). Their
+`into_iter` is core's blanket identity, so
+the model now returns the value unchanged;
+the demand pass collects their `next`
+bodies and the driver's adapter-source
+admission demands a body-stepped source
+under an adapter root, so the machine's
+unclaimed-tag fallback steps them through
+those bodies, and a direct `next` call
+runs the body as well. The record now
+advances past the gate to a later,
+different stop (a `vec::Drain` stepped by
+value, whose state the value-level step
+machine does not serve). The kernels'
+readings sit inside the spread the shared
+host produces across passes; no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 150 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.95 s | 12.16 s | 2.03x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.26 s | 1.92x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.70x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.79 s | 2.83x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12211 12065 12155
+matmul_kernel: 10257 10334 10008
+loop_sum_s: 326 320 321 343 322
+matmul_kernel_s: 328 328 337 330 329
+vec_push_sum_s: 788 776 781 796 799
+string_concat_s: 304 312 301 301 304

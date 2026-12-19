@@ -1973,6 +1973,7 @@ fn consumer_instance_needs_body(
                 || (str_iter_ty(ty) && !str_split_char_ty(ty))
                 || foreign_adt_ty(ty)
                 || peekable_ty(ty)
+                || body_stepped_iterator_ty(ty)
                 // A standard adapter over a guest iterator:
                 // the modelled machine steps the adapter by
                 // stepping the inner iterator through its
@@ -2863,16 +2864,27 @@ pub fn fn_def_stepped_adapter_ty(ty: &Ty) -> bool {
     def.name().as_str() == "std::iter::Chain"
 }
 
-/// Whether this type is a core adapter whose `Iterator::next`
-/// step the modelled state machine does not serve -- its state
-/// carries a slot no builtin-produced state has (`Peekable`'s
-/// peeked item) -- so a modelled consumer's drain must step its
-/// collected `next` body through the machine's unclaimed-tag
-/// fallback, exactly as for a guest-stepped iterator (see
-/// `guest_stepped_iterator_ty`). Judged on the head ADT, as
-/// the demand pass consumes the candidate; a reference names
-/// the blanket impl, whose step is the pointee's, so it is
-/// peeled first.
+/// Whether this type is a core iterator whose `Iterator::next`
+/// step the modelled state machine does not serve, so a
+/// modelled consumer's drain must step its collected `next`
+/// body through the machine's unclaimed-tag fallback, exactly
+/// as for a guest-stepped iterator (see
+/// `guest_stepped_iterator_ty`). The family is: `Peekable`,
+/// whose state carries a slot no builtin-produced state has
+/// (its peeked item); the closure-state sources (`FromFn`,
+/// `Successors`, `OnceWith`), whose step is a call through the
+/// closure only their own body performs; and the adapters with
+/// no modelled step (`RepeatN`, `Fuse`, `Inspect`, `Cycle`,
+/// `MapWhile`, `Scan`, `TakeWhile`), whose states are the
+/// genuine structs their constructor bodies build and whose
+/// steps compose an inner step with a counter, a flag or a
+/// closure. The interpreter's `IntoIterator::into_iter` model
+/// returns these types' values unchanged (the blanket
+/// identity), so the collected body is the only faithful
+/// execution of their steps. Judged on the head ADT, as the
+/// demand pass consumes the candidate; a reference names the
+/// blanket impl, whose step is the pointee's, so it is peeled
+/// first.
 pub fn body_stepped_iterator_ty(ty: &Ty) -> bool {
     if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
         return body_stepped_iterator_ty(&inner);
@@ -2880,7 +2892,20 @@ pub fn body_stepped_iterator_ty(ty: &Ty) -> bool {
     let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty) else {
         return false;
     };
-    def.name() == "std::iter::Peekable"
+    matches!(
+        def.name().as_str(),
+        "std::iter::Peekable"
+            | "std::iter::FromFn"
+            | "std::iter::Successors"
+            | "std::iter::OnceWith"
+            | "std::iter::RepeatN"
+            | "std::iter::Fuse"
+            | "std::iter::Inspect"
+            | "std::iter::Cycle"
+            | "std::iter::MapWhile"
+            | "std::iter::Scan"
+            | "std::iter::TakeWhile"
+    )
 }
 
 /// Whether this type is a hash-collection iterator (the

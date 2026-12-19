@@ -74,10 +74,15 @@
 //!   pre-existing on the base, identical before
 //!   and after that lane.
 //! - The `Fuse` enrolment: `into_iter` over a
-//!   `Fuse` adapter has no modelled constructor
-//!   arm, and its blanket body can only serve
-//!   once `IntoIter` retires. Pinned at the
-//!   measured stop in both configurations.
+//!   `Fuse` adapter had no modelled constructor
+//!   arm, and its blanket body could only serve
+//!   once `IntoIter` retired. It has since been
+//!   served by the body-stepped iterator family
+//!   (the `into_iter` model returns the value
+//!   unchanged and the machine steps the
+//!   converted `next` body), so the guest below
+//!   is pinned at the native output in both
+//!   configurations.
 //! - The bare `CharIndices` collect: the step
 //!   body is never demanded by that program
 //!   shape (the direct claims pre-empt the
@@ -442,7 +447,7 @@ fn main() {
 
 #[test]
 fn fuse_into_iter_remainder() {
-    assert_split(
+    assert_both(
         "fuse-remainder",
         r#"fn main() {
     let v = vec![1, 2, 3, 4, 5, 6];
@@ -460,15 +465,9 @@ fn fuse_into_iter_remainder() {
     println!("fuse {:?}", v.iter().fuse().collect::<Vec<_>>());
 }
 "#,
-        &Expect::StopAfter(
-            "map [2, 4, 6, 8, 10, 12]\nfilter [2, 4, 6]\nenum [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]\nzip [7, 7, 7, 7, 7, 7]\nchain 12\ntake [1, 2, 3]\nskip [5, 6]\ncopied 21\ncloned [1, 2, 3, 4, 5, 6]\nflatten [1, 2, 3]\nflatmap [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]\n",
-            "IntoIterator::into_iter for std::iter::Fuse<std::slice::Iter<i32>> is not runtime-supported",
-        ),
-        &Expect::Exact(
-            0,
-            "map [2, 4, 6, 8, 10, 12]\nfilter [2, 4, 6]\nenum [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]\nzip [7, 7, 7, 7, 7, 7]\nchain 12\ntake [1, 2, 3]\nskip [5, 6]\ncopied 21\ncloned [1, 2, 3, 4, 5, 6]\nflatten [1, 2, 3]\nflatmap [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]\nfuse [1, 2, 3, 4, 5, 6]\n",
-            "",
-        ),
+        0,
+        "map [2, 4, 6, 8, 10, 12]\nfilter [2, 4, 6]\nenum [(0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6)]\nzip [7, 7, 7, 7, 7, 7]\nchain 12\ntake [1, 2, 3]\nskip [5, 6]\ncopied 21\ncloned [1, 2, 3, 4, 5, 6]\nflatten [1, 2, 3]\nflatmap [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]\nfuse [1, 2, 3, 4, 5, 6]\n",
+        "",
     );
 }
 

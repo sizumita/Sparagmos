@@ -1752,27 +1752,37 @@ pub(crate) fn demand_iterator_next_instances(
                             sparagmos_driver::convert::guarded_ty_kind(&peeled)
                         {
                             // An adapter root makes its source a
-                            // candidate only in the one case the
+                            // candidate only in the cases the
                             // compositions need a converted body
                             // for: a `Map` whose stepped chain
                             // does not bottom out in a
-                            // `RangeFrom` over a primitive. Any
-                            // other adapter source is stepped by
-                            // the modelled machine, and a
-                            // demanded adapter body would be
-                            // bound in place of the machine for
-                            // the compositions the machine
-                            // serves; a `Map` over a chain that
-                            // reaches a primitive `RangeFrom`
-                            // breaks the same way, because the
-                            // body's nested place steps meet the
-                            // machine's bare state form for the
-                            // range. The source's guest leaves
-                            // are candidates through the walk
-                            // below, as for any root.
+                            // `RangeFrom` over a primitive, and a
+                            // body-stepped source (see
+                            // `body_stepped_iterator_ty`), whose
+                            // step the modelled machine does not
+                            // serve at all -- the machine's
+                            // unclaimed-tag fallback is the only
+                            // execution of its step, through
+                            // exactly this body. Any other
+                            // adapter source is stepped by the
+                            // modelled machine, and a demanded
+                            // adapter body would be bound in
+                            // place of the machine for the
+                            // compositions the machine serves; a
+                            // `Map` over a chain that reaches a
+                            // primitive `RangeFrom` breaks the
+                            // same way, because the body's nested
+                            // place steps meet the machine's
+                            // bare state form for the range. The
+                            // source's guest leaves are
+                            // candidates through the walk below,
+                            // as for any root.
                             let adapter_push = !adapter_root
                                 || (adt_def.name().ends_with("::Map")
-                                    && !ty_contains_primitive_range_from(&peeled, 0));
+                                    && !ty_contains_primitive_range_from(&peeled, 0))
+                                || sparagmos_driver::reach::body_stepped_iterator_ty(
+                                    &peeled,
+                                );
                             if adapter_push && seen.insert(peeled) {
                                 candidates.push((peeled, adt_def, adt_args));
                             }

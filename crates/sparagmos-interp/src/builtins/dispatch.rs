@@ -13424,6 +13424,24 @@ impl<'a> Interpreter<'a> {
             || self_ty_is(self_ty, "std::fs::ReadDir")
             || self_ty.starts_with("std::iter::Empty<")
             || self_ty.starts_with("std::iter::Repeat<")
+            // The closure-state sources and the adapters
+            // the modelled `next` machine does not serve:
+            // their `into_iter` is the blanket identity as
+            // well, and the value -- the genuine struct the
+            // constructor body built -- is the state their
+            // own collected `next` bodies step (see
+            // `body_stepped_iterator_ty` in the driver's
+            // reach pass, which demands those bodies).
+            || self_ty.starts_with("std::iter::FromFn<")
+            || self_ty.starts_with("std::iter::Successors<")
+            || self_ty.starts_with("std::iter::OnceWith<")
+            || self_ty.starts_with("std::iter::RepeatN<")
+            || self_ty.starts_with("std::iter::Fuse<")
+            || self_ty.starts_with("std::iter::Inspect<")
+            || self_ty.starts_with("std::iter::Cycle<")
+            || self_ty.starts_with("std::iter::MapWhile<")
+            || self_ty.starts_with("std::iter::Scan<")
+            || self_ty.starts_with("std::iter::TakeWhile<")
             || self_ty_is(self_ty, "std::str::Chars")
             || self_ty_is(self_ty, "core::str::Chars")
             || self_ty_is(self_ty, "std::str::Bytes")
