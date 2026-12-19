@@ -15057,3 +15057,52 @@ loop_sum_s: 327 320 327 325 324
 matmul_kernel_s: 327 328 331 333 329
 vec_push_sum_s: 794 790 794 811 779
 string_concat_s: 295 293 303 296 303
+
+## 2026-12-19 — pass 155 (docs sync: COVERAGE.md to run 50464442849, the tool-interception delegation boundary in CI.md)
+
+A documentation-only pass. docs/COVERAGE.md now
+reports the settled official measurement
+run 50464442849 (main head a6f5b0f5): metric 2(b)
+89.786% (22,390 / 24,937), with the per-nature
+split (compile-check 18,054, exec 4,040,
+exec-debugger 149, procedure 147), metric 3 at
+1,714 / 1,743 (strict 1,701), metric 4 at
+17,524 / 24,937, and the diff against the previous
+settled run 50451930995 (gain 0 / loss 1,
+llvm-outputs). docs/CI.md states the tool
+interception's delegation boundary in one place:
+the conversion session answers by default, and the
+real toolchain answers only the link-stage `--print`
+kinds and the `linker-messages` invocations
+(a real-compiler run over the rebuilt closure,
+PRs #1327 and #1333), the dep-info verdict re-take,
+the `-Zls` inspections, the real rustdoc runs, and
+the deferred tool children of PR #1342; the stale
+sentence that tool requests carry no stdin is
+corrected. No code changed.
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver: a parallel lane was loading the
+host during the run and the large kernels read
+above the previous pass's; no kernel movement is
+claimed.
+
+| kernel | legacy ea7df229 | pass 154 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.27 s | 12.43 s | 2.08x |
+| matmul_kernel | 5.350 s | 10.22 s | 11.03 s | 2.06x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.33 s | 1.74x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.34 s | 1.67x |
+| vec_push_sum_s | 0.279 s | 0.79 s | 0.81 s | 2.92x |
+| string_concat_s | 0.267 s | 0.30 s | 0.29 s | 1.09x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12368 12430 12659
+matmul_kernel: 11031 11037 10530
+loop_sum_s: 329 331 329 330 328
+matmul_kernel_s: 333 335 333 335 398
+vec_push_sum_s: 930 884 814 795 781
+string_concat_s: 323 292 290 299 289

@@ -551,10 +551,10 @@ on push and schedule runs, and on dispatch runs when the
   run-make pass. Recipes whose checks need the real artifact
   (native linking, object or DWARF inspection), recipes that
   run a program the run did not produce and no configured
-  tool answer covers, and recipes that
-  spawn a child to feed its stdin (the process model
-  fabricates no child handle, and tool requests carry no
-  stdin) stay unsupported.
+  tool answer covers, and recipes that spawn a program no
+  tool claim covers stay unsupported; a spawn of a program
+  the interception claims is served as a deferred tool
+  child (see the delegation boundary below).
 - Two further answers complete the stage-3 interception.
   The recipe's rustdoc invocations -- the harness names the
   toolchain's rustdoc with `--rustdoc-program`, as it names
@@ -599,6 +599,60 @@ on push and schedule runs, and on dispatch runs when the
   full. The cargo shim's side-channel verdicts are
   unaffected: they record the conversion verdict by design
   (see the cargo-shim paragraph above).
+- The delegation boundary of the tool interception, stated
+  once. The default answer is the driver's own: an
+  intercepted compiler invocation is judged by conversion,
+  its output files are the ones the interception plans,
+  names and writes the way the reference compiler does
+  (PR #1301; `tool_outputs`), its artifacts stand as
+  placeholder files, and a binary the run produced is
+  executed by running the recorded program through the
+  driver in run mode (above). Against that default, the
+  interception delegates to the real toolchain exactly
+  where the answer is a function of a stage the conversion
+  never reaches, or of the host itself:
+  - a `--print` kind the real compiler computes only at
+    its link stage (`--print link-args`,
+    `--print native-static-libs`) is answered by a
+    real-compiler run over the invocation's rebuilt
+    dependency closure (`link_stage_run` in the driver's
+    tool interception): the closure's members are rebuilt
+    with the real compiler into a scratch directory, the
+    real compiler then answers the invocation itself, and
+    its exit code and both streams are the outcome
+    verbatim (PR #1327). Every other `--print` kind keeps
+    the conversion session's answer.
+  - an invocation that asks for the linker's own messages
+    (the `linker-messages` lint, in any of its spellings)
+    is served by the same real-compiler run, and the
+    link's own artifacts are the real run's outputs,
+    placed as the guest spelled them (PR #1333).
+  - a dep-info-only invocation whose conversion fails has
+    its verdict re-taken at the real compiler's dep-info
+    phase boundary (the bullet above), and a `-Zls`
+    inspection is served by rebuilding the named crate
+    with the real compiler and reporting its answer
+    (`ls_inspection_run`).
+  - the recipe's rustdoc invocations run the real rustdoc
+    program under the driver, and a spawn of the host's
+    `uname` runs it (both above).
+  - a guest spawn of a program the interception claims is
+    served as a deferred tool child: the process model
+    hands the guest a `Child` over real host pipes, the
+    claimed invocation is deferred to the first
+    observation of the child's end and runs over the
+    stdin bytes the guest fed the child (the request
+    carries them as `ToolRunRequest::stdin`), and a `-`
+    input materialises as `rust_out.rs` in the
+    invocation's own directory (PR #1342). A spawn of a
+    program no claim covers is not delegated: it stays
+    unsupported.
+  Nothing else is delegated. In particular, the cargo
+  shim delegates artifact production to the real rustc
+  but records the conversion verdict (above), and the
+  process outcomes of produced binaries stay the
+  interpreter's own exit code and output, as the stage-3
+  bullet above describes.
 - Metric 3 runs in its own job (`metric3`), alongside the shards:
   `scripts/std-coverage.py --survey-json` takes the stage-1
   candidates (exec, single-file, ui / ui-fulldeps) from the survey
