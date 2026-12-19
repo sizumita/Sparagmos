@@ -15402,3 +15402,19 @@ loop_sum_s: 330 329 344 330 328
 matmul_kernel_s: 339 332 331 335 333
 vec_push_sum_s: 786 791 851 777 787
 string_concat_s: 314 305 303 309 308
+
+## 2026-12-20 — pass 161 (docs: CI.md states the dep-graph native-chain adjudication as measurement adjudication)
+
+A documentation-only pass. docs/CI.md now states
+the dep-graph native-chain adjudication of
+pass 157 as measurement adjudication, in a bullet
+alongside the tool interception's delegation
+boundary: the adjudication lives in the runner,
+serves no guest execution, and decides only the
+verdict of a sequential incremental revision whose
+conversion failure rests solely on dep-graph
+clean/dirty assertion errors. The `incremental`
+bullet's stale sentence -- such a revision "is not
+attempted" -- is corrected: it is withheld only
+when the native session cannot be run. No code
+changed, and no kernel movement is claimed.
