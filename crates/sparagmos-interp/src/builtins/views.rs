@@ -1453,17 +1453,20 @@ impl<'a> Interpreter<'a> {
         };
         // A target value that is itself a sequence of exactly
         // the fat length is the direct reading's shape. A
-        // buffer header's entry is the exception: the entry
-        // enters the header's buffer, so the entered value
-        // is one of the buffer's elements whatever its own
-        // length -- an array element whose length coincides
-        // with the fat length is still an element, and the
-        // direct reading would serve it as the whole span.
-        let target_is_the_sequence = !self.resolved_container_is_buffer_header(
-            frames,
-            target,
-            container_proj,
-        ) && matches!(
+        // buffer-header container does not except its entry
+        // from this judgement: an element that is itself a
+        // sequence of the fat length (a `Vec` row of a
+        // `Vec<Vec<T>>` whose length coincides with the
+        // window's, an array element of the window's length)
+        // is the sequence a window over the entry cuts, and
+        // serving it as one of the container buffer's
+        // elements composes the window over the container
+        // instead -- the range windows over a nested row
+        // showed the composed window's elements under the
+        // element type. The span an array-typed read over an
+        // entry denotes is `array_span_over_entry`'s own
+        // judgement, not this one's.
+        let target_is_the_sequence = matches!(
             value,
             Value::Tuple(_)
                 | Value::Enum { .. }
@@ -1917,53 +1920,6 @@ impl<'a> Interpreter<'a> {
     /// window's start and no subslice step is appended — a
     /// subslice step after the entry steps would window the
     /// first entered element rather than the sequence.
-    /// Whether the container a resolved target's entry
-    /// sits in (the target's projection up to
-    /// `container_proj`) is a buffer header, judged by the
-    /// container's stepped type as in
-    /// [`Self::container_is_buffer_header`].
-    fn resolved_container_is_buffer_header(
-        &self,
-        frames: &[Frame],
-        target: &Resolved,
-        container_proj: &[RefProj],
-    ) -> bool {
-        let root: Option<crate::ir::Ty> = match target {
-            Resolved::Place {
-                frame_pos, local, ..
-            } => {
-                let Some(frame) = frames.get(*frame_pos) else {
-                    return false;
-                };
-                self.program()
-                    .get(&frame.func)
-                    .and_then(|body| {
-                        body.local_ty(crate::ir::Local(*local))
-                    })
-                    .cloned()
-            }
-            Resolved::Static { name, .. } => self.static_ty(name),
-            Resolved::Alloc { id, .. } => self.alloc_ty(*id),
-            Resolved::Value(..) => None,
-        };
-        let Some(ty) = crate::interp::step_ty_across(
-            Some(self.program()),
-            root,
-            container_proj,
-        ) else {
-            return false;
-        };
-        if crate::interp::is_vec_adt_ty(&ty) {
-            return true;
-        }
-        matches!(
-            &ty,
-            crate::ir::Ty::Adt(name)
-                if name == "alloc::string::String"
-                    || name == "std::string::String"
-        )
-    }
-
     /// Whether the container a base's element entry sits
     /// in (the base's projection up to `container_proj`)
     /// is a buffer header -- a `Vec` or a `String` -- whose
