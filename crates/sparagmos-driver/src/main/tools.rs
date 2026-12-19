@@ -2432,13 +2432,273 @@ fn crate_root_has_main(root: &std::path::Path, root_text: &str) -> bool {
     false
 }
 
+/// One file of a dep-info data set dumped by a conversion
+/// session (see `--dep-info-dump`): the path as the session
+/// recorded it, its length, and its checksum hash in the
+/// compiler's display form when the session hashed it.
+struct DepInfoDumpFile {
+    path: String,
+    len: u64,
+    hash: Option<String>,
+}
+
+/// The dep-info data set of one compilation, as the
+/// conversion session dumped it (see
+/// `capture_dep_info_dump` in collect.rs).
+struct DepInfoDump {
+    files: Vec<DepInfoDumpFile>,
+    envs: Vec<(String, Option<String>)>,
+}
+
+/// Removes a tool invocation's dep-info dump scratch file
+/// when the invocation is done (see `tool_run`).
+struct DepInfoDumpCleanup(Option<std::path::PathBuf>);
+
+impl Drop for DepInfoDumpCleanup {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Undo the field escaping of the dep-info dump (see
+/// `dep_info_dump_escape` in collect.rs).
+fn dep_info_dump_unescape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('\\') => out.push('\\'),
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Read a dep-info dump (see `DepInfoDump`). A dump that
+/// does not parse is no dump: the caller falls back to the
+/// fabricated write.
+fn read_dep_info_dump(path: &std::path::Path) -> Option<DepInfoDump> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut dump = DepInfoDump {
+        files: Vec::new(),
+        envs: Vec::new(),
+    };
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        match fields.next()? {
+            "F" => {
+                let file_path = dep_info_dump_unescape(fields.next()?);
+                let len: u64 = fields.next()?.parse().ok()?;
+                let hash = fields.next()?;
+                dump.files.push(DepInfoDumpFile {
+                    path: file_path,
+                    len,
+                    hash: if hash.is_empty() {
+                        None
+                    } else {
+                        Some(hash.to_string())
+                    },
+                });
+            }
+            "E" => {
+                let name = dep_info_dump_unescape(fields.next()?);
+                let value = fields.next().map(dep_info_dump_unescape);
+                dump.envs.push((name, value));
+            }
+            _ => return None,
+        }
+    }
+    Some(dump)
+}
+
+/// The spelling the compiler's dep-info writer gives one
+/// file: a path the session recorded under the invocation's
+/// working directory is spelled from there, as the compiler
+/// spells the files it loaded from the invocation's own
+/// spellings; any other path keeps the session's spelling.
+/// Spaces are escaped, the writer's only filename escaping.
+fn dep_info_file_spelling(cwd: &std::path::Path, recorded: &str) -> String {
+    let p = std::path::Path::new(recorded);
+    let shown = if p.is_absolute() {
+        match p.strip_prefix(cwd) {
+            Ok(rel) => rel.display().to_string(),
+            Err(_) => recorded.to_string(),
+        }
+    } else {
+        recorded.to_string()
+    };
+    shown.replace(' ', "\\ ")
+}
+
+/// Escape one environment dependency name or value the way
+/// the compiler's writer does (`escape_dep_env` in
+/// rustc_interface::passes).
+fn dep_info_env_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render the dep-info file of one invocation from its
+/// session's data set, byte for byte the way the compiler's
+/// own writer renders it (`write_deps_to_file` in
+/// rustc_interface::passes): one rule per output file -- the
+/// outputs in the compiler's output-type order under the
+/// spellings the invocation's own construction gives them,
+/// the dep-info file itself among them unless
+/// `-Zdep-info-omit-d-target` -- then a phony rule per
+/// dependency, then the environment dependencies sorted on
+/// their escaped forms, then a checksum line per hashed
+/// file.
+fn render_dep_info(
+    outputs: &ToolOutputs,
+    emits: &[(String, Option<String>)],
+    omit_d_target: bool,
+    dump: &DepInfoDump,
+    cwd: &std::path::Path,
+) -> String {
+    // The plan's text files in their kinds: the plan built
+    // them kind by kind in this order over the request.
+    let mut text_kinds: Vec<&str> = Vec::new();
+    for kind in ["llvm-ir", "llvm-bc", "asm", "obj"] {
+        for (k, _) in emits {
+            if k == kind {
+                text_kinds.push(kind);
+            }
+        }
+    }
+    let mut targets: Vec<String> = Vec::new();
+    let mut text_targets = |wanted: &str, targets: &mut Vec<String>| {
+        for (idx, kind) in text_kinds.iter().enumerate() {
+            if *kind == wanted {
+                targets.push(outputs.text_spelled[idx].clone());
+            }
+        }
+    };
+    text_targets("asm", &mut targets);
+    text_targets("llvm-bc", &mut targets);
+    if !omit_d_target {
+        if let Some(d) = &outputs.dep_info_spelled {
+            targets.push(d.clone());
+        }
+    }
+    targets.extend(outputs.link_spelled.iter().cloned());
+    text_targets("llvm-ir", &mut targets);
+    if let Some(m) = &outputs.metadata_spelled {
+        targets.push(m.clone());
+    }
+    if let Some(m) = &outputs.mir_spelled {
+        targets.push(m.clone());
+    }
+    text_targets("obj", &mut targets);
+
+    let deps: Vec<String> = dump
+        .files
+        .iter()
+        .map(|f| dep_info_file_spelling(cwd, &f.path))
+        .collect();
+    let mut out = String::new();
+    for target in &targets {
+        out.push_str(target);
+        out.push_str(": ");
+        out.push_str(&deps.join(" "));
+        out.push_str("\n\n");
+    }
+    for dep in &deps {
+        out.push_str(dep);
+        out.push_str(":\n");
+    }
+    if !dump.envs.is_empty() {
+        let mut envs: Vec<(String, Option<String>)> = dump
+            .envs
+            .iter()
+            .map(|(k, v)| {
+                (
+                    dep_info_env_escape(k),
+                    v.as_ref().map(|v| dep_info_env_escape(v)),
+                )
+            })
+            .collect();
+        envs.sort_unstable();
+        out.push('\n');
+        for (name, value) in &envs {
+            out.push_str("# env-dep:");
+            out.push_str(name);
+            if let Some(value) = value {
+                out.push('=');
+                out.push_str(value);
+            }
+            out.push('\n');
+        }
+    }
+    for (file, dep) in dump.files.iter().zip(&deps) {
+        if let Some(hash) = &file.hash {
+            out.push_str(&format!("# checksum:{hash} file_len:{} {dep}\n", file.len));
+        }
+    }
+    out
+}
+
+/// Write the dep-info file of one served invocation. When
+/// the conversion session dumped the compilation's dep-info
+/// data set (see `--dep-info-dump`), the file is rendered
+/// from it (see `render_dep_info`): the content the real
+/// compiler writes for the invocation. Without a dump (a
+/// session that never reached expansion, as a print run's),
+/// the fabricated write stands (see `write_dep_info_emit`).
+#[allow(clippy::too_many_arguments)]
+fn write_dep_info_served(
+    p: &std::path::Path,
+    outputs: &ToolOutputs,
+    emits: &[(String, Option<String>)],
+    dump_path: Option<&std::path::Path>,
+    omit_d_target: bool,
+    cwd: &std::path::Path,
+    crate_name: &str,
+    input_abs: &std::path::Path,
+    aux: &[String],
+    primary: Option<&std::path::Path>,
+) -> Result<(), std::io::Error> {
+    if let Some(dump_path) = dump_path {
+        if let Some(dump) = read_dep_info_dump(dump_path) {
+            return std::fs::write(
+                p,
+                render_dep_info(outputs, emits, omit_d_target, &dump, cwd),
+            );
+        }
+    }
+    write_dep_info_emit(p, crate_name, input_abs, aux, primary)
+}
+
 /// Write one `dep-info` emit's file: the Makefile-shaped
 /// dependency text naming the invocation's primary output
 /// (or the crate name, when the invocation recorded none)
 /// and the sources it read -- the input and the aux sources
-/// it bound. Shared by the success path's emit loop and the
-/// dep-info verdict fallback in `tool_run`, the two places an
-/// invocation is judged to have produced dep-info.
+/// it bound. The fabricated write: `write_dep_info_served`
+/// renders the file from the session's data set whenever
+/// the session dumped one, and this stands only for a
+/// session that never reached expansion (a print run's),
+/// whose dep-info names no more than this.
 /// Write one invocation's dep-info file at its planned
 /// path. The write is attempted exactly where the plan
 /// names it -- no parent directory is created for it: the
@@ -3370,6 +3630,27 @@ pub(crate) fn tool_run(
         &emits,
     );
     let mir_dump: Option<std::path::PathBuf> = outputs.mir.clone();
+    // When the invocation writes a dep-info file, the
+    // conversion session is asked for the dep-info data set
+    // of the compilation (`--dep-info-dump`, see
+    // `capture_dep_info_dump` in collect.rs): the file list,
+    // the environment dependencies and the checksum hashes
+    // are facts of that session, and the dep-info write below
+    // renders the file from them (see
+    // `write_dep_info_served`). The dump is this invocation's
+    // own scratch file, removed when the invocation is done.
+    let dep_info_dump: Option<std::path::PathBuf> = outputs.dep_info.as_ref().map(|_| {
+        static DUMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = DUMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "sparagmos-dep-info-dump-{}-{seq}",
+            std::process::id()
+        ))
+    });
+    let _dep_info_dump_cleanup = DepInfoDumpCleanup(dep_info_dump.clone());
+    let dep_info_omit_d_target = forward.iter().any(|t| {
+        t == "-Zdep-info-omit-d-target" || t.starts_with("-Zdep-info-omit-d-target=")
+    });
 
     // A link invocation that asks the compiler to surface
     // the linker's own output as diagnostics
@@ -3499,6 +3780,10 @@ pub(crate) fn tool_run(
     let unpretty_writes_dep_info =
         unpretty_mode.as_deref().map_or(true, |m| m != "normal");
 
+    if let Some(dump) = &dep_info_dump {
+        tail.push("--dep-info-dump".to_string());
+        tail.push(dump.display().to_string());
+    }
     let (code, stdout, stderr) =
         run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs, None)?;
 
@@ -3557,8 +3842,13 @@ pub(crate) fn tool_run(
                     }
                     if unpretty_writes_dep_info {
                         if let Some(p) = &outputs.dep_info {
-                            if let Err(e) = write_dep_info_emit(
+                            if let Err(e) = write_dep_info_served(
                                 p,
+                                &outputs,
+                                &emits,
+                                dep_info_dump.as_deref(),
+                                dep_info_omit_d_target,
+                                &cwd,
                                 &crate_name,
                                 &input_abs,
                                 &aux,
@@ -3624,8 +3914,13 @@ pub(crate) fn tool_run(
                 return Ok(failure);
             }
             if let Some(p) = &outputs.dep_info {
-                if let Err(e) = write_dep_info_emit(
+                if let Err(e) = write_dep_info_served(
                     p,
+                    &outputs,
+                    &emits,
+                    dep_info_dump.as_deref(),
+                    dep_info_omit_d_target,
+                    &cwd,
                     &crate_name,
                     &input_abs,
                     &aux,
@@ -3777,8 +4072,13 @@ pub(crate) fn tool_run(
         }
     };
     if let Some(p) = &outputs.dep_info {
-        if let Err(e) = write_dep_info_emit(
+        if let Err(e) = write_dep_info_served(
             p,
+            &outputs,
+            &emits,
+            dep_info_dump.as_deref(),
+            dep_info_omit_d_target,
+            &cwd,
             &crate_name,
             &input_abs,
             &aux,

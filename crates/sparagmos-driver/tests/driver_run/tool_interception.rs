@@ -3790,3 +3790,138 @@ fn run_mode_tool_interception_emit_naming() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "emit naming guest ok\n", "stderr={stderr}");
 }
+
+/// The guest of `run_mode_tool_interception_dep_info_contents`:
+/// compilations whose dep-info the interception serves, each
+/// checked against the file the real compiler writes for the
+/// same invocation (verified byte for byte against the
+/// reference compiler when this test was written).
+const DEP_INFO_CONTENTS_GUEST_SRC: &str = r##"
+use std::process::Command;
+
+fn run(rustc: &str, args: &[&str], envs: &[(&str, &str)]) {
+    let mut cmd = Command::new(rustc);
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "spawn {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn check(path: &str, expected: &str) {
+    let actual = std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    assert_eq!(actual, expected, "dep-info content of {path}");
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+    let rustc = rustc.as_str();
+
+    // The checksum shape: a module file and an `include_bytes!`
+    // target join the input, in load order, and every file
+    // carries its blake3 checksum line.
+    std::fs::write("lib.rs", "// lib\nmod foo;\nstatic BINARY_FILE: &[u8] = include_bytes!(\"binary_file\");\npub fn sum(a: i32, b: i32) -> i32 { a + b }\n").unwrap();
+    std::fs::write("foo.rs", "pub fn subtract(a: i32, b: i32) -> i32 { a - b }\n").unwrap();
+    std::fs::write("binary_file", [0xffu8, 0x00, 0x01, 0x61, 0x62, 0x63, 0x64]).unwrap();
+    run(rustc, &["--edition=2021", "lib.rs", "-Zchecksum-hash-algorithm=blake3", "--emit", "dep-info"], &[]);
+    check(
+        "lib.d",
+        "lib.d: lib.rs foo.rs binary_file\n\nlib.rs:\nfoo.rs:\nbinary_file:\n# checksum:blake3=9b0609d76eeeaffdad0ccd56e197f4775bdad01a645cb310596fd2212ea6ba84 file_len:119 lib.rs\n# checksum:blake3=2021652b62e4114825658b91fc0f6b5392897eeb2dc53910098163a6297fe60d file_len:49 foo.rs\n# checksum:blake3=60ede17b95bdeef65fc7ae106787b2fe922b0e66def228b6d74a09ecdf4d604d file_len:7 binary_file\n",
+    );
+
+    // The environment shape: the variables the expansion read
+    // are appended, sorted on their escaped forms, the name
+    // with a literal newline and backslash escaped.
+    std::fs::write("envmain.rs", "fn main() {\n    env!(\"EXISTING_ENV\");\n    option_env!(\"EXISTING_OPT_ENV\");\n    option_env!(\"NONEXISTENT_OPT_ENV\");\n    option_env!(\"ESCAPE\\nESCAPE\\\\\");\n}\n").unwrap();
+    run(rustc, &["--edition=2021", "--emit", "dep-info", "envmain.rs"], &[("EXISTING_ENV", "1"), ("EXISTING_OPT_ENV", "1")]);
+    check(
+        "envmain.d",
+        "envmain.d: envmain.rs\n\nenvmain.rs:\n\n# env-dep:ESCAPE\\nESCAPE\\\\\n# env-dep:EXISTING_ENV=1\n# env-dep:EXISTING_OPT_ENV=1\n# env-dep:NONEXISTENT_OPT_ENV\n",
+    );
+
+    // The include shape: `include_str!`/`include_bytes!`
+    // targets are dependencies in expansion order.
+    std::fs::write("incmain.rs", "#[doc = include_str!(\"input.md\")]\npub struct SomeStruct;\n\npub fn main() {\n    const INPUT_TXT: &'static str = include_str!(\"input.txt\");\n    const INPUT_BIN: &'static [u8] = include_bytes!(\"input.bin\");\n    println!(\"{}\", INPUT_TXT);\n    println!(\"{:?}\", INPUT_BIN);\n}\n").unwrap();
+    std::fs::write("input.txt", "hello\n").unwrap();
+    std::fs::write("input.bin", [1u8, 2, 3]).unwrap();
+    std::fs::write("input.md", "# doc\n").unwrap();
+    run(rustc, &["--edition=2021", "--emit", "dep-info", "incmain.rs"], &[]);
+    check(
+        "incmain.d",
+        "incmain.d: incmain.rs input.md input.txt input.bin\n\nincmain.rs:\ninput.md:\ninput.txt:\ninput.bin:\n",
+    );
+
+    // A metadata emit beside the dep-info: one rule per
+    // output, the dep-info first, each in its spelled name.
+    std::fs::write("dash-separated.rs", "pub struct Foo;\n").unwrap();
+    run(rustc, &["--edition=2021", "--emit", "metadata,dep-info", "--crate-type", "lib", "dash-separated.rs", "-Cextra-filename=_something-extra"], &[]);
+    check(
+        "dash-separated_something-extra.d",
+        "dash-separated_something-extra.d: dash-separated.rs\n\nlibdash_separated_something-extra.rmeta: dash-separated.rs\n\ndash-separated.rs:\n",
+    );
+
+    // A debugger visualizer file is a dependency.
+    std::fs::write("vizmain.rs", "#![debugger_visualizer(gdb_script_file = \"my_gdb_script.py\")]\nfn main() {}\n").unwrap();
+    std::fs::write("my_gdb_script.py", "# gdb\n").unwrap();
+    run(rustc, &["--edition=2021", "--emit", "dep-info", "vizmain.rs"], &[]);
+    check(
+        "vizmain.d",
+        "vizmain.d: vizmain.rs my_gdb_script.py\n\nvizmain.rs:\nmy_gdb_script.py:\n",
+    );
+
+    // A derive from a proc-macro auxiliary contributes no
+    // file of its own: the dep-info names the input alone.
+    std::fs::write("foo.rs", "#![crate_type = \"proc-macro\"]\n\nextern crate proc_macro;\n\nuse proc_macro::TokenStream;\n\n#[proc_macro_derive(A)]\npub fn derive(input: TokenStream) -> TokenStream {\n    let input = input.to_string();\n    assert!(input.contains(\"struct A;\"));\n    \"struct B;\".parse().unwrap()\n}\n").unwrap();
+    std::fs::write("bar.rs", "#![no_std]\n#![crate_type = \"lib\"]\n\n#[macro_use]\nextern crate foo;\n\n#[derive(A)]\nstruct A;\n").unwrap();
+    run(rustc, &["--edition=2021", "foo.rs"], &[]);
+    run(rustc, &["--edition=2021", "--emit", "dep-info", "bar.rs"], &[]);
+    check("bar.d", "bar.d: bar.rs\n\nbar.rs:\n");
+
+    // A path a proc macro tracks is a dependency.
+    std::fs::write("macro_def.rs", "#![feature(proc_macro_tracked_path)]\n#![crate_type = \"proc-macro\"]\n\nextern crate proc_macro;\nuse proc_macro::*;\n\n#[proc_macro]\npub fn access_tracked_paths(_: TokenStream) -> TokenStream {\n    tracked::path(\"emojis.txt\");\n    TokenStream::new()\n}\n").unwrap();
+    std::fs::write("macro_use.rs", "#[macro_use]\nextern crate macro_def;\n\naccess_tracked_paths!();\n\nfn main() {}\n").unwrap();
+    run(rustc, &["--edition=2021", "macro_def.rs"], &[]);
+    run(rustc, &["--edition=2021", "--emit", "dep-info", "macro_use.rs"], &[]);
+    check(
+        "macro_use.d",
+        "macro_use.d: macro_use.rs emojis.txt\n\nmacro_use.rs:\nemojis.txt:\n",
+    );
+
+    // The environment variables a proc macro tracks are
+    // environment dependencies of the compilation it ran in.
+    std::fs::write("envdef.rs", "#![feature(proc_macro_tracked_env)]\n#![crate_type = \"proc-macro\"]\n\nextern crate proc_macro;\nuse proc_macro::*;\n\n#[proc_macro]\npub fn access_env_vars(_: TokenStream) -> TokenStream {\n    let _ = tracked::env_var(\"EXISTING_PROC_MACRO_ENV\");\n    let _ = tracked::env_var(\"NONEXISTENT_PROC_MACEO_ENV\");\n    TokenStream::new()\n}\n").unwrap();
+    std::fs::write("envuse.rs", "#[macro_use]\nextern crate envdef;\n\naccess_env_vars!();\n\nfn main() {}\n").unwrap();
+    run(rustc, &["--edition=2021", "envdef.rs"], &[]);
+    run(rustc, &["--edition=2021", "--emit", "dep-info", "envuse.rs"], &[("EXISTING_PROC_MACRO_ENV", "1")]);
+    check(
+        "envuse.d",
+        "envuse.d: envuse.rs\n\nenvuse.rs:\n\n# env-dep:EXISTING_PROC_MACRO_ENV=1\n# env-dep:NONEXISTENT_PROC_MACEO_ENV\n",
+    );
+
+    println!("dep-info contents guest ok");
+}
+"##;
+
+#[test]
+fn run_mode_tool_interception_dep_info_contents() {
+    let dir = temp_dir("tool-dep-info-contents");
+    let src = fixture(&dir, "dep_info_contents_guest.rs", DEP_INFO_CONTENTS_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "dep-info contents guest ok\n", "stderr={stderr}");
+}
