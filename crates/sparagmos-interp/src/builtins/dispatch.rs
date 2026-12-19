@@ -10456,7 +10456,15 @@ impl<'a> Interpreter<'a> {
                 // range kind. Anything else is a plain integer index.
                 let idx_tag = generic_args.get(1).map(String::as_str).unwrap_or("");
                 if idx_tag.contains("ops::Range") {
-                    return self.index_range(frames, name, &vals[0], &vals[1], idx_tag);
+                    let self_tag = generic_args.first().map(String::as_str).unwrap_or("");
+                    return self.index_range(
+                        frames,
+                        name,
+                        &vals[0],
+                        &vals[1],
+                        idx_tag,
+                        self_tag,
+                    );
                 }
                 let idx = expect_index(&vals[1], name)?;
                 // A receiver backed by a live place yields a live

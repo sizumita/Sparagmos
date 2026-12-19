@@ -148,6 +148,27 @@ impl<'a> Interpreter<'a> {
                 _ => None,
             }
         };
+
+        // The element size the type cursor denominates for
+        // a sequence step the type side could not shape:
+        // after a sequence step the cursor is that sequence's
+        // element type (the convention the sequence arms
+        // maintain), so its own size is the stride of a
+        // further step over the same sequence. It outranks
+        // the value-side size below, whose leaf fallback
+        // denominates by the read's own type -- for a whole
+        // array read over a window that is the array's size,
+        // which would stride a nested window's step by the
+        // array's length instead of the element's size.
+        let cursor_elem_size = |ty_cur: &Option<WalkTy>| -> Option<u64> {
+            match ty_cur {
+                Some(WalkTy::Tag(tag)) => self
+                    .layout_of(tag)
+                    .and_then(|(size, _)| u64::try_from(size).ok()),
+                Some(WalkTy::Ty(t)) => self.ty_size_full(t),
+                None => None,
+            }
+        };
         let elem_size_of = |value: &Value| -> Option<u64> {
             let leaf_denom = match leaf_ty {
                 Some(Ty::Unit) | None => None,
@@ -356,10 +377,15 @@ impl<'a> Interpreter<'a> {
                             // can size the element.
                             if *i != 0 {
                                 let elem = match val_cur.as_ref() {
-                                    Some(v) => match elem_size_of(v) {
-                                        Some(sz) => sz,
-                                        None => bail!(),
-                                    },
+                                    Some(v) => {
+                                        match cursor_elem_size(&ty_cur) {
+                                            Some(sz) => sz,
+                                            None => match elem_size_of(v) {
+                                                Some(sz) => sz,
+                                                None => bail!(),
+                                            },
+                                        }
+                                    }
                                     // A byte position (see the
                                     // `ByteOffset` arm) has no
                                     // value cursor left, but its
@@ -398,10 +424,15 @@ impl<'a> Interpreter<'a> {
                         None => {
                             if *start != 0 {
                                 let elem = match val_cur.as_ref() {
-                                    Some(v) => match elem_size_of(v) {
-                                        Some(sz) => sz,
-                                        None => bail!(),
-                                    },
+                                    Some(v) => {
+                                        match cursor_elem_size(&ty_cur) {
+                                            Some(sz) => sz,
+                                            None => match elem_size_of(v) {
+                                                Some(sz) => sz,
+                                                None => bail!(),
+                                            },
+                                        }
+                                    }
                                     // A byte position (see the
                                     // `ByteOffset` arm of the
                                     // index step): its elements
@@ -1937,6 +1968,35 @@ impl<'a> Interpreter<'a> {
                 };
                 let base = self.canonical_base_value(frames, base, elem);
                 self.pointer_address(frames, &base, leaf_ty)
+                    .or_else(|| {
+                        // A fat pointer over a bare aggregate
+                        // value (a constant slice's element
+                        // tuple above all): the aggregate has
+                        // no address of its own in the match
+                        // above, but its data address is the
+                        // one the value-rooted reference to
+                        // the same aggregate prices -- the
+                        // aggregate's interned address, the
+                        // root every window over the slice
+                        // denominates from. Interning the
+                        // fat value itself instead carved the
+                        // whole and its windows into unrelated
+                        // constants, and pointer differences
+                        // between them (serde_json's string
+                        // scanner over a constant string's
+                        // bytes) read as unrelated allocations.
+                        match &base {
+                            Value::Tuple(_)
+                            | Value::Enum { .. }
+                            | Value::SparseVec { .. }
+                            | Value::Repeated { .. } => self.pointer_address(
+                                frames,
+                                &Value::Ref(RefTarget::value(base.clone())),
+                                leaf_ty,
+                            ),
+                            _ => None,
+                        }
+                    })
                     .or_else(|| self.intern_value_address(value, self.demand_align(leaf_ty)))
             }
             Value::DynRef { base, .. } => match base.as_ref() {
@@ -3849,20 +3909,73 @@ impl<'a> Interpreter<'a> {
                     self.denominated_value_target(base, projection);
                 let base = &base_owned;
                 let projection = &projection_owned;
-                // An empty fat pointer's element-0 position is
-                // its base pointer itself (see the FatRef arm of
-                // `project_value`): the position addresses as
-                // the base pointer addresses, not as a slot of
-                // the fat value, so a data pointer extracted
-                // from an empty slice constant compares equal
-                // to the dangling pointer it was formed from.
-                if let Value::FatRef {
-                    base: inner,
-                    len: 0,
-                } = base
-                {
-                    if matches!(projection.as_slice(), [RefProj::Index(0)]) {
-                        return self.pointer_address(frames, inner, leaf_ty);
+                // A fat pointer's element positions are
+                // positions in its pointee, not slots of the
+                // fat value (see the FatRef arm of
+                // `project_value`): the root position -- the
+                // empty projection a data pointer extracted
+                // from the fat value arrives with, byte
+                // displacements included once the caller has
+                // split them off -- and every element step
+                // (an index, a byte displacement, a subslice)
+                // address as the base pointer addresses plus
+                // the step's own displacement, so a data
+                // pointer extracted from a slice constant
+                // compares equal to the pointer its windows
+                // denominate from, and an element reference
+                // into it lands at the element. (The shape
+                // was first recorded for empty slice
+                // constants and their dangling pointers; the
+                // position is the base at any length.)
+                // Rooting the position at the fat value's own
+                // interned address instead split it from the
+                // base's root by the fat value's footprint.
+                // A base that is a bare aggregate value has
+                // no address of its own in the pointer walk,
+                // so it prices as the value-rooted reference
+                // to the same aggregate -- the root every
+                // window over the slice denominates from.
+                if let Value::FatRef { base: inner, .. } = base {
+                    let element_position = projection.iter().all(|step| {
+                        matches!(
+                            step,
+                            RefProj::Index(_)
+                                | RefProj::ByteOffset(_)
+                                | RefProj::Subslice { .. }
+                        )
+                    });
+                    if element_position {
+                        if let Some(root) = self
+                            .pointer_address(frames, inner, leaf_ty)
+                            .or_else(|| {
+                                self.pointer_address(
+                                    frames,
+                                    &Value::Ref(RefTarget::value(
+                                        (**inner).clone(),
+                                    )),
+                                    leaf_ty,
+                                )
+                            })
+                        {
+                            if projection.is_empty() {
+                                return Some(root);
+                            }
+                            if let Some(offset) = self
+                                .hybrid_projection_offset(
+                                    None,
+                                    Some(base),
+                                    projection,
+                                    leaf_ty,
+                                )
+                                .or_else(|| {
+                                    self.projection_offset(
+                                        None, projection, leaf_ty,
+                                    )
+                                })
+                            {
+                                return displaced(root, offset);
+                            }
+                        }
                     }
                 }
                 // A scalar-free value tree is zero-sized

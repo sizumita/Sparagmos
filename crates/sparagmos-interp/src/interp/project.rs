@@ -2877,6 +2877,159 @@ pub(crate) fn split_trailing_index(
     }
 }
 
+/// The (prefix target, offset, length) a target ending in a
+/// sub-slice step splits into, or `None` when its last step
+/// is not a sub-slice: the window counterpart of
+/// [`split_trailing_index`], for a fat pointer whose base
+/// denominates a window over the sequence the prefix target
+/// denotes (the spelling a range window over a place-held
+/// sequence leaves its result in).
+/// A target's run of trailing sub-slice steps composed
+/// into the single window it denotes, with the prefix the
+/// run starts from: consecutive sub-slice steps compose by
+/// adding offsets, the innermost step's length surviving,
+/// as long as each step stays inside the window the
+/// previous one cut. `None` when the target does not end
+/// in a sub-slice step, or when the run does not compose
+/// (a step reaching past its predecessor's window is no
+/// stored window's spelling).
+pub(crate) fn composed_trailing_subslice(
+    target: &Resolved,
+) -> Option<(Resolved, usize, usize)> {
+    let (mut prefix, mut offset, mut len) =
+        split_trailing_subslice(target)?;
+    loop {
+        let Some((outer_prefix, outer_offset, _outer_len)) =
+            split_trailing_subslice(&prefix)
+        else {
+            return Some((prefix, offset, len));
+        };
+        if offset + len > _outer_len {
+            return None;
+        }
+        offset = outer_offset + offset;
+        prefix = outer_prefix;
+    }
+}
+
+/// A target split at the last run of consecutive
+/// sub-slice steps in its projection: the prefix the run
+/// starts from, the single window the run composes to
+/// (offsets add, the last step's length survives, each
+/// step required to fit inside the window the previous
+/// one cut), and the steps that follow the run. `None`
+/// when the projection holds no sub-slice step, or when
+/// the run does not compose.
+pub(crate) fn split_subslice_run(
+    target: &Resolved,
+) -> Option<(Resolved, usize, usize, Vec<RefProj>)> {
+    let projection: &[RefProj] = match target {
+        Resolved::Place { projection, .. }
+        | Resolved::Value(_, projection) => projection,
+        Resolved::Alloc { .. } | Resolved::Static { .. } => {
+            return None
+        }
+    };
+    // The steps after the run, then the run itself, both
+    // located back to front.
+    let mut cut = projection.len();
+    while cut > 0
+        && !matches!(projection[cut - 1], RefProj::Subslice { .. })
+    {
+        cut -= 1;
+    }
+    let mut run_start = cut;
+    while run_start > 0
+        && matches!(
+            projection[run_start - 1],
+            RefProj::Subslice { .. }
+        )
+    {
+        run_start -= 1;
+    }
+    if run_start == cut {
+        return None;
+    }
+    let suffix: Vec<RefProj> = projection[cut..].to_vec();
+    // Compose the run front to back.
+    let mut offset = 0usize;
+    let mut len = 0usize;
+    for (i, step) in projection[run_start..cut].iter().enumerate() {
+        let RefProj::Subslice {
+            offset: step_offset,
+            len: step_len,
+        } = step
+        else {
+            unreachable!()
+        };
+        if i == 0 {
+            offset = *step_offset;
+            len = *step_len;
+        } else {
+            if *step_offset + *step_len > len {
+                return None;
+            }
+            offset += *step_offset;
+            len = *step_len;
+        }
+    }
+    let prefix_projection = projection[..run_start].to_vec();
+    let prefix = match target {
+        Resolved::Place {
+            frame_pos, local, ..
+        } => Resolved::Place {
+            frame_pos: *frame_pos,
+            local: *local,
+            projection: prefix_projection,
+        },
+        Resolved::Value(base, _) => {
+            Resolved::Value(base.clone(), prefix_projection)
+        }
+        Resolved::Alloc { .. } | Resolved::Static { .. } => {
+            unreachable!()
+        }
+    };
+    Some((prefix, offset, len, suffix))
+}
+
+pub(crate) fn split_trailing_subslice(
+    target: &Resolved,
+) -> Option<(Resolved, usize, usize)> {
+    fn split(projection: &[RefProj]) -> Option<(Vec<RefProj>, usize, usize)> {
+        let (last, rest) = projection.split_last()?;
+        let RefProj::Subslice { offset, len } = last else {
+            return None;
+        };
+        Some((rest.to_vec(), *offset, *len))
+    }
+    match target {
+        Resolved::Alloc { id, projection } => {
+            let (rest, offset, len) = split(projection)?;
+            Some((Resolved::Alloc { id: *id, projection: rest }, offset, len))
+        }
+        Resolved::Static { name, projection } => {
+            let (rest, offset, len) = split(projection)?;
+            Some((
+                Resolved::Static { name: name.clone(), projection: rest },
+                offset,
+                len,
+            ))
+        }
+        Resolved::Place { frame_pos, local, projection } => {
+            let (rest, offset, len) = split(projection)?;
+            Some((
+                Resolved::Place { frame_pos: *frame_pos, local: *local, projection: rest },
+                offset,
+                len,
+            ))
+        }
+        Resolved::Value(base, projection) => {
+            let (rest, offset, len) = split(projection)?;
+            Some((Resolved::Value(base.clone(), rest), offset, len))
+        }
+    }
+}
+
 pub(crate) fn project_value(
     value: Value,
     projection: &[RefProj],
@@ -5289,6 +5442,8 @@ pub(crate) fn project_value_ref_ev<'a>(
     place: &str,
 ) -> InterpResult<Cow<'a, Value>> {
     let composed;
+    if projection.iter().any(|s| matches!(s, RefProj::Subslice { .. })) {
+    }
     let projection = if projection_needs_composition(projection) {
         composed = compose_projection(value, projection, func, place, root_ty.as_ref());
         &composed[..]
