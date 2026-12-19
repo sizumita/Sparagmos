@@ -845,8 +845,16 @@ fn artifact_filename(
 ///   dep-info is `<stem>.d`).
 /// - Without `-o`, link outputs take their conventional
 ///   names (see `artifact_filename`) in the out dir, and an
-///   emit file is `<crate><extra>.<ext>` there (metadata:
-///   `lib<crate><extra>.rmeta`; dep-info: `<crate>.d`).
+///   emit file is `<stem><extra>.<ext>` there, where the
+///   stem is the output stem (the `--crate-name` spelling,
+///   else the input file's stem verbatim, hyphens kept --
+///   the same base a binary output is named from). Only
+///   the `lib`-prefixed artifacts (rlib, rmeta, dylib,
+///   staticlib) are named from the crate name proper, in
+///   which hyphens become underscores: an `--emit asm` of
+///   `foo-bar.rs` writes `foo-bar.s` and its dep-info is
+///   `foo-bar.d`, while its library is `libfoo_bar.rlib`
+///   (each verified against the reference compiler).
 struct ToolOutputs {
     /// One path per crate type, in type order; empty when
     /// the invocation produces no link output.
@@ -927,7 +935,7 @@ fn tool_outputs_plan(
         if let (Some(dir), true) = (&o_dir, out_abs.is_some()) {
             return Some(dir.join(format!("{o_stem}{extra_suffix}.{ext}")));
         }
-        Some(out_base.join(format!("{crate_name}{extra_suffix}.{ext}")))
+        Some(out_base.join(format!("{bin_base}{extra_suffix}.{ext}")))
     };
     let mut link = Vec::new();
     if link_output {
@@ -975,7 +983,7 @@ fn tool_outputs_plan(
     } else if let (Some(dir), true) = (&o_dir, out_abs.is_some()) {
         Some(dir.join(format!("{o_stem}.d")))
     } else {
-        Some(out_base.join(format!("{crate_name}.d")))
+        Some(out_base.join(format!("{bin_base}{extra_suffix}.d")))
     };
     let mut text = Vec::new();
     for (kind, ext) in [
@@ -1138,6 +1146,30 @@ fn carried_force_unstable(args: &[String]) -> bool {
         prev_dash_z = arg == "-Z";
     }
     false
+}
+
+/// The first mode of a forwarded `-Zunpretty=<modes>`
+/// setting, in either its glued one-token spelling or the
+/// split `-Z` + value pair; `None` when the invocation
+/// carries no unpretty setting.
+fn unpretty_first_mode(args: &[String]) -> Option<String> {
+    let mut prev_dash_z = false;
+    for arg in args {
+        let value = if let Some(v) = arg.strip_prefix("-Zunpretty=") {
+            Some(v)
+        } else if prev_dash_z {
+            arg.strip_prefix("unpretty=")
+        } else {
+            None
+        };
+        if let Some(v) = value {
+            return Some(
+                v.split(',').next().unwrap_or_default().to_string(),
+            );
+        }
+        prev_dash_z = arg == "-Z";
+    }
+    None
 }
 
 /// Bind one registered artifact into a conversion's `aux`
@@ -3406,6 +3438,20 @@ pub(crate) fn tool_run(
     let dep_info_only = !emits.is_empty()
         && emits.iter().all(|(kind, _)| kind == "dep-info");
 
+    // A `-Zunpretty` invocation is a print run: the real
+    // compiler prints and stops, so it produces no link,
+    // metadata, MIR or text output at all. The dep-info
+    // file is the one exception -- it is written ahead of
+    // the print phase for every mode except `normal`,
+    // whose print runs right after parsing, before the
+    // dep-info write (each verified against the reference
+    // compiler: `--emit dep-info -Zunpretty=mir` writes
+    // the file, `-Zunpretty=normal` does not, and no mode
+    // writes a library or binary).
+    let unpretty_mode = unpretty_first_mode(&forward);
+    let unpretty_writes_dep_info =
+        unpretty_mode.as_deref().map_or(true, |m| m != "normal");
+
     let (code, stdout, stderr) =
         run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs, None)?;
 
@@ -3462,14 +3508,23 @@ pub(crate) fn tool_run(
                     {
                         return Ok(failure);
                     }
-                    if let Some(p) = &outputs.dep_info {
-                        if let Err(e) =
-                            write_dep_info_emit(p, &crate_name, &input_abs, &aux, None)
-                        {
-                            return Ok(dep_info_write_failure(
-                                outputs.dep_info_spelled.as_deref().unwrap_or_default(),
-                                &e,
-                            ));
+                    if unpretty_writes_dep_info {
+                        if let Some(p) = &outputs.dep_info {
+                            if let Err(e) = write_dep_info_emit(
+                                p,
+                                &crate_name,
+                                &input_abs,
+                                &aux,
+                                None,
+                            ) {
+                                return Ok(dep_info_write_failure(
+                                    outputs
+                                        .dep_info_spelled
+                                        .as_deref()
+                                        .unwrap_or_default(),
+                                    &e,
+                                ));
+                            }
                         }
                     }
                     return Ok(sparagmos_interp::ToolRunOutcome {
@@ -3509,6 +3564,39 @@ pub(crate) fn tool_run(
     // does not stand fails). A write the host refuses is
     // the invocation's failure, in the compiler's words,
     // and a failed invocation records nothing.
+    if unpretty_mode.is_some() {
+        // The print run's only possible artifact is its
+        // dep-info (see the judgement at the parse above):
+        // write it under the same judgements as any
+        // success, and nothing else -- no output files, no
+        // registry records.
+        if unpretty_writes_dep_info {
+            if let Some(failure) =
+                output_filename_failure(&input, &input_abs, &outputs)
+            {
+                return Ok(failure);
+            }
+            if let Some(p) = &outputs.dep_info {
+                if let Err(e) = write_dep_info_emit(
+                    p,
+                    &crate_name,
+                    &input_abs,
+                    &aux,
+                    outputs.link.first().map(|p| p.as_path()),
+                ) {
+                    return Ok(dep_info_write_failure(
+                        outputs.dep_info_spelled.as_deref().unwrap_or_default(),
+                        &e,
+                    ));
+                }
+            }
+        }
+        return Ok(sparagmos_interp::ToolRunOutcome {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: child_stderr,
+        });
+    }
     if let Some(failure) = output_filename_failure(&input, &input_abs, &outputs) {
         return Ok(failure);
     }

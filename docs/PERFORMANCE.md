@@ -15106,3 +15106,44 @@ loop_sum_s: 329 331 329 330 328
 matmul_kernel_s: 333 335 333 335 398
 vec_push_sum_s: 930 884 814 795 781
 string_concat_s: 323 292 290 299 289
+
+## 2026-12-19 — pass 156 (emit files named from the output stem; the `-Zunpretty` print boundary)
+
+The tool interception named every emit file from the
+underscored crate name, where the reference compiler
+names them from the output stem (the `--crate-name`
+spelling, else the input file's stem verbatim, hyphens
+kept); the dep-info name also dropped the build's
+`-C extra-filename` suffix. The output plan now names
+the asm, llvm-ir, llvm-bc, obj, MIR and dep-info emits
+from the stem with the suffix, and a `-Zunpretty`
+invocation is served at its print boundary: it writes
+at most its dep-info (every mode but `normal`, whose
+print runs before the dep-info write) and records
+nothing. In the single-record repros,
+tests/run-make/pretty-print-with-dep-file passes
+(exit 0); intrinsic-unreachable and metadata-dep-info
+advance past the missing-file stop to their content
+comparisons. The regression guest pins the naming
+shapes and the unpretty dep-info behaviour; the
+tool-interception battery passes 40 / 0. The change is
+driver-side output bookkeeping off the kernels' paths;
+no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 150 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.95 s | 12.52 s | 2.09x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.51 s | 1.96x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.69x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.80 s | 2.87x |
+| string_concat_s | 0.267 s | 0.30 s | 0.31 s | 1.16x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12481 12515 12534
+matmul_kernel: 10480 10508 10538
+loop_sum_s: 321 314 320 316 323
+matmul_kernel_s: 362 331 332 331 330
+vec_push_sum_s: 799 795 806 804 799
+string_concat_s: 302 355 300 312 337
