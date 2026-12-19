@@ -14922,3 +14922,49 @@ loop_sum_s: 326 320 321 343 322
 matmul_kernel_s: 328 328 337 330 329
 vec_push_sum_s: 788 776 781 796 799
 string_concat_s: 304 312 301 301 304
+
+## 2026-12-19 — pass 152 (ptr_offset_from between unrelated pointers priced by the canonical address difference)
+
+`Builtin::PtrOffsetFrom` served a distance only when the
+two targets shared a base reading in
+`pointer_distance`; every other pair stopped with
+"ptr_offset_from between unrelated pointers is not
+runtime-supported" — the first stop of five run-make
+records (libtest-json, musl-default-linking,
+requires-consistent-cpu-no-native,
+unstable-feature-usage-metrics and its incremental
+sibling), whose guests measure pointers into separately
+allocated buffers. The builtin now falls back, when the
+structural distance declines, to
+`pointer_address_distance`: the difference of the
+canonical addresses `pointer_address` assigns the two
+pointer values — the same addresses pointer-to-integer
+casts and pointer ordering already expose — divided by
+the element size, declining still when either value has
+no derivable address, when either denotes the null
+pointer, when the element size is unrecorded or zero, or
+when the byte difference is not a whole number of
+elements. The structural reading keeps precedence, so
+same-allocation distances are unchanged. All five
+records clear the stop in single-record repros and
+advance to a later, different stop (a guest panic in
+serde_json's read path inside the recipes); no kernel
+movement is claimed.
+
+| kernel | legacy ea7df229 | pass 150 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.95 s | 12.21 s | 2.04x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.44 s | 1.95x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.73x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.80 s | 2.87x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.12x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12033 12207 12446
+matmul_kernel: 10393 10439 10678
+loop_sum_s: 323 331 351 326 327
+matmul_kernel_s: 332 334 331 329 337
+vec_push_sum_s: 789 795 796 798 785
+string_concat_s: 302 301 296 295 295
