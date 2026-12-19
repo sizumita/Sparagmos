@@ -1526,6 +1526,32 @@ fn link_option_library(value: &str) -> Option<String> {
 /// these libraries, so the print inspection's closure must
 /// rebuild the recorded builds that produced them (see
 /// `link_stage_run`).
+/// Whether `text` declares `extern crate <name>` as its
+/// own item: the name must stand as a whole token, not as
+/// the prefix of a longer one. A source declaring
+/// `extern crate reproducible_build_aux;` does not declare
+/// `reproducible_build`, and binding a recorded build of
+/// the shorter name on the strength of the longer one's
+/// declaration hands the session -- and every closure
+/// gathered from its bindings -- a crate the compilation
+/// never named (in the plain case, the compilation's own
+/// previous build, when one crate of a pair is named by
+/// prefixing the other).
+fn declares_extern_crate(text: &str, name: &str) -> bool {
+    let needle = format!("extern crate {name}");
+    let mut rest = text;
+    while let Some(at) = rest.find(&needle) {
+        let after = &rest[at + needle.len()..];
+        match after.chars().next() {
+            None => return true,
+            Some(c) if !(c.is_ascii_alphanumeric() || c == '_') => return true,
+            _ => {}
+        }
+        rest = &rest[at + needle.len()..];
+    }
+    false
+}
+
 fn unbound_library_names(registry: &ToolRegistry, art: &ToolArtifact) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
     let mut separate_value = false;
@@ -1768,6 +1794,28 @@ fn link_stage_run(
         }
         cursor += 1;
     }
+    // The closure is the dependency closure of the
+    // invocation, and a crate is never its own dependency:
+    // a recorded build of the very input being compiled is
+    // not a member, however it was gathered. The plain case
+    // is a recipe compiling one crate twice (the
+    // reproducibility recipes): the first build stands in
+    // the second invocation's search directories as a
+    // candidate, so the bindings gathered above take it
+    // up -- but rebuilding it as a closure member would
+    // replay the invocation's own recorded arguments (its
+    // link flags above all: a fat-LTO build rebuilt as a
+    // library under the auxiliary build's prefer-dynamic is
+    // refused outright) into a build that is not the
+    // invocation's to make, and the refusal would answer
+    // for the whole inspection. The member is dropped under
+    // either spelling of its root: the recorded source
+    // path, or the materialised snapshot that stands for
+    // it once the recipe has rewritten the tree.
+    members.retain(|(_, _, art)| {
+        art.source.as_path() != input_abs
+            && registry.effective_source(art).as_path() != input_abs
+    });
     // Write the spec of every member gathered by name only,
     // as an inspection root's spec is written (see
     // `ls_inspection_run`): its effective source and recorded
@@ -3000,8 +3048,7 @@ pub(crate) fn tool_run(
             if explicit_extern_names.contains(&art.name) {
                 continue;
             }
-            let needle = format!("extern crate {}", art.name);
-            if !source_text.contains(&needle) {
+            if !declares_extern_crate(&source_text, &art.name) {
                 continue;
             }
             match by_name.iter_mut().find(|(name, _)| *name == art.name) {

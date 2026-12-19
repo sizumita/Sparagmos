@@ -253,3 +253,89 @@ fn main() {
     let out = run_guest(&dir, &src);
     assert_guest_ok(&out, "symbol-object-control-ok");
 }
+
+/// A repeated identical build materializes both times: a
+/// recipe that compiles one crate twice and compares the
+/// two products (the reproducibility recipes) reads real
+/// bytes from the second build exactly as from the first.
+/// The shape is the run-make one, where the binary's crate
+/// is named by prefixing its auxiliary's (`repeated_build`
+/// against `repeated_build_aux`): the second invocation
+/// must not take the first build up as a closure member --
+/// a crate is never its own dependency -- because
+/// rebuilding it under the auxiliary build would replay
+/// the invocation's own link flags into a build that
+/// refuses them, leaving the second product a placeholder.
+#[test]
+fn repeated_identical_bin_build_materializes_both_times() {
+    let dir = temp_dir("repeated");
+    let src = fixture(
+        &dir,
+        "recipe.rs",
+        r##"
+use std::process::Command;
+
+fn compile(rustc: &str, args: &[&str]) {
+    let out = Command::new(rustc).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "compile {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn elf_head(path: &str) -> [u8; 4] {
+    use std::io::Read as _;
+    let mut head = [0u8; 4];
+    let mut f = std::fs::File::open(path).unwrap();
+    f.read_exact(&mut head).unwrap();
+    head
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let dir = std::env::current_dir().unwrap();
+    let search = format!("-L{}", dir.display());
+
+    std::fs::write(
+        "repeated-build-aux.rs",
+        "#![crate_type = \"lib\"]\npub fn aux_fn() -> i32 { 11 }\n",
+    )
+    .unwrap();
+    compile(&rustc, &["--edition", "2021", "repeated-build-aux.rs"]);
+
+    std::fs::write(
+        "repeated-build.rs",
+        "extern crate repeated_build_aux;\nfn main() { println!(\"{}\", repeated_build_aux::aux_fn()); }\n",
+    )
+    .unwrap();
+    let build: &[&str] = &[
+        "--edition",
+        "2021",
+        "-Clto=fat",
+        &search,
+        "repeated-build.rs",
+        "-o",
+        "prog",
+    ];
+    compile(&rustc, build);
+    let first = std::fs::metadata("prog").unwrap().len();
+    assert!(first > 100_000, "first build is a placeholder ({first} bytes)");
+    assert_eq!(elf_head("prog"), *b"\x7fELF", "first build is not an ELF object");
+    std::fs::rename("prog", "prog-a").unwrap();
+
+    compile(&rustc, build);
+    let second = std::fs::metadata("prog").unwrap().len();
+    assert_eq!(
+        second, first,
+        "second identical build was not materialized ({second} bytes vs {first})"
+    );
+    assert_eq!(elf_head("prog"), *b"\x7fELF", "second build is not an ELF object");
+
+    println!("repeated-build-materialized");
+}
+"##,
+    );
+    let out = run_guest(&dir, &src);
+    assert_guest_ok(&out, "repeated-build-materialized");
+}
