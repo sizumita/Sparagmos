@@ -15483,3 +15483,84 @@ No kernel movement is claimed: the change is in the
 driver's tool interception (the declaration scan and
 the link-stage closure), and no bench table is
 appended.
+
+## 2026-12-20 — pass 163 (dep-info contents: the conversion session dumps its dep-info data set, and the interception renders the file from it)
+
+The dep-info file the tool interception wrote for a
+served compilation was fabricated from what the
+interception itself knew -- a rule naming the crate
+name (or the primary output) and the input alone --
+where the real compiler's file names every output as
+a target and every file the compilation read as a
+dependency, with the environment dependencies and,
+under `-Zchecksum-hash-algorithm`, a checksum line
+per file appended. Every run-make record that reads
+the dep-info's contents failed on the difference.
+The data is a fact of the compilation's own session,
+so the session now provides it: a convert run asked
+with `--dep-info-dump` captures the dep-info data
+set at expansion -- the point the compiler itself
+writes the file -- mirroring `write_out_deps`'s
+collection (the session's real, non-imported source
+files in load order with their lengths and checksum
+hashes; then the files the expansion registered as
+dependencies -- the include family's targets,
+proc-macro tracked paths -- the profile files and
+the debugger visualizer files, the non-source files
+hashed by reading them as the compiler does; and
+the environment dependencies). The interception
+renders the file from the dump the way
+`write_deps_to_file` renders it: one rule per output
+-- the planned outputs in the compiler's
+output-type order under the spellings the
+invocation's own construction gives them, the
+dep-info file itself among them unless
+`-Zdep-info-omit-d-target` -- a phony rule per
+dependency, the environment dependencies sorted on
+their escaped forms, and a checksum line per hashed
+file, with the session's paths spelled from the
+invocation's working directory. The dep-info verdict
+run captures the same set, so the phase-boundary
+fallback renders the same file. A session that never
+reached expansion (a print run's) dumps nothing, and
+the fabricated write stands there as before. The
+`-Zbinary-dep-depinfo` extras (the backend path and
+the used crates' artifacts) are not part of the
+dump: the session's bindings are the driver's own
+rebuilds, not the invocation's, so those entries
+would be spelled from the wrong files; no record in
+the family asks for them.
+
+The family is seven records: checksum-freshness,
+env-dep-info, rustc-macro-dep-files,
+track-path-dep-info, debugger-visualizer-dep-info,
+include-bytes-deps, and metadata-dep-info -- the
+last advanced into the family by pass 156's emit
+naming, its failure since then the content diff
+this pass removes. The harness survey's seventh
+member, incremental-debugger-visualizer, is not one
+of them: its recipe emits no dep-info and reads no
+`.d`; it asserts the debugger visualizer files'
+contents inside the produced rmeta, a
+metadata-content mechanism of the family pass 158
+materialised for link products, and it stays
+counted there. Each of the family's shapes was
+reproduced end to end and the served file compared
+byte for byte with the reference compiler's for the
+same invocation -- the checksum shape (module file
+and `include_bytes!` target under blake3), the
+environment shapes (compile-time and proc-macro
+tracked variables, the escaped name among them),
+the include shape, the metadata-beside-dep-info
+shape, the visualizer shape, the derive shape (no
+file of the macro's own) and the tracked-path
+shape: all identical. A driver regression test pins
+the eight shapes' contents exactly; the
+tool-interception battery stands at 42 passed / 0
+failed, the symbol/object materialisation battery
+at 3 passed / 0 failed, and the dep-graph and dump
+verdict batteries at 6 and 5 passed / 0 failed.
+
+No kernel movement is claimed: the change is in the
+driver's tool interception and its conversion
+callbacks, and no bench table is appended.

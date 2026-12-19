@@ -70,6 +70,19 @@ impl rustc_driver::Callbacks for ConversionCallbacks {
         }
     }
 
+    fn after_expansion<'tcx>(
+        &mut self,
+        _compiler: &rustc_interface::interface::Compiler,
+        tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    ) -> rustc_driver::Compilation {
+        // The dep-info data set is complete at expansion --
+        // the point the compiler itself writes the file --
+        // so capture it here for a `--dep-info-dump` run (see
+        // `capture_dep_info_dump`).
+        capture_dep_info_dump(tcx);
+        rustc_driver::Compilation::Continue
+    }
+
     fn after_analysis<'tcx>(
         &mut self,
         _compiler: &rustc_interface::interface::Compiler,
@@ -150,6 +163,11 @@ impl rustc_driver::Callbacks for ResolutionVerdictCallbacks {
         tcx: rustc_middle::ty::TyCtxt<'_>,
     ) -> rustc_driver::Compilation {
         self.resolved = Some(tcx.dcx().err_count() == 0);
+        // The data set a dep-info verdict run exists to
+        // prove is the one the compiler's writer would
+        // render: capture it for a `--dep-info-dump` run
+        // before stopping (see `capture_dep_info_dump`).
+        capture_dep_info_dump(tcx);
         rustc_driver::Compilation::Stop
     }
 }
@@ -2203,4 +2221,185 @@ fn collect() -> ControlFlow<()> {
     } else {
         ControlFlow::Continue(())
     }
+}
+
+/// The path a `--dep-info-dump` run writes its session's
+/// dep-info data set to (see `capture_dep_info_dump`), set
+/// before the compiler runs. The tool interception asks for
+/// the dump when it serves an invocation whose emit set
+/// includes dep-info: the file list, the environment
+/// dependencies and the checksum hashes of a compilation are
+/// facts of its own session, and the interception renders
+/// the dep-info file from the dump (see
+/// `write_dep_info_served` in tools.rs) the way the
+/// compiler's own writer renders it
+/// (`rustc_interface::passes::write_dep_info`).
+static DEP_INFO_DUMP_PATH: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+
+pub(crate) fn set_dep_info_dump_path(path: Option<std::path::PathBuf>) {
+    *DEP_INFO_DUMP_PATH.lock().unwrap() = path;
+}
+
+/// Escape one field of the dep-info dump. The format is one
+/// record per line with tab-separated fields, so the field
+/// separator, the line separator and the escape character
+/// itself are escaped (an environment variable name may
+/// contain a literal newline).
+fn dep_info_dump_escape(field: &str) -> String {
+    let mut out = String::with_capacity(field.len());
+    for c in field.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Record one file of a dep-info data set, keyed by path: a
+/// later collection naming an earlier file replaces its
+/// entry in place, as the compiler's own map does.
+fn dep_info_record(
+    files: &mut Vec<(String, u64, Option<rustc_span::SourceFileHash>)>,
+    positions: &mut HashMap<String, usize>,
+    path: String,
+    len: u64,
+    hash: Option<rustc_span::SourceFileHash>,
+) {
+    if let Some(&idx) = positions.get(&path) {
+        files[idx].1 = len;
+        files[idx].2 = hash;
+    } else {
+        positions.insert(path.clone(), files.len());
+        files.push((path, len, hash));
+    }
+}
+
+/// The (length, hash) a dep-info data set records for a file
+/// that is not a source file of the session: when the
+/// session hashes, the file is read and hashed the way the
+/// compiler's writer reads it; a file that cannot be read
+/// records neither, and without a checksum algorithm there
+/// is nothing to record.
+fn dep_info_hashed_entry(
+    sess: &rustc_session::Session,
+    path: &std::path::Path,
+) -> (u64, Option<rustc_span::SourceFileHash>) {
+    let Some(algo) = sess.opts.unstable_opts.checksum_hash_algorithm else {
+        return (0, None);
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (0, None);
+    };
+    let Ok(hash) = rustc_span::SourceFileHash::new(algo, &mut file) else {
+        return (0, None);
+    };
+    match file.metadata() {
+        Ok(md) => (md.len(), Some(hash)),
+        Err(_) => (0, None),
+    }
+}
+
+/// Capture the dep-info data set of the session that just
+/// finished expansion into the file a `--dep-info-dump` run
+/// named, mirroring the collection the compiler's own
+/// dep-info writer performs (`write_out_deps` in
+/// rustc_interface::passes): the session's real, non-imported
+/// source files in load order with their lengths and
+/// checksum hashes, then the files the expansion registered
+/// as dependencies (the `include!` family's targets,
+/// proc-macro tracked paths), the profile files and the
+/// debugger visualizer files -- the non-source files hashed
+/// by reading them, as the compiler does -- and the
+/// environment dependencies the expansion recorded. The dump
+/// records the paths as the session recorded them; the
+/// interception spells them against the invocation it
+/// serves when it renders the file.
+fn capture_dep_info_dump(tcx: rustc_middle::ty::TyCtxt<'_>) {
+    let Some(path) = DEP_INFO_DUMP_PATH.lock().unwrap().clone() else {
+        return;
+    };
+    let sess = tcx.sess;
+    let mut files: Vec<(String, u64, Option<rustc_span::SourceFileHash>)> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
+    for fmap in sess
+        .source_map()
+        .files()
+        .iter()
+        .filter(|fmap| fmap.is_real_file())
+        .filter(|fmap| !fmap.is_imported())
+    {
+        dep_info_record(
+            &mut files,
+            &mut positions,
+            fmap.name.prefer_local_unconditionally().to_string(),
+            u64::from(fmap.unnormalized_source_len),
+            fmap.checksum_hash,
+        );
+    }
+    for path_sym in sess.file_depinfo.borrow().iter() {
+        let p = std::path::PathBuf::from(path_sym.as_str());
+        let (len, hash) = dep_info_hashed_entry(sess, &p);
+        dep_info_record(
+            &mut files,
+            &mut positions,
+            p.to_string_lossy().into_owned(),
+            len,
+            hash,
+        );
+    }
+    for profile in [
+        sess.opts.cg.profile_use.as_ref(),
+        sess.opts.cg.profile_sample_use.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let (len, hash) = dep_info_hashed_entry(sess, profile);
+        dep_info_record(
+            &mut files,
+            &mut positions,
+            profile.to_string_lossy().into_owned(),
+            len,
+            hash,
+        );
+    }
+    for visualizer in tcx.debugger_visualizers(rustc_span::def_id::LOCAL_CRATE) {
+        // A local crate's visualizer files always carry
+        // their path (it is erased only in crate metadata).
+        let Some(vpath) = visualizer.path.as_ref() else {
+            continue;
+        };
+        let (len, hash) = dep_info_hashed_entry(sess, vpath);
+        dep_info_record(
+            &mut files,
+            &mut positions,
+            vpath.to_string_lossy().into_owned(),
+            len,
+            hash,
+        );
+    }
+    let mut text = String::new();
+    for (file_path, len, hash) in &files {
+        text.push_str(&format!(
+            "F\t{}\t{}\t{}\n",
+            dep_info_dump_escape(file_path),
+            len,
+            hash.as_ref().map(|h| h.to_string()).unwrap_or_default(),
+        ));
+    }
+    for (name, value) in sess.env_depinfo.borrow().iter() {
+        match value {
+            Some(v) => text.push_str(&format!(
+                "E\t{}\t{}\n",
+                dep_info_dump_escape(name.as_str()),
+                dep_info_dump_escape(v.as_str()),
+            )),
+            None => text.push_str(&format!("E\t{}\n", dep_info_dump_escape(name.as_str()))),
+        }
+    }
+    let _ = std::fs::write(&path, text);
 }
