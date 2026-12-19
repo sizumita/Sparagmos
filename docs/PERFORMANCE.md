@@ -15005,3 +15005,55 @@ loop_sum_s: 324 375 323 321 322
 matmul_kernel_s: 327 357 330 326 331
 vec_push_sum_s: 790 787 782 785 779
 string_concat_s: 302 295 306 295 297
+
+## 2026-12-19 — pass 154 (a `vec::Drain` stepped by value through the adapter machine)
+
+The modelled iterator machine steps an iterator state
+two ways: the place-based entry (`iterator_next_state`,
+behind a reference) and the functional entry
+(`next_on_state`), which the adapter arms compose with
+-- a `Take`, `Zip`, `Chain` or sibling adapter steps
+its inner iterator through the functional entry alone.
+The drain step itself lives in `drain_next_state`: it
+reads the element at the inner slice iterator's current
+pointer in the source vector's storage, marks the slot
+moved out, and leaves the source length and the tail
+move to the drain value's own destructor body. The
+place-based entry and the back-step entry
+(`next_back_on_state`) both performed that step for the
+drain tag, but the functional entry had no arm for it,
+so an adapter composition over a drain stopped with
+"Iterator::next for std::vec::Drain<..> is not
+runtime-supported" while the plain shapes (a direct
+`next`, a `for` loop, `by_ref().for_each(..)`) passed.
+The functional entry now performs the same
+`drain_next_state` step. In the single-record repro of
+tests/run-make/codegen-options-parsing the stop is
+gone: the record advances past the drain in
+aho-corasick's NFA walk to a later, different stop (the
+dynamic dispatch of the teddy `SearcherT::find`, whose
+concrete body is not in the program); no pass is
+claimed for the record. The regression guests pin the
+adapter shapes in both configurations, including a
+partially consumed drain over drop-counted elements
+whose yielded item, unyielded remainder and surviving
+elements each drop exactly once. No kernel movement is
+claimed.
+
+| kernel | legacy ea7df229 | pass 150 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.95 s | 12.27 s | 2.05x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.22 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.33 s | 1.72x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.79 s | 2.85x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12351 12225 12272
+matmul_kernel: 10919 10222 10103
+loop_sum_s: 327 320 327 325 324
+matmul_kernel_s: 327 328 331 333 329
+vec_push_sum_s: 794 790 794 811 779
+string_concat_s: 295 293 303 296 303
