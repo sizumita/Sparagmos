@@ -40,6 +40,20 @@ pub struct ToolRunRequest {
     /// part of the request so the host side answers for the
     /// invocation the guest actually made.
     pub output_captured: bool,
+    /// The invocation's standard input, when the process
+    /// model has settled its content: the bytes a guest fed
+    /// a spawned tool child through its stdin pipe (see
+    /// `tool_spawn` in the process model), or the content of
+    /// the file a command wired as its stdin. `None` when
+    /// the invocation's stdin was not the guest's to feed
+    /// (an inherited or nulled stream, or a pipe the
+    /// run-to-completion entry points give the guest no
+    /// handle for): the runner then keeps its standing
+    /// treatment -- a subprocess it starts inherits this
+    /// process's stdin, and the conversion machinery reads
+    /// no stdin but for a `-` input, which `None` answers
+    /// as empty.
+    pub stdin: Option<Vec<u8>>,
 }
 
 /// The outcome of one tool invocation, from which the fabricated

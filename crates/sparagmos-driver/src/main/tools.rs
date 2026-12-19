@@ -1405,6 +1405,7 @@ fn ls_inspection_run(
         &art.build_cwd,
         art.compile_env_clear,
         &art.compile_envs,
+        None,
     )?;
     let text = child_stream(&stderr);
     Ok(if code == 0 {
@@ -1940,6 +1941,7 @@ fn link_stage_run(
         request.env_clear,
         &envs,
         TOOL_RUN_TIMEOUT,
+        request.stdin.as_deref(),
     )?;
     Ok(sparagmos_interp::ToolRunOutcome {
         exit_code: code,
@@ -1959,8 +1961,9 @@ fn run_convert_subprocess(
     cwd: &std::path::Path,
     env_clear: bool,
     envs: &[(Vec<u8>, Option<Vec<u8>>)],
+    stdin: Option<&[u8]>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
-    run_tool_subprocess(exe, tail, cwd, env_clear, envs, TOOL_RUN_TIMEOUT)
+    run_tool_subprocess(exe, tail, cwd, env_clear, envs, TOOL_RUN_TIMEOUT, stdin)
 }
 
 /// `run_convert_subprocess` with a caller-chosen cap: a
@@ -1975,6 +1978,7 @@ fn run_tool_subprocess(
     env_clear: bool,
     envs: &[(Vec<u8>, Option<Vec<u8>>)],
     timeout: std::time::Duration,
+    stdin: Option<&[u8]>,
 ) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
     use std::io::Read as _;
     let mut cmd = std::process::Command::new(exe);
@@ -1982,6 +1986,15 @@ fn run_tool_subprocess(
         .current_dir(cwd)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    // The invocation's settled stdin (see
+    // `ToolRunRequest::stdin`) is fed to the subprocess on
+    // a writer thread and the pipe then closed, so the
+    // program reads exactly the bytes the guest fed its
+    // child, and their end; with no settled stdin the
+    // subprocess inherits this process's, as before.
+    if stdin.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    }
     if env_clear {
         cmd.env_clear();
     }
@@ -1998,6 +2011,14 @@ fn run_tool_subprocess(
     let mut child = cmd.spawn().map_err(|e| {
         format!("tool interception: cannot start the tool subprocess: {e}")
     })?;
+    if let Some(bytes) = stdin {
+        let mut in_pipe = child.stdin.take().expect("piped stdin");
+        let bytes = bytes.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = in_pipe.write_all(&bytes);
+        });
+    }
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
     let out_thread = std::thread::spawn(move || {
@@ -2832,6 +2853,29 @@ pub(crate) fn tool_run(
         }
     }
 
+    // An invocation whose input is `-` reads its source
+    // from its standard input: the bytes the process model
+    // settled for the invocation (see
+    // `ToolRunRequest::stdin`; empty when it settled none)
+    // stand in a file in the invocation's own directory
+    // named for the crate name the real compiler gives a
+    // stdin source, so every stage below proceeds exactly
+    // as for a file input of that name -- the crate name,
+    // the output names, the module resolution rooted at the
+    // directory and the recorded source all follow from it,
+    // as they do under the real compiler.
+    let stdin_source: Option<String> =
+        if input.as_deref() == Some("-") {
+            let bytes = request.stdin.as_deref().unwrap_or(&[]);
+            let path = cwd.join("rust_out.rs");
+            let _ = std::fs::write(&path, bytes);
+            register_process_scratch(&path);
+            input = Some(path.display().to_string());
+            Some(String::from_utf8_lossy(bytes).into_owned())
+        } else {
+            None
+        };
+
     // A bare invocation (no arguments at all) is the help
     // invocation: the real compiler prints its help text and
     // exits successfully, exactly as for `--help` -- so ask
@@ -2848,10 +2892,13 @@ pub(crate) fn tool_run(
     // need the bindings exactly as the main path does.
     let input_abs: Option<std::path::PathBuf> =
         input.as_ref().map(|inp| absolutize(&cwd, inp));
-    let source_text: String = input_abs
-        .as_ref()
-        .map(|p| std::fs::read_to_string(p).unwrap_or_default())
-        .unwrap_or_default();
+    let source_text: String = match &stdin_source {
+        Some(text) => text.clone(),
+        None => input_abs
+            .as_ref()
+            .map(|p| std::fs::read_to_string(p).unwrap_or_default())
+            .unwrap_or_default(),
+    };
 
     // Pathless `--extern <name>` bindings resolve against
     // the registry, the way the compiler's locator resolves
@@ -3067,7 +3114,7 @@ pub(crate) fn tool_run(
             tail.push(tok.clone());
         }
         let (code, _stdout, stderr) =
-            run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs)?;
+            run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs, None)?;
         let text = child_stream(&stderr);
         return Ok(if code == 0 {
             sparagmos_interp::ToolRunOutcome {
@@ -3129,7 +3176,7 @@ pub(crate) fn tool_run(
             tail.push(tok.clone());
         }
         let (code, _stdout, stderr) =
-            run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs)?;
+            run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs, None)?;
         if code != 0 {
             return Ok(sparagmos_interp::ToolRunOutcome {
                 exit_code: if code == 101 { 101 } else { 1 },
@@ -3360,7 +3407,7 @@ pub(crate) fn tool_run(
         && emits.iter().all(|(kind, _)| kind == "dep-info");
 
     let (code, stdout, stderr) =
-        run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs)?;
+        run_convert_subprocess(exe, &tail, &cwd, request.env_clear, &request.envs, None)?;
 
     // The verdict: exit 0 only when the target crate converted
     // with nothing skipped. The report's target-crate line is
@@ -3400,6 +3447,7 @@ pub(crate) fn tool_run(
                 &cwd,
                 request.env_clear,
                 &request.envs,
+                None,
             ) {
                 if verdict_code == 0 {
                     // The dep-info file is the invocation's
@@ -3730,6 +3778,7 @@ fn record_shim_verdict(rustc: &str, rest: &[String]) {
         cwd: Some(cwd.as_os_str().as_encoded_bytes().to_vec()),
         resolved_program: None,
         output_captured: false,
+        stdin: None,
     };
     let registry = ToolRegistry::default();
     let exe = std::env::current_exe().unwrap_or_default();
@@ -4103,6 +4152,7 @@ pub(crate) fn rustdoc_run(
         false,
         &[],
         RUSTDOC_RUN_TIMEOUT,
+        request.stdin.as_deref(),
     );
     let guest_stderr = std::fs::read(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_file(&stderr_path);
@@ -4473,6 +4523,7 @@ pub(crate) fn artifact_run(
         &artifact.build_cwd,
         artifact.compile_env_clear,
         &artifact.compile_envs,
+        request.stdin.as_deref(),
     );
     let guest_stderr = std::fs::read(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_file(&stderr_path);
@@ -4642,7 +4693,7 @@ pub(crate) fn self_run(
     };
     let start_dir = std::env::current_dir()
         .map_err(|e| format!("self spawn: no working directory: {e}"))?;
-    let outcome = run_convert_subprocess(exe, &tail, &start_dir, false, &[]);
+    let outcome = run_convert_subprocess(exe, &tail, &start_dir, false, &[], request.stdin.as_deref());
     let guest_stderr = std::fs::read(&stderr_path).unwrap_or_default();
     let _ = std::fs::remove_file(&stderr_path);
     let _ = std::fs::remove_file(&env_path);

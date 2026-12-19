@@ -14968,3 +14968,40 @@ loop_sum_s: 323 331 351 326 327
 matmul_kernel_s: 332 334 331 329 337
 vec_push_sum_s: 789 795 796 798 785
 string_concat_s: 302 301 296 295 295
+
+
+## 2026-12-19 — pass 153 (a spawn of a tool-intercepted program is served as a deferred tool child)
+
+The process model answers `Command::spawn` of a program
+the tool interception claims by name with a `Child`
+handle over real host pipes; the invocation itself is
+deferred to the first observation of the child's end and
+runs over the stdin bytes the guest fed the child, which
+the request now carries (`ToolRunRequest::stdin`), and a
+`-` input materialises as `rust_out.rs` in the
+invocation's own directory. The change is on the
+process/tool path, not the interpreter's hot loops, and
+no kernel movement is claimed. Its measured effect is on
+the run-make recipe path: three of the nine spawn-decline
+records (clear-error-blank-output, compile-stdin,
+llvm-outputs) now pass, five more advance past the spawn
+to later stops, and libtest-junit stays at the decline
+(its first spawn is an unclaimed host program).
+
+| kernel | legacy ea7df229 | pass 150 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 11.95 s | 12.13 s | 2.03x |
+| matmul_kernel | 5.350 s | 10.20 s | 10.40 s | 1.94x |
+| loop_sum_s | 0.189 s | 0.32 s | 0.32 s | 1.71x |
+| matmul_kernel_s | 0.201 s | 0.33 s | 0.33 s | 1.64x |
+| vec_push_sum_s | 0.279 s | 0.80 s | 0.79 s | 2.81x |
+| string_concat_s | 0.267 s | 0.30 s | 0.30 s | 1.11x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12272 12126 12094
+matmul_kernel: 10402 10398 10183
+loop_sum_s: 324 375 323 321 322
+matmul_kernel_s: 327 357 330 326 331
+vec_push_sum_s: 790 787 782 785 779
+string_concat_s: 302 295 306 295 297
