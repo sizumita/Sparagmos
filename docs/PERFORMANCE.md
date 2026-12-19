@@ -15287,3 +15287,53 @@ loop_sum_s: 328 319 318 318 320
 matmul_kernel_s: 330 321 322 321 323
 vec_push_sum_s: 809 785 792 789 791
 string_concat_s: 302 303 294 294 293
+
+## 2026-12-19 — pass 159 (tool-child stdin: join the drain thread at the settling observation)
+
+A correctness fix in the process model, with no
+performance intent. A deferred tool child's
+(PR #1342) piped stdin is collected by a drain
+thread on the pipe's read end; the observation
+that settles the invocation snapshotted the
+collected bytes without joining that thread, so
+under host load the snapshot could settle a
+truncated -- for a short write, empty -- input,
+and the materialised `rust_out.rs` then failed
+with E0601 (`main` function not found): the
+failure tests/run-make/llvm-outputs showed in
+official runs 50464442849 and 50485128307 at
+head a6f5b0f5, and passed on code-identical
+c73aa6a0 in run 50488359039. The settling
+observation now joins the drain thread once the
+last write end has closed, the discipline the
+process-host children already keep for their
+drains (`child_pump_drains`). PR #1343's Drain
+step is not involved: on gpu-3070 the record
+failed under CPU load at both c978caae and the
+a6f5b0f5 code (3/3 at full load; 3 of 5 runs at
+partial load, each head) and passes with this
+fix under the same loads (5/5, then 3/3).
+
+End-to-end driver runs (`sparagmos-driver run`,
+release, gpu-3070; large kernels median of 3,
+small median of 5), measured directly with the
+release driver. The kernels do not exercise the
+tool-child path; no kernel movement is claimed.
+
+| kernel | legacy ea7df229 | pass 155 | this pass | vs legacy |
+|---|---|---|---|---|
+| loop_sum | 5.983 s | 12.43 s | 12.31 s | 2.06x |
+| matmul_kernel | 5.350 s | 11.03 s | 10.21 s | 1.91x |
+| loop_sum_s | 0.189 s | 0.33 s | 0.32 s | 1.71x |
+| matmul_kernel_s | 0.201 s | 0.34 s | 0.33 s | 1.65x |
+| vec_push_sum_s | 0.279 s | 0.81 s | 0.81 s | 2.89x |
+| string_concat_s | 0.267 s | 0.29 s | 0.30 s | 1.13x |
+
+vec_push_sum_s remains above the gate, the
+standing performance debt, unchanged in kind.
+loop_sum: 12314 12153 12418
+matmul_kernel: 10210 10231 10095
+loop_sum_s: 324 325 322 323 324
+matmul_kernel_s: 328 336 336 332 332
+vec_push_sum_s: 804 813 806 792 812
+string_concat_s: 301 299 302 295 317

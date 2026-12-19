@@ -793,7 +793,11 @@ impl<'a> Interpreter<'a> {
     /// input complete (see `tool_child_observe`), over the
     /// bytes the guest writes to the child's stdin in the
     /// meantime, collected by a drain thread on the pipe's
-    /// read end. `None` when no interception is configured
+    /// read end. The thread's handle is kept in the child
+    /// state: the settling observation joins it once the
+    /// last write end has closed, so the collected input
+    /// is complete there. `None` when no interception is
+    /// configured
     /// or none answers for this program (the caller keeps
     /// the standing answer).
     pub(super) fn tool_spawn(
@@ -823,12 +827,13 @@ impl<'a> Interpreter<'a> {
             std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut stdin_source = None;
         let mut stdin_file = None;
+        let mut stdin_drain = None;
         match state.stdin_stdio {
             Some(crate::interp::StdioConfig::Piped) => {
                 let (reader, writer) = tool_pipe_pair()?;
                 let collected = input.clone();
                 let mut reader = reader;
-                std::thread::spawn(move || {
+                stdin_drain = Some(std::thread::spawn(move || {
                     use std::io::Read as _;
                     let mut chunk = [0u8; 8192];
                     loop {
@@ -840,7 +845,7 @@ impl<'a> Interpreter<'a> {
                                 .extend_from_slice(&chunk[..n]),
                         }
                     }
-                });
+                }));
                 stdin_file = Some(self.register_file(writer));
             }
             Some(crate::interp::StdioConfig::File(_)) => {
@@ -902,6 +907,7 @@ impl<'a> Interpreter<'a> {
                 stdin_piped: state.stdin_stdio
                     == Some(crate::interp::StdioConfig::Piped),
                 input,
+                stdin_drain,
                 stdin_source,
                 stdout_write,
                 stderr_write,
@@ -940,17 +946,14 @@ impl<'a> Interpreter<'a> {
         id: u64,
         block: bool,
     ) -> InterpResult<bool> {
-        let Some((command, piped_input, complete)) = self
+        let Some((command, stdin_piped, complete)) = self
             .with_child(id, |state| {
                 let tool = state.tool.as_ref()?;
-                let piped_input = tool
-                    .stdin_piped
-                    .then(|| tool.input.lock().unwrap().clone());
                 let complete = match state.stdin_file {
                     None => true,
                     Some(file) => !self.has_file(file),
                 };
-                Some((tool.command.clone(), piped_input, complete))
+                Some((tool.command.clone(), tool.stdin_piped, complete))
             })
             .flatten()
         else {
@@ -959,23 +962,50 @@ impl<'a> Interpreter<'a> {
         if !block && !complete {
             return Ok(false);
         }
-        // A file-wired stdin is read at the observation,
-        // from the duplicate taken at spawn.
-        let stdin = match piped_input {
-            Some(bytes) => Some(bytes),
-            None => {
-                let source = self
-                    .with_child(id, |state| {
-                        state.tool.as_mut()?.stdin_source.take()
-                    })
-                    .flatten();
-                source.map(|mut file| {
-                    use std::io::Read as _;
-                    let mut buf = Vec::new();
-                    let _ = file.read_to_end(&mut buf);
-                    buf
+        // The input settles at this observation. Once the
+        // last write end has closed, the drain thread sees
+        // the pipe's end and finishes: join it before
+        // reading the collected bytes, so the snapshot
+        // cannot race bytes the thread has not yet read
+        // out of the pipe (a snapshot that loses that race
+        // settles a truncated input -- an empty one, for a
+        // short write). A blocking observation with a
+        // write end still open settles for the bytes
+        // collected so far instead, as documented above;
+        // the thread is left to finish on its own there.
+        if complete {
+            let drain = self
+                .with_child(id, |state| {
+                    state.tool.as_mut()?.stdin_drain.take()
                 })
+                .flatten();
+            if let Some(drain) = drain {
+                let _ = drain.join();
             }
+        }
+        // A piped stdin is the collected pipe bytes; a
+        // file-wired stdin is read at the observation,
+        // from the duplicate taken at spawn.
+        let stdin = if stdin_piped {
+            Some(
+                self.with_child(id, |state| -> Option<Vec<u8>> {
+                    Some(state.tool.as_ref()?.input.lock().unwrap().clone())
+                })
+                .flatten()
+                .unwrap_or_default(),
+            )
+        } else {
+            let source = self
+                .with_child(id, |state| {
+                    state.tool.as_mut()?.stdin_source.take()
+                })
+                .flatten();
+            source.map(|mut file| {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                let _ = file.read_to_end(&mut buf);
+                buf
+            })
         };
         let outcome = match tool_outcome(
             self.tool_interception(),
