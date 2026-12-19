@@ -3600,6 +3600,135 @@ pub(crate) fn tool_run(
     if let Some(failure) = output_filename_failure(&input, &input_abs, &outputs) {
         return Ok(failure);
     }
+    // The artifacts the writes below create are zero-length
+    // placeholders: their bytes are never what a later step
+    // consumes -- an execution is served from the registry
+    // record, and a later binding rebuilds the recorded
+    // source -- with one exception. A recipe may read an
+    // artifact's bytes as data, above all an object
+    // inspection (the `object` crate over a produced library,
+    // binary or object emit), and a placeholder is not a
+    // parseable object at all, so every such inspection
+    // stops at the parse where the real compiler's artifact
+    // would have been judged on its true contents. An
+    // invocation whose products are of the kinds such an
+    // inspection reads -- a link product other than an rlib
+    // or a proc-macro (the two kinds whose bytes only the
+    // registry serves), or an object/text emit -- is
+    // therefore also served by a real-compiler run over its
+    // rebuilt dependency closure (see `link_stage_run`),
+    // whose real files take the placeholders' place in the
+    // writes below. The conversion outcome above stays the
+    // invocation's verdict: the real run's streams and exit
+    // code are discarded, and where the real run fails the
+    // placeholders stand exactly as they would have without
+    // it. The planned outputs are removed first, so a file
+    // standing at a planned path afterwards is the real
+    // run's own, never an earlier build's; the dep-info
+    // write below still overwrites any dep-info the real
+    // run produced, as the dep-info the interception serves
+    // is its own.
+    let materialized = {
+        let inspected_kind = link_output
+            && types.iter().any(|ty| {
+                matches!(
+                    ty.as_str(),
+                    "bin" | "cdylib" | "dylib" | "sdylib" | "staticlib"
+                )
+            });
+        let inspected_emit = !outputs.text.is_empty();
+        if (inspected_kind || inspected_emit) && registry.get(&input_abs).is_none() {
+            for path in outputs
+                .link
+                .iter()
+                .chain(outputs.metadata.iter())
+                .chain(outputs.text.iter())
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            for (path, ty) in outputs.link.iter().zip(types.iter()) {
+                if ty == "sdylib" {
+                    let _ = std::fs::remove_file(sdylib_interface_path(path));
+                }
+            }
+            // The real run re-applies the crate name itself,
+            // in its underscored spelling: left to name an
+            // emit from that, the compiler writes it under
+            // the crate name where the plan names it from
+            // the output stem (see `tool_outputs_plan`), and
+            // a stray crate-named file would stand beside
+            // the planned one. Each emit the guest spelled
+            // without a path is therefore given the path the
+            // plan computed for it, consumed in the plan's
+            // own order over the text outputs.
+            let placed_emits: Vec<(String, Option<String>)> = {
+                let mut text_iter = outputs.text.iter();
+                let mut planned: std::collections::HashMap<
+                    usize,
+                    &std::path::PathBuf,
+                > = std::collections::HashMap::new();
+                for kind in ["llvm-ir", "llvm-bc", "asm", "obj"] {
+                    for (idx, (k, _)) in emits.iter().enumerate() {
+                        if k == kind {
+                            if let Some(p) = text_iter.next() {
+                                planned.insert(idx, p);
+                            }
+                        }
+                    }
+                }
+                emits
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (kind, path))| {
+                        let placed = if path.is_some() {
+                            path.clone()
+                        } else if let Some(p) = planned.get(&idx) {
+                            Some(p.display().to_string())
+                        } else {
+                            match kind.as_str() {
+                                "mir" => outputs
+                                    .mir
+                                    .as_ref()
+                                    .map(|p| p.display().to_string()),
+                                "metadata" => outputs
+                                    .metadata
+                                    .as_ref()
+                                    .map(|p| p.display().to_string()),
+                                "dep-info" => outputs
+                                    .dep_info
+                                    .as_ref()
+                                    .map(|p| p.display().to_string()),
+                                _ => None,
+                            }
+                        };
+                        (kind.clone(), placed)
+                    })
+                    .collect()
+            };
+            match link_stage_run(
+                registry,
+                request,
+                &cwd,
+                &input_abs,
+                &Some(edition.clone()),
+                &Some(crate_name.clone()),
+                &sysroot,
+                &forward,
+                &aux,
+                &aux_pins,
+                &top_level,
+                &out_dir,
+                &out_file,
+                &placed_emits,
+                true,
+            ) {
+                Ok(outcome) => outcome.exit_code == 0,
+                Err(_) => false,
+            }
+        } else {
+            false
+        }
+    };
     if let Some(p) = &outputs.dep_info {
         if let Err(e) = write_dep_info_emit(
             p,
@@ -3618,6 +3747,13 @@ pub(crate) fn tool_run(
     let mut write_failure: Option<sparagmos_interp::ToolRunOutcome> = None;
     let mut write_file = |path: &std::path::Path, spelled: &str, executable: bool| {
         if write_failure.is_some() {
+            return;
+        }
+        if materialized && path.exists() {
+            // The real-compiler run above produced this
+            // file: its bytes stand, not a placeholder (a
+            // binary it produced is executable already, as
+            // the compiler leaves it).
             return;
         }
         if let Err(e) = std::fs::write(path, b"") {
