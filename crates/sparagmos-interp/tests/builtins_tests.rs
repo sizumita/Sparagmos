@@ -4530,6 +4530,7 @@ fn intrinsic_size_of_val_and_align_of_val_use_the_pointee_layout() {
 
 const ARITH_OFFSET: mir::DefId = mir::DefId::new(0, 515);
 const PTR_OFFSET_FROM_UNSIGNED: mir::DefId = mir::DefId::new(0, 516);
+const PTR_OFFSET_FROM: mir::DefId = mir::DefId::new(0, 518);
 const COMPARE_BYTES: mir::DefId = mir::DefId::new(0, 517);
 
 fn names_ds4() -> HashMap<mir::DefId, String> {
@@ -4540,6 +4541,11 @@ fn names_ds4() -> HashMap<mir::DefId, String> {
             PTR_OFFSET_FROM_UNSIGNED,
             "std::intrinsics::ptr_offset_from_unsigned".to_string(),
         ),
+        (
+            PTR_OFFSET_FROM,
+            "std::intrinsics::ptr_offset_from".to_string(),
+        ),
+        (PTR_NULL, "std::ptr::null".to_string()),
         (COMPARE_BYTES, "std::intrinsics::compare_bytes".to_string()),
     ]);
     names
@@ -4684,6 +4690,115 @@ fn ptr_offset_from_unsigned_measures_the_element_distance() {
     );
     let value = interpret_mir(&program_ds4(body), "main", vec![]).expect("run");
     assert_eq!(value, Value::Uint(2));
+}
+
+#[test]
+fn ptr_offset_from_across_locals_uses_the_address_difference() {
+    // fn main() -> isize {
+    //   let a = [10, 20, 30, 40, 50];
+    //   let b = [60, 70, 80, 90, 100];
+    //   return ptr_offset_from(&b, &a);
+    // }
+    // The two arrays are different locals, so their pointers
+    // share no base reading; the distance is the difference
+    // of the addresses the model assigns their slots, which
+    // is nonzero and negates when the operands swap.
+    let arr_ty = mir::Ty::Array(Box::new(u32_ty()), mir::ArrayLen::Known(5));
+    let build = |swap: bool| {
+        let (x, y) = if swap { (3, 4) } else { (4, 3) };
+        mir::Body::new(
+            decls(&[
+                mir::Ty::Int(mir::IntTy::Isize),
+                arr_ty.clone(),
+                arr_ty.clone(),
+                ref_ty(u32_ty(), false),
+                ref_ty(u32_ty(), false),
+            ]),
+            0,
+            vec![
+                block(
+                    vec![
+                        assign(
+                            place(1),
+                            mir::Rvalue::Use(const_u32_tuple(&[10, 20, 30, 40, 50])),
+                        ),
+                        assign(
+                            place(2),
+                            mir::Rvalue::Use(const_u32_tuple(&[60, 70, 80, 90, 100])),
+                        ),
+                        assign(place(3), ref_rvalue(1, false)),
+                        assign(place(4), ref_rvalue(2, false)),
+                    ],
+                    call(
+                        fndef(PTR_OFFSET_FROM, vec![u32_ty()]),
+                        vec![mir::Operand::Copy(place(x)), mir::Operand::Copy(place(y))],
+                        0,
+                        1,
+                    ),
+                ),
+                block(vec![], ret()),
+            ],
+        )
+    };
+    let forward =
+        interpret_mir(&program_ds4(build(false)), "main", vec![]).expect("run");
+    let backward =
+        interpret_mir(&program_ds4(build(true)), "main", vec![]).expect("run");
+    match (forward, backward) {
+        (Value::Int(d), Value::Int(e)) => {
+            assert_ne!(d, 0, "distinct locals have distinct addresses");
+            assert_eq!(d, -e, "the distance negates with the operands");
+        }
+        other => panic!("expected two integer distances, got {other:?}"),
+    }
+}
+
+#[test]
+fn ptr_offset_from_a_null_operand_is_not_served() {
+    // fn main() -> isize {
+    //   let a = [10, 20, 30];
+    //   return ptr_offset_from(&a, ptr::null::<u32>());
+    // }
+    // The null operand denotes no storage: resolving its
+    // target is the guest memory fault, so the call errors
+    // rather than returning an address difference against 0.
+    let arr_ty = mir::Ty::Array(Box::new(u32_ty()), mir::ArrayLen::Known(3));
+    let ptr_ty = mir::Ty::RawPtr(Box::new(u32_ty()), mir::Mutability::Not);
+    let body = mir::Body::new(
+        decls(&[
+            mir::Ty::Int(mir::IntTy::Isize),
+            arr_ty,
+            ref_ty(u32_ty(), false),
+            ptr_ty,
+        ]),
+        0,
+        vec![
+            block(
+                vec![
+                    assign(
+                        place(1),
+                        mir::Rvalue::Use(const_u32_tuple(&[10, 20, 30])),
+                    ),
+                    assign(place(2), ref_rvalue(1, false)),
+                ],
+                call(fndef(PTR_NULL, vec![u32_ty()]), vec![], 3, 1),
+            ),
+            block(
+                vec![],
+                call(
+                    fndef(PTR_OFFSET_FROM, vec![u32_ty()]),
+                    vec![mir::Operand::Copy(place(2)), mir::Operand::Copy(place(3))],
+                    0,
+                    2,
+                ),
+            ),
+            block(vec![], ret()),
+        ],
+    );
+    assert!(
+        interpret_mir(&program_ds4(body), "main", vec![]).is_err(),
+        "a distance from the null pointer must not be served"
+    );
 }
 
 #[test]

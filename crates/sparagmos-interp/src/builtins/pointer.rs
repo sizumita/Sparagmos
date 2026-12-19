@@ -7,7 +7,7 @@ use crate::interp::{
     Frame, Interpreter, Resolved,
 };
 use crate::ir::Ty;
-use crate::value::{RefProj, Value};
+use crate::value::{RefProj, RefTarget, Value};
 
 use super::*;
 
@@ -327,6 +327,51 @@ fn value_fingerprint(value: &Value) -> u64 {
             }),
             _ => None,
         })
+    }
+
+    /// The signed distance, in elements of the pointee type
+    /// the generic arguments name, between two pointer values
+    /// whose targets share no base reading ([`Self::pointer_distance`]
+    /// declined): the difference of the addresses the model's
+    /// canonical address derivation assigns them
+    /// ([`Interpreter::pointer_address`]), the same addresses
+    /// pointer-to-integer casts and pointer ordering already
+    /// expose. Guest addresses are addresses in the guest
+    /// memory substrate, so the difference is the arithmetic
+    /// the native execution performs for any two pointers the
+    /// guest forms, including pointers into different
+    /// allocations (libtest and the teddy mask builders measure
+    /// such pairs). `None` -- the caller's decline stands --
+    /// when either value has no derivable address, when either
+    /// denotes the null pointer (null names no storage, so a
+    /// distance to or from it is not an address difference),
+    /// when the element type has no recorded nonzero size, or
+    /// when the byte difference is not a whole number of
+    /// elements.
+    pub(super) fn pointer_address_distance(
+        &self,
+        frames: &[Frame],
+        x: &Value,
+        y: &Value,
+        generic_args: &[String],
+    ) -> Option<i128> {
+        if matches!(x, Value::Ref(RefTarget::Null))
+            || matches!(y, Value::Ref(RefTarget::Null))
+        {
+            return None;
+        }
+        let tag = generic_args.first().map(String::as_str).unwrap_or("");
+        let size = self
+            .layout_of(tag)
+            .map(|(size, _)| size)
+            .filter(|size| *size > 0)? as i128;
+        let a = self.pointer_address(frames, x, None)?;
+        let b = self.pointer_address(frames, y, None)?;
+        let bytes = (a as i128).wrapping_sub(b as i128);
+        if bytes % size != 0 {
+            return None;
+        }
+        Some(bytes / size)
     }
 
     /// The slot size, in bytes, of the sequence a place or

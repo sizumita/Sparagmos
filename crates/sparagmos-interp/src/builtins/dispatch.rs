@@ -11992,7 +11992,22 @@ impl<'a> Interpreter<'a> {
                     _ => {
                         let x = self.deref_value(frames, &vals[0])?;
                         let y = self.deref_value(frames, &vals[1])?;
-                        self.pointer_distance(frames, &x, &y, generic_args)?
+                        match self.pointer_distance(frames, &x, &y, generic_args)? {
+                            Some(d) => Some(d),
+                            // The two targets share no base
+                            // reading, but both may still carry
+                            // canonical addresses: their distance
+                            // is then the address difference the
+                            // guest's own address arithmetic
+                            // observes (see
+                            // `pointer_address_distance`).
+                            None => self.pointer_address_distance(
+                                frames,
+                                &vals[0],
+                                &vals[1],
+                                generic_args,
+                            ),
+                        }
                     }
                 };
                 match d {
