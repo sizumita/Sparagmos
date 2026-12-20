@@ -1140,7 +1140,8 @@ fn lldb_hex_format_registration_renders_an_i8_in_hex() {
 fn lldb_static_print_names_the_variable_in_its_typed_line() {
     // lldb's `(Type) name = value` head line for a static
     // printed by path: the checks that name the variable
-    // anchor on it.
+    // anchor on it. The type takes the C name lldb gives a
+    // bare scalar (`i64` as `long`), as it does for a local.
     let mut s = session(static_program());
     let run = s.run_script(
         vec![print("test::COUNTER"), DebugCommand::Run],
@@ -1150,7 +1151,7 @@ fn lldb_static_print_names_the_variable_in_its_typed_line() {
     assert!(
         run.transcript
             .iter()
-            .any(|l| l == "(i64) test::COUNTER = 7"),
+            .any(|l| l == "(long) test::COUNTER = 7"),
         "transcript: {:?}",
         run.transcript
     );

@@ -431,6 +431,9 @@ pub(super) fn desc_type_name(desc: &Desc) -> Option<String> {
         Desc::RefMut(inner) => format!("&mut {}", desc_type_name(inner)?),
         Desc::PtrConst(inner) => format!("*const {}", desc_type_name(inner)?),
         Desc::PtrMut(inner) => format!("*mut {}", desc_type_name(inner)?),
+        Desc::UnsafeBinder(inner) => {
+            format!("unsafe {}", desc_type_name(inner)?)
+        }
         Desc::Adt(tag) => dwarf_type_name(tag),
         Desc::Closure(name) | Desc::Coroutine(name) => {
             closure_env_name(name)

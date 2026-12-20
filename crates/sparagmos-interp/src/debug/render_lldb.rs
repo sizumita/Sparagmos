@@ -641,8 +641,10 @@ pub(super) fn render_lldb_lines(
 /// An ADT instance tag as lldb renders the type in its
 /// `(Type) name = value` output: scalar generic arguments take
 /// the C names of the scalar types (`i32` as `int`, `f64` as
-/// `double`), nested closing brackets are separated by a space
-/// (`> >`), and tuple arguments keep their Rust spelling.
+/// `double`), and so does a bare scalar type (a `u32` variable
+/// renders `(unsigned int)`), nested closing brackets are
+/// separated by a space (`> >`), and tuple arguments keep
+/// their Rust spelling.
 pub(super) fn lldb_type_name(tag: &str) -> String {
     fn scalar_name(word: &str) -> &str {
         match word {
@@ -660,6 +662,13 @@ pub(super) fn lldb_type_name(tag: &str) -> String {
             "f64" => "double",
             _ => word,
         }
+    }
+    // A bare scalar type: the whole name is the scalar, and
+    // lldb names it with the C name, as it does for a scalar
+    // generic argument below.
+    let whole = scalar_name(tag);
+    if whole != tag {
+        return whole.to_string();
     }
     let bytes = tag.as_bytes();
     let mut out = String::with_capacity(tag.len());

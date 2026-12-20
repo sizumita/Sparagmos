@@ -280,3 +280,63 @@ fn debug_mode_printf_sizeof_and_fnptr_whatis() {
         "fn-pointer whatis missing: {stdout}"
     );
 }
+
+#[test]
+fn debug_mode_breakpoint_outside_every_function_does_not_bind() {
+    // A native debugger (gdb 16's linespec rule, which the
+    // debuginfo suite's multiline-calls record pins through
+    // its `min-gdb-version: 16.0`) sets no breakpoint for a
+    // line outside every function's attributed line range --
+    // a header line, a gap between functions -- instead of
+    // sliding it into the next function. Line 1 of the chain
+    // fixture is the `struct Foo;` header: with a breakpoint
+    // requested there as well as in `baz`, the session must
+    // stop first in `baz`, and `up` must show the `.baz()`
+    // segment line, not stop in `bar` on the way.
+    let dir = temp_dir("debug-bp-outside");
+    let src = fixture(&dir, "multiline_chain.rs", DEBUG_MULTILINE_CHAIN_SRC);
+    let out = debug_driver(&dir, &src, "break 1\nbreak 8\nrun\nup\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "debug session failed: {stdout}");
+    assert!(
+        stdout.contains("15\t        .baz();"),
+        "`up` from the first stop did not show the `.baz()` line: {stdout}"
+    );
+    assert!(
+        !stdout.contains("14\t    f.bar()"),
+        "the header-line breakpoint bound inside `bar`: {stdout}"
+    );
+}
+
+const DEBUG_BP_SNAP_SRC: &str = r#"fn main() {
+    foo();
+    // A line with no code of its own, inside the function.
+    bar();
+    zzz();
+}
+fn foo() {}
+fn bar() {}
+fn zzz() {}
+"#;
+
+#[test]
+fn debug_mode_breakpoint_snaps_forward_within_the_function() {
+    // The other half of the linespec rule: a line inside a
+    // function's range that carries no code of its own (the
+    // comment line here) binds at the function's next code
+    // line, not at the requested line and not in a later
+    // function.
+    let dir = temp_dir("debug-bp-snap");
+    let src = fixture(&dir, "bp_snap.rs", DEBUG_BP_SNAP_SRC);
+    let out = debug_driver(&dir, &src, "break 3\nrun\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "debug session failed: {stdout}");
+    assert!(
+        stdout.contains("4\t    bar();"),
+        "breakpoint did not snap to the next code line: {stdout}"
+    );
+    assert!(
+        !stdout.contains("2\t    foo();"),
+        "breakpoint bound before the requested line: {stdout}"
+    );
+}

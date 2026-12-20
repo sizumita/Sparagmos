@@ -99,7 +99,8 @@ pub(crate) fn ty_mentions_param_len(ty: &sm::Ty) -> bool {
         sm::Ty::Slice(elem)
         | sm::Ty::RawPtr(elem, _)
         | sm::Ty::Ref(_, elem, _)
-        | sm::Ty::Pat(elem, _) => ty_mentions_param_len(elem),
+        | sm::Ty::Pat(elem, _)
+        | sm::Ty::UnsafeBinder(elem) => ty_mentions_param_len(elem),
         sm::Ty::FnPtr(sig) => {
             sig.inputs.iter().any(ty_mentions_param_len)
                 || ty_mentions_param_len(&sig.output)
@@ -122,7 +123,8 @@ pub(crate) fn ty_mentions_alias(ty: &sm::Ty) -> bool {
         | sm::Ty::Slice(elem)
         | sm::Ty::RawPtr(elem, _)
         | sm::Ty::Ref(_, elem, _)
-        | sm::Ty::Pat(elem, _) => ty_mentions_alias(elem),
+        | sm::Ty::Pat(elem, _)
+        | sm::Ty::UnsafeBinder(elem) => ty_mentions_alias(elem),
         sm::Ty::FnPtr(sig) => {
             sig.inputs.iter().any(ty_mentions_alias) || ty_mentions_alias(&sig.output)
         }

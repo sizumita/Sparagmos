@@ -13,7 +13,10 @@ fn debug_mode_lldb_unsigned_format_masks_to_type_width() {
     // An lldb unsigned format registration renders the
     // unsigned reading of the value's stored bytes: an
     // `i8` holding -1 prints as 255, not as the 128-bit
-    // sign-extension of the interpreter's scalar.
+    // sign-extension of the interpreter's scalar. (The
+    // head line names the type the way lldb does -- a bare
+    // scalar takes its C name, `i8` as `signed char`; see
+    // `debug_mode_lldb_bare_scalar_takes_the_c_name`.)
     let dir = temp_dir("debug-lldb-unsigned");
     let src = fixture(&dir, "lldb_unsigned.rs", DEBUG_LLDB_UNSIGNED_SRC);
     let out = debug_driver_lldb(
@@ -24,7 +27,7 @@ fn debug_mode_lldb_unsigned_format_masks_to_type_width() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "debug session failed: {stdout}");
     assert!(
-        stdout.contains("(i8) b = 255"),
+        stdout.contains("(signed char) b = 255"),
         "unsigned format must mask to the i8 width: {stdout}"
     );
     assert!(
@@ -141,7 +144,7 @@ fn debug_mode_lldb_command_formats_are_honored() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "debug session failed: {stdout}");
-    for want in ["(i8) b = 255", "(char) c = 97", "(i8) b = -1"] {
+    for want in ["(signed char) b = 255", "(char) c = 97", "(signed char) b = -1"] {
         assert!(
             stdout.contains(want),
             "missing `{want}` in debug transcript: {stdout}"

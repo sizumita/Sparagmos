@@ -415,6 +415,9 @@ pub(super) fn subst_ty(ty: &mir::Ty, args: &[mir::Ty]) -> mir::Ty {
         mir::Ty::RawPtr(t, m) => mir::Ty::RawPtr(Box::new(subst_ty(t, args)), *m),
         mir::Ty::Slice(t) => mir::Ty::Slice(Box::new(subst_ty(t, args))),
         mir::Ty::Pat(t, pat) => mir::Ty::Pat(Box::new(subst_ty(t, args)), pat.clone()),
+        mir::Ty::UnsafeBinder(t) => {
+            mir::Ty::UnsafeBinder(Box::new(subst_ty(t, args)))
+        }
         mir::Ty::Alias(k, d, a) => {
             mir::Ty::Alias(*k, *d, a.iter().map(|t| subst_ty(t, args)).collect())
         }
@@ -664,7 +667,7 @@ fn operand_place_ty(body: &mir::Body, place: &mir::Place) -> Option<mir::Ty> {
     for elem in &place.projection {
         // A pattern type is its base type for every
         // projection step.
-        while let mir::Ty::Pat(inner, _) = ty {
+        while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = ty {
             ty = *inner;
         }
         ty = match elem {

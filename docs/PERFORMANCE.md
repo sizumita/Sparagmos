@@ -15931,3 +15931,74 @@ materialize` 3/0, `driver_dep_graph_verdicts` 6/0.
 No kernel movement is claimed: the change is in the
 driver's tool interception, and no bench table is
 appended.
+## 2026-12-20 — pass 169 (debugger output: unsafe-binder type names, in-function breakpoint snapping, lldb C names for bare scalars)
+
+The harness survey's A9 debugger-output family, counted
+3. A membership correction first: the three records are
+debuginfo-suite records of exec-debugger nature, not
+run-make procedure records — tests/debuginfo/multiline-
+calls, tests/debuginfo/unsafe-binders and tests/debuginfo/
+captured-fields-2, all failing in the `debugger output
+mismatch` bucket. Three distinct mechanisms, one per
+record:
+
+- Breakpoint lines resolve inside the function they
+  belong to. A `#break` directive line is itself a
+  breakpoint request (compiletest counts any line carrying
+  the marker), and the resolver used to snap a requested
+  line forward to the next code line of ANY body, so a
+  marker on a directive line above a function bound inside
+  the wrong function and the stop listing named the wrong
+  source line. The resolver now keeps, per body and file,
+  the span of every recorded position and snaps only to a
+  code line of the same body inside that span; a line
+  outside every function's span does not bind, matching
+  the reference debugger (gdb 16: "No compiled code for
+  line 7 in file ...").
+- Unsafe-binder types keep their identity. Conversion
+  used to erase `unsafe_binder` types to the wrapped
+  type, so every debugger type query dropped the
+  qualifier (`type = &i32` for a binder over a reference).
+  The type is now a transparent wrapper end to end —
+  `Ty::UnsafeBinder` in the MIR model, produced by the
+  driver per binder layer, peeled by the interpreter's
+  layout and cast paths, and named `unsafe <inner>` by the
+  one tag rendering — so `whatis` answers `type = unsafe
+  &i32`, `type = unsafe i32`, `type = unsafe (&i32, &i32)`
+  and `type = unsafe *const i32`, while values print
+  exactly as the wrapped type's.
+- lldb's head line gives a bare scalar its C name. The
+  C-name mapping (`u32` as `unsigned int`, `i32` as `int`)
+  used to apply only inside generic arguments; a bare
+  scalar tag passed through, rendering `(u32)` where lldb
+  renders `(unsigned int)`. The whole-tag case now takes
+  the same mapping — composites keep their Rust spellings,
+  as the suite's own lldb checks show. A real lldb 18
+  probe over rustc 1.100.0 output confirms the table,
+  statics included (`(long) probe::COUNTER`).
+
+Under the official stage runner (official per-record
+limits), multiline-calls and unsafe-binders pass.
+captured-fields-2's only revision is msvc, so its official
+verdict comes from the windows-msvc shard; its two lldb
+lines are served exactly — `(unsigned int)
+my_ref__my_field1 = 11`, `(unsigned int) my_var__my_field2
+= 22` — in a direct session. A debuginfo-population A/B
+(170 records, baseline = official run 50598812768) shows
+the two gains and no pass lost among locally judgeable
+records (8 baseline passes are msvc-shard-only and not
+judgeable on this host).
+
+Batteries: `driver_run` debug_mode 53 passed / 0 failed
+(four new pins: binder `whatis` lines, a breakpoint
+outside every function not binding, a breakpoint snapping
+forward within its function, the lldb bare-scalar C name),
+`driver_run` tool_interception 42/0, interp `debug_tests`
+47/0. The driver workspace suite runs 3486 passed / 15
+failed; all 15 sit in the known host-drift families
+(dir_entry, fmt_fn_def_value, snapshot_len, tostring) and
+fail identically on pristine a491f6e1 in the same session.
+
+No kernel movement is claimed: the change is in the
+debugger surface and type conversion, and no bench table
+is appended.

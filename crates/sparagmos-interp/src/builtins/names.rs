@@ -414,6 +414,14 @@ fn ty_tag_impl(ty: &mir::Ty, names: &sparagmos_mir::FastMap<mir::DefId, String>,
                 out
             }
         }
+        T::UnsafeBinder(inner) => {
+            // The spelling the compiler's debug info gives a
+            // binder type: the `unsafe` qualifier ahead of the
+            // wrapped type's name, at every nesting level (a
+            // binder generic argument, a binder tuple element
+            // and a binder pointee all spell the same way).
+            format!("unsafe {}", nested(inner, names, full))
+        }
         T::Param(_, name) => name.clone(),
         T::Dynamic(bounds, ..) => {
             // The rendering the driver records in instance

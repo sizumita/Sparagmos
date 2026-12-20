@@ -37,8 +37,8 @@
 //! unrewritten body. This is a Stable MIR gap filled at the
 //! driver/conversion boundary, where this crate already reads
 //! the internal view for the questions Stable MIR cannot
-//! answer (see `unsafe_binder_inner_ty`); no other input path
-//! is created.
+//! answer (see `unsafe_binder_direct_inner_ty`); no other
+//! input path is created.
 
 use super::*;
 

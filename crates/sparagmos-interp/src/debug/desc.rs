@@ -45,6 +45,12 @@ pub(super) enum Desc {
     PtrConst(Box<Desc>),
     /// A raw mutable pointer (`*mut T`).
     PtrMut(Box<Desc>),
+    /// An unsafe binder type (`unsafe T`): the qualifier is
+    /// part of the type's name, which a type query reports,
+    /// and transparent at the value level -- value rendering
+    /// reads the wrapped descriptor (see
+    /// [`Desc::peel_binder`]).
+    UnsafeBinder(Box<Desc>),
     /// An ADT instance, by its rendered type tag (the key of the
     /// program's debug-shape table).
     Adt(String),
@@ -145,6 +151,20 @@ impl Desc {
             "!" => return Desc::Unknown,
             _ => {}
         }
+        if let Some(rest) = tag.strip_prefix("unsafe ") {
+            // An unsafe binder type (the `unsafe` qualifier
+            // `ty_tag` spells ahead of the wrapped type). A
+            // function pointer's own `unsafe` qualifier is not
+            // a binder: its continuation is the pointer's
+            // `fn(...)` (after any `extern` abi), and the two
+            // spellings cannot be told apart when a binder
+            // wraps a bare function pointer -- the tag names
+            // the function pointer form, as the compiler's
+            // name for it does.
+            if !rest.starts_with("fn") && !rest.starts_with("extern ") {
+                return Desc::UnsafeBinder(Box::new(Desc::from_tag(rest)));
+            }
+        }
         if let Some(rest) = tag.strip_prefix("&mut ") {
             return Desc::RefMut(Box::new(Desc::from_tag(rest)));
         }
@@ -187,6 +207,17 @@ impl Desc {
             return Desc::Unknown;
         }
         Desc::Adt(tag.to_string())
+    }
+
+    /// The descriptor with every unsafe-binder layer removed:
+    /// a binder is transparent at the value level, so value
+    /// rendering reads the wrapped type's descriptor; only a
+    /// type query names the binder (see `desc_type_name`).
+    pub(super) fn peel_binder(self) -> Desc {
+        match self {
+            Desc::UnsafeBinder(inner) => inner.peel_binder(),
+            other => other,
+        }
     }
 }
 
@@ -438,6 +469,11 @@ pub(super) fn field_desc(
     index: usize,
 ) -> Option<Desc> {
     match desc {
+        // A field of a binder-wrapped aggregate is a field of
+        // the wrapped aggregate; the field's own descriptor
+        // comes from the wrapped type's shape, binder on the
+        // field's type itself included.
+        Desc::UnsafeBinder(inner) => field_desc(interp, inner, value, index),
         Desc::Tuple(ts) => ts.get(index).cloned(),
         Desc::Array(elem, _) => Some((**elem).clone()),
         Desc::Adt(tag) => {

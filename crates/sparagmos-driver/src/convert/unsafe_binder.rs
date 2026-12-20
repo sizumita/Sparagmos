@@ -22,10 +22,12 @@
 //! ```
 //!
 //! The destination local of a wrap keeps its binder type,
-//! which the converter erases to the wrapped type (see
-//! `unsafe_binder_inner_ty`), and the operand's type is
-//! that same wrapped type, so the rewriting typechecks in
-//! the erased view. An unwrap projection likewise only
+//! which the converter keeps as the `sm::Ty::UnsafeBinder`
+//! wrapper around the wrapped type (see
+//! `unsafe_binder_direct_inner_ty`), and the operand's type
+//! is that same wrapped type, so the rewriting typechecks
+//! in the value-level view, where the wrapper reads as the
+//! wrapped type. An unwrap projection likewise only
 //! changes the place's type from the binder type to the
 //! wrapped type, which erasure already identifies.
 //!
@@ -39,7 +41,7 @@
 //! unerased body. This is a Stable MIR gap filled at the
 //! driver/conversion boundary, where this crate already
 //! reads the internal view for the questions Stable MIR
-//! cannot answer (see `unsafe_binder_inner_ty` and
+//! cannot answer (see `unsafe_binder_direct_inner_ty` and
 //! `tail_call_erased_body`); no other input path is created.
 
 use super::*;

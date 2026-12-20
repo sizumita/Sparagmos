@@ -122,12 +122,17 @@ impl Converter {
 
     pub fn ty(&mut self, ty: &rustc_public::ty::Ty) -> sm::Ty {
         let Some(kind) = guarded_ty_kind(ty) else {
-            // An unsafe binder type erases to the type it
-            // wraps (see `unsafe_binder_inner_ty`): the binder
-            // is transparent at the value level, so the body
-            // converts with the wrapped type in its place.
-            if let Some(inner) = unsafe_binder_inner_ty(ty) {
-                return self.ty(&inner);
+            // An unsafe binder type converts to the binder
+            // wrapper around the wrapped type's conversion
+            // (see `unsafe_binder_direct_inner_ty`): the
+            // binder is transparent at the value level, so
+            // every value-level consumer reads through the
+            // wrapper, and only the type's name -- the name
+            // the compiler's debug info records, which a
+            // debugger's type query reports -- observes it.
+            if let Some(inner) = unsafe_binder_direct_inner_ty(ty) {
+                let inner = self.ty(&inner);
+                return sm::Ty::UnsafeBinder(Box::new(inner));
             }
             // A coroutine-closure type, whose kind the bridge
             // cannot hand over (see `guarded_ty_kind`): neither

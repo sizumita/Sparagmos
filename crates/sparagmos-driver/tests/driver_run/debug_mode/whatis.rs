@@ -277,3 +277,70 @@ fn debug_mode_type_names_display_fidelity() {
         );
     }
 }
+
+const DEBUG_UNSAFE_BINDER_SRC: &str = r#"#![feature(unsafe_binders)]
+#[expect(incomplete_features)]
+use std::unsafe_binder::{unwrap_binder, wrap_binder};
+struct Binder {
+    inner: unsafe<'a> &'a i32,
+}
+fn main() {
+    let x = 67i32;
+    let binder_i32: unsafe<'a> &'a i32 = unsafe { wrap_binder!(&x) };
+    let unwrapped_i32: i32 = unsafe { *unwrap_binder!(binder_i32) };
+    let y = 123i32;
+    let no_lifetime: unsafe<> i32 = unsafe { wrap_binder!(y) };
+    let unsafe_binder_tuple: unsafe<'a> (&'a i32, &'a i32) =
+        unsafe { wrap_binder!((&114i32, &514i32)) };
+    let val = 99i32;
+    let binder = Binder { inner: unsafe { wrap_binder!(&val) } };
+    let z = 7i32;
+    let raw: *const i32 = &z;
+    let binder_raw: unsafe<'a> *const i32 = unsafe { wrap_binder!(raw) };
+    let binder_raw_val: i32 = unsafe { *unwrap_binder!(binder_raw) };
+    zzz();
+    let _ = (unwrapped_i32, no_lifetime, unsafe_binder_tuple, binder_raw_val);
+}
+fn zzz() {}
+"#;
+
+#[test]
+fn debug_mode_whatis_names_unsafe_binder_types() {
+    // An unsafe binder is transparent at the value level
+    // (wrapping and unwrapping are identity operations, and
+    // the prints below read the wrapped values), but it is
+    // part of the type's identity: the compiler's debug info
+    // names a binder type with its `unsafe` qualifier, and a
+    // type query reports that name -- for a plain binder
+    // local, a binder around a tuple, a binder-typed struct
+    // field reached by projection, and a binder around a raw
+    // pointer alike (the debuginfo suite's unsafe-binders
+    // record).
+    let dir = temp_dir("debug-unsafe-binder");
+    let src = fixture(&dir, "unsafe_binder.rs", DEBUG_UNSAFE_BINDER_SRC);
+    let out = debug_driver_bootstrapped(
+        &dir,
+        &src,
+        "break 21\nrun\nwhatis binder_i32\nwhatis no_lifetime\nwhatis unsafe_binder_tuple\nwhatis binder.inner\nwhatis binder_raw\nprint unwrapped_i32\nprint binder_raw_val\n",
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "debug session failed: {stdout}");
+    for want in [
+        "type = unsafe &i32",
+        "type = unsafe i32",
+        "type = unsafe (&i32, &i32)",
+        "type = unsafe *const i32",
+        "$1 = 67",
+        "$2 = 7",
+    ] {
+        assert!(
+            stdout.contains(want),
+            "missing `{want}` in debug transcript: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("type = &i32")
+            && !stdout.contains("type = (&i32, &i32)"),
+        "binder types must not lose the `unsafe` qualifier: {stdout}"
+    );
+}

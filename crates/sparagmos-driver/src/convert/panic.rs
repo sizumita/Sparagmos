@@ -180,9 +180,9 @@ pub fn captured_panic_is_const_expr_normalize(text: &str) -> bool {
 /// identification `unimplemented_site_reason` makes in the
 /// driver for the same site). A type whose kind question hits
 /// this site is an unsafe binder type (`ty::UnsafeBinder`):
-/// the binder is transparent at the value level, so the kind
-/// question can be answered by erasure instead (see
-/// [`unsafe_binder_inner_ty`]).
+/// the binder is transparent at the value level, so the
+/// conversion answers the kind question through the internal
+/// view instead (see [`unsafe_binder_direct_inner_ty`]).
 pub fn captured_panic_is_unsafe_binder_ty(text: &str) -> bool {
     let Some((message, location)) = text.split_once(" (panicked at ") else {
         return false;
@@ -373,31 +373,38 @@ pub(crate) fn coroutine_closure_const_parts(
     })
 }
 
-/// The type an unsafe binder type wraps, as it stands under
-/// the binder: `unsafe<'a> &'a T` erases to `&'a T`, whose
-/// region still mentions the binder's bound variable — a
-/// region the converter treats opaquely, like any other.
-/// An unsafe binder is transparent at the
-/// value level — wrapping and unwrapping are identity
-/// operations on the wrapped value — so a body that merely
-/// mentions a binder type (a local's type, an argument or
-/// return type, a field type) converts exactly as if the
-/// binder were not there; only the wrap/unwrap constructs
-/// themselves need the bridge conversions that stay
-/// unimplemented (see [`UNSAFE_BINDER_REASON`]). The question
-/// goes through the internal view, like
+/// The type one layer of an unsafe binder type wraps, as it
+/// stands under the binder: `unsafe<'a> &'a T` unwraps to
+/// `&'a T`, whose region still mentions the binder's bound
+/// variable — a region the converter treats opaquely, like
+/// any other. An unsafe binder is transparent at the value
+/// level — wrapping and unwrapping are identity operations
+/// on the wrapped value — so a body that merely mentions a
+/// binder type (a local's type, an argument or return type,
+/// a field type) converts with the binder kept as an
+/// `sm::Ty::UnsafeBinder` wrapper that value-level consumers
+/// read through; only the type's name observes it (the
+/// compiler's debug info names the binder type, and a
+/// debugger's type query reports the name). The wrap/unwrap
+/// constructs themselves need the bridge conversions that
+/// stay unimplemented (see [`UNSAFE_BINDER_REASON`]). The
+/// question goes through the internal view, like
 /// [`coroutine_closure_const_parts`]: the stable kind
 /// question is itself the unimplemented conversion. Returns
 /// `None` for a type that is not an unsafe binder, and when
-/// the internal view is unavailable.
-pub fn unsafe_binder_inner_ty(ty: &rustc_public::ty::Ty) -> Option<rustc_public::ty::Ty> {
+/// the internal view is unavailable. The conversion asks one
+/// layer at a time and recurses into the answer, so nested
+/// binders keep one wrapper each.
+pub fn unsafe_binder_direct_inner_ty(
+    ty: &rustc_public::ty::Ty,
+) -> Option<rustc_public::ty::Ty> {
     screen_question(|| {
         let tcx = compiler_tcx()?;
         let internal = rustc_public::rustc_internal::internal(tcx, ty.clone());
-        let mut inner = internal;
-        while let rustc_middle::ty::TyKind::UnsafeBinder(binder) = inner.kind() {
-            inner = *binder.as_ref().skip_binder();
-        }
+        let rustc_middle::ty::TyKind::UnsafeBinder(binder) = internal.kind() else {
+            return None;
+        };
+        let inner = *binder.as_ref().skip_binder();
         if inner == internal {
             return None;
         }
@@ -414,7 +421,8 @@ pub fn unsafe_binder_inner_ty(ty: &rustc_public::ty::Ty) -> Option<rustc_public:
 /// `None` for the unsafe-binder type site as well (see
 /// [`captured_panic_is_unsafe_binder_ty`]): a kind question
 /// about a binder type has no stable answer, and the caller
-/// erases the binder instead (see [`unsafe_binder_inner_ty`]).
+/// converts the binder through the internal view instead
+/// (see [`unsafe_binder_direct_inner_ty`]).
 pub fn guarded_query<T>(f: impl FnOnce() -> T) -> Option<T> {
     clear_captured_panic();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {

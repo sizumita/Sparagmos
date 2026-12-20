@@ -256,6 +256,13 @@ impl<'a> Converter<'a> {
             (T::Ref(_, ta, ma), T::Ref(_, tb, mb)) => ma == mb && Self::cast_ty_matches(ta, tb),
             (T::RawPtr(ta, ma), T::RawPtr(tb, mb)) => ma == mb && Self::cast_ty_matches(ta, tb),
             (T::Slice(ea), T::Slice(eb)) => Self::cast_ty_matches(ea, eb),
+            // A binder is transparent to a cast: it matches
+            // what the wrapped type matches, on either side.
+            (T::UnsafeBinder(ta), T::UnsafeBinder(tb)) => {
+                Self::cast_ty_matches(ta, tb)
+            }
+            (T::UnsafeBinder(ta), _) => Self::cast_ty_matches(ta, b),
+            (_, T::UnsafeBinder(tb)) => Self::cast_ty_matches(a, tb),
             _ => a == b,
         }
     }
@@ -288,6 +295,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -329,6 +339,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -435,6 +448,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -527,6 +543,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -557,6 +576,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -597,6 +619,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -620,6 +645,9 @@ impl<'a> Converter<'a> {
         fn pointee(ty: &mir::Ty) -> Option<&mir::Ty> {
             match ty {
                 mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => Some(inner),
+                // A binder around the pointer is transparent:
+                // the pointee is the wrapped pointer's.
+                mir::Ty::UnsafeBinder(inner) => pointee(inner),
                 _ => None,
             }
         }
@@ -723,6 +751,13 @@ impl<'a> Converter<'a> {
             // (niches) reach the interpreter through the driver's
             // rustc-derived tables, not through this type.
             mir::Ty::Pat(inner, _) => self.convert_ty(inner, context)?,
+            // An unsafe binder shares its wrapped type's
+            // representation: wrapping and unwrapping are
+            // identity operations on the wrapped value, and
+            // no execution step needs the binder itself. The
+            // binder survives only in the type's rendered
+            // tag, which the debugger's type query reports.
+            mir::Ty::UnsafeBinder(inner) => self.convert_ty(inner, context)?,
             // `dyn Trait` is representable: behind a reference it is
             // a fat pointer whose value carries the concrete type;
             // as a bare place type it names the unsized pointee a
