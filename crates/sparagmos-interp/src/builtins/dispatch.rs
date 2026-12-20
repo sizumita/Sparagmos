@@ -10480,6 +10480,51 @@ impl<'a> Interpreter<'a> {
                 if let Some(r) = self.index_place_ref(frames, &vals[0], idx, fat_len)? {
                     return Ok(r);
                 }
+                // A fat receiver whose formation regrouped
+                // its storage's elements (see
+                // `regrouped_iter_elements`): the live
+                // element reference denominates in the
+                // storage's own elements and the plain
+                // snapshot in the stored shape, so the
+                // element comes from the regrouped
+                // composition, as a reference to the
+                // composed element value.
+                let self_tag = generic_args
+                    .first()
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let elem_ty = match ty_from_tag(super::fmt::pointee_tag(self_tag)) {
+                    Some(Ty::Slice(elem)) | Some(Ty::Array(elem, _)) => {
+                        Some(*elem)
+                    }
+                    _ => slice_container_element_tag(self_tag)
+                        .or_else(|| {
+                            slice_container_element_tag(
+                                self_tag
+                                    .strip_prefix('&')
+                                    .unwrap_or(self_tag),
+                            )
+                        })
+                        .and_then(ty_from_tag),
+                };
+                if let Some(elem_ty) = &elem_ty {
+                    if let Some(elems) = self.regrouped_iter_elements(
+                        frames,
+                        &vals[0],
+                        elem_ty,
+                    ) {
+                        if idx as u128 >= elems.len() as u128 {
+                            return Err(self.bounds_check_panic(
+                                frames,
+                                elems.len() as u128,
+                                idx as u128,
+                            ));
+                        }
+                        return Ok(Value::Ref(RefTarget::value(
+                            elems[idx].clone(),
+                        )));
+                    }
+                }
                 let (elems, len) = self.slice_elements_ref(frames, &vals[0])?;
                 if idx as u128 >= len {
                 return Err(self.bounds_check_panic(frames, len as u128, idx as u128));
