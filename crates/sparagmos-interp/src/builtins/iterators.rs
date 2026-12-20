@@ -965,7 +965,7 @@ impl<'a> Interpreter<'a> {
         back: bool,
     ) -> InterpResult<(Value, Value)> {
         let indices = self_ty.starts_with("std::str::MatchIndices<");
-        if let Some(mut parts) = StrMatchesParts::decode(state) {
+        if let Some(mut parts) = StrMatchesParts::decode(state, self, frames) {
             let found = if back {
                 parts.next_match_back()
             } else {
@@ -975,7 +975,7 @@ impl<'a> Interpreter<'a> {
             let item = matches_item(&parts.haystack, indices, found);
             return Ok((new_state, item));
         }
-        if let Some(mut parts) = StrMatchesEqParts::decode(state) {
+        if let Some(mut parts) = StrMatchesEqParts::decode(state, self, frames) {
             if !parts.resolve_set(self, frames) {
                 return Err(unsupported(format!(
                     "Iterator::next for {self_ty} is not runtime-supported"
@@ -990,7 +990,7 @@ impl<'a> Interpreter<'a> {
             let item = matches_item(&parts.haystack, indices, found);
             return Ok((new_state, item));
         }
-        if let Some(mut parts) = StrMatchesStrParts::decode(state) {
+        if let Some(mut parts) = StrMatchesStrParts::decode(state, self, frames) {
             let found = if back {
                 parts.next_match_back()
             } else {
@@ -1015,7 +1015,7 @@ impl<'a> Interpreter<'a> {
         let reversed = self_ty.starts_with("std::str::RSplit<")
             || self_ty.starts_with("std::str::RSplitTerminator<");
         let inclusive = self_ty.starts_with("std::str::SplitInclusive<");
-        if let Some(mut parts) = StrSplitParts::decode(state) {
+        if let Some(mut parts) = StrSplitParts::decode(state, self, frames) {
             let item = match (back == reversed, inclusive) {
                 (true, false) => parts.next(),
                 (true, true) => parts.next_inclusive(),
@@ -1028,7 +1028,7 @@ impl<'a> Interpreter<'a> {
                 None => (new_state, none_value()),
             });
         }
-        if let Some(mut parts) = StrSplitPredParts::decode(state, self_ty) {
+        if let Some(mut parts) = StrSplitPredParts::decode(state, self_ty, self, frames) {
             if !parts.resolve_set(self, frames) {
                 return Err(unsupported(format!(
                     "Iterator::next for {self_ty} is not runtime-supported"
@@ -1046,7 +1046,7 @@ impl<'a> Interpreter<'a> {
                 None => (new_state, none_value()),
             });
         }
-        if let Some(mut parts) = StrSplitStrParts::decode(state) {
+        if let Some(mut parts) = StrSplitStrParts::decode(state, self, frames) {
             let item = match (back == reversed, inclusive) {
                 (true, false) => parts.next(),
                 (true, true) => parts.next_inclusive(),
@@ -1275,7 +1275,7 @@ impl<'a> Interpreter<'a> {
         self_ty: &str,
     ) -> InterpResult<(Value, Value)> {
         let reversed = self_ty.starts_with("std::str::RSplitN<");
-        if let Some(mut parts) = StrSplitNParts::decode(state, self_ty) {
+        if let Some(mut parts) = StrSplitNParts::decode(state, self_ty, self, frames) {
             let item = parts.next(self, frames, reversed)?;
             let new_state = parts.encode(state);
             return Ok(match item {
@@ -5177,6 +5177,7 @@ impl<'a> Interpreter<'a> {
             || self_ty.starts_with("std::vec::IntoIter<")
             || self_ty.starts_with("alloc::vec::IntoIter<")
             || self_ty.starts_with("std::option::IntoIter<")
+            || self_ty.starts_with("std::result::IntoIter<")
             || self_ty.starts_with("std::collections::btree_set::IntoIter<")
             || self_ty.starts_with("std::collections::btree_map::IntoIter<")
             || (self_ty.starts_with("dyn ")
@@ -5234,6 +5235,7 @@ impl<'a> Interpreter<'a> {
                     || self_ty.starts_with("std::vec::IntoIter<")
                     || self_ty.starts_with("alloc::vec::IntoIter<")
                     || self_ty.starts_with("std::option::IntoIter<")
+                    || self_ty.starts_with("std::result::IntoIter<")
                     || self_ty.starts_with("std::collections::btree_set::IntoIter<")
                     || self_ty.starts_with("std::collections::btree_map::IntoIter<")
                 {
@@ -8800,6 +8802,17 @@ fn into_iter_tag(ty: &str) -> Option<String> {
         let elem = first_generic_arg(ty)?;
         return Some(format!("std::option::IntoIter<{elem}>"));
     }
+    if ty.starts_with("std::result::Result<") || ty.starts_with("core::result::Result<") {
+        let args = generic_args_of(ty);
+        if args.len() < 2 {
+            return None;
+        }
+        return Some(format!(
+            "std::result::IntoIter<{}, {}>",
+            args[0].trim(),
+            args[1].trim()
+        ));
+    }
     if ty.starts_with("std::sync::mpsc::Receiver<") {
         let elem = first_generic_arg(ty)?;
         return Some(format!("std::sync::mpsc::IntoIter<{elem}>"));
@@ -8847,6 +8860,7 @@ fn into_iter_identity(ty: &str) -> bool {
         || ty.starts_with("std::collections::vec_deque::Drain<")
         || ty.starts_with("alloc::collections::vec_deque::Drain<")
         || ty.starts_with("std::option::IntoIter<")
+        || ty.starts_with("std::result::IntoIter<")
         || ty.starts_with("std::option::Iter<")
         || ty.starts_with("std::option::IterMut<")
         || ty.starts_with("std::iter::Map<")
@@ -8997,6 +9011,7 @@ fn iterator_item_ty(ty: &str) -> Option<String> {
         "std::collections::btree_set::IntoIter<",
         "std::collections::hash_set::IntoIter<",
         "std::option::IntoIter<",
+        "std::result::IntoIter<",
         "std::sync::mpsc::IntoIter<",
         "std::iter::Once<",
         "std::iter::Empty<",
@@ -9111,6 +9126,7 @@ pub fn iterator_next_back_modelled(self_ty: &str) -> bool {
         || self_ty.starts_with("std::slice::ChunksExactMut<")
         || self_ty.starts_with("std::slice::RChunksExactMut<")
         || self_ty.starts_with("std::option::IntoIter<")
+        || self_ty.starts_with("std::result::IntoIter<")
         || self_ty.starts_with("std::option::Iter<")
         || self_ty.starts_with("std::option::IterMut<")
         || self_ty_is(self_ty, "std::env::Args")
@@ -9508,6 +9524,7 @@ fn iterator_next_back_state(
         || self_ty.starts_with("std::vec::IntoIter<")
         || self_ty.starts_with("alloc::vec::IntoIter<")
         || self_ty.starts_with("std::option::IntoIter<")
+        || self_ty.starts_with("std::result::IntoIter<")
         || self_ty.starts_with("std::collections::btree_set::IntoIter<")
         || self_ty.starts_with("std::collections::btree_map::IntoIter<")
     {
@@ -11587,6 +11604,119 @@ fn is_str_split_ty(self_ty: &str) -> bool {
         || self_ty.starts_with("std::str::SplitInclusive<")
 }
 
+
+/// The byte offset of the window the searcher field
+/// `value` (a split/matches state's haystack) occupies
+/// in the buffer its base reference names. A state a
+/// converted body built holds the haystack as a fat
+/// reference into the guest's original string -- the
+/// strip/slice that produced the `&str` left it a
+/// window -- and the `Chars` bounds inside the same
+/// state are positions in that original string, while
+/// a modelled state holds a whole string at offset
+/// zero. The decoders that read bounds from the
+/// `Chars` pointers shift them by this offset into
+/// the window text's own coordinates.
+fn searcher_window_offset(value: &Value) -> usize {
+    let Value::FatRef { base, .. } = value else {
+        return 0;
+    };
+    let Value::Ref(RefTarget::Value(_, projection)) = &**base else {
+        return 0;
+    };
+    projection
+        .iter()
+        .map(|proj| match proj {
+            RefProj::Index(index) => *index,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// The root string a `Chars` state's front pointer
+/// names, when it has the slice-iterator shape.
+fn chars_root_text(chars_state: &Value) -> Option<String> {
+    let fields = iterator_fields(chars_state, "").ok()?;
+    let front = fields.first()?;
+    let pointer = iterator_fields(front, "").ok()?;
+    let Value::Ref(RefTarget::Value(root, _)) = pointer.first()? else {
+        return None;
+    };
+    match &**root {
+        Value::Str(text) => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// The offset the `Chars` bounds of a searcher state
+/// need to enter the window text's coordinates: the
+/// bounds are positions in the string the `Chars`
+/// pointers name, so the shift applies exactly when
+/// that string is the one the haystack's base
+/// reference names (a converted body's state); a
+/// modelled state's `Chars` pointers name the window
+/// text itself and its bounds are already window
+/// coordinates.
+fn searcher_bounds_offset(haystack: &Value, chars_state: &Value) -> usize {
+    let Value::FatRef { base, .. } = haystack else {
+        return 0;
+    };
+    let Value::Ref(RefTarget::Value(root, _)) = &**base else {
+        return 0;
+    };
+    let Value::Str(base_text) = &**root else {
+        return 0;
+    };
+    match chars_root_text(chars_state) {
+        Some(text) if text == *base_text => searcher_window_offset(haystack),
+        _ => 0,
+    }
+}
+
+/// Shift `Chars`-pointer bounds into the window
+/// text's coordinates (see `searcher_window_offset`),
+/// declining bounds that do not land inside the text.
+fn window_bounds(
+    front: usize,
+    back: usize,
+    offset: usize,
+    text: &str,
+) -> Option<(usize, usize)> {
+    let front = front.checked_sub(offset)?;
+    let back = back.checked_sub(offset)?;
+    if front > back || back > text.len() {
+        return None;
+    }
+    Some((front, back))
+}
+/// The text of the `&str` a str searcher state carries in
+/// a slot (a haystack, or a `&str` pattern's needle): the
+/// plain string value the constructor's converted body
+/// leaves for a whole string, or the window a fat pointer
+/// over string storage denotes -- the shape a sub-sliced
+/// `&str` (a `strip_prefix` / `strip_suffix` result, an
+/// index range) leaves in the searcher when a split or
+/// matches iterator is built over it. The searcher
+/// machines run on the window's own text: their indices
+/// are relative to it, exactly as core's searcher fields
+/// are relative to the sub-sliced haystack the split was
+/// built over. Any other shape is not a text this module
+/// reads.
+fn searcher_text(
+    interp: &Interpreter<'_>,
+    frames: &[Frame],
+    value: &Value,
+) -> Option<String> {
+    match value {
+        Value::Str(text) => Some(text.clone()),
+        Value::FatRef { .. } => {
+            let bytes = interp.byte_slice_of_fat_ref(frames, value)?;
+            String::from_utf8(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
 /// Whether a rendered tag names a `slice::Split` iterator
 /// (`slice_split_step`'s machine; the `<` keeps
 /// `SplitInclusive` and the `SplitMut` family out - the
@@ -11679,7 +11809,7 @@ impl StrMatchesParts {
     /// Decode the state value, or `None` when it is not the
     /// char-searcher matches state (another pattern's
     /// searcher, whose step stays unsupported).
-    fn decode(state: &Value) -> Option<Self> {
+    fn decode(state: &Value, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -11692,9 +11822,7 @@ impl StrMatchesParts {
         if searcher.len() != 6 {
             return None;
         }
-        let Value::Str(haystack) = &searcher[0] else {
-            return None;
-        };
+        let haystack = searcher_text(interp, frames, &searcher[0])?;
         let as_usize = |v: &Value| -> Option<usize> {
             match v {
                 Value::Uint(x) => usize::try_from(*x).ok(),
@@ -11823,7 +11951,7 @@ impl StrMatchesEqParts {
     /// closure or a function pointer; a zero-sized `Fn`
     /// type's value carries no callable identity of its own
     /// -- also declines, as in `StrSplitPredParts`.
-    fn decode(state: &Value) -> Option<Self> {
+    fn decode(state: &Value, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -11852,9 +11980,7 @@ impl StrMatchesEqParts {
             }
             _ => return None,
         };
-        let Value::Str(haystack) = &searcher[1] else {
-            return None;
-        };
+        let haystack = searcher_text(interp, frames, &searcher[1])?;
         // `CharIndices` pairs the front char index with its
         // `Chars`, which wraps the byte-slice iterator whose
         // bounds are the window.
@@ -11867,6 +11993,8 @@ impl StrMatchesEqParts {
             return None;
         }
         let (front, back) = slice_iter_bounds(&chars[0], "").ok()?;
+        let (front, back) =
+            window_bounds(front, back, searcher_bounds_offset(&searcher[1], &chars[0]), &haystack)?;
         Some(StrMatchesEqParts {
             haystack: haystack.clone(),
             front,
@@ -12094,7 +12222,7 @@ impl StrSplitParts {
     /// Decode the state value, or `None` when it is not the
     /// char-searcher split state (another pattern's searcher,
     /// whose step stays unsupported).
-    fn decode(state: &Value) -> Option<Self> {
+    fn decode(state: &Value, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -12107,9 +12235,7 @@ impl StrSplitParts {
         if matcher.len() != 6 {
             return None;
         }
-        let Value::Str(haystack) = &matcher[0] else {
-            return None;
-        };
+        let haystack = searcher_text(interp, frames, &matcher[0])?;
         let as_usize = |v: &Value| -> Option<usize> {
             match v {
                 Value::Uint(x) => usize::try_from(*x).ok(),
@@ -12380,7 +12506,7 @@ impl StrSplitPredParts {
     /// split's tag names. A char set is the `[char; N]`
     /// pattern's chars by value, or a reference to the set
     /// (a `&[char]` / `&[char; N]` pattern).
-    fn decode(state: &Value, self_ty: &str) -> Option<Self> {
+    fn decode(state: &Value, self_ty: &str, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -12411,9 +12537,7 @@ impl StrSplitPredParts {
             }
             _ => return None,
         };
-        let Value::Str(haystack) = &searcher[1] else {
-            return None;
-        };
+        let haystack = searcher_text(interp, frames, &searcher[1])?;
         // `CharIndices` pairs the front char index with its
         // `Chars`, which wraps the byte-slice iterator whose
         // bounds are the window.
@@ -12426,6 +12550,8 @@ impl StrSplitPredParts {
             return None;
         }
         let (front, back) = slice_iter_bounds(&chars[0], "").ok()?;
+        let (front, back) =
+            window_bounds(front, back, searcher_bounds_offset(&searcher[1], &chars[0]), &haystack)?;
         let as_usize = |v: &Value| -> Option<usize> {
             match v {
                 Value::Uint(x) => usize::try_from(*x).ok(),
@@ -12752,17 +12878,13 @@ impl StrSearcherParts {
         }
     }
 
-    fn decode(searcher: &Value) -> Option<Self> {
+    fn decode(searcher: &Value, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let fields = iterator_fields(searcher, "").ok()?;
         if fields.len() != 3 {
             return None;
         }
-        let Value::Str(haystack) = &fields[0] else {
-            return None;
-        };
-        let Value::Str(needle) = &fields[1] else {
-            return None;
-        };
+        let haystack = searcher_text(interp, frames, &fields[0])?;
+        let needle = searcher_text(interp, frames, &fields[1])?;
         let Value::Enum {
             variant,
             fields: impl_fields,
@@ -12989,7 +13111,7 @@ struct StrMatchesStrParts {
 }
 
 impl StrMatchesStrParts {
-    fn decode(state: &Value) -> Option<Self> {
+    fn decode(state: &Value, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -12999,7 +13121,7 @@ impl StrMatchesStrParts {
             return None;
         }
         Some(Self {
-            searcher: StrSearcherParts::decode(&internal[0])?,
+            searcher: StrSearcherParts::decode(&internal[0], interp, frames)?,
         })
     }
 
@@ -13035,7 +13157,7 @@ struct StrSplitStrParts {
 }
 
 impl StrSplitStrParts {
-    fn decode(state: &Value) -> Option<Self> {
+    fn decode(state: &Value, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -13060,7 +13182,7 @@ impl StrSplitStrParts {
         Some(Self {
             start: as_usize(&internal[0])?,
             end: as_usize(&internal[1])?,
-            searcher: StrSearcherParts::decode(&internal[2])?,
+            searcher: StrSearcherParts::decode(&internal[2], interp, frames)?,
             allow_trailing_empty: as_bool(&internal[3])?,
             finished: as_bool(&internal[4])?,
         })
@@ -13258,7 +13380,7 @@ struct StrSplitNParts {
 }
 
 impl StrSplitNParts {
-    fn decode(state: &Value, self_ty: &str) -> Option<Self> {
+    fn decode(state: &Value, self_ty: &str, interp: &Interpreter<'_>, frames: &[Frame]) -> Option<Self> {
         let outer = iterator_fields(state, "").ok()?;
         if outer.len() != 1 {
             return None;
@@ -13272,11 +13394,11 @@ impl StrSplitNParts {
             _ => return None,
         };
         let wrapped = Value::Tuple(vec![internal[0].clone()]);
-        let inner = if let Some(parts) = StrSplitParts::decode(&wrapped) {
+        let inner = if let Some(parts) = StrSplitParts::decode(&wrapped, interp, frames) {
             StrSplitNInner::Char(parts)
-        } else if let Some(parts) = StrSplitPredParts::decode(&wrapped, self_ty) {
+        } else if let Some(parts) = StrSplitPredParts::decode(&wrapped, self_ty, interp, frames) {
             StrSplitNInner::Pred(parts)
-        } else if let Some(parts) = StrSplitStrParts::decode(&wrapped) {
+        } else if let Some(parts) = StrSplitStrParts::decode(&wrapped, interp, frames) {
             StrSplitNInner::Str(parts)
         } else {
             return None;

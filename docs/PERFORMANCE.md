@@ -16052,3 +16052,90 @@ cross-effect on the debug surface); both workspaces
 
 No kernel movement is claimed: the change is in JIT type
 consumption only, and no bench table is appended.
+
+## 2026-12-21 — pass 171 (two modelled-iterator entries: `Result` into_iter, and split over a sub-sliced haystack)
+
+Two unmodelled iterator entries, each the recorded
+first stop of an official run-make record (run
+50649276121), are now modelled.
+
+`IntoIterator::into_iter` for
+`std::result::Result<T, E>` stopped with
+`IntoIterator::into_iter for
+std::result::Result<std::fs::DirEntry,
+std::io::Error> is not runtime-supported` — the stop
+that ended `mir-opt-bisect-limit`, whose recipe
+flattens a `read_dir` iterator. The conversion is
+modelled beside `Option`'s in `into_iter_value` (an
+`Ok` contributes its payload as the one element of
+the owned state, an `Err` none); the owned
+front/back steps and the identity/tag tables name
+`std::result::IntoIter`; the driver's back-step
+demand gate (`iterator_back_modelled`) names it;
+and the drop plan reuses `option_into_iter_plan` —
+the state is the same owned [items, next index]
+pair and the plan judges the shape at run time (a
+dropped unyielded `Ok` element's glue runs, a
+yielded one is not dropped twice; both
+guest-verified).
+
+`Iterator::next` for `std::str::Split<char>` over a
+haystack the guest holds as a sub-slice (the value
+`strip_prefix` / `strip_suffix` or a range index
+leaves behind) stopped the same way — the stop that
+ended `sysroot-crates-are-unstable`, whose recipe
+splits a stripped file stem. The searcher-state
+decoders required the haystack (and, for string
+patterns, the needle) to be a whole string value;
+they now resolve a sub-slice window to its text
+through the existing byte-slice reading
+(`searcher_text`), and the two decoders that take
+their window bounds from the `Chars` pointers (the
+predicate split and the predicate matches) shift
+those bounds into the window's coordinates exactly
+when the pointers name the same string the
+haystack's base names (`searcher_bounds_offset`):
+a converted body's state carries
+allocation-absolute pointer bounds, a modelled
+state's are already window-relative. Every
+split/matches flavour sharing the decoders
+inherits both.
+
+Official-condition evidence: both records pass the
+stage runner at official per-record limits against
+this driver (a two-record subset survey extracted
+from run 50649276121: 2 pass; against the base
+driver both stop at the entries above).
+
+Regression tests:
+crates/sparagmos-driver/tests/driver_iter_singles.rs
+— three guests (Result into_iter direct, through
+flatten, and the back step; read_dir flatten
+through the consumer entries; the split flavours
+over sub-sliced haystacks, including a sub-sliced
+string pattern), each in the default and MIR
+configurations: 3 passed / 0 failed. Neighbouring
+iterator batteries: driver_from_fn_into_iter 3,
+driver_iter_enroll 13, driver_iter2_retire 9,
+driver_iter_t2_retire 13, driver_into_iter_real 11,
+driver_str_search_retire 7 — all passed / 0
+failed. Both workspaces `cargo check
+--workspace --all-targets` clean (driver workspace:
+`cargo check --all-targets`).
+
+Named remainders (exposed, not owned): stepping a
+`Flatten` over a `std::fs::ReadDir` outer iterator
+in place (a direct `next`, a `for` loop, a `map`
+composition) still declines in the place-based
+flatten step — the consumer entries the record
+uses pass; a direct `collect` over the one-shot
+iterator in the MIR configuration reads the real
+nested layout the modelled consumer cannot
+(`Option`'s iterator fails there identically —
+pre-existing); Display formatting of a sub-sliced
+`str` itself remains the formatting machinery's
+own decline.
+
+No kernel movement is claimed: the change is in
+the modelled-iterator machinery only, and no bench
+table is appended.
