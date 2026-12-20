@@ -4448,6 +4448,13 @@ let inner = match (&src, target) {
         let mut ty = base.clone();
         let mut variant = 0u32;
         for step in proj {
+            // Transparent wrappers (a pattern type, an unsafe
+            // binder) read as the wrapped type for the step;
+            // a wrapper on the step's own result is kept, as
+            // the field and dereference arms produce it.
+            while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = &ty {
+                ty = (**inner).clone();
+            }
             match step {
                 crate::ir::DebugProj::Downcast(v) => variant = *v as u32,
                 crate::ir::DebugProj::Deref => {

@@ -812,6 +812,25 @@ fn deref_if_pointer(
             Some(Desc::Adt(tag)) => {
                 smart_pointer_pointee(&tag).map(|t| Desc::from_tag(&t))
             }
+            Some(Desc::UnsafeBinder(inner)) => match *inner {
+                // A binder around the pointer itself: the
+                // dereference consumes the pointer the binder
+                // wraps, and the pointee keeps the descriptor
+                // it carries under the pointer (a binder on
+                // the pointee survives inside it).
+                Desc::Ref(pointee)
+                | Desc::RefMut(pointee)
+                | Desc::PtrConst(pointee)
+                | Desc::PtrMut(pointee) => Some(*pointee),
+                // A binder around a smart pointer resolves
+                // through the wrapped type's tag, as the bare
+                // ADT does; any other wrapped form is the
+                // pointee's own descriptor as it stands.
+                Desc::Adt(tag) => {
+                    smart_pointer_pointee(&tag).map(|t| Desc::from_tag(&t))
+                }
+                other => Some(other),
+            },
             other => other,
         };
         value = pointee;
@@ -1961,7 +1980,10 @@ pub(super) fn evaluate_print(
     let ev = evaluate_expr(interp, ctl, frames, &print.expr)?;
     let snapshot = ev.clone();
     let tyname = expr_type_name(&ev);
-    let (value, desc, char) = (ev.value, ev.desc, ev.char);
+    // Value rendering reads through any unsafe binder (the
+    // binder is transparent at the value level); the type
+    // name above keeps it, as a type query would.
+    let (value, desc, char) = (ev.value, ev.desc.map(Desc::peel_binder), ev.char);
     // The lldb synthetic-child providers' summary lines for
     // the sequence and counted-handle types (the forms the
     // sysroot's `lldb_providers.py` produces), appended to the

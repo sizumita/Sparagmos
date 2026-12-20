@@ -2091,7 +2091,8 @@ impl<'a> Converter<'a> {
                 mir::Ty::Array(elem, _)
                 | mir::Ty::Slice(elem)
                 | mir::Ty::RawPtr(elem, _)
-                | mir::Ty::Pat(elem, _) => stack.push((**elem).clone()),
+                | mir::Ty::Pat(elem, _)
+                | mir::Ty::UnsafeBinder(elem) => stack.push((**elem).clone()),
                 mir::Ty::Ref(_, elem, _) | mir::Ty::Dynamic(_, elem, _) => {
                     stack.push((**elem).clone())
                 }

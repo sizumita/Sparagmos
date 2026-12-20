@@ -429,6 +429,9 @@ pub(crate) fn substitute_params(ty: &sm::Ty, args: &[sm::Ty]) -> sm::Ty {
         sm::Ty::Pat(elem, pat) => {
             sm::Ty::Pat(Box::new(substitute_params(elem, args)), pat.clone())
         }
+        sm::Ty::UnsafeBinder(elem) => {
+            sm::Ty::UnsafeBinder(Box::new(substitute_params(elem, args)))
+        }
         sm::Ty::Slice(elem) => sm::Ty::Slice(Box::new(substitute_params(elem, args))),
         sm::Ty::RawPtr(elem, mutability) => {
             sm::Ty::RawPtr(Box::new(substitute_params(elem, args)), *mutability)
@@ -605,6 +608,7 @@ pub(crate) fn ty_has_param(ty: &sm::Ty) -> bool {
         | sm::Ty::Alias(_, _, args) => args.iter().any(ty_has_param),
         sm::Ty::Array(elem, _)
         | sm::Ty::Pat(elem, _)
+        | sm::Ty::UnsafeBinder(elem)
         | sm::Ty::Slice(elem)
         | sm::Ty::RawPtr(elem, _) => ty_has_param(elem),
         sm::Ty::Ref(_, inner, _) => ty_has_param(inner),
@@ -683,9 +687,10 @@ pub(crate) fn converted_mentions_coroutine(ty: &sm::Ty) -> bool {
             args.iter().any(converted_mentions_coroutine)
         }
         sm::Ty::Alias(_, _, args) => args.iter().any(converted_mentions_coroutine),
-        sm::Ty::Array(elem, _) | sm::Ty::Slice(elem) | sm::Ty::Pat(elem, _) => {
-            converted_mentions_coroutine(elem)
-        }
+        sm::Ty::Array(elem, _)
+        | sm::Ty::Slice(elem)
+        | sm::Ty::Pat(elem, _)
+        | sm::Ty::UnsafeBinder(elem) => converted_mentions_coroutine(elem),
         sm::Ty::Ref(_, inner, _) | sm::Ty::RawPtr(inner, _) => {
             converted_mentions_coroutine(inner)
         }

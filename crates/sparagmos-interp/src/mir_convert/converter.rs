@@ -555,7 +555,7 @@ impl<'a> Converter<'a> {
         }
         while let Some((ty, chain)) = worklist.pop() {
             let mut ty = ty;
-            while let mir::Ty::Pat(inner, _) = ty {
+            while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = ty {
                 ty = *inner;
             }
             if visited.contains(&ty) {
@@ -1126,7 +1126,8 @@ impl<'a> Converter<'a> {
             }
             mir::Ty::Array(elem, _)
             | mir::Ty::Slice(elem)
-            | mir::Ty::Pat(elem, _) => {
+            | mir::Ty::Pat(elem, _)
+            | mir::Ty::UnsafeBinder(elem) => {
                 self.collect_adt_instance_names(elem, names, ambiguous);
             }
             mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => {
@@ -1163,6 +1164,7 @@ impl<'a> Converter<'a> {
             mir::Ty::Array(elem, _)
             | mir::Ty::Slice(elem)
             | mir::Ty::Pat(elem, _)
+            | mir::Ty::UnsafeBinder(elem)
             | mir::Ty::RawPtr(elem, _)
             | mir::Ty::Ref(_, elem, _) => Self::ty_is_concrete(elem),
             mir::Ty::Tuple(fields) => fields.iter().all(Self::ty_is_concrete),
@@ -1187,7 +1189,7 @@ impl<'a> Converter<'a> {
         }
         *budget -= 1;
         let mut ty = ty.clone();
-        while let mir::Ty::Pat(inner, _) = ty {
+        while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = ty {
             ty = *inner;
         }
         if path.is_empty() {
@@ -1234,7 +1236,7 @@ impl<'a> Converter<'a> {
         }
         *budget -= 1;
         let mut ty = ty.clone();
-        while let mir::Ty::Pat(inner, _) = ty {
+        while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = ty {
             ty = *inner;
         }
         let fields: Vec<mir::Ty> = match &ty {
@@ -1294,7 +1296,7 @@ impl<'a> Converter<'a> {
         }
         *budget -= 1;
         let mut ty = ty.clone();
-        while let mir::Ty::Pat(inner, _) = ty {
+        while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = ty {
             ty = *inner;
         }
         match &ty {
@@ -1687,6 +1689,9 @@ fn ty_proven_zero_sized(
             elems.iter().all(|elem| ty_proven_zero_sized(elem, adt_layouts, names))
         }
         mir::Ty::Pat(inner, _) => ty_proven_zero_sized(inner, adt_layouts, names),
+        mir::Ty::UnsafeBinder(inner) => {
+            ty_proven_zero_sized(inner, adt_layouts, names)
+        }
         mir::Ty::Array(elem, len) => {
             matches!(len, mir::ArrayLen::Known(0))
                 || ty_proven_zero_sized(elem, adt_layouts, names)
@@ -1727,6 +1732,7 @@ fn ty_node_count(ty: &mir::Ty) -> u32 {
             }
             mir::Ty::Array(inner, _)
             | mir::Ty::Pat(inner, _)
+            | mir::Ty::UnsafeBinder(inner)
             | mir::Ty::Slice(inner)
             | mir::Ty::RawPtr(inner, _)
             | mir::Ty::Ref(_, inner, _)

@@ -484,3 +484,36 @@ fn debug_mode_pretty_hash_collections_custom_hasher() {
         );
     }
 }
+
+const DEBUG_LLDB_BARE_SCALAR_SRC: &str = r#"fn main() {
+    let x: u32 = 11;
+    let y: i32 = -3;
+    zzz();
+    let _ = (x, y);
+}
+fn zzz() {}
+"#;
+
+#[test]
+fn debug_mode_lldb_bare_scalar_takes_the_c_name() {
+    // lldb names a bare scalar type with the C name of the
+    // scalar (`u32` as `unsigned int`, `i32` as `int`), as it
+    // does for a scalar generic argument -- the form the
+    // debuginfo suite's captured-fields-2 record checks for
+    // a closure capture projected to a `u32`.
+    let dir = temp_dir("debug-lldb-bare-scalar");
+    let src = fixture(&dir, "lldb_bare_scalar.rs", DEBUG_LLDB_BARE_SCALAR_SRC);
+    let out = debug_driver_lldb(&dir, &src, "break 4\nrun\nv x\nv y\n");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "debug session failed: {stdout}");
+    for want in ["(unsigned int) x = 11", "(int) y = -3"] {
+        assert!(
+            stdout.contains(want),
+            "missing `{want}` in debug transcript: {stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("(u32) x") && !stdout.contains("(i32) y"),
+        "bare scalars must take their C names: {stdout}"
+    );
+}

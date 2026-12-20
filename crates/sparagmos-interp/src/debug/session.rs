@@ -356,16 +356,33 @@ impl DebugSession {
     }
 
     /// Resolve a requested breakpoint line the way a native
-    /// debugger resolves a linespec: a line no instruction is
-    /// attributed to (a line whose statements are all zero-sized
-    /// stores, storage markers and the like -- they emit no code
-    /// and so carry no line row) binds at the next line of the
-    /// file that does carry code. A line with a code position
-    /// binds at itself; a file with no later code line keeps the
-    /// requested line (the breakpoint then simply never binds).
+    /// debugger resolves a linespec (gdb 16's rule, which the
+    /// debuginfo suite's `min-gdb-version: 16.0` records pin):
+    /// a line no instruction is attributed to (a line whose
+    /// statements are all zero-sized stores, storage markers
+    /// and the like -- they emit no code and so carry no line
+    /// row) binds at the next code line *of the same function*,
+    /// and a line outside every function's attributed span in
+    /// the file (a header line, a gap between functions) does
+    /// not bind at all -- the debugger reports no compiled
+    /// code for the line and sets no breakpoint. A body's
+    /// attributed span runs over all its recorded positions
+    /// in the file, code-bearing or not (the function's
+    /// declaration and its zero-sized statements included),
+    /// the span the function's own address range covers in
+    /// the native line table. A line with a code position
+    /// binds at itself; a line that binds nowhere keeps the
+    /// requested line (the breakpoint then simply never
+    /// fires).
     fn resolve_breakpoint_line(&self, file: u32, line: u32) -> u32 {
         let mut best: Option<u32> = None;
         for body in self.program.functions.values() {
+            // This body's attributed span in this file, and
+            // the snap target for the requested line when it
+            // falls inside the span.
+            let mut lo = u32::MAX;
+            let mut hi = 0u32;
+            let mut snap: Option<u32> = None;
             for (block, lines) in body.source_lines.iter().enumerate() {
                 let mut positions = lines
                     .statements
@@ -375,13 +392,18 @@ impl DebugSession {
                     .collect::<Vec<_>>();
                 positions.push((lines.statements.len(), lines.terminator));
                 for (stmt, pos) in positions {
-                    if pos.file == file
-                        && pos.is_known()
-                        && pos.line >= line
-                        && generates_code(body, block, stmt)
-                    {
-                        best = Some(best.map_or(pos.line, |b: u32| b.min(pos.line)));
+                    if pos.file == file && pos.is_known() {
+                        lo = lo.min(pos.line);
+                        hi = hi.max(pos.line);
+                        if pos.line >= line && generates_code(body, block, stmt) {
+                            snap = Some(snap.map_or(pos.line, |s: u32| s.min(pos.line)));
+                        }
                     }
+                }
+            }
+            if lo <= line && line <= hi {
+                if let Some(snap) = snap {
+                    best = Some(best.map_or(snap, |b: u32| b.min(snap)));
                 }
             }
         }

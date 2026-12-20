@@ -105,7 +105,9 @@ impl<'a> Converter<'a> {
         // before.
         let mut coroutine_downcast: Option<(u32, &mir::CoroutineSlots, String)> = None;
         for elem in &place.projection {
-            while let Some(mir::Ty::Pat(inner, _)) = &ty {
+            while let Some(mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner)) =
+                &ty
+            {
                 ty = Some(inner.as_ref().clone());
             }
             if let Some((variant, slots, key)) = coroutine_downcast.take() {
@@ -297,7 +299,7 @@ impl<'a> Converter<'a> {
         for elem in &place.projection {
             // A pattern type is its base type for every
             // projection step.
-            while let mir::Ty::Pat(inner, _) = ty {
+            while let mir::Ty::Pat(inner, _) | mir::Ty::UnsafeBinder(inner) = ty {
                 ty = *inner;
             }
             ty = match elem {

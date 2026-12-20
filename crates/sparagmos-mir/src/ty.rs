@@ -653,6 +653,15 @@ pub enum Ty {
     Array(Box<Ty>, ArrayLen),
     /// `rustc` `TyKind::Pat` (pattern types, unstable).
     Pat(Box<Ty>, String),
+    /// `rustc` `TyKind::UnsafeBinder` (unsafe binders): a
+    /// higher-ranked wrapper transparent at the value level --
+    /// wrapping and unwrapping are identity operations, and
+    /// every consumer but the type's name treats the wrapper
+    /// as the wrapped type. The wrapper is part of the type's
+    /// identity, though: the compiler's debug info names a
+    /// binder type with its `unsafe` qualifier, and a
+    /// debugger's type query reports it.
+    UnsafeBinder(Box<Ty>),
     Slice(Box<Ty>),
     RawPtr(Box<Ty>, Mutability),
     Ref(Region, Box<Ty>, Mutability),
@@ -686,6 +695,7 @@ impl Ty {
             Self::Str => "Str",
             Self::Array(..) => "Array",
             Self::Pat(..) => "Pat",
+            Self::UnsafeBinder(..) => "UnsafeBinder",
             Self::Slice(_) => "Slice",
             Self::RawPtr(..) => "RawPtr",
             Self::Ref(..) => "Ref",
