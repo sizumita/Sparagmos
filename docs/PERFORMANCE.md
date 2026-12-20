@@ -16194,9 +16194,19 @@ are unchanged here and keep reporting the invocation's own
 exit — the same broken-pipe translation for them is a named
 remainder, not part of this pass.
 
-Counted estimate: 1 record (broken-pipe-no-ice). The value
-of the pass is spawn-serving correctness: any guest that
-reads a spawned tool's stream before waiting — the ordinary
+Counted estimate: 1 record (broken-pipe-no-ice), with a
+stated caveat: the record's second check spawns
+`rustdoc --version`, answered by a nested guest run of
+rustdoc itself, and with the deadlock gone the local
+release-driver repro spends the record's remaining 600s
+cap in that run's conversion of the rustdoc closure — the
+standing cost wall of the rustdoc guest-run path (the
+official artifacts show the same shape in
+tests/run-make/rustdoc/doctest/test-args, timeout at
+600.6s). Whether the record flips now depends on that
+path, not on the spawn machinery. The value of the pass
+is spawn-serving correctness: any guest that reads a
+spawned tool's stream before waiting — the ordinary
 std::process shape — no longer deadlocks the run.
 
 Regression tests (crates/sparagmos-driver/tests/driver_run/process.rs):
