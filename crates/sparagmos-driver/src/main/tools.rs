@@ -774,6 +774,82 @@ impl ToolRegistry {
         }
     }
 
+    /// The registry's recorded file identities as they stand
+    /// at this moment: for every entry, its path, the file
+    /// identity its record carries, and the identity of the
+    /// file standing at the path now. `tool_run` takes this
+    /// snapshot on entry and hands it to `refresh_identities`
+    /// on success (see there).
+    fn identity_snapshot(
+        &self,
+    ) -> Vec<(
+        std::path::PathBuf,
+        Option<(u64, u64)>,
+        Option<(u64, u64)>,
+    )> {
+        self.entries
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, artifact)| {
+                (path.clone(), artifact.file_id, file_identity(path))
+            })
+            .collect()
+    }
+
+    /// Adopt the identity of the file now standing at a
+    /// recorded artifact's path, for every entry an invocation
+    /// span (see `identity_snapshot`, taken on the invocation's
+    /// entry) proves the invocation's own work produced: the
+    /// entry was not re-recorded inside the span, the file
+    /// stood as recorded when the span began, and a different
+    /// file stands there now.
+    ///
+    /// The span is the point: while an invocation runs, the
+    /// guest is blocked inside it, so the only writers are
+    /// this run's own tool machinery -- the conversion
+    /// session and the real-compiler runs it drives. A split
+    /// build is the shape that needs this: `-Zno-link` records
+    /// its link output as a placeholder, and the matching
+    /// `-Zlink-only` invocation's session performs the real
+    /// link itself, landing the produced executable on the
+    /// recorded path under whatever identity the host's link
+    /// leaves it -- an in-place write keeps the placeholder's
+    /// identity, a replacement does not. The record denotes
+    /// the artifact this run produced at that path, so it
+    /// follows the file the run's own work left standing.
+    ///
+    /// A file the guest replaced outside an invocation keeps
+    /// the refusal `get_for_run` gives it: no span covers the
+    /// replacement, and at the next span's entry the file no
+    /// longer stands as recorded, so its identity is never
+    /// adopted.
+    fn refresh_identities(
+        &self,
+        snapshot: &[(
+            std::path::PathBuf,
+            Option<(u64, u64)>,
+            Option<(u64, u64)>,
+        )],
+    ) {
+        let mut entries = self.entries.lock().unwrap();
+        for (path, artifact) in entries.iter_mut() {
+            let Some((_, recorded, standing)) =
+                snapshot.iter().find(|(p, _, _)| p == path)
+            else {
+                continue;
+            };
+            if *recorded != artifact.file_id || standing != recorded {
+                continue;
+            }
+            if let Some(current) = file_identity(path) {
+                if Some(current) != artifact.file_id {
+                    artifact.file_id = Some(current);
+                }
+            }
+        }
+    }
+
     fn all(&self) -> Vec<(std::path::PathBuf, ToolArtifact)> {
         self.entries
             .lock()
@@ -2864,6 +2940,30 @@ fn sdylib_interface_path(link_output: &std::path::Path) -> std::path::PathBuf {
     }
 }
 
+/// `tool_run` (see `tool_run_inner` for the invocation
+/// itself), with the registry's file identities refreshed
+/// around a successful invocation: the invocation's own tool
+/// machinery may land a produced file on a path an earlier
+/// invocation recorded under a placeholder's identity (a
+/// split build's link step is the known shape), and the
+/// record must follow the file the run's own work left
+/// standing (see `ToolRegistry::refresh_identities`).
+pub(crate) fn tool_run(
+    request: &sparagmos_interp::ToolRunRequest,
+    registry: &ToolRegistry,
+    exe: &std::path::Path,
+    allow_dep_info_verdict: bool,
+) -> Result<sparagmos_interp::ToolRunOutcome, String> {
+    let snapshot = registry.identity_snapshot();
+    let outcome = tool_run_inner(request, registry, exe, allow_dep_info_verdict);
+    if let Ok(outcome) = &outcome {
+        if outcome.exit_code == 0 {
+            registry.refresh_identities(&snapshot);
+        }
+    }
+    outcome
+}
+
 /// Answer one intercepted tool invocation (a run-make recipe's
 /// compiler call) with the driver's own conversion machinery:
 /// the invocation is re-run as this binary in convert mode over
@@ -2886,7 +2986,7 @@ fn sdylib_interface_path(link_output: &std::path::Path) -> std::path::PathBuf {
 /// fallback below). Callers asking for the conversion verdict
 /// itself (the cargo shim's verdict channel) pass
 /// `allow_dep_info_verdict = false` and never take it.
-pub(crate) fn tool_run(
+fn tool_run_inner(
     request: &sparagmos_interp::ToolRunRequest,
     registry: &ToolRegistry,
     exe: &std::path::Path,
@@ -5343,4 +5443,90 @@ pub(crate) fn render_aux_spec(spec: &AuxSpec) -> String {
         out.push_str(uniq);
     }
     out
+}
+
+#[cfg(test)]
+mod registry_identity_tests {
+    use super::*;
+
+    fn artifact(file_id: Option<(u64, u64)>) -> ToolArtifact {
+        ToolArtifact {
+            name: "rust_out".to_string(),
+            source: std::path::PathBuf::from("rust_out.rs"),
+            source_tree: Vec::new(),
+            build_cwd: std::path::PathBuf::from("."),
+            edition: None,
+            crate_type: Some("bin".to_string()),
+            compile_env_clear: false,
+            compile_envs: Vec::new(),
+            aux_specs: Vec::new(),
+            aux_pins: Vec::new(),
+            rustc_args: Vec::new(),
+            emit_kinds: Vec::new(),
+            file_id,
+        }
+    }
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "sparagmos-registry-identity-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Replace the file at `path` with a fresh one (a new
+    /// identity), the way a replacing link leaves it.
+    fn replace_file(path: &std::path::Path) {
+        let staging = path.with_extension("replacement");
+        std::fs::write(&staging, b"produced").unwrap();
+        std::fs::rename(&staging, path).unwrap();
+    }
+
+    /// The split-build shape (see `refresh_identities`): the
+    /// link output is recorded under its placeholder's
+    /// identity, and the link step inside the next invocation
+    /// replaces the file. The refresh spanning that
+    /// invocation adopts the produced file's identity, and
+    /// the run lookup then accepts the path.
+    #[test]
+    fn refresh_adopts_a_replacement_made_inside_the_span() {
+        let dir = temp_dir("inside");
+        let path = dir.join("rust_out");
+        std::fs::write(&path, b"").unwrap();
+        let registry = ToolRegistry::default();
+        registry.record(path.clone(), artifact(file_identity(&path)));
+        let snapshot = registry.identity_snapshot();
+        replace_file(&path);
+        // Before the refresh, the lookup refuses the path:
+        // what stands there is not the recorded file.
+        let err = registry.get_for_run(&path).err().expect("the lookup must refuse");
+        assert!(err.contains("was replaced"), "{err}");
+        registry.refresh_identities(&snapshot);
+        let found = registry.get_for_run(&path).unwrap();
+        assert!(found.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The guard the identity check exists for: a file the
+    /// guest replaced outside any invocation is never
+    /// adopted -- at the next span's entry it no longer
+    /// stands as recorded, so the refresh leaves the record
+    /// alone and the lookup still refuses the path.
+    #[test]
+    fn refresh_keeps_a_replacement_made_outside_the_span() {
+        let dir = temp_dir("outside");
+        let path = dir.join("rust_out");
+        std::fs::write(&path, b"").unwrap();
+        let registry = ToolRegistry::default();
+        registry.record(path.clone(), artifact(file_identity(&path)));
+        replace_file(&path);
+        let snapshot = registry.identity_snapshot();
+        registry.refresh_identities(&snapshot);
+        let err = registry.get_for_run(&path).err().expect("the lookup must refuse");
+        assert!(err.contains("was replaced"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

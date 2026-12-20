@@ -15808,3 +15808,67 @@ generic header; the neighbouring byteview batteries
 No kernel movement is claimed: the change is in the
 interpreter's typed-read and place machinery, and no
 bench table is appended.
+
+## 2026-12-20 — pass 167 (separate-link fix-forward: registry identities follow the files the run's own invocations produce)
+
+Official run 50582442034 (the PR #1357 head) recorded
+`tests/run-make/separate-link` falling back to "call to
+function with no converted body", rolling back a PR
+#1348 gain. The bisect the fix-forward began with did
+not land in #1357: the failing flow is the driver's
+tool interception, which #1357's diff does not touch,
+and the mechanism is older -- it stands in the #1348
+materialization design and fires only when the host
+link leaves the produced file under a fresh identity.
+The recipe's shape is a split build. The `-Zno-link`
+invocation records the link output (`rust_out`) under
+the identity of the zero-length placeholder it leaves,
+the only file standing there at record time. The
+`-Zlink-only` invocation over the resulting rlink is
+planned as a build of the rlink itself -- its planned
+link output is the sibling rlib -- so no record ever
+names the executable again; the executable is in fact
+produced inside that invocation's own conversion
+session (rustc performs the link-only link), landing
+on the recorded path under whatever identity the
+host's link leaves it. Where the link writes in place,
+the placeholder's identity survives and the record
+holds (every local run, and the official runs before
+50582442034); where it replaces the file, the run
+lookup finds a file no record denotes and refuses it
+("the file ... was replaced after it was built"),
+which is the official run's stop.
+
+The fix is in `tool_run`'s registry bookkeeping, not
+in the recipe's path: on entry, the wrapper snapshots
+every recorded identity together with the identity of
+the file standing at its path; on a successful
+invocation, an entry the span proves the invocation's
+own work produced -- not re-recorded inside the span,
+its file standing as recorded when the span began, a
+different file standing there now -- adopts the
+standing file's identity (`ToolRegistry::
+refresh_identities`). While an invocation runs the
+guest is blocked inside it, so the only writers in
+the span are the run's own tool machinery; a file the
+guest replaced outside an invocation is never
+adopted, and the lookup's refusal for it stands --
+both directions are pinned by unit tests
+(`registry_identity_tests`). Single-record repros of
+separate-link, used and symbol-mangling-hashed pass
+under the subset runner, and the neighbouring
+batteries stay green (`driver_pod_subslice_denom` 6,
+`driver_cmp_leaves` 16, `driver_simd_cast_ptr_load`
+4, `driver_symbol_object_materialize` 3).
+
+Not this regression: `export-executable-symbols`
+fails identically in the official runs at both the
+#1356 and #1357 heads (a recipe panic at
+`object::File::parse(..).unwrap()`, rmake.rs:22:59) --
+a pre-existing stop the family-K lane's local repro
+did not reproduce in the official environment either;
+it is recorded here and left alone.
+
+No kernel movement is claimed: the change is in the
+driver's tool-interception bookkeeping, and no bench
+table is appended.
