@@ -9863,8 +9863,22 @@ impl<'a> Interpreter<'a> {
         // the root value, so the array composition below
         // cannot reach its bytes. The window the header
         // names is the composition's storage instead (see
-        // `regrouped_window_elements`).
+        // `regrouped_window_elements`). The composition
+        // denominates the storage as bytes, so it is the
+        // byte vector case only: the root's recorded
+        // element size (see `place_root_elem_size`) must
+        // say the storage's own elements are bytes. A
+        // wider storage -- an ordinary typed vector's
+        // buffer above all -- is denominated correctly by
+        // the ordinary element readings, and composing its
+        // elements as bytes would collapse each to its
+        // first byte; no record, no composition.
         if !matches!(birth, Ty::Array(..)) {
+            if self.place_root_elem_size(frames, &target)
+                != Some(1)
+            {
+                return None;
+            }
             return self.regrouped_window_elements(
                 frames, &target, elem_ty, *len,
             );
