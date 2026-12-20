@@ -13489,6 +13489,7 @@ impl<'a> Interpreter<'a> {
             || self_ty.starts_with("std::collections::vec_deque::Drain<")
             || self_ty.starts_with("alloc::collections::vec_deque::Drain<")
             || self_ty.starts_with("std::option::IntoIter<")
+            || self_ty.starts_with("std::result::IntoIter<")
             || self_ty.starts_with("std::option::Iter<")
             || self_ty.starts_with("std::option::IterMut<")
             || self_ty.starts_with("std::iter::Map<")
@@ -13817,6 +13818,31 @@ impl<'a> Interpreter<'a> {
                     return Err(InterpError::type_mismatch(
                         "IntoIterator::into_iter for an Option",
                         "option value",
+                        other.kind_name(),
+                    ))
+                }
+            };
+            Ok(owned_iter_state(elems))
+        } else if self_ty.starts_with("std::result::Result<")
+            || self_ty.starts_with("core::result::Result<")
+        {
+            // A `Result<T, E>` by value iterates as
+            // `result::IntoIter` over zero or one element --
+            // the `Ok` payload -- in the same owning-iterator
+            // state shape as the `Option` arm above, with the
+            // two types' variants exchanged (`Ok` is variant
+            // 0, `Err` variant 1, and an `Err` iterates as
+            // nothing).
+            let elems = match &value {
+                Value::Enum {
+                    variant: 0,
+                    fields,
+                } => fields.clone(),
+                Value::Enum { variant: 1, .. } => Vec::new(),
+                other => {
+                    return Err(InterpError::type_mismatch(
+                        "IntoIterator::into_iter for a Result",
+                        "result value",
                         other.kind_name(),
                     ))
                 }

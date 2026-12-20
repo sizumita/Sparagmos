@@ -3866,6 +3866,7 @@ fn iterator_back_modelled(ty: &Ty) -> bool {
         | "std::array::IntoIter"
         | "std::boxed::BoxedArrayIntoIter"
         | "std::option::IntoIter"
+        | "std::result::IntoIter"
         | "std::option::Iter"
         | "std::option::IterMut"
         | "std::iter::Empty"

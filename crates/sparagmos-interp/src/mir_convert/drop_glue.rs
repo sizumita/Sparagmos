@@ -998,6 +998,16 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
                 let elem = self.plan(args.first()?)?;
                 return Some(option_into_iter_plan(elem));
             }
+            "std::result::IntoIter" | "core::result::IntoIter" => {
+                // The modelled state is the same owned
+                // [items, next index] pair the `Option` arm
+                // plans (an `Ok` contributes its payload as
+                // the one element, an `Err` none), and the
+                // plan judges the state's shape at run time,
+                // so it covers this state unchanged.
+                let elem = self.plan(args.first()?)?;
+                return Some(option_into_iter_plan(elem));
+            }
             "std::collections::btree_set::IntoIter"
             | "alloc::collections::btree_set::IntoIter" => {
                 // The modelled state is the element snapshot plus
