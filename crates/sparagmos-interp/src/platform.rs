@@ -428,6 +428,24 @@ pub(crate) fn host_getgid() -> Option<std::ffi::c_uint> {
     None
 }
 
+/// The host C library's `umask`, backing the libc
+/// builtin of the same name: set this process's
+/// file-mode creation mask and answer the previous
+/// mask (see [`host_getuid`] for the seam's shape).
+#[cfg(unix)]
+pub(crate) fn host_umask(mask: std::ffi::c_uint) -> Option<std::ffi::c_uint> {
+    extern "C" {
+        #[link_name = "umask"]
+        fn umask(mask: std::ffi::c_uint) -> std::ffi::c_uint;
+    }
+    Some(unsafe { umask(mask) })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn host_umask(_mask: std::ffi::c_uint) -> Option<std::ffi::c_uint> {
+    None
+}
+
 /// A duplicate of a listening socket as a second
 /// `TcpListener` over the same host socket, for the
 /// descriptor-duplication model (`dup` of a listener):

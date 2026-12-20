@@ -12694,6 +12694,10 @@ impl<'a> Interpreter<'a> {
                 arity(0)?;
                 self.exec_libc_getpid()
             }
+            Builtin::LibcUmask => {
+                arity(1)?;
+                self.exec_libc_umask(name, &vals)
+            }
             Builtin::LibcSetrlimit => {
                 arity(2)?;
                 self.exec_libc_setrlimit(frames, name, &vals)
@@ -12743,6 +12747,10 @@ impl<'a> Interpreter<'a> {
             Builtin::LibcPipe => {
                 arity(1)?;
                 self.exec_libc_pipe(frames, name, &vals)
+            }
+            Builtin::SysPipe => {
+                arity(0)?;
+                self.exec_sys_pipe(name)
             }
             Builtin::LibcFcntl => {
                 if vals.len() < 2 || vals.len() > 3 {

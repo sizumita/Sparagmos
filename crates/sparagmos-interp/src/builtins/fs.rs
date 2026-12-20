@@ -53,6 +53,20 @@ impl<'a> Interpreter<'a> {
                 Ok(md) => io_result_ok(metadata_value(&md)?),
                 Err(e) => io_result_err(host_io_error(&e)),
             },
+            // std's own body is `fs::metadata` judged by
+            // kind: a success is `true`, a `NotFound`
+            // failure is `false`, every other failure is
+            // the error itself. (The NUL pre-check above
+            // already answered an `InvalidInput` error,
+            // which is not `NotFound`, exactly as the
+            // body's metadata call would surface it.)
+            FsSysOp::Exists => match std::fs::metadata(&first) {
+                Ok(_) => io_result_ok(Value::Bool(true)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    io_result_ok(Value::Bool(false))
+                }
+                Err(e) => io_result_err(host_io_error(&e)),
+            },
             FsSysOp::SymlinkMetadata => {
                 match std::fs::symlink_metadata(&first) {
                     Ok(md) => io_result_ok(metadata_value(&md)?),
@@ -208,6 +222,21 @@ pub(super) fn file_value(id: u64) -> Value {
         };
     }
     value
+}
+
+/// A guest `std::sys::fd::FileDesc` value denoting
+/// file-table id `id`: the bottom two layers of the
+/// chain [`file_value`] builds -- `FileDesc { fd:
+/// OwnedFd { fd } }` -- with the table id in the
+/// descriptor slot.
+pub(super) fn file_desc_value(id: u64) -> Value {
+    Value::Enum {
+        variant: 0,
+        fields: vec![Value::Enum {
+            variant: 0,
+            fields: vec![Value::Int(id as i128)],
+        }],
+    }
 }
 
 /// The flags and platform parameters of a guest `OpenOptions`
@@ -599,6 +628,7 @@ pub(crate) fn fs_sys_lookup(canonical: &str) -> Option<Builtin> {
         "std::fs::DirEntry::metadata" => Builtin::DirEntryMetadata,
         "std::fs::DirEntry::file_type" => Builtin::DirEntryFileType,
         "std::sys::fs::metadata" => Builtin::FsSys(FsSysOp::Metadata),
+        "std::sys::fs::exists" => Builtin::FsSys(FsSysOp::Exists),
         "std::sys::fs::symlink_metadata" => Builtin::FsSys(FsSysOp::SymlinkMetadata),
         "std::sys::fs::canonicalize" => Builtin::FsSys(FsSysOp::Canonicalize),
         "std::sys::fs::copy" => Builtin::FsSys(FsSysOp::Copy),

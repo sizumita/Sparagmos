@@ -2691,7 +2691,60 @@ pub(crate) fn raw_fd_lookup(canonical: &str) -> Option<Builtin> {
     })
 }
 
+/// Registration fragment of the builtin name registry:
+/// the `std::sys::pipe` leaf.
+///
+/// One contiguous slice of the table that [`lookup`]
+/// chains in registry order; the fragment lives with
+/// the family that serves these builtins, so a new name
+/// is registered here, in the family's own module, and
+/// nowhere else.
+///
+/// [`lookup`]: super::lookup
+pub(crate) fn sys_pipe_lookup(canonical: &str) -> Option<Builtin> {
+    Some(match canonical {
+        "std::sys::pipe::unix::pipe" => Builtin::SysPipe,
+        _ => return None,
+    })
+}
+
 impl<'a> Interpreter<'a> {
+    /// `std::sys::pipe::unix::pipe() ->
+    /// io::Result<(Pipe, Pipe)>`: a host pipe whose
+    /// ends enter the file table -- the same host
+    /// construction as the libc `pipe` claim (see
+    /// `exec_libc_pipe`) -- answered as the sys
+    /// layer's own pair: each `Pipe` is a `FileDesc`
+    /// value over the end's table id, the shape
+    /// `std::io::pipe`'s collected body wraps into
+    /// `PipeReader` / `PipeWriter` and the descriptor
+    /// surface reads back. std's own body calls
+    /// `pipe2(O_CLOEXEC)`; the model's descriptors
+    /// carry no close-on-exec flag (the descriptor
+    /// routing's `F_GETFD` answers none set), so the
+    /// plain host pipe is the faithful construction
+    /// here.
+    pub(super) fn exec_sys_pipe(&mut self, name: &str) -> InterpResult<Value> {
+        let (reader, writer) = match std::io::pipe() {
+            Ok(pair) => pair,
+            Err(error) => return Ok(io_result_err(host_io_error(&error))),
+        };
+        let (Some(read_file), Some(write_file)) = (
+            crate::platform::file_from_pipe_reader(reader),
+            crate::platform::file_from_pipe_writer(writer),
+        ) else {
+            return Err(unsupported(format!(
+                "call to {name}: pipe is not modelled on this host platform"
+            )));
+        };
+        let read_id = self.register_file(read_file);
+        let write_id = self.register_file(write_file);
+        Ok(io_result_ok(Value::Tuple(vec![
+            file_desc_value(read_id),
+            file_desc_value(write_id),
+        ])))
+    }
+
     /// `FromRawFd::from_raw_fd(fd) -> Self`: build the
     /// handle value of the call's `Self` type around a
     /// guest descriptor number. In the descriptor model

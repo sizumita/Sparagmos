@@ -15659,3 +15659,97 @@ movement is claimed and no bench table is appended:
 the change is in the interpreter's builtin value
 construction, and its measure is the RSS figure
 above.
+
+## 2026-12-20 — pass 165 (the std/sys leaf claims: exists, memrchr_aligned, the sys pipe, umask)
+
+Five run-make records each stopped at a single
+library leaf whose body no conversion could collect:
+`std::sys::fs::exists` (repr128-dwarf, stdin-rustc),
+`std::sys::pipe::unix::pipe` (broken-pipe-no-ice),
+`core::slice::memchr::memrchr_aligned`
+(incremental-session-gc) and `libc::umask`
+(issue-107495-archive-permissions). The leaves share
+one position: each is a non-generic, non-`#[inline]`
+library function, so the shipped rmeta encodes no
+MIR for it and the default configuration has no
+body to collect, while the registry's claim families
+for their own modules already served their siblings
+-- the FsSys family serves `std::sys::fs::metadata`
+and its neighbours, the Memchr claim serves
+`memchr` / `memrchr`, and the libc family serves
+the descriptor surface. This pass extends those
+families over the leaves, one claim per leaf with
+the leaf's own semantics. `exists` joins FsSys: the
+host metadata judged by kind -- a success is
+`true`, a `NotFound` failure is `false`, any other
+failure is the error itself -- which is the leaf's
+own body over `fs::metadata`. `memrchr_aligned`
+carries the Memchr claim: it is `memrchr`'s own
+non-inline delegate, with the same signature and
+result, and under a MIR sysroot the claim retires
+with `memrchr`'s and the real body is collected.
+The sys pipe is claimed over the libc pipe's host
+construction -- a host pipe whose ends enter the
+file table -- answered as the sys layer's
+`FileDesc` pair over the table ids, the shape
+`std::io::pipe`'s collected body wraps into
+`PipeReader` / `PipeWriter`. `umask` joins the libc
+family behind a platform seam: the host process's
+mask is set and the previous mask answered. The
+mask is process state the guest's children inherit
+from the process that starts them, and in this
+model that process is the host, so the host call
+is the faithful execution -- a guest-side record
+alone would leave a tool child's own file
+creations under the mask the host started with,
+which is not the guest's semantics (the record's
+own check, an rlib created at mode 0o100664 under
+a 0o002 mask, is exactly that inheritance).
+Recipes name the leaf `run_make_support::libc::umask`
+through the support crate's re-export; the
+registry's qualified lookup strips leading path
+segments, so the plain `libc::umask` registration
+serves that spelling.
+
+A driver regression test (`driver_stdsys_leaf`)
+pins each leaf's demand -- every guest stops at
+its leaf without the claim, checked against the
+unmodified driver -- and its guest-visible
+behaviour: the exists truth table including the
+ENOTDIR error a path through a regular file
+surfaces, the backward scan's answers checked
+against a naive scan at word-start, middle-word,
+tail and absent positions, the pipe pair's
+creation and both drop orders, and the mask's
+previous-value answer with its effect on the
+guest's own file creations (0o600 under a 0o077
+mask, 0o644 under 0o022). The interpreter's unit
+tests stand at 771 passed / 0 failed; the
+fs-retire battery at 9 passed / 1 failed, the one
+failure (`dir_entry_accessors_std_mir`) failing
+identically on the unmodified tree in the same
+session; the demand-order battery at 2 passed /
+0 failed; the new battery at 4 passed / 0 failed.
+
+Measured against the five records in the stage-3
+runner, issue-107495-archive-permissions passes
+outright. The other four advance past their leaf
+to the next mechanism, which the survey's
+face-value count did not see: repr128-dwarf now
+stops in the object crate's parse of the produced
+binary (the pod denomination family), stdin-rustc
+on the tool-stdin error wording for non-UTF-8
+input (a file named where stdin is meant),
+incremental-session-gc on a Display-formatting
+decline in the fmt engine behind its
+session-collection assertion, and
+broken-pipe-no-ice in the tool-spawn stdio
+wiring, where a run whose child's stdout is the
+guest pipe does not settle. Those four belong to
+their own families; this pass claims the leaves,
+and the settled flip count is one, with four
+advancements.
+
+No kernel movement is claimed: the change is in
+the interpreter's claim registry and its builtin
+executions, and no bench table is appended.

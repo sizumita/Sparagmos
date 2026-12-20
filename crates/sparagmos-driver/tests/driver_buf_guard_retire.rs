@@ -44,13 +44,14 @@
 //! outside this family (the `driver_run` write
 //! battery pins the same stop), not a defect of the
 //! method's model or of its body. The `LineWriter`
-//! shape stops even earlier in that configuration,
-//! on the shim's unconverted `memrchr_aligned` call
-//! (the same helper the `char` searcher's backward
-//! step stops on, recorded by the str pattern
-//! search family), before any flush is reached;
-//! under the sysroot its body is collected and the
-//! route runs through the guard exactly. The
+//! shape arrives at the same stop with its full
+//! output already produced: its backward newline
+//! scan rides the `memrchr_aligned` leaf, which
+//! the std/sys leaf claims serve in the default
+//! configuration as well, so the route drains
+//! through the guard exactly as it does under the
+//! sysroot and only the final `Drop` is left
+//! unserved. The
 //! battery therefore pins the two configurations
 //! separately: the default stop (exit 2, the stdout
 //! prefix the loop produced, the stop named on
@@ -180,10 +181,6 @@ enum Expect {
     /// exact stdout the flush loop produced before
     /// the stop, and a stderr naming the terminator.
     DropStop(&'static str),
-    /// A stop before the flush machinery is reached:
-    /// exit code 2, the exact stdout produced before
-    /// the stop, and a stderr naming `needle`.
-    Stop(&'static str, &'static str),
 }
 
 fn assert_expect(tag: &str, out: &Output, expect: &Expect) {
@@ -225,24 +222,6 @@ fn assert_expect(tag: &str, out: &Output, expect: &Expect) {
             assert!(
                 stderr.contains("unsupported terminator: Drop"),
                 "guest {tag} stderr lacks the drop stop: {stderr}"
-            );
-        }
-        Expect::Stop(stdout, needle) => {
-            assert_eq!(
-                out.status.code(),
-                Some(2),
-                "guest {tag} exited wrong: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&out.stdout),
-                *stdout,
-                "guest {tag} printed the wrong stdout"
-            );
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            assert!(
-                stderr.contains(needle),
-                "guest {tag} stderr lacks {needle:?}: {stderr}"
             );
         }
     }
@@ -513,7 +492,7 @@ fn line_writer_route() {
     assert_split(
         "line-writer",
         LINE_WRITER_SRC,
-        &Expect::Stop("", "memrchr_aligned"),
+        &Expect::DropStop("[hel][lo\n][wor][ld\n]lined\n"),
         &Expect::Exact(0, "[hel][lo\n][wor][ld\n]lined\n", ""),
     );
 }

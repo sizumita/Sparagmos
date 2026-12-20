@@ -643,6 +643,7 @@ pub fn lookup(canonical: &str) -> Option<Builtin> {
         .or_else(|| fs_lookup(canonical))
         .or_else(|| ffi_lookup(canonical))
         .or_else(|| fs_sys_lookup(canonical))
+        .or_else(|| sys_pipe_lookup(canonical))
         .or_else(|| net_lookup(canonical))
         .or_else(|| process_exit_lookup(canonical))
         .or_else(|| io_stream_lookup(canonical))
@@ -1443,8 +1444,11 @@ fn mir_std_str_surface_kind(kind: Builtin) -> bool {
 /// the bytes assemble to `0x0807060504030201`), so a
 /// body-served scan hit only at word starts and in the
 /// scalar tail. (The `memrchr_aligned` helper the
-/// `char` searcher's backward step calls is a separate,
-/// unclaimed name whose collected body bottoms out in
+/// `char` searcher's backward step calls carries the
+/// same claim as `memrchr` -- it is that function's
+/// non-`#[inline]` delegate, with no body in the
+/// shipped rmeta -- and retires with it; served by
+/// its real body under the sysroot it bottoms out in
 /// the same scan, so a backward `char` search over a
 /// long haystack is exact by the same fix.)
 fn mir_std_str_search_kind(kind: Builtin) -> bool {

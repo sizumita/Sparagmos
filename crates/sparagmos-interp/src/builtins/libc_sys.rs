@@ -268,6 +268,31 @@ impl<'a> Interpreter<'a> {
         Ok(Value::Int(pid as i128))
     }
 
+    /// `mode_t umask(mode_t mask)`: set the host
+    /// process's file-mode creation mask and answer
+    /// the previous mask. The mask is process state:
+    /// the guest's children inherit it from the
+    /// process that starts them, and in this model
+    /// that process is the host (its tool children
+    /// are started from the driver), so the host
+    /// call is the faithful execution -- a guest-side
+    /// record alone would leave the child's own file
+    /// creations under the mask the host started
+    /// with, which is not the guest's semantics.
+    pub(super) fn exec_libc_umask(
+        &mut self,
+        name: &str,
+        vals: &[Value],
+    ) -> InterpResult<Value> {
+        let mask = as_u128(&vals[0], name)? as u32;
+        match crate::platform::host_umask(mask) {
+            Some(previous) => Ok(Value::Uint(previous as u128)),
+            None => Err(unsupported(format!(
+                "call to {name}: umask is not modelled on this host platform"
+            ))),
+        }
+    }
+
     /// `int setrlimit(int, const struct rlimit *)`:
     /// record the limit in the guest's limit table and
     /// report success. The host process's own limits are
@@ -1242,6 +1267,7 @@ pub(crate) fn libc_sys_lookup(canonical: &str) -> Option<Builtin> {
         "libc::getuid" | "libc::unix::getuid" => Builtin::LibcGetuid,
         "libc::getgid" | "libc::unix::getgid" => Builtin::LibcGetgid,
         "libc::getpid" | "libc::unix::getpid" => Builtin::LibcGetpid,
+        "libc::umask" | "libc::unix::umask" => Builtin::LibcUmask,
         "libc::setrlimit" | "libc::unix::setrlimit" => Builtin::LibcSetrlimit,
         "libc::getrlimit" | "libc::unix::getrlimit" => Builtin::LibcGetrlimit,
         "libc::clearenv" | "libc::unix::clearenv"

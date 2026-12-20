@@ -739,7 +739,10 @@ pub enum Builtin {
     LenMismatchFail,
     /// `core::slice::memchr::memchr(needle, haystack) ->
     /// Option<usize>` (and `memrchr`, searching from the
-    /// back): a linear scan over the haystack's elements.
+    /// back, and `memrchr_aligned`, the non-`#[inline]`
+    /// helper `memrchr` delegates to, whose body the
+    /// shipped core rmeta does not encode): a linear scan
+    /// over the haystack's elements.
     /// The scan computes the same result as the native
     /// word-at-a-time implementation. The claim stays in
     /// every configuration, phase 2's census
@@ -2280,6 +2283,13 @@ pub enum Builtin {
     /// process host starts the guest's children from this
     /// process, so their parent id is this value).
     LibcGetpid,
+    /// `libc::umask(mask) -> mode_t`: set the file-mode
+    /// creation mask and answer the previous mask (see
+    /// `exec_libc_umask` in `builtins::libc_sys`). The
+    /// mask is process state of the process that runs
+    /// the guest's children, so the host call is the
+    /// faithful execution.
+    LibcUmask,
     /// `int setrlimit(int, const struct rlimit *)`:
     /// record a resource limit in the guest's limit
     /// table (see `exec_libc_setrlimit` in
@@ -2355,6 +2365,13 @@ pub enum Builtin {
     /// the two descriptor numbers through `fds` (see
     /// `exec_libc_pipe` in `builtins::libc_sys`).
     LibcPipe,
+    /// `std::sys::pipe::unix::pipe() ->
+    /// io::Result<(Pipe, Pipe)>`: create a host pipe,
+    /// register both ends in the file table, and answer
+    /// the pair as the sys layer's `FileDesc` values
+    /// over the table ids (see `exec_sys_pipe` in
+    /// `builtins::process`).
+    SysPipe,
     /// `libc::fcntl(fd, cmd, ...) -> c_int`: only
     /// `F_GETFD` is modelled (0 for an open descriptor,
     /// -1 with `EBADF` for a closed one); any other
@@ -2642,6 +2659,7 @@ pub enum Builtin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsSysOp {
     Metadata,
+    Exists,
     SymlinkMetadata,
     Canonicalize,
     Copy,
