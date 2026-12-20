@@ -2733,6 +2733,7 @@ impl<'a> Interpreter<'a> {
             )
         })?;
         let id = self.file_id_of(frames, reader)?;
+        self.tool_child_settle_stream_read(id)?;
         let mut bytes: Vec<u8> = Vec::new();
         let read = self.with_file(id, |f| {
             read_until_byte(f, &mut bytes, b'\n')
@@ -2794,6 +2795,7 @@ impl<'a> Interpreter<'a> {
             )
         })?;
         let id = self.file_id_of(frames, reader)?;
+        self.tool_child_settle_stream_read(id)?;
         let mut byte = [0u8; 1];
         let read = self.with_file(id, |f| {
             <std::fs::File as std::io::Read>::read(f, &mut byte)
