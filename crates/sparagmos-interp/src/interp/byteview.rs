@@ -8485,7 +8485,18 @@ impl<'a> Interpreter<'a> {
         if !differ && !chunk_regroup {
             return resolved;
         }
-        let step = RefProj::View(if chunk_regroup {
+        // A record the byte-position judgement makes names
+        // the instance the executing body denotes, as the
+        // chunk record does: the consumers price the
+        // recorded type under its recorded name (the plain
+        // layout walk), and a bare generic name -- a
+        // `FileHeader64` stripped of its arguments, an
+        // `Unaligned` wrapper stripped of its parameter --
+        // prices nowhere there, so a record under the bare
+        // name would decline at every consumer and the
+        // access would fall back to the structural path
+        // carrying a denomination it cannot price.
+        let step = RefProj::View(if chunk_regroup || byte_position {
             chunk_pointee
         } else {
             pointee.clone()
