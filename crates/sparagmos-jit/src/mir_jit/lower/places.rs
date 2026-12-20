@@ -19,7 +19,7 @@ impl<'a> FnLower<'a> {
     /// index type by name.
     fn index_slot(&self, local: mir::Local) -> Result<(u32, bool), JitError> {
         let decl = &self.body.local_decls[local.index()];
-        let signed = match decl.ty {
+        let signed = match peel_binder(&decl.ty) {
             mir::Ty::Uint(_) => false,
             mir::Ty::Int(_) => true,
             _ => {
@@ -78,6 +78,7 @@ impl<'a> FnLower<'a> {
         let mut variant = 0u32;
         let mut i = 0usize;
         while i < place.projection.len() {
+            ty = peel_binder(&ty).clone();
             match &place.projection[i] {
                 mir::PlaceElem::Deref => {
                     let pointee = match &ty {
@@ -95,7 +96,7 @@ impl<'a> FnLower<'a> {
                     // object pointee is rejected by `flatten`).
                     flatten(&ty, &self.func.name, self.layouts)?;
                     let ptr_slot = local_first + offset as u32;
-                    let len = match &pointee {
+                    let len = match peel_binder(&pointee) {
                         mir::Ty::Slice(_) | mir::Ty::Str => {
                             Some(LenSrc::Slot(ptr_slot + 1))
                         }
@@ -179,6 +180,7 @@ impl<'a> FnLower<'a> {
                 }
             }
         }
+        let ty = peel_binder(&ty).clone();
         let count = flatten(&ty, &self.func.name, self.layouts)?;
         Ok(PlaceLoc::Slots {
             first: local_first + offset as u32,
@@ -198,8 +200,10 @@ impl<'a> FnLower<'a> {
         mut len: Option<LenSrc>,
         mut checks: Vec<PlaceCheck>,
     ) -> Result<PlaceLoc, JitError> {
+        let mut ty = peel_binder(&ty).clone();
         let mut variant = 0u32;
         while i < place.projection.len() {
+            ty = peel_binder(&ty).clone();
             match &place.projection[i] {
                 mir::PlaceElem::Field(idx, field_ty) => {
                     if let mir::Ty::Adt(..) = &ty {
@@ -434,6 +438,7 @@ impl<'a> FnLower<'a> {
         // it is only ever the target of a reference, a `Len`, or a
         // further projection, and those read the pair from the
         // address and length source instead.
+        let ty = peel_binder(&ty).clone();
         let count = match &ty {
             mir::Ty::Slice(_) | mir::Ty::Str => None,
             _ => Some(flatten(&ty, &self.func.name, self.layouts)?),

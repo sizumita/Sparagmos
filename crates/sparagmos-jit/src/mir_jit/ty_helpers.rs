@@ -121,7 +121,7 @@ pub(super) fn subslice_offset(from: u64, per: usize) -> usize {
 /// whose values occupy a word pair in the slot model; `None` for
 /// every other type.
 pub(super) fn int128_signed(ty: &mir::Ty) -> Option<bool> {
-    match ty {
+    match peel_binder(ty) {
         mir::Ty::Int(it) if int_bits(*it) == 128 => Some(true),
         mir::Ty::Uint(ut) if uint_bits(*ut) == 128 => Some(false),
         _ => None,
@@ -136,7 +136,7 @@ pub(super) fn int128_signed(ty: &mir::Ty) -> Option<bool> {
 /// (variable-length data, not fixed words), and ADTs (a variant's
 /// inactive field slots hold no defined value to compare).
 pub(super) fn word_transparent(ty: &mir::Ty) -> bool {
-    match ty {
+    match peel_binder(ty) {
         mir::Ty::Bool | mir::Ty::Char | mir::Ty::Int(_) | mir::Ty::Uint(_) => true,
         mir::Ty::Array(elem, mir::ArrayLen::Known(_)) => word_transparent(elem),
         mir::Ty::Tuple(fields) => fields.iter().all(|f| word_transparent(f)),
@@ -145,7 +145,7 @@ pub(super) fn word_transparent(ty: &mir::Ty) -> bool {
 }
 
 pub(super) fn int_kind(ty: &mir::Ty) -> Option<IrIntKind> {
-    match ty {
+    match peel_binder(ty) {
         mir::Ty::Int(it) => {
             let b = int_bits(*it);
             (b <= 64).then(|| IrIntKind::new(b as u8, true))
@@ -181,6 +181,7 @@ pub(super) fn byte_size_align(ty: &mir::Ty) -> Option<(u64, u64)> {
     fn align_up(v: u64, align: u64) -> Option<u64> {
         Some(v.checked_add(align - 1)? & !(align - 1))
     }
+    let ty = peel_binder(ty);
     match ty {
         mir::Ty::Bool => Some((1, 1)),
         mir::Ty::Char => Some((4, 4)),
@@ -194,7 +195,7 @@ pub(super) fn byte_size_align(ty: &mir::Ty) -> Option<(u64, u64)> {
         }
         mir::Ty::Float(mir::FloatTy::F32) => Some((4, 4)),
         mir::Ty::Float(mir::FloatTy::F64) => Some((8, 8)),
-        mir::Ty::Ref(_, pointee, _) | mir::Ty::RawPtr(pointee, _) => match &**pointee {
+        mir::Ty::Ref(_, pointee, _) | mir::Ty::RawPtr(pointee, _) => match peel_binder(pointee) {
             mir::Ty::Str | mir::Ty::Slice(_) | mir::Ty::Dynamic(..) => Some((16, 8)),
             _ => Some((8, 8)),
         },
@@ -226,9 +227,24 @@ pub(super) fn byte_size_align(ty: &mir::Ty) -> Option<(u64, u64)> {
     }
 }
 
+/// Peel `unsafe` binder wrappers off a type. The binder is
+/// transparent at the value level -- same layout, same
+/// representation as the wrapped type -- so every JIT consumer
+/// treats the wrapper as the wrapped type; only the type's name
+/// (which the JIT never renders) keeps the qualifier. This mirrors
+/// the interpreter's peel of the same wrapper.
+pub(super) fn peel_binder(ty: &mir::Ty) -> &mir::Ty {
+    let mut ty = ty;
+    while let mir::Ty::UnsafeBinder(inner) = ty {
+        ty = inner;
+    }
+    ty
+}
+
 /// Number of scalar leaves a value of `ty` occupies, or the reason
 /// the type is outside the JIT's range.
 pub(super) fn flatten(ty: &mir::Ty, fname: &str, layouts: &AdtLayouts) -> Result<usize, JitError> {
+    let ty = peel_binder(ty);
     match ty {
         mir::Ty::Bool | mir::Ty::Char => Ok(1),
         mir::Ty::Int(it) => Ok(if int_bits(*it) <= 64 { 1 } else { 2 }),
@@ -249,7 +265,7 @@ pub(super) fn flatten(ty: &mir::Ty, fname: &str, layouts: &AdtLayouts) -> Result
             // shape of the interpreter's `FatRef`. A trait object's
             // metadata is a vtable pointer, not a length, and stays
             // unsupported.
-            match &**pointee {
+            match peel_binder(pointee) {
                 mir::Ty::Str | mir::Ty::Slice(_) => Ok(2),
                 mir::Ty::Dynamic(..) => {
                     Err(unsup(fname, "fat reference / pointer type"))
@@ -298,7 +314,7 @@ pub(super) fn flatten(ty: &mir::Ty, fname: &str, layouts: &AdtLayouts) -> Result
 /// The backend float format of a scalar type, if it is one the JIT
 /// supports.
 pub(super) fn float_kind(ty: &mir::Ty) -> Option<IrFloatKind> {
-    match ty {
+    match peel_binder(ty) {
         mir::Ty::Float(mir::FloatTy::F32) => Some(IrFloatKind::F32),
         mir::Ty::Float(mir::FloatTy::F64) => Some(IrFloatKind::F64),
         _ => None,

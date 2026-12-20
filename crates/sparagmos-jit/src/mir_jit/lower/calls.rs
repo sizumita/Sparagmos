@@ -658,7 +658,7 @@ impl<'a> FnLower<'a> {
     /// scalar and reference shapes the fmt engine reads are
     /// admitted; anything else is an explicit unsupported error.
     fn fmt_ty_of(&self, ty: &mir::Ty) -> Result<FmtTy, JitError> {
-        Ok(match ty {
+        Ok(match peel_binder(ty) {
             mir::Ty::Int(it) => FmtTy::Int {
                 bits: int_bits(*it),
             },
@@ -1634,7 +1634,7 @@ impl<'a> FnLower<'a> {
                 let Some(ty) = generic_args.first() else {
                     return Err(self.err("bit intrinsic without a type"));
                 };
-                let bits = match ty {
+                let bits = match peel_binder(ty) {
                     mir::Ty::Int(it) => int_bits(*it),
                     mir::Ty::Uint(ut) => uint_bits(*ut),
                     _ => {
