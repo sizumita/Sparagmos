@@ -16234,3 +16234,17 @@ caps are untouched by this pass); both workspaces
 No kernel movement is claimed: the change is in the
 interpreter's process serving only, and no bench table is
 appended.
+
+## 2026-12-21 — pass 173 (docs: COVERAGE.md synced to Official Measurement run 50683090737)
+
+A documentation-only pass. docs/COVERAGE.md now
+reports Official Measurement run 50683090737
+(main head 73fae937): metric 2(b) is 89.927%
+(22,425 / 24,937) with per-nature passes
+compile-check 18,064, exec 4,040, exec-debugger
+152 and procedure 169, and metric 4 is 70.313%
+(17,534 / 24,937). Against the previously
+published run (50464442849) the diff is
+gain 35 / loss 0 for metric 2(b) and
+gain 10 / loss 0 for metric 4. No code
+changed, and no kernel movement is claimed.
