@@ -11,14 +11,14 @@ Sparagmos の目標は「Rust 1.100.0 を 99% のレベルで実行できるこ�
 |---|---|
 | 1. MIR バリアント網羅率 | 77.5% (実装済み 31 / 母数 40) |
 | 2(a). 自前コーパスのパス率 | 100% (47 / 47) |
-| 2(b). rustc テストスイート部分集合のパス率 | 89.786% (パス 22,390 / 母数 24,937 の全母数換算) |
+| 2(b). rustc テストスイート部分集合のパス率 | 89.927% (パス 22,425 / 母数 24,937 の全母数換算) |
 | 2(c). rustc 自体の実行 | 未着手 |
 | 参考. コーパスの JIT 経路パス率 | 100% (47 / 47) |
 | 3. std 機能網羅率 | 98.336% (1,714 / 1,743) |
-| 4. テストスイート全体の JIT パス率 | 70.273% (17,524 / 24,937) |
+| 4. テストスイート全体の JIT パス率 | 70.313% (17,534 / 24,937) |
 
-現在の実測値は、Official Measurement run 50464442849 (main ヘッド
-`a6f5b0f5`) の結果です。
+現在の実測値は、Official Measurement run 50683090737 (main ヘッド
+`73fae937`) の結果です。
 指標2(b) は母数 24,937 件の全件を判定できました
 (詳細は指標2(b) の節)。
 
@@ -95,34 +95,47 @@ FFI を含むテスト、補助ファイルやビルドステップを要する�
 | 判定種別 | 件数 | 判定済み | 現在のパス |
 |---|---|---|---|
 | 実行 (exec) | 4,149 | 4,149 | 4,040 (97.373%) |
-| コンパイル時検証 (compile-check) | 18,332 | 18,332 | 18,054 (98.484%) |
-| 手順 (procedure / run-make) | 551 | 551 | 147 (26.679%) |
-| デバッガ実行 (exec-debugger) | 170 | 170 | 149 (87.647%) |
+| コンパイル時検証 (compile-check) | 18,332 | 18,332 | 18,064 (98.538%) |
+| 手順 (procedure / run-make) | 551 | 551 | 169 (30.672%) |
+| デバッガ実行 (exec-debugger) | 170 | 170 | 152 (89.412%) |
 | rustdoc 検証 | 1,735 | 1,735 | 0 |
-| 合計 | 24,937 | 24,937 | **22,390** |
+| 合計 | 24,937 | 24,937 | **22,425** |
 
-パス率は全母数換算で **89.786%** (22,390 / 24,937) です。パスして
-いないのは 2,547 件で、全て判定済みの失敗です (種別ごとの残りは、
-実行 109、コンパイル時検証 278、rustdoc 検証 1,735、手順 404、
-デバッガ実行 21)。
+パス率は全母数換算で **89.927%** (22,425 / 24,937) です。パスして
+いないのは 2,512 件で、全て判定済みの失敗です (種別ごとの残りは、
+実行 109、コンパイル時検証 268、rustdoc 検証 1,735、手順 382、
+デバッガ実行 18)。
 
 #### Windows クラスの判定について
 
 Windows 両クラス (windows-msvc 73 件、windows-gnu 9 件、計 82 件)
 は、ネイティブの Windows ランナー上でビルドしたドライバで判定して
-います。今回の計測では windows-msvc の 73 件のうち 33 件がパスし、
+います。今回の計測では windows-msvc の 73 件のうち 34 件がパスし、
 windows-gnu の 9 件はパス 0 件でした。
 
 #### 前回確定値との差分
 
-前回の確定値 (run 50451930995) との差分は gain 0 / loss 1 です。
-loss の 1 件は `tests/run-make/llvm-outputs` (手順) で、
-判定がパスから「レシピが sparagmos 配下で失敗」へ後退しました。
-失敗のまま失敗理由の区分 (バケット) が変わったものが 3 件あります
-(`tests/run-make/rustc-help`: タイムアウト → メモリ上限、
-`tests/ui-fulldeps/run-compiler-twice.rs`: タイムアウト →
-メモリ上限、`tests/ui/process/process-panic-after-fork.rs`:
-終了コード不一致 → タイムアウト)。
+前回の確定値 (run 50464442849) との差分は gain 35 / loss 0 です。
+失敗のまま失敗理由の区分 (バケット) が変わったものが 16 件あります
+(タイムアウトへ移った 7 件: `tests/run-make/broken-pipe-no-ice` と
+`tests/run-make/repr128-dwarf` は変換済み本体を持たない関数への
+呼び出しから、`tests/run-make/naked-dead-code-elimination`、
+`tests/run-make/naked-symbol-visibility`、
+`tests/run-make/reproducible-build`、`tests/run-make/symbol-visibility`
+はレシピが sparagmos 配下で失敗から、`tests/run-make/rustc-help` は
+メモリ上限から。インタプリタ変換での型不一致へ移った 5 件:
+`tests/run-make/crate-loading-multiple-candidates`、
+`tests/run-make/duplicate-dependency`、`tests/run-make/libtest-json`、
+`tests/run-make/requires-consistent-cpu-no-native`、
+`tests/run-make/unknown-mod-stdin`、いずれもレシピが sparagmos
+配下で失敗から。レシピが sparagmos 配下で失敗へ移った 2 件:
+`tests/run-make/instrument-mcount-link-pg` と
+`tests/run-make/stdin-rustc`、変換済み本体を持たない関数への
+呼び出しから。メモリ上限へ移った 1 件:
+`tests/run-make/symbols-all-mangled`、レシピが sparagmos 配下で
+失敗から。その他へ移った 1 件:
+`tests/run-make/compiletest-self-test/symbols-helpers`、レシピが
+sparagmos 配下で失敗から)。
 
 #### パスの定義
 
@@ -221,12 +234,12 @@ procedure / exec-debugger / rustdoc のレコードは現在 JIT 経路では
 
 ### 現在値
 
-**17,524 / 24,937 (70.273%)**。内訳はコンパイル時検証
-16,011 / 18,332、実行 1,513 / 4,149 で、procedure / exec-debugger /
-rustdoc の nature は 0 件です。前回の確定値 (run 50451930995) との
-差分は gain 0 / loss 0 です (失敗のままバケットが変わったものが
+**17,534 / 24,937 (70.313%)**。内訳はコンパイル時検証
+16,021 / 18,332、実行 1,513 / 4,149 で、procedure / exec-debugger /
+rustdoc の nature は 0 件です。前回の確定値 (run 50464442849) との
+差分は gain 10 / loss 0 です (失敗のままバケットが変わったものが
 1 件: `tests/ui-fulldeps/run-compiler-twice.rs` の
-タイムアウト → メモリ上限)。主な失敗要因は、変換済み本体を
+メモリ上限 → タイムアウト)。主な失敗要因は、変換済み本体を
 持たない関数への呼び出しと、JIT ロワリング未対応 (その他) です。
 この値は、未対応の呼び出しを到達時点で失敗するトラップとして
 下げ、String をヒープ機構で処理する現在の jit-compile の意味論の
