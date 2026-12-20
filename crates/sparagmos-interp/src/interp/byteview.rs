@@ -6835,7 +6835,7 @@ impl<'a> Interpreter<'a> {
     /// against), for an element block (whose storage the
     /// element model owns), and for a target whose birth type
     /// is not recorded.
-    fn target_birth<'t>(
+    pub(crate) fn target_birth<'t>(
         &self,
         frames: &[Frame],
         target: &'t Resolved,
@@ -8464,11 +8464,18 @@ impl<'a> Interpreter<'a> {
         // replace, keeps the decline: the structural
         // readings serve those (a one-byte wrapper's field
         // step is the byte itself under the projector's
-        // wrapper arms).
+        // wrapper arms). The width is priced through the
+        // full walk: the pointee names the bare definition
+        // (the IR types erase generic arguments), whose
+        // size only the instance-resolving walk prices --
+        // the plain walk has no layout under the bare name
+        // of a generic ADT (a `FileHeader64<E>` read over a
+        // byte vector's storage), and the gate declined
+        // those casts wholesale.
         let byte_position = element_position
             && matches!(pointee, Ty::Adt(_) | Ty::Tuple(_))
             && self.byte_layout_of_ty(pointee).is_some()
-            && self.ty_size(pointee).is_some_and(|size| size > 1)
+            && self.ty_size_full(pointee).is_some_and(|size| size > 1)
             && (matches!(
                 pos_ty,
                 Some(Ty::Uint(UintTy::U8)) | Some(Ty::Int(IntTy::I8))
@@ -8534,7 +8541,7 @@ impl<'a> Interpreter<'a> {
     /// the denomination a leading element step over the
     /// place's storage counts in. `None` for non-place
     /// targets and locals with no record.
-    fn place_root_elem_size(
+    pub(crate) fn place_root_elem_size(
         &self,
         frames: &[Frame],
         target: &Resolved,
@@ -9537,6 +9544,84 @@ impl<'a> Interpreter<'a> {
         built.map(Ok)
     }
 
+    /// A sub-slice window read whose steps after the
+    /// window carry a recorded denomination (a
+    /// `RefProj::View` step: the spelling a pointer cast
+    /// out of a sliced byte buffer leaves, `pod::from_bytes`
+    /// over `&data[..size]` above all). The structural
+    /// projector the window path falls back to keeps the
+    /// flat byte reading, where a field step indexes the
+    /// window's bytes, so an aggregate field read through
+    /// the cast comes back as the span's first byte (and a
+    /// following field step stops on that scalar). The
+    /// denomination is honoured here instead: the steps
+    /// before the view price the byte position in the
+    /// window (an element entry or a byte displacement
+    /// over the byte window), the viewed value is
+    /// constructed from the window's bytes at that
+    /// position (see `construct_from_bytes`), and the
+    /// steps after the view project the constructed
+    /// value. `None` when the suffix holds no view step,
+    /// a second view follows it, the window is not a
+    /// flat byte sequence, the steps before the view are
+    /// not position steps over it, or the construction
+    /// declines -- the window path's other readings keep
+    /// those shapes.
+    pub(crate) fn view_window_project(
+        &self,
+        window: &Value,
+        suffix: &[RefProj],
+    ) -> Option<InterpResult<Value>> {
+        let view_at = suffix
+            .iter()
+            .position(|s| matches!(s, RefProj::View(_)))?;
+        let RefProj::View(view_ty) = &suffix[view_at] else {
+            unreachable!()
+        };
+        let rest = &suffix[view_at + 1..];
+        if rest.iter().any(|s| matches!(s, RefProj::View(_))) {
+            return None;
+        }
+        let Value::Tuple(items) = window else {
+            return None;
+        };
+        let mut pos: usize = 0;
+        for step in &suffix[..view_at] {
+            match step {
+                RefProj::Index(k) => pos = pos.checked_add(*k)?,
+                RefProj::ByteOffset(d) => {
+                    pos = pos.checked_add(usize::try_from(*d).ok()?)?
+                }
+                _ => return None,
+            }
+        }
+        let mut bytes: Vec<Option<u8>> = Vec::with_capacity(items.len());
+        for item in items {
+            match item {
+                Value::Uint(b) if *b <= u128::from(u8::MAX) => {
+                    bytes.push(Some(*b as u8))
+                }
+                Value::Int(b) if (-128..=127).contains(b) => {
+                    bytes.push(Some(*b as i8 as u8))
+                }
+                Value::Uninit => bytes.push(None),
+                _ => return None,
+            }
+        }
+        let size = usize::try_from(self.ty_size(view_ty)?).ok()?;
+        let span = bytes.get(pos..pos.checked_add(size)?)?;
+        let value = self.construct_from_bytes(view_ty, span)?;
+        if rest.is_empty() {
+            return Some(Ok(value));
+        }
+        Some(project_value(
+            value,
+            rest,
+            "subslice window view",
+            "subslice window view",
+        ))
+    }
+
     /// The write side of [`Self::view_read`] (see
     /// [`Self::foreign_write`] for the place-shaped form):
     /// the value's bytes are spliced into the birth storage
@@ -9640,6 +9725,92 @@ impl<'a> Interpreter<'a> {
     /// the access is not foreign or the view cannot judge it;
     /// a judged uninitialised byte in the span is the read's
     /// error, as on the ordinary path.
+    /// The elements of a regrouped fat pointer whose base
+    /// denotes a position inside a byte vector's buffer
+    /// (see `foreign_slice_elements`): the base's target
+    /// ends in an element step or a sub-slice step over
+    /// the vector header's place, the position the step
+    /// denotes is the window's start in the buffer, and
+    /// the window's bytes -- read through the header, as
+    /// the plain element reading reads them -- compose
+    /// `len` elements under `elem_ty`. The element width
+    /// is priced through the full walk: the type names
+    /// the bare definition (the IR types erase generic
+    /// arguments), whose size only the instance-resolving
+    /// walk prices. `None` when the base denotes no such
+    /// position, the root is no byte vector's header, a
+    /// window byte is not a byte value, or an element
+    /// does not construct.
+    fn regrouped_window_elements(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        elem_ty: &Ty,
+        len: u128,
+    ) -> Option<Vec<Value>> {
+        let elem_size =
+            usize::try_from(self.ty_size_full(elem_ty)?).ok()?;
+        if elem_size == 0 {
+            return None;
+        }
+        let count = usize::try_from(len).ok()?;
+        let byte_count = count.checked_mul(elem_size)?;
+        let (prefix, offset) =
+            match crate::interp::split_trailing_index(target) {
+                Some((prefix, idx)) => (prefix, idx),
+                None => match crate::interp::composed_trailing_subslice(
+                    target,
+                ) {
+                    Some((prefix, offset, _)) => (prefix, offset),
+                    None => return None,
+                },
+            };
+        let root = self.read_resolved(frames, &prefix).ok()?;
+        // The window's bytes: a modelled byte vector's own
+        // fields are its elements, so the window is a run
+        // of the root's fields; a real-form vector's bytes
+        // live in the buffer its header names, read
+        // through the header window. Any other root shape
+        // is not this composition.
+        let modelled: Option<Vec<Value>> = match &root {
+            Value::Enum { fields, .. }
+                if fields.len() >= offset.saturating_add(byte_count) =>
+            {
+                Some(
+                    fields[offset..offset + byte_count].to_vec(),
+                )
+            }
+            _ => None,
+        };
+        let window = match modelled {
+            Some(w) => w,
+            None => self.header_buffer_window(
+                frames,
+                &root,
+                offset,
+                byte_count,
+            )?.ok()?,
+        };
+        let mut bytes = Vec::with_capacity(byte_count);
+        for value in &window {
+            match value {
+                Value::Uint(b) if *b <= u128::from(u8::MAX) => {
+                    bytes.push(Some(*b as u8))
+                }
+                Value::Int(b) if (-128..=127).contains(b) => {
+                    bytes.push(Some(*b as i8 as u8))
+                }
+                Value::Uninit => bytes.push(None),
+                _ => return None,
+            }
+        }
+        let mut items = Vec::with_capacity(count);
+        for chunk in bytes.chunks(elem_size) {
+            items.push(self.construct_from_bytes(elem_ty, chunk)?);
+        }
+        Some(items)
+    }
+
     /// The elements of a fat pointer whose base denotes the
     /// root of a storage born as an array of a differently-
     /// shaped element: the pointer's formation regrouped the
@@ -9665,11 +9836,39 @@ impl<'a> Interpreter<'a> {
         value: &Value,
         elem_ty: &Ty,
     ) -> Option<Vec<Value>> {
+        // The element type the consumer names may be the
+        // bare definition (the IR types erase generic
+        // arguments), while the layout tables the
+        // composition consults are keyed by instance: walk
+        // under the recorded instance when the bare name
+        // resolves to one.
+        let resolved_elem;
+        let elem_ty = match elem_ty {
+            Ty::Adt(name) => match self.adt_instance_key(name) {
+                Some(key) if key != *name => {
+                    resolved_elem = Ty::Adt(key);
+                    &resolved_elem
+                }
+                _ => elem_ty,
+            },
+            _ => elem_ty,
+        };
         let Value::FatRef { base, len } = value else {
             return None;
         };
         let target = self.deref_value(frames, base).ok()?;
         let (birth, projection) = self.target_birth(frames, &target)?;
+        // A storage born as a byte vector's aggregate: the
+        // buffer lives behind the header's pointer, not in
+        // the root value, so the array composition below
+        // cannot reach its bytes. The window the header
+        // names is the composition's storage instead (see
+        // `regrouped_window_elements`).
+        if !matches!(birth, Ty::Array(..)) {
+            return self.regrouped_window_elements(
+                frames, &target, elem_ty, *len,
+            );
+        }
         // The base must denote the storage root. A leading
         // step that starts at the storage's first byte (a
         // whole-slice re-slice, a first-element pointer)

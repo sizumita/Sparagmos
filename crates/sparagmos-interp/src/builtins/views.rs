@@ -23,7 +23,7 @@ fn sequence_view_value(value: &Value) -> bool {
 
 
 use crate::error::{InterpError, InterpResult};
-use crate::ir::Ty;
+use crate::ir::{IntTy, Ty, UintTy};
 use crate::interp::{
     layered_wrapper_pointer, project_value, rc_handle_id, scalar_storage_byte,
     scalar_storage_len, Frame, Interpreter, Resolved,
@@ -621,6 +621,24 @@ impl<'a> Interpreter<'a> {
         if idx as u128 >= len {
                 return Err(self.bounds_check_panic(frames, len as u128, idx as u128));
         }
+        // A fat receiver whose base denotes a position
+        // inside a byte container (the base target ends in
+        // an element step over a byte sequence, and the fat
+        // length counts fewer, wider elements than the
+        // container holds from that position -- the
+        // regrouped formation of `foreign_slice_elements`,
+        // a `pod::slice_from_bytes` over a byte vector's
+        // storage): the appended index step below would be
+        // denominated in the container's bytes, not the
+        // receiver's elements, and the composed position
+        // lands inside the first element. The live
+        // reference declines; the caller serves the
+        // element from the regrouped composition.
+        if let Some(fat) = fat_len {
+            if self.fat_base_is_byte_position(frames, &target, fat) {
+                return Ok(None);
+            }
+        }
         if entry_suffix {
             // The bounds check above ran against the fat length.
             let Some(projection) = advance_entry_projection(&target_projection, idx) else {
@@ -717,6 +735,66 @@ impl<'a> Interpreter<'a> {
             Resolved::Value(..) => unreachable!("returned above"),
         };
         Ok(Some(refr))
+    }
+
+    /// Whether a fat pointer's base target denotes a
+    /// position inside a byte container whose remaining
+    /// elements outnumber the fat length (see
+    /// `index_place_ref`): the target's projection ends in
+    /// an element step, the type the walk steps to there
+    /// is a byte, and the container the step sits in holds
+    /// more elements from that position than the fat
+    /// pointer denotes -- so the fat pointer's elements
+    /// are wider than the container's bytes. Any shape
+    /// this cannot judge answers no.
+    fn fat_base_is_byte_position(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        fat_len: u128,
+    ) -> bool {
+        let (birth, projection) = match self.target_birth(frames, target) {
+            Some(pair) => pair,
+            None => return false,
+        };
+        let (start, prefix_len) = match projection.last() {
+            Some(RefProj::Index(start)) => (start, projection.len() - 1),
+            Some(RefProj::Subslice { offset, .. }) => {
+                (offset, projection.len() - 1)
+            }
+            _ => return false,
+        };
+        let stepped = crate::interp::step_ty_across(
+            Some(self.program()),
+            Some(birth),
+            projection,
+        );
+        // The position is byte-denominated when the walk
+        // steps to the byte itself, or when it cannot step
+        // the root at all and the root's recorded element
+        // size is one byte (a `Vec` root) -- the
+        // denomination gate's own judgement (see
+        // `denominate_fat_deref`).
+        let byte_position = matches!(
+            stepped,
+            Some(Ty::Uint(UintTy::U8) | Ty::Int(IntTy::I8))
+        ) || (stepped.is_none()
+            && self.place_root_elem_size(frames, target) == Some(1));
+        if !byte_position {
+            return false;
+        }
+        let container = crate::builtins::resolved_with_projection(
+            target,
+            projection[..prefix_len].to_vec(),
+        );
+        let Ok(container) = self.read_resolved_ref(frames, &container)
+        else {
+            return false;
+        };
+        let Some(total) = container.len() else {
+            return false;
+        };
+        fat_len < total.saturating_sub(*start as u128)
     }
 
     /// Whether the `len` elements a fat pointer denotes can be

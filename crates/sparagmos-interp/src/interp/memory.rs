@@ -4604,6 +4604,75 @@ impl<'a> Interpreter<'a> {
 
     /// [`read_resolved_ref`] with the declared type of the
     /// place being read (see [`read_resolved_typed`]).
+    /// The borrowing read's share of the sub-slice
+    /// window denomination (see the owned read's window
+    /// branch in `read_resolved_typed_impl` and
+    /// `view_window_project`): a value target whose
+    /// projection holds a sub-slice run followed by a
+    /// recorded view step -- the target a reference to a
+    /// field of a cast header over a sliced byte buffer
+    /// carries, which executed bodies read through (a
+    /// `PartialEq` over the cast field above all). The
+    /// structural projector this read otherwise applies
+    /// keeps the flat byte reading for such a target, so
+    /// the window is composed exactly as the owned read
+    /// composes it and the view step prices the suffix.
+    /// `None` when the target holds no sub-slice run, the
+    /// suffix holds no view step, or the window does not
+    /// compose -- the borrowed projection keeps those.
+    fn subslice_window_view_read(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> Option<InterpResult<Value>> {
+        let (prefix, offset, sub_len, suffix) =
+            crate::interp::split_subslice_run(target)?;
+        if !suffix
+            .iter()
+            .any(|s| matches!(s, RefProj::View(_)))
+        {
+            return None;
+        }
+        let prefix_value = self.read_resolved(frames, &prefix).ok()?;
+        let window = self
+            .header_buffer_window(frames, &prefix_value, offset, sub_len)
+            .map(|read| read.map(Value::Tuple))
+            .or_else(|| {
+                let fields_fit = match &prefix_value {
+                    Value::Enum { fields, .. } => {
+                        crate::builtins::vec_real_aggregate_parts(
+                            &prefix_value,
+                        )
+                        .is_none()
+                            && offset + sub_len <= fields.len()
+                    }
+                    _ => true,
+                };
+                if !fields_fit {
+                    return None;
+                }
+                project_value(
+                    prefix_value,
+                    &[RefProj::Subslice {
+                        offset,
+                        len: sub_len,
+                    }],
+                    "subslice window",
+                    "subslice window",
+                )
+                .ok()
+                .map(Ok)
+            })?;
+        let window = match window {
+            Ok(window) => window,
+            Err(e) => return Some(Err(e)),
+        };
+        if suffix.is_empty() {
+            return Some(Ok(window));
+        }
+        self.view_window_project(&window, &suffix)
+    }
+
     pub(crate) fn read_resolved_ref_typed<'x>(
         &self,
         frames: &'x [Frame],
@@ -4625,6 +4694,11 @@ impl<'a> Interpreter<'a> {
         self.materialise_string_root_for_chain(frames, target);
         match target {
             Resolved::Value(base, projection) => {
+                if let Some(read) =
+                    self.subslice_window_view_read(frames, target)
+                {
+                    return read.map(Cow::Owned);
+                }
                 let value = match self.value_target_value(base, projection) {
                     Ok(value) => value,
                     Err(e) => {
@@ -4705,6 +4779,17 @@ impl<'a> Interpreter<'a> {
                         Err(InterpError::UninitializedRead { .. }) => {}
                         Err(e) => return Err(e),
                     }
+                }
+                // A sub-slice window target carrying a
+                // recorded view step (see
+                // `subslice_window_view_read`): the byte
+                // view above does not price the window
+                // step, and the borrowed projection below
+                // would keep the flat byte reading.
+                if let Some(read) =
+                    self.subslice_window_view_read(frames, target)
+                {
+                    return read.map(Cow::Owned);
                 }
                 let frame = &frames[*frame_pos];
                 let base = self.load_local(frame, *local)?;
@@ -6643,6 +6728,11 @@ impl<'a> Interpreter<'a> {
                         ty.and_then(ty_scalar_size),
                     ) {
                         return Ok(value);
+                    }
+                    if let Some(value) =
+                        self.view_window_project(&window, &suffix)
+                    {
+                        return value;
                     }
                     if let Ok(value) = project_value(
                         window,

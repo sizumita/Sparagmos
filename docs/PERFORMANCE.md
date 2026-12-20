@@ -15753,3 +15753,58 @@ advancements.
 No kernel movement is claimed: the change is in
 the interpreter's claim registry and its builtin
 executions, and no bench table is appended.
+
+## 2026-12-20 — pass 166 (pod::from_bytes denominations: subslice views, generic wrapper sizes, regrouped slice composition and fat index scaling)
+
+The seven symbol/object run-make records that pass
+158's materialisation advanced to share one family:
+the `object` crate's `File::parse` over a
+byte-identical real ELF stopped inside its header
+reads, because denominations over byte storage
+collapsed in four places. A field read through a
+`pod::from_bytes` reference cast whose projection
+crossed a byte sub-slice window applied the view
+suffix to the flat byte tuple, so an array field read
+back as its first byte; a typed read over a sub-slice
+window now prices the window through the viewed type
+first, on both the value and the place spellings. The
+fat dereference that records the view step priced its
+size gate by the bare generic definition's name, which
+the layout tables do not key, so no view was recorded
+for `FileHeader64<Endianness>` and its siblings; the
+gate now resolves the recorded instance's size. A
+slice regrouped from byte storage (the section-header
+table `pod::slice_from_bytes` yields) materialised
+its iterator state from the region's first bytes
+because the regrouping only recognised array-born
+storage and bare element names; it now resolves the
+element instance and reads the window out of a
+modelled byte vector's own elements. And a fat index
+composed onto a byte-denominated base step advanced
+the step by the bare element index, landing inside
+the first element; the composition now scales the
+index by the ratio between the fat element size and
+the base step's denomination unit, in both the
+variable and the constant index arms, and the
+`IndexIndex` builtin declines a live place reference
+whose base is a byte position inside a wider-element
+container in favour of the regrouped snapshot. In
+the nine-record local repro (the seven targets plus
+the symbols-include-type-name and separate-link
+canaries, both still passing), used,
+export-executable-symbols and symbol-mangling-hashed
+pass; symbols-helpers advances past the parse to an
+unrelated runtime-support stop (`Iterator::next` over
+a hash collection); and the naked-symbol-visibility,
+naked-dead-code-elimination and symbol-visibility
+recipes now run their full work and land in the
+memory-limit band — the byte-buffer denomination
+cost recorded on Issue #1352, not the parse. The
+regression guests (`driver_pod_subslice_denom`, 6
+tests) pin the sub-slice view shapes and the layered
+generic header; the neighbouring byteview batteries
+(171 tests across 21 files) stay green.
+
+No kernel movement is claimed: the change is in the
+interpreter's typed-read and place machinery, and no
+bench table is appended.

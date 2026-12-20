@@ -588,7 +588,19 @@ impl<'a> Interpreter<'a> {
                         }
                         _ => None,
                     };
-                    match via_fat.then(|| compose_fat_index(&cur, idx)).flatten() {
+                    match via_fat
+                        .then(|| {
+                            compose_fat_index(
+                                &cur,
+                                idx,
+                                self.fat_index_scale(
+                                    frames,
+                                    &cur,
+                                    elem_ty.as_ref(),
+                                ),
+                            )
+                        })
+                        .flatten() {
                         Some(composed) => composed,
                         None => {
                             // A scalar-backed slice (see
@@ -834,7 +846,19 @@ impl<'a> Interpreter<'a> {
                             }
                         }
                     }
-                    match via_fat.then(|| compose_fat_index(&cur, idx)).flatten() {
+                    match via_fat
+                        .then(|| {
+                            compose_fat_index(
+                                &cur,
+                                idx,
+                                self.fat_index_scale(
+                                    frames,
+                                    &cur,
+                                    elem_ty.as_ref(),
+                                ),
+                            )
+                        })
+                        .flatten() {
                         Some(composed) => composed,
                         None => {
                             // The scalar-backed rule of the
@@ -3183,6 +3207,76 @@ impl<'a> Interpreter<'a> {
     /// index step composes with the base position instead (see
     /// `compose_fat_index`). A position that cannot be read does
     /// not denote storage.
+    /// The scale a fat index composition applies to the
+    /// index (see `compose_fat_index`): the ratio between
+    /// the fat pointer's element size and the denomination
+    /// unit of the base target's trailing element step.
+    /// The trailing step counts the elements of the type
+    /// the walk steps to there; when the tables cannot
+    /// step the root (a `Vec` root), the root local's
+    /// recorded element size is the unit when the step
+    /// sits directly on the root. A fat pointer formed
+    /// over a byte container whose elements it regroups
+    /// (a `pod::slice_from_bytes` over a byte vector) has
+    /// a trailing step denominated in bytes and elements
+    /// many bytes wide: advancing the step by the bare
+    /// index would land inside the first element, so the
+    /// composition advances by `idx * scale` of the
+    /// step's own units. 1 when either size is unknown or
+    /// the element size is not a whole multiple of the
+    /// unit: the composition then keeps its plain form.
+    fn fat_index_scale(
+        &self,
+        frames: &[Frame],
+        cur: &Resolved,
+        elem_ty: Option<&Ty>,
+    ) -> usize {
+        let Some(elem_ty) = elem_ty else { return 1 };
+        let Some(elem_size) = self.ty_size_full(elem_ty) else {
+            return 1;
+        };
+        let Some((birth, projection)) = self.target_birth(frames, cur)
+        else {
+            return 1;
+        };
+        // The trailing element step's position, walking
+        // back over whole-value entry steps as
+        // `compose_fat_index` does.
+        let mut pos = projection.len();
+        loop {
+            match projection.get(pos.wrapping_sub(1)) {
+                Some(RefProj::Field(0)) | Some(RefProj::Downcast(_)) => {
+                    pos -= 1;
+                }
+                Some(RefProj::Index(_)) => {
+                    pos -= 1;
+                    break;
+                }
+                _ => return 1,
+            }
+        }
+        let stepped = crate::interp::step_ty_across(
+            Some(self.program()),
+            Some(birth),
+            &projection[..=pos],
+        );
+        let unit = match stepped {
+            Some(ty) => self.ty_size_full(&ty),
+            None if pos == 0 => self.place_root_elem_size(frames, cur),
+            None => None,
+        };
+        match unit {
+            Some(unit)
+                if unit > 0
+                    && elem_size % unit == 0
+                    && elem_size / unit > 1 =>
+            {
+                usize::try_from(elem_size / unit).unwrap_or(1)
+            }
+            _ => 1,
+        }
+    }
+
     pub(crate) fn deref_denotes_storage(
         &self,
         frames: &[Frame],
@@ -4220,8 +4314,16 @@ fn fat_element_anchor(cur: &Resolved) -> Option<(Resolved, usize)> {
     }
 }
 
-fn compose_fat_index(cur: &Resolved, idx: usize) -> Option<Resolved> {
-    fn advanced(projection: &[RefProj], idx: usize) -> Option<Vec<RefProj>> {
+fn compose_fat_index(
+    cur: &Resolved,
+    idx: usize,
+    scale: usize,
+) -> Option<Resolved> {
+    fn advanced(
+        projection: &[RefProj],
+        idx: usize,
+        scale: usize,
+    ) -> Option<Vec<RefProj>> {
         // The element index the composition advances: the
         // projection's last index step, with only whole-value
         // entry steps (fields, downcasts) after it.
@@ -4249,7 +4351,9 @@ fn compose_fat_index(cur: &Resolved, idx: usize) -> Option<Resolved> {
             return None;
         };
         let mut out = projection.to_vec();
-        out[pos] = RefProj::Index(k.checked_add(idx)?);
+        out[pos] = RefProj::Index(
+            k.checked_add(idx.checked_mul(scale)?)?,
+        );
         Some(out)
     }
     match cur {
@@ -4260,15 +4364,15 @@ fn compose_fat_index(cur: &Resolved, idx: usize) -> Option<Resolved> {
         } => Some(Resolved::Place {
             frame_pos: *frame_pos,
             local: *local,
-            projection: advanced(projection, idx)?,
+            projection: advanced(projection, idx, scale)?,
         }),
         Resolved::Static { name, projection } => Some(Resolved::Static {
             name: name.clone(),
-            projection: advanced(projection, idx)?,
+            projection: advanced(projection, idx, scale)?,
         }),
         Resolved::Alloc { id, projection } => Some(Resolved::Alloc {
             id: *id,
-            projection: advanced(projection, idx)?,
+            projection: advanced(projection, idx, scale)?,
         }),
         Resolved::Value(..) => None,
     }
