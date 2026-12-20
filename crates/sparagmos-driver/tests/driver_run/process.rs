@@ -2876,6 +2876,197 @@ fn run_mode_process_spawn_tool_child_stdin_drain_settles_complete_input() {
     assert_eq!(stdout, "tool spawn stdin drain ok\n", "stderr={stderr}");
 }
 
+const TOOL_SPAWN_READ_FIRST_SRC: &str = r#"
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+
+    // A blocking read on a tool child's piped stream before
+    // any wait: the deferred invocation has not run yet, so
+    // the read itself must settle it and then read what it
+    // delivered. Before the settle-on-read fix this blocked
+    // forever on the host pipe: the only writer was the
+    // unanswered invocation, and the wait that would answer
+    // it stood behind the read (the deadlock shape of
+    // tests/run-make/broken-pipe-no-ice).
+    let mut child = Command::new(&rustc)
+        .arg("--print=sysroot")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.is_empty(), "stderr: {err}");
+    let mut out = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out)
+        .unwrap();
+    assert!(!out.is_empty(), "sysroot print missing");
+    let status = child.wait().unwrap();
+    assert!(status.success(), "status: {status}");
+
+    println!("tool spawn read first ok");
+}
+"#;
+
+#[test]
+fn run_mode_process_spawn_tool_child_read_before_wait_settles() {
+    let dir = temp_dir("proc-spawn-tool-child-read-first");
+    let src = fixture(&dir, "tool_spawn_read_first.rs", TOOL_SPAWN_READ_FIRST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "tool spawn read first ok\n", "stderr={stderr}");
+}
+
+const TOOL_SPAWN_BIG_STDERR_SRC: &str = r#"
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // A warnings-only source whose diagnostics far exceed
+    // a host pipe buffer: read to the end of the child's
+    // stderr BEFORE waiting. The read settles the deferred
+    // invocation and drains everything it delivered; the
+    // wait behind it then reports the compile's success.
+    let mut text = String::from("fn main() {\n");
+    for i in 0..2500 {
+        text.push_str(&format!("    let unused_{i} = {i};\n"));
+    }
+    text.push_str("}\n");
+    std::fs::write("noisy.rs", text).unwrap();
+
+    let mut child = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("noisy.rs")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(
+        err.len() > 65536,
+        "diagnostics truncated at {} bytes",
+        err.len()
+    );
+    let status = child.wait().unwrap();
+    assert!(status.success(), "status: {status}");
+
+    println!("tool spawn big stderr ok");
+}
+"#;
+
+#[test]
+fn run_mode_process_spawn_tool_child_large_stderr_read_before_wait() {
+    let dir = temp_dir("proc-spawn-tool-child-big-stderr");
+    let src = fixture(&dir, "tool_spawn_big_stderr.rs", TOOL_SPAWN_BIG_STDERR_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "tool spawn big stderr ok\n", "stderr={stderr}");
+}
+
+const TOOL_SPAWN_BROKEN_PIPE_SRC: &str = r#"
+use std::io::Read;
+use std::process::{Command, Stdio};
+
+#[cfg(unix)]
+fn check(rustc: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    // The delivery half of tests/run-make/broken-pipe-no-ice:
+    // the child's output is aimed at a pipe with no reader,
+    // so delivering it fails with EPIPE and the child's end
+    // is death by SIGPIPE: not success, not a panic (101).
+    // The record spells the reader-less pipe as
+    // `Stdio::from(io::PipeWriter)`; a plain guest cannot
+    // convert a PipeWriter yet (a separate standing decline),
+    // so this pin uses the equivalent supported spelling --
+    // take the child's piped stdout and drop the handle
+    // before the invocation is settled, which closes the
+    // host pipe's read end under the delivery all the same.
+    // Stderr is read to the end before the wait, the order
+    // the record uses.
+    let mut child = Command::new(rustc)
+        .arg("--print=sysroot")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take().unwrap());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.is_empty(), "stderr: {err}");
+    let status = child.wait().unwrap();
+    assert!(!status.success(), "status: {status}");
+    assert_ne!(status.code(), Some(101));
+    assert_eq!(status.signal(), Some(13), "status: {status}");
+}
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    #[cfg(unix)]
+    check(&rustc);
+    println!("tool spawn broken pipe ok");
+}
+"#;
+
+#[test]
+fn run_mode_process_spawn_tool_child_broken_pipe_sigpipe() {
+    let dir = temp_dir("proc-spawn-tool-child-broken-pipe");
+    let src = fixture(
+        &dir,
+        "tool_spawn_broken_pipe.rs",
+        TOOL_SPAWN_BROKEN_PIPE_SRC,
+    );
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "tool spawn broken pipe ok\n", "stderr={stderr}");
+}
+
 const TOOL_SPAWN_UNCLAIMED_SRC: &str = r#"
 fn main() {
     let _ = std::process::Command::new("/bin/true")

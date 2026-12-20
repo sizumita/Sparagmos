@@ -16139,3 +16139,88 @@ own decline.
 No kernel movement is claimed: the change is in
 the modelled-iterator machinery only, and no bench
 table is appended.
+## 2026-12-21 — pass 172 (tool-child spawn serving: reads settle the deferred invocation; a broken-pipe delivery ends the child by SIGPIPE)
+
+The remainder PR #1356 named: tests/run-make/broken-pipe-no-ice
+sat in the `timeout` bucket ("driver timed out after 600s").
+Reproduced under the stage runner at base bc299360 and
+characterised with gdb on the hung driver: the recipe spawns
+`rustc --print=sysroot` with stdout aimed at a guest pipe
+(reader already dropped) and stderr piped, then reads stderr
+to the end BEFORE calling wait. A tool child's invocation is
+deferred — it runs only when the child is observed
+(wait/try_wait/wait_with_output) — so the guest's blocking
+read sat on a real host pipe whose only writer was the
+unanswered invocation, and the wait that would answer it
+stood behind the read. A second gap waited behind the first:
+the recipe asserts the child dies by SIGPIPE (the real rustc
+writing to the reader-less pipe), but the delivery of a tool
+outcome to a guest pipe was an in-order relay at wait time
+whose write errors were discarded, so the child could only
+ever report the invocation's own exit code.
+
+Two mechanisms, both in sparagmos-interp:
+
+- Settle on read. A blocking read on a file that is a tool
+  child's piped stdout/stderr first drives the child's
+  observation (`tool_child_settle_stream_read`, called from
+  the file-read arms in builtins/io.rs, the DescRoute::File
+  read arm in builtins/libc_io.rs, and the io::Lines /
+  io::Bytes sites in builtins/iterators.rs), then reads what
+  the delivery wrote. The observation keeps its standing
+  blocking semantics (it settles for the stdin prefix if the
+  guest still holds the child's stdin pipe open — the
+  documented compression of the deferred model). The child
+  lookup (`tool_child_with_stream` in interp/state.rs)
+  matches an unfinished tool child by either stdio entry, so
+  reads resolve through the descriptor entry a guest
+  actually holds as well as the stream entry itself.
+- SIGPIPE delivery end. The observation's writer threads now
+  return their write results through their join handles
+  (kept on ToolChildState), and `write_stdio_file` reports a
+  broken-pipe failure out of the File-route relay
+  (`write_stdio_file_kind`). At the wait that finishes a
+  tool child, a finished writer's BrokenPipe — or a relay
+  BrokenPipe — translates the child's end to death by
+  SIGPIPE (-13), under the same condition the host model
+  uses: the runtime's sigpipe disposition for children
+  (`Interpreter::child_sigpipe`) is SIG_DFL. Writers still
+  running at the wait are not joined (joining one would hang
+  the wait it serves); their handles stay on the state.
+
+The direct run-to-completion settles in builtins/dispatch.rs
+(Command::status / output) share the delivery shape; they
+are unchanged here and keep reporting the invocation's own
+exit — the same broken-pipe translation for them is a named
+remainder, not part of this pass.
+
+Counted estimate: 1 record (broken-pipe-no-ice). The value
+of the pass is spawn-serving correctness: any guest that
+reads a spawned tool's stream before waiting — the ordinary
+std::process shape — no longer deadlocks the run.
+
+Regression tests (crates/sparagmos-driver/tests/driver_run/process.rs):
+run_mode_process_spawn_tool_child_read_before_wait_settles
+(a `--print` child's stderr read to the end before any wait
+returns and the wait succeeds),
+run_mode_process_spawn_tool_child_large_stderr_read_before_wait
+(a warnings-only compile's >64KiB diagnostics read to the
+end before the wait), and
+run_mode_process_spawn_tool_child_broken_pipe_sigpipe (the
+delivery end: output aimed at a reader-less pipe ends the
+child by signal 13 — spelled by dropping the taken stdout
+handle, since a plain guest cannot yet convert an
+io::PipeWriter to Stdio; the record itself exercises the
+PipeWriter spelling under the stage runner).
+
+Batteries: driver_run process 33 passed / 0 failed;
+driver_run tool_interception 45 passed / 0 failed;
+driver_stdout_memory 2 passed / 0 failed with
+collected_large_child_stdout_stays_bounded skipped locally
+(it hangs on this host; the pin is CI-verified — the output
+caps are untouched by this pass); both workspaces
+`cargo check --workspace --all-targets` clean.
+
+No kernel movement is claimed: the change is in the
+interpreter's process serving only, and no bench table is
+appended.

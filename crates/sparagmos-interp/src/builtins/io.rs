@@ -321,6 +321,8 @@ impl<'a> Interpreter<'a> {
             "std::io::Read::read" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 let Value::FatRef { len, .. } = &vals[1] else {
                     return Err(InterpError::type_mismatch(
                         "Read::read buffer",
@@ -367,6 +369,8 @@ impl<'a> Interpreter<'a> {
             "std::io::Read::read_exact" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 let Value::FatRef { len, .. } = &vals[1] else {
                     return Err(InterpError::type_mismatch(
                         "Read::read_exact buffer",
@@ -434,6 +438,8 @@ impl<'a> Interpreter<'a> {
             "std::io::Read::read_to_end" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 let mut data: Vec<u8> = Vec::new();
                 let read = self.with_file(id, |f| {
                     <std::fs::File as std::io::Read>::read_to_end(f, &mut data)
@@ -451,6 +457,8 @@ impl<'a> Interpreter<'a> {
             "std::io::Read::read_to_string" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 let mut data: Vec<u8> = Vec::new();
                 let read = self.with_file(id, |f| {
                     <std::fs::File as std::io::Read>::read_to_end(f, &mut data)
@@ -498,6 +506,8 @@ impl<'a> Interpreter<'a> {
             | "std::io::Stdin::read_line" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 let mut bytes: Vec<u8> = Vec::new();
                 let read = self.with_file(id, |f| {
                     read_until_byte(f, &mut bytes, b'\n')
@@ -548,6 +558,8 @@ impl<'a> Interpreter<'a> {
             "std::io::BufRead::read_until" => {
                 arity(3)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 let delim = match self.resolve_value(frames, &vals[1])? {
                     Value::Uint(n) => n as u8,
                     Value::Int(n) => n as u8,
@@ -580,6 +592,8 @@ impl<'a> Interpreter<'a> {
             "std::io::Read::read_buf" | "std::io::Read::read_buf_exact" => {
                 arity(2)?;
                 let id = self.file_id_of(frames, &vals[0])?;
+
+                self.tool_child_settle_stream_read(id)?;
                 // The cursor value is `BorrowedCursor { buf,
                 // borrowed_buf }`: the data pointer into the
                 // buffer's storage and the pointer to the

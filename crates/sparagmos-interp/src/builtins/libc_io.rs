@@ -126,6 +126,7 @@ impl<'a> Interpreter<'a> {
         // descriptor does.
         let result = match self.desc_route(id) {
             crate::interp::DescRoute::File(file_id) => {
+                self.tool_child_settle_stream_read(file_id)?;
                 self.with_file(file_id, |f| f.read(&mut buf))
             }
             crate::interp::DescRoute::Stdin => {

@@ -911,6 +911,8 @@ impl<'a> Interpreter<'a> {
                 stdin_source,
                 stdout_write,
                 stderr_write,
+                stdout_writer: None,
+                stderr_writer: None,
                 prefix_stdout: pre.stdout.clone(),
                 prefix_stderr: pre.stderr.clone(),
             }),
@@ -1046,21 +1048,159 @@ impl<'a> Interpreter<'a> {
             })
             .flatten()
             .unwrap_or((None, None));
-        if let Some(mut file) = out_write {
+        // The writers' handles are kept in the child
+        // state: the observation that settles the child's
+        // end joins a finished writer to learn whether
+        // its delivery met a broken pipe, which is the
+        // child's own end (see
+        // `tool_child_delivery_end`).
+        let stdout_writer = out_write.map(|mut file| {
             let bytes = outcome.stdout.clone();
             std::thread::spawn(move || {
                 use std::io::Write as _;
-                let _ = file.write_all(&bytes);
-            });
-        }
-        if let Some(mut file) = err_write {
+                file.write_all(&bytes)
+            })
+        });
+        let stderr_writer = err_write.map(|mut file| {
             let bytes = outcome.stderr.clone();
             std::thread::spawn(move || {
                 use std::io::Write as _;
-                let _ = file.write_all(&bytes);
+                file.write_all(&bytes)
+            })
+        });
+        self.with_child(id, |state| {
+            if let Some(tool) = state.tool.as_mut() {
+                if tool.stdout_writer.is_none() {
+                    tool.stdout_writer = stdout_writer;
+                }
+                if tool.stderr_writer.is_none() {
+                    tool.stderr_writer = stderr_writer;
+                }
+            }
+        });
+        Ok(true)
+    }
+
+    /// Drive the deferred invocation of a tool child
+    /// whose piped stream the guest is about to read
+    /// (see `tool_child_observe`): a read on the stream
+    /// is a blocking observation of the child's end.
+    /// Natively the child is already running and the
+    /// read waits only for the bytes it produces; here
+    /// the invocation is what produces them, and it
+    /// runs at an observation of the end -- so a guest
+    /// that reads a tool child's stream before it waits
+    /// would otherwise block forever on a pipe whose
+    /// only writer is the unanswered invocation, while
+    /// the wait that answers it stands behind the read
+    /// (the shape of tests/run-make/broken-pipe-no-ice,
+    /// whose recipe reads the child's stderr to its end
+    /// before it waits). The read settles the invocation
+    /// with the blocking observation's input semantics,
+    /// and then reads the bytes the answer delivered,
+    /// as it would a host child's.
+    pub(super) fn tool_child_settle_stream_read(
+        &mut self,
+        file: u64,
+    ) -> InterpResult<()> {
+        // The read may name the stream's entry directly
+        // (a child stream handle carries its entry) or
+        // through the descriptor routing (a
+        // `from_raw_fd` handle over the number the
+        // entry carries): settle for either spelling.
+        let mut candidates = vec![file];
+        if let Some(entry) = self.desc_entry_id(file) {
+            candidates.push(entry);
+        }
+        for candidate in candidates {
+            if let Some(id) = self.tool_child_with_stream(candidate) {
+                self.tool_child_observe(id, true)?;
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// Settle a tool child's end against its delivery
+    /// (see `tool_child_observe`): the invocation's
+    /// answer stands as the child's end unless
+    /// delivering the answer's bytes met a broken pipe
+    /// -- a finished writer thread whose write the pipe
+    /// refused, or the end's relay into a file-wired
+    /// stream (the `child_relay` report). A real child
+    /// whose write meets a broken pipe dies on SIGPIPE
+    /// when the disposition it starts with is the
+    /// default, as a tool child's is (see
+    /// `child_sigpipe`): the runner is a run to
+    /// completion whose report cannot carry that death
+    /// -- it happened on the guest's side of the stream
+    /// -- so the child's end becomes the signal's, in
+    /// the negative convention of a finished child.
+    /// With SIGPIPE ignored the write merely fails and
+    /// the answer's end stands.
+    ///
+    /// Only a finished writer is joined: one still
+    /// writing has a reader that is still there (a
+    /// stream the guest took out of the `Child` and has
+    /// not drained is that reader's affair, as it is
+    /// natively), and joining it here would hang the
+    /// very wait it serves; its delivery settles no
+    /// broken pipe this observation can see.
+    fn tool_child_delivery_end(
+        &mut self,
+        id: u64,
+        code: i32,
+        relay_broken_pipe: bool,
+    ) -> i32 {
+        let writers = self
+            .with_child(id, |state| {
+                let tool = state.tool.as_mut()?;
+                Some((
+                    tool.stdout_writer.take(),
+                    tool.stderr_writer.take(),
+                ))
+            })
+            .flatten()
+            .unwrap_or((None, None));
+        let mut broken_pipe = relay_broken_pipe;
+        let mut keep = (None, None);
+        for (slot, writer) in [
+            (&mut keep.0, writers.0),
+            (&mut keep.1, writers.1),
+        ] {
+            match writer {
+                Some(handle) if handle.is_finished() => {
+                    if let Ok(Err(error)) = handle.join() {
+                        if error.kind()
+                            == std::io::ErrorKind::BrokenPipe
+                        {
+                            broken_pipe = true;
+                        }
+                    }
+                }
+                other => *slot = other,
+            }
+        }
+        if keep.0.is_some() || keep.1.is_some() {
+            self.with_child(id, |state| {
+                if let Some(tool) = state.tool.as_mut() {
+                    if tool.stdout_writer.is_none() {
+                        tool.stdout_writer = keep.0;
+                    }
+                    if tool.stderr_writer.is_none() {
+                        tool.stderr_writer = keep.1;
+                    }
+                }
             });
         }
-        Ok(true)
+        if broken_pipe && self.child_sigpipe() == 0 {
+            self.with_child(id, |state| {
+                state.finished = Some(-13)
+            });
+            -13
+        } else {
+            code
+        }
     }
 
     /// End a tool child whose invocation has not been
@@ -1201,14 +1341,33 @@ impl<'a> Interpreter<'a> {
         config: Option<crate::interp::StdioConfig>,
         bytes: &[u8],
     ) {
+        let _ = self.write_stdio_file_kind(config, bytes);
+    }
+
+    /// [`Self::write_stdio_file`], reporting the kind of
+    /// the write's failure when a write was attempted
+    /// and the host refused it: the child-end path reads
+    /// a broken pipe as the child's own end (see
+    /// `tool_child_delivery_end`); every other caller
+    /// keeps the standing treatment above.
+    fn write_stdio_file_kind(
+        &self,
+        config: Option<crate::interp::StdioConfig>,
+        bytes: &[u8],
+    ) -> Option<std::io::ErrorKind> {
         if let Some(crate::interp::StdioConfig::File(id)) = config {
             if let Some(entry) = self.desc_entry_id(id) {
-                self.with_file(entry, |file| {
-                    use std::io::Write as _;
-                    let _ = file.write_all(bytes);
-                });
+                return self
+                    .with_file(entry, |file| {
+                        use std::io::Write as _;
+                        file.write_all(bytes)
+                            .err()
+                            .map(|error| error.kind())
+                    })
+                    .flatten();
             }
         }
+        None
     }
 
     /// Which of the guest `Child` value's stdio slots still
@@ -1354,8 +1513,12 @@ impl<'a> Interpreter<'a> {
 
     /// Relay the child's inherited streams into the guest's
     /// own streams, once their collected bytes are complete:
-    /// the end observed and every drain collected.
-    fn child_relay(&mut self, id: u64) {
+    /// the end observed and every drain collected. Reports
+    /// whether a file-wired stream's delivery met a broken
+    /// pipe (see `tool_child_delivery_end`); every other
+    /// relay failure stays the child's own affair, as the
+    /// standing treatment has it.
+    fn child_relay(&mut self, id: u64) -> bool {
         let Some((finished, relayed, drained, out_cfg, err_cfg)) =
             self.with_child(id, |state| {
                 (
@@ -1367,31 +1530,43 @@ impl<'a> Interpreter<'a> {
                 )
             })
         else {
-            return;
+            return false;
         };
         if !finished || relayed || !drained {
-            return;
+            return false;
         }
         let (stdout, stderr) = self
             .with_child(id, |state| {
                 (state.stdout.clone(), state.stderr.clone())
             })
             .expect("child entry present");
+        let mut broken_pipe = false;
         match stdio_route(out_cfg, false) {
             StdioRoute::Relay => {
                 self.push_output(&String::from_utf8_lossy(&stdout));
             }
-            StdioRoute::File => self.write_stdio_file(out_cfg, &stdout),
+            StdioRoute::File => {
+                broken_pipe |= self.write_stdio_file_kind(
+                    out_cfg,
+                    &stdout,
+                ) == Some(std::io::ErrorKind::BrokenPipe);
+            }
             _ => {}
         }
         match stdio_route(err_cfg, false) {
             StdioRoute::Relay => {
                 self.push_error_output(&String::from_utf8_lossy(&stderr));
             }
-            StdioRoute::File => self.write_stdio_file(err_cfg, &stderr),
+            StdioRoute::File => {
+                broken_pipe |= self.write_stdio_file_kind(
+                    err_cfg,
+                    &stderr,
+                ) == Some(std::io::ErrorKind::BrokenPipe);
+            }
             _ => {}
         }
         self.with_child(id, |state| state.relayed = true);
+        broken_pipe
     }
 
     /// Observe the end of the child with the given id,
@@ -1448,7 +1623,26 @@ impl<'a> Interpreter<'a> {
         if let Some(code) = finished {
             self.child_start_drains(id, slots, true);
             self.child_pump_drains(id, block);
-            self.child_relay(id);
+            let relay_broken_pipe = self.child_relay(id);
+            // A tool child's end is its invocation's
+            // answer, but delivering the answer's bytes
+            // is the child's own last act: bytes that met
+            // a broken pipe on their way to their
+            // stream's target end the child on SIGPIPE,
+            // as the real program's write would have
+            // (see `tool_child_delivery_end`).
+            let is_tool = self
+                .with_child(id, |state| state.tool.is_some())
+                .unwrap_or(false);
+            let code = if is_tool {
+                self.tool_child_delivery_end(
+                    id,
+                    code,
+                    relay_broken_pipe,
+                )
+            } else {
+                code
+            };
             return Ok(ChildWait::Finished(code));
         }
         let host = self.process_host().cloned().ok_or_else(|| {

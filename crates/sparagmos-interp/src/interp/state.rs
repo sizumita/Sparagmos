@@ -391,6 +391,19 @@ pub(crate) struct ToolChildState {
     /// end, exactly as a host child's pipes behave.
     pub stdout_write: Option<std::fs::File>,
     pub stderr_write: Option<std::fs::File>,
+    /// The writer threads delivering the answered
+    /// invocation's bytes into the piped streams (see
+    /// `tool_child_observe` in `builtins::process`): the
+    /// observation that settles the child's end joins a
+    /// finished writer to learn whether its delivery met
+    /// a broken pipe, which is the child's own end (see
+    /// `tool_child_delivery_end`). None before the
+    /// invocation is answered, and for a stream that was
+    /// not piped.
+    pub stdout_writer:
+        Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    pub stderr_writer:
+        Option<std::thread::JoinHandle<std::io::Result<()>>>,
     /// The stream bytes the spawn's `pre_exec` closures wrote
     /// (see `run_pre_exec` in `builtins::process`), which
     /// precede the invocation's own bytes on the streams the
@@ -713,6 +726,26 @@ impl<'a> Interpreter<'a> {
             child.stdin_file == Some(entry)
                 || child.stdout_file == Some(entry)
                 || child.stderr_file == Some(entry)
+        })
+    }
+
+    /// The id of the unanswered tool child whose piped
+    /// stdout or stderr read end is file-table entry
+    /// `entry`, if any (see
+    /// `tool_child_settle_stream_read` in
+    /// `builtins::process`): the child a guest read on
+    /// that entry is waiting on, whose deferred
+    /// invocation is the stream's only writer.
+    pub(crate) fn tool_child_with_stream(
+        &self,
+        entry: u64,
+    ) -> Option<u64> {
+        self.children.borrow().iter().find_map(|(id, child)| {
+            (child.tool.is_some()
+                && child.finished.is_none()
+                && (child.stdout_file == Some(entry)
+                    || child.stderr_file == Some(entry)))
+            .then_some(*id)
         })
     }
 
