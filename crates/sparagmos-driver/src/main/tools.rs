@@ -3475,7 +3475,18 @@ fn tool_run_inner(
         }
     }
 
-    if informational {
+    // A link-stage `--print` over a source input the
+    // registry does not know is a build before it is a
+    // print (see the branch below the outputs plan): the
+    // informational path does not take it, so the ordinary
+    // path below serves it with the real-compiler run and
+    // records what the build produces.
+    let defer_link_stage_print = input.is_some()
+        && link_stage_print_requested(&forward)
+        && input_abs
+            .as_ref()
+            .is_some_and(|abs| registry.get(abs).is_none());
+    if informational && !defer_link_stage_print {
         // A `--print` kind the conversion session cannot
         // answer (its text is computed only at the real
         // compiler's link stage) is served by a real-compiler
@@ -3752,6 +3763,107 @@ fn tool_run_inner(
         t == "-Zdep-info-omit-d-target" || t.starts_with("-Zdep-info-omit-d-target=")
     });
 
+    // Record one output a real-compiler link-stage run
+    // placed (see `link_stage_run` with outputs placed):
+    // the file is the real run's own, recorded with the
+    // invocation's build identity, so a later invocation
+    // can bind it as an `--extern` input and the fallback
+    // can run it, exactly as a conversion-served build is
+    // recorded.
+    let record_link_output = |path: &std::path::Path,
+                  crate_type: Option<String>,
+                  record_args: &[String]| {
+        registry.record(
+            path.to_path_buf(),
+            ToolArtifact {
+                name: crate_name.clone(),
+                source: input_abs.clone(),
+                source_tree: source_tree.clone(),
+                build_cwd: cwd.clone(),
+                edition: Some(edition.clone()),
+                crate_type,
+                compile_env_clear: request.env_clear,
+                compile_envs: request.envs.clone(),
+                aux_specs: aux.clone(),
+                aux_pins: aux_pins.clone(),
+                rustc_args: record_args.to_vec(),
+                emit_kinds: emits
+                    .iter()
+                    .map(|(kind, _)| kind.clone())
+                    .collect(),
+                file_id: file_identity(path),
+            },
+        );
+    };
+    // A link-stage `--print` over a source input (deferred
+    // past the informational branch above): the print is
+    // computed from the link the real compiler performs,
+    // and performing it produces the invocation's outputs
+    // where the invocation spells them. The print run in
+    // the informational branch placed nothing, because a
+    // build that never runs leaves the recipe nothing to
+    // run next; the same real-compiler run therefore
+    // serves the invocation here, with its outputs placed,
+    // and the outputs are recorded like the
+    // linker-messages branch's below.
+    if link_stage_print_requested(&forward) {
+        if registry.get(&input_abs).is_none() {
+            let outcome = link_stage_run(
+                registry,
+                request,
+                &cwd,
+                &input_abs,
+                &Some(edition.clone()),
+                &Some(crate_name.clone()),
+                &sysroot,
+                &forward,
+                &aux,
+                &aux_pins,
+                &top_level,
+                &out_dir,
+                &out_file,
+                &emits,
+                true,
+            )?;
+            if outcome.exit_code == 0 {
+                // The recorded identity is the build's, not
+                // the print's: the print request is a report
+                // on the build, and an artifact run replaying
+                // it would take the print path again instead
+                // of converting the program.
+                let mut build_args: Vec<String> = Vec::new();
+                let mut toks = forward.iter();
+                while let Some(tok) = toks.next() {
+                    if tok == "--print" {
+                        match toks.next() {
+                            Some(kind)
+                                if kind == "link-args"
+                                    || kind == "native-static-libs" => {}
+                            Some(kind) => {
+                                build_args.push(tok.clone());
+                                build_args.push(kind.clone());
+                            }
+                            None => build_args.push(tok.clone()),
+                        }
+                    } else {
+                        build_args.push(tok.clone());
+                    }
+                }
+                for (path, ty) in outputs.link.iter().zip(types.iter()) {
+                    if path.exists() {
+                        record_link_output(path, Some(ty.clone()), &build_args);
+                    }
+                }
+                if let Some(p) = &outputs.metadata {
+                    if p.exists() {
+                        record_link_output(p, Some(types[0].clone()), &build_args);
+                    }
+                }
+            }
+            return Ok(outcome);
+        }
+    }
+
     // A link invocation that asks the compiler to surface
     // the linker's own output as diagnostics
     // (`-Wlinker-messages`; see `linker_messages_requested`)
@@ -3793,38 +3905,14 @@ fn tool_run_inner(
                 true,
             )?;
             if outcome.exit_code == 0 {
-                let record = |path: &std::path::Path,
-                              crate_type: Option<String>| {
-                    registry.record(
-                        path.to_path_buf(),
-                        ToolArtifact {
-                            name: crate_name.clone(),
-                            source: input_abs.clone(),
-                            source_tree: source_tree.clone(),
-                            build_cwd: cwd.clone(),
-                            edition: Some(edition.clone()),
-                            crate_type,
-                            compile_env_clear: request.env_clear,
-                            compile_envs: request.envs.clone(),
-                            aux_specs: aux.clone(),
-                            aux_pins: aux_pins.clone(),
-                            rustc_args: forward.clone(),
-                            emit_kinds: emits
-                                .iter()
-                                .map(|(kind, _)| kind.clone())
-                                .collect(),
-                            file_id: file_identity(path),
-                        },
-                    );
-                };
                 for (path, ty) in outputs.link.iter().zip(types.iter()) {
                     if path.exists() {
-                        record(path, Some(ty.clone()));
+                        record_link_output(path, Some(ty.clone()), &forward);
                     }
                 }
                 if let Some(p) = &outputs.metadata {
                     if p.exists() {
-                        record(p, Some(types[0].clone()));
+                        record_link_output(p, Some(types[0].clone()), &forward);
                     }
                 }
             }
@@ -4960,10 +5048,175 @@ fn uname_run(
     })
 }
 
+/// Whether a spawn the registry does not know can be
+/// answered by running the program it names for real (see
+/// `host_program_run`). Two conditions, both about what
+/// the run can vouch for:
+///
+/// - The program stands as an executable file outside the
+///   run's own world: not under the invocation's working
+///   directory, not under the directory this process runs
+///   the guest from, and not under the directory the
+///   guest's own source stands in. A program inside that
+///   world is a file of the guest's own tree -- a recipe
+///   can place anything there -- and the run never
+///   produced it, so the interception does not answer for
+///   it however real it looks (the standing decline in
+///   `artifact_run`); a program outside it is a program of
+///   the host, of the same kind `uname_run` answers for,
+///   only general: an inspector or a toolchain the recipe
+///   drives over the run's products.
+/// - Every argument naming a recorded artifact names one
+///   standing with its real bytes. The inspected artifact
+///   kinds stand as the real compiler's outputs (see
+///   `tool_run`'s materialisation); the rest stand as
+///   zero-length placeholders, and a host program judging
+///   a placeholder would judge a file the run invented,
+///   so the invocation stays unanswered rather than be
+///   answered about a fiction.
+fn host_program_qualifies(
+    request: &sparagmos_interp::ToolRunRequest,
+    registry: &ToolRegistry,
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+    world_root: &std::path::Path,
+) -> bool {
+    let Ok(md) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !md.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if md.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    if path.starts_with(cwd) || path.starts_with(world_root) {
+        return false;
+    }
+    if let Ok(own) = std::env::current_dir() {
+        if path.starts_with(&own) {
+            return false;
+        }
+    }
+    for arg in &request.args {
+        let arg = String::from_utf8_lossy(arg).into_owned();
+        for spelled in [arg.as_str(), arg.rsplit('=').next().unwrap_or("")] {
+            if spelled.is_empty() {
+                continue;
+            }
+            let operand = absolutize(cwd, spelled);
+            if registry.get(&operand).is_some()
+                && std::fs::metadata(&operand).map_or(true, |m| m.len() == 0)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Run a host program the guest spawned (see
+/// `host_program_qualifies`) for real and relay its
+/// outcome: the invocation's own arguments, argv[0],
+/// environment and working directory, its settled stdin
+/// bytes when it carries any, and the run's per-invocation
+/// timeout. What the program prints about the artifacts
+/// it is handed, and what it builds from them, are the
+/// host's own answers about real bytes; the run reports
+/// them verbatim, the way the delegated stages report the
+/// real compiler's.
+fn host_program_run(
+    request: &sparagmos_interp::ToolRunRequest,
+    path: &std::path::Path,
+    cwd: &std::path::Path,
+) -> Result<sparagmos_interp::ToolRunOutcome, String> {
+    use std::io::Read as _;
+    let mut cmd = std::process::Command::new(path);
+    let args: Vec<std::ffi::OsString> =
+        request.args.iter().map(|a| os_string_from_bytes(a)).collect();
+    cmd.args(&args)
+        .current_dir(cwd)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if request.stdin.is_some() {
+        cmd.stdin(std::process::Stdio::piped());
+    } else {
+        cmd.stdin(std::process::Stdio::null());
+    }
+    #[cfg(unix)]
+    if let Some(argv0) = &request.argv0 {
+        use std::os::unix::process::CommandExt as _;
+        cmd.arg0(os_string_from_bytes(argv0));
+    }
+    cmd.env_clear();
+    for (key, value) in request_guest_env(request) {
+        cmd.env(os_string_from_bytes(&key), os_string_from_bytes(&value));
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "tool interception: cannot start host program `{}`: {e}",
+            path.display()
+        )
+    })?;
+    if let Some(bytes) = &request.stdin {
+        let mut in_pipe = child.stdin.take().expect("piped stdin");
+        let bytes = bytes.clone();
+        std::thread::spawn(move || {
+            use std::io::Write as _;
+            let _ = in_pipe.write_all(&bytes);
+        });
+    }
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + TOOL_RUN_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() > deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "tool interception: host program `{}` timed out",
+                        path.display()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "tool interception: waiting on host program `{}` failed: {e}",
+                    path.display()
+                ));
+            }
+        }
+    };
+    Ok(sparagmos_interp::ToolRunOutcome {
+        exit_code: status.code().unwrap_or(101),
+        stdout: out_thread.join().unwrap_or_default(),
+        stderr: err_thread.join().unwrap_or_default(),
+    })
+}
+
 pub(crate) fn artifact_run(
     request: &sparagmos_interp::ToolRunRequest,
     registry: &ToolRegistry,
     exe: &std::path::Path,
+    world_root: &std::path::Path,
 ) -> Result<sparagmos_interp::ToolRunOutcome, String> {
     let cwd: std::path::PathBuf = match &request.cwd {
         Some(dir) => std::path::PathBuf::from(os_string_from_bytes(dir)),
@@ -5020,6 +5273,16 @@ pub(crate) fn artifact_run(
             // already reports.
             if is_system_uname(&path) {
                 return uname_run(request, &path, &cwd);
+            }
+            // A host program the guest runs over the run's
+            // products (see `host_program_qualifies`) is
+            // answered by running it for real: what it
+            // reports about an artifact, and what it builds
+            // from one, are functions of the artifact's real
+            // bytes and the host's own tools, which no stage
+            // of the conversion reproduces.
+            if host_program_qualifies(request, registry, &path, &cwd, world_root) {
+                return host_program_run(request, &path, &cwd);
             }
             return Err(format!(
                 "tool interception: program `{program}` is not an artifact this run produced"

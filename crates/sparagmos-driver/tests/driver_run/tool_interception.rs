@@ -3925,3 +3925,264 @@ fn run_mode_tool_interception_dep_info_contents() {
     assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
     assert_eq!(stdout, "dep-info contents guest ok\n", "stderr={stderr}");
 }
+
+const INSPECTOR_SRC: &str = r#"
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("fail") {
+        eprintln!("inspector diagnostic");
+        std::process::exit(3);
+    }
+    let bytes = std::fs::read(&args[1]).unwrap();
+    let magic: String = bytes.iter().take(4).map(|b| format!("{b:02x}")).collect();
+    println!("len={} magic={}", bytes.len(), magic);
+}
+"#;
+
+/// Build the host-program fixture (a small native program
+/// standing outside every guest tree) into `dir`, or
+/// `None` when the `rustc` on PATH cannot build it (the
+/// test is inert then, in the style of the real-ffi
+/// fixture builders).
+fn build_inspector(dir: &Path) -> Option<std::path::PathBuf> {
+    let src = fixture(dir, "inspector.rs", INSPECTOR_SRC);
+    let path = dir.join("inspector");
+    let built = Command::new("rustc")
+        .arg("--edition")
+        .arg("2021")
+        .arg("-o")
+        .arg(&path)
+        .arg(&src)
+        .output()
+        .ok()?;
+    if !built.status.success() {
+        return None;
+    }
+    Some(path)
+}
+
+const HOST_PROGRAM_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let inspector = std::env::args().nth(2).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // A dylib build's product stands as the real compiler's
+    // own bytes (the inspected kinds are materialised), so
+    // a host program the recipe runs over it reports on the
+    // real file: the inspector is a program of the host,
+    // standing outside the run's world, and its answer is
+    // a function of those bytes.
+    std::fs::write("lib.rs", "pub fn f() -> u32 { 7 }\n").unwrap();
+    let out = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("--crate-type=dylib")
+        .arg("lib.rs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "dylib build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = Command::new(&inspector).arg("liblib.so").output().unwrap();
+    assert!(
+        out.status.success(),
+        "inspector over the dylib failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("magic=7f454c46"),
+        "inspector did not see the ELF bytes: {text}"
+    );
+    assert!(
+        !text.contains("len=0 "),
+        "inspector saw an empty file: {text}"
+    );
+
+    // An operand that is no artifact at all does not gate
+    // the run, and a failing host program's outcome is
+    // relayed verbatim.
+    std::fs::write("note.txt", "hello\n").unwrap();
+    let out = Command::new(&inspector).arg("note.txt").output().unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("len=6"),
+        "inspector misread the plain file: {text}"
+    );
+    let out = Command::new(&inspector).arg("fail").output().unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("inspector diagnostic"),
+        "the host program's stderr was not relayed"
+    );
+
+    println!("host program guest ok");
+}
+"#;
+
+#[test]
+fn run_mode_tool_interception_host_program_runs_for_real() {
+    let dir = temp_dir("tool-host-program");
+    let idir = temp_dir("tool-host-program-inspector");
+    let Some(inspector) = build_inspector(&idir) else {
+        return;
+    };
+    let inspector = inspector.to_string_lossy().into_owned();
+    let src = fixture(&dir, "host_program_guest.rs", HOST_PROGRAM_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &[
+            "--tool-program",
+            driver,
+            "--guest-arg",
+            driver,
+            "--guest-arg",
+            &inspector,
+        ],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "host program guest ok\n", "stderr={stderr}");
+}
+
+const HOST_PROGRAM_PLACEHOLDER_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let inspector = std::env::args().nth(2).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    std::fs::write("p.rs", "pub fn g() -> u32 { 1 }\n").unwrap();
+    let out = Command::new(&rustc)
+        .arg("--edition=2021")
+        .arg("--crate-type=rlib")
+        .arg("p.rs")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "rlib build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // libp.rlib stands as a zero-length placeholder: a host
+    // program judging it would judge a file the run
+    // invented, so the spawn stays unanswered.
+    let _out = Command::new(&inspector).arg("libp.rlib").output().unwrap();
+    println!("host program over placeholder unexpectedly ran");
+}
+"#;
+
+#[test]
+fn run_mode_tool_interception_host_program_over_placeholder_stays_unsupported() {
+    let dir = temp_dir("tool-host-program-placeholder");
+    let idir = temp_dir("tool-host-program-placeholder-inspector");
+    let Some(inspector) = build_inspector(&idir) else {
+        return;
+    };
+    let inspector = inspector.to_string_lossy().into_owned();
+    let src = fixture(
+        &dir,
+        "host_program_placeholder_guest.rs",
+        HOST_PROGRAM_PLACEHOLDER_GUEST_SRC,
+    );
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &[
+            "--tool-program",
+            driver,
+            "--guest-arg",
+            driver,
+            "--guest-arg",
+            &inspector,
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+    assert!(
+        stderr.contains("is not an artifact this run produced"),
+        "stderr={stderr}"
+    );
+}
+
+const PRINT_RECORDS_BUILD_GUEST_SRC: &str = r#"
+use std::process::Command;
+
+fn main() {
+    let rustc = std::env::args().nth(1).unwrap();
+    let src0 = std::env::args().next().unwrap();
+    let dir = std::path::Path::new(&src0).parent().unwrap().to_path_buf();
+    std::env::set_current_dir(&dir).unwrap();
+
+    // A link-stage `--print` is a build before it is a
+    // print: the real compiler computes the line from the
+    // link it performs, the link's product stands where
+    // the invocation spells it, and the recipe can run it
+    // next (tests/run-make/instrument-mcount-link-pg's
+    // shape).
+    std::fs::write(
+        "prog.rs",
+        "fn main() { println!(\"printed build runs\"); }\n",
+    )
+    .unwrap();
+    let out = Command::new(&rustc)
+        .arg("prog.rs")
+        .arg("--print")
+        .arg("link-args")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "print build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("\"cc\""),
+        "the printed link line is missing: {text}"
+    );
+    assert!(
+        std::path::Path::new("prog").exists(),
+        "the print build produced no binary"
+    );
+    let out = Command::new(dir.join("prog")).output().unwrap();
+    assert!(
+        out.status.success(),
+        "running the print build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "printed build runs\n"
+    );
+
+    println!("print records build guest ok");
+}
+"#;
+
+#[test]
+fn run_mode_tool_interception_print_link_args_records_the_build() {
+    let dir = temp_dir("tool-print-records-build");
+    let src = fixture(&dir, "print_records_build_guest.rs", PRINT_RECORDS_BUILD_GUEST_SRC);
+    let driver = env!("CARGO_BIN_EXE_sparagmos-driver");
+    let out = run_driver_extra(
+        &src,
+        &["--tool-program", driver, "--guest-arg", driver],
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(0), "stderr={stderr}");
+    assert_eq!(stdout, "print records build guest ok\n", "stderr={stderr}");
+}

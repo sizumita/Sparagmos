@@ -137,6 +137,21 @@ pub(crate) fn execute(
         let exe = std::env::current_exe().unwrap_or_default();
         let fallback_registry = registry.clone();
         let fallback_exe = exe.clone();
+        // The directory the guest's own source stands in:
+        // the root of the world this run operates in, which
+        // the fallback's host-program qualification measures
+        // a program against (see `artifact_run`).
+        let fallback_world = {
+            let parent = std::path::Path::new(input)
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_default();
+            if parent.is_absolute() {
+                parent
+            } else {
+                std::env::current_dir().unwrap_or_default().join(parent)
+            }
+        };
         Some(sparagmos_interp::ToolInterception {
             programs: tool_programs
                 .iter()
@@ -156,7 +171,7 @@ pub(crate) fn execute(
             // interpreting its recorded source (see
             // `artifact_run`).
             fallback: Some(sparagmos_interp::ToolRunner(std::sync::Arc::new(
-                move |request| artifact_run(request, &fallback_registry, &fallback_exe),
+                move |request| artifact_run(request, &fallback_registry, &fallback_exe, &fallback_world),
             ))),
         })
     };
