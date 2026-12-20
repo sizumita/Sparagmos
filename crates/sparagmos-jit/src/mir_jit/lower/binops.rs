@@ -1178,6 +1178,7 @@ impl<'a> FnLower<'a> {
         base: u32,
         count: usize,
     ) -> Result<(), JitError> {
+        let data_ty = peel_binder(data_ty);
         if matches!(data_ty, mir::Ty::Dynamic(..)) {
             return Err(self.err("raw pointer aggregate with dyn metadata"));
         }

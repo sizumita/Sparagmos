@@ -226,6 +226,7 @@ impl<'a> FnLower<'a> {
         if depth > 16 {
             return;
         }
+        let ty = peel_binder(ty);
         match ty {
             mir::Ty::Adt(def, _) => {
                 let def = *def;

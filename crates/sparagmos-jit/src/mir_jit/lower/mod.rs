@@ -503,6 +503,9 @@ impl<'a> FnLower<'a> {
         variant: &mut u32,
         elem: &mir::PlaceElem,
     ) -> Result<(), JitError> {
+        if matches!(&*ty, mir::Ty::UnsafeBinder(_)) {
+            *ty = peel_binder(ty).clone();
+        }
         match elem {
             mir::PlaceElem::Field(idx, field_ty) => {
                 if let mir::Ty::Adt(..) = &*ty {

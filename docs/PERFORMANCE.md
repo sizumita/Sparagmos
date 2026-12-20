@@ -16002,3 +16002,53 @@ fail identically on pristine a491f6e1 in the same session.
 No kernel movement is claimed: the change is in the
 debugger surface and type conversion, and no bench table
 is appended.
+
+## 2026-12-21 — pass 170 (JIT lowering peels Ty::UnsafeBinder: the binder is transparent at the value level)
+
+Fix-forward for the metric-4 regression of pass 169
+(Issue #1361). The debug lane kept `unsafe` binder types
+under their own name (`Ty::UnsafeBinder`), and the
+interpreter peels the wrapper at every consumer — but the
+JIT had no peel at all, so any function touching a
+binder-typed local failed JIT compilation with
+`type UnsafeBinder`. Official measurement run 50627739356
+against run 50615557469: metric 4 fell 17,534 → 17,527,
+the seven losses all in this one bucket —
+tests/mir-opt/gvn_on_unsafe_binder.rs and
+tests/ui/unsafe-binders/{debuginfo-escaping-bound-vars-issue-159576,expr,simple,unsafe-binders-debuginfo,unused-lifetimes-2,unused-lifetimes}.rs.
+Metric 2(b) was unaffected.
+
+The binder is transparent at the value level — same
+layout, same representation as the wrapped type — so the
+JIT now peels it wherever a type is consumed, through one
+helper (`peel_binder` in mir_jit/ty_helpers.rs) applied at
+the shared consumption points: `flatten`, `byte_size_align`,
+`int_kind`, `float_kind`, `int128_signed`, `word_transparent`
+(including the fat-pointee decision inside `flatten` /
+`byte_size_align`), the ADT layout scan
+(`build_leaf_count`, `collect_adt_keys`, `place_decl_ty`,
+`scan_place_fields` in adt.rs), place resolution
+(`frame_step`, `classify_place`, `classify_mem`,
+`index_slot` in lower/), drop glue, and the fmt-shape /
+bit-intrinsic / raw-pointer-aggregate readers in
+lower/calls.rs and lower/binops.rs.
+
+Under the official stage runner in --jit mode (official
+per-record limits), all seven records pass; the same
+survey against the pass-169 driver fails all seven with
+`type UnsafeBinder`. Regression tests:
+crates/sparagmos-jit/tests/mir_jit_unsafe_binder.rs —
+seven dual-engine tests (binder scalar by value,
+reference deref through a binder place, tuple and ADT
+field projections, a cast operand, an i128 passthrough,
+and compile-only fat-reference shapes in both wrappings).
+
+Batteries: sparagmos-jit suite 148 passed / 0 failed
+(lib 36, jit_exec 9, mir_jit 70, mir_jit_float 11,
+mir_jit_payload_adt 15, mir_jit_unsafe_binder 7);
+`driver_run` debug_mode 53 passed / 0 failed (no
+cross-effect on the debug surface); both workspaces
+`cargo check --workspace --all-targets` clean.
+
+No kernel movement is claimed: the change is in JIT type
+consumption only, and no bench table is appended.

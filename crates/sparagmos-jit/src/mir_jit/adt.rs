@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use sparagmos_mir as mir;
 
-use super::ty_helpers::{int_bits, uint_bits, MAX_ARRAY_LEAVES};
+use super::ty_helpers::{int_bits, peel_binder, uint_bits, MAX_ARRAY_LEAVES};
 use super::types::MirFunctionInput;
 
 // ---------------------------------------------------------------------------
@@ -145,6 +145,7 @@ pub(super) fn scan_place_fields(scan: &mut AdtScan, body: &mir::Body, place: &mi
     let mut ty = decl.ty.clone();
     let mut variant = 0u32;
     for elem in &place.projection {
+        ty = peel_binder(&ty).clone();
         match elem {
             mir::PlaceElem::Field(idx, field_ty) => {
                 if let mir::Ty::Adt(def, args) = &ty {
@@ -333,6 +334,7 @@ pub(super) fn scan_body_fields(scan: &mut AdtScan, body: &mir::Body) {
 pub(super) fn place_decl_ty(body: &mir::Body, place: &mir::Place) -> Option<mir::Ty> {
     let mut ty = body.local_decls.get(place.local.index())?.ty.clone();
     for elem in &place.projection {
+        ty = peel_binder(&ty).clone();
         ty = match elem {
             mir::PlaceElem::Field(_, t) => t.clone(),
             mir::PlaceElem::Deref => match ty {
@@ -348,7 +350,7 @@ pub(super) fn place_decl_ty(body: &mir::Body, place: &mir::Place) -> Option<mir:
             mir::PlaceElem::OpaqueCast(t) | mir::PlaceElem::Subtype(t) => t.clone(),
         };
     }
-    Some(ty)
+    Some(peel_binder(&ty).clone())
 }
 
 /// Record, for every ADT aggregate construction in `body`, the
@@ -793,6 +795,7 @@ pub(super) fn collect_adt_keys(ty: &mir::Ty, out: &mut Vec<AdtKey>) {
         }
         mir::Ty::Array(e, _) | mir::Ty::Slice(e) => collect_adt_keys(e, out),
         mir::Ty::Ref(_, inner, _) | mir::Ty::RawPtr(inner, _) => collect_adt_keys(inner, out),
+        mir::Ty::UnsafeBinder(inner) => collect_adt_keys(inner, out),
         mir::Ty::Closure(_, args) | mir::Ty::Coroutine(_, args) => {
             for a in args {
                 collect_adt_keys(a, out);
@@ -1086,6 +1089,7 @@ pub(super) fn build_leaf_count(
     entries: &mut Vec<(AdtKey, Result<AdtLayout, String>)>,
     visiting: &mut Vec<AdtKey>,
 ) -> Result<usize, String> {
+    let ty = peel_binder(ty);
     match ty {
         mir::Ty::Bool | mir::Ty::Char => Ok(1),
         mir::Ty::Int(it) => Ok(if int_bits(*it) <= 64 { 1 } else { 2 }),
@@ -1098,7 +1102,7 @@ pub(super) fn build_leaf_count(
             Ok(n)
         }
         mir::Ty::Never => Ok(0),
-        mir::Ty::Ref(_, pointee, _) | mir::Ty::RawPtr(pointee, _) => match &**pointee {
+        mir::Ty::Ref(_, pointee, _) | mir::Ty::RawPtr(pointee, _) => match peel_binder(pointee) {
             mir::Ty::Str | mir::Ty::Slice(_) => Ok(2),
             mir::Ty::Dynamic(..) => Err("fat reference / pointer type".to_string()),
             _ => Ok(1),
