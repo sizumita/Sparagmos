@@ -15872,3 +15872,62 @@ it is recorded here and left alone.
 No kernel movement is claimed: the change is in the
 driver's tool-interception bookkeeping, and no bench
 table is appended.
+## 2026-12-20 — pass 168 (host programs run for real over the run's products; link-stage prints record their build)
+
+The tool-interception host-program family (the defect
+re-inventory's §3, counted 3): a guest spawn of a program
+the run did not produce stopped unanswered ("program ... is not an artifact
+this run produced") in
+tests/run-make/dylib-soname (`readelf` over the produced
+dylib), tests/run-make/sanitizer-staticlib-link (`cc`
+over the recipe's C source and the produced staticlib)
+and tests/run-make/instrument-mcount-link-pg (the binary
+a `--print link-args` build produced). Two mechanisms:
+
+- The fallback now runs a host program for real when the
+  program stands as an executable outside the run's own
+  world (not under the invocation's working directory,
+  the directory the driver runs the guest from, or the
+  guest source's directory) and every argument naming a
+  recorded artifact names one standing with its real
+  bytes -- the inspected kinds stand materialised since
+  #1348, so the program judges the artifact the run
+  actually produced. A program standing in the run's own
+  world, and an invocation whose artifact operands stand
+  as placeholders, keep the standing decline (the
+  delegation boundary in docs/CI.md gains the class).
+- A link-stage `--print` over a source input is a build
+  before it is a print: the informational branch no
+  longer takes it, and the ordinary path serves it with
+  the same real-compiler run as the linker-messages
+  class, outputs placed, recorded under the build's own
+  arguments (the print request stripped -- an artifact
+  run replaying it would take the print path again
+  instead of converting the program).
+
+Under the official stage runner (official per-record
+limits), dylib-soname passes. The other two advance past
+the family stop to their next, different mechanisms:
+sanitizer-staticlib-link's `cc` verdict is now the real
+one (the link fails for the missing ASan runtime, as the
+recipe expects) and the record stops running the
+produced binary -- `Call to program::overflow (no
+converted body)`, the sanitizer-instrumented binary's
+call into the static library; instrument-mcount-link-pg's
+print carries `"-pg"`, the produced binary stands, runs
+and prints, and the recipe stops at its last assertion,
+gmon.out -- the native `-pg` runtime's exit-time file,
+which an interpreted run does not produce. The family's
+counted-flip estimate was 3; the repros settle it at 1
+flip and 2 advancements.
+
+Batteries: `driver_run` 1864 passed / 0 failed (the
+tool_interception battery gains three pins: a host
+program over a materialised artifact, a host program
+over a placeholder stays unsupported, and a link-stage
+print recording its build), `driver_symbol_object_
+materialize` 3/0, `driver_dep_graph_verdicts` 6/0.
+
+No kernel movement is claimed: the change is in the
+driver's tool interception, and no bench table is
+appended.

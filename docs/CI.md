@@ -620,7 +620,14 @@ on push and schedule runs, and on dispatch runs when the
     with the real compiler into a scratch directory, the
     real compiler then answers the invocation itself, and
     its exit code and both streams are the outcome
-    verbatim (PR #1327). Every other `--print` kind keeps
+    verbatim (PR #1327). For an invocation over a source
+    input the run is the build as well as the answer: the
+    link it performs produces the invocation's outputs
+    where the invocation spells them, and they are
+    recorded under the build's own arguments (the print
+    request is a report on the build, not part of its
+    identity), so the recipe can bind and run them like
+    any other build's. Every other `--print` kind keeps
     the conversion session's answer.
   - an invocation that asks for the linker's own messages
     (the `linker-messages` lint, in any of its spellings)
@@ -636,6 +643,21 @@ on push and schedule runs, and on dispatch runs when the
   - the recipe's rustdoc invocations run the real rustdoc
     program under the driver, and a spawn of the host's
     `uname` runs it (both above).
+  - a guest spawn of a host program -- an executable
+    standing outside the run's own world (not under the
+    invocation's working directory, the directory the
+    driver runs the guest from, or the guest source's
+    directory) -- is run for real when every argument
+    naming a recorded artifact names one standing with
+    its real bytes: what such a program reports about an
+    artifact (an inspector over a produced library) and
+    what it builds from one (a host compiler over a
+    produced static library) are functions of the
+    artifact's real bytes and the host's own tools, which
+    no stage of the conversion reproduces. A program
+    standing in the run's own world, and an invocation
+    whose artifact operands stand as placeholders, are
+    not delegated: they stay unsupported.
   - a guest spawn of a program the interception claims is
     served as a deferred tool child: the process model
     hands the guest a `Child` over real host pipes, the
@@ -645,7 +667,8 @@ on push and schedule runs, and on dispatch runs when the
     carries them as `ToolRunRequest::stdin`), and a `-`
     input materialises as `rust_out.rs` in the
     invocation's own directory (PR #1342). A spawn of a
-    program no claim covers is not delegated: it stays
+    program no claim covers is delegated only in the
+    host-program case above: it otherwise stays
     unsupported.
   Nothing else is delegated. In particular, the cargo
   shim delegates artifact production to the real rustc
