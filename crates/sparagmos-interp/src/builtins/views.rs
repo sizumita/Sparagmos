@@ -653,7 +653,12 @@ impl<'a> Interpreter<'a> {
                     Value::Ref(RefTarget::Static { name, projection })
                 }
                 Resolved::Alloc { id, .. } => Value::Ref(RefTarget::Alloc { id, projection }),
-                Resolved::Value(..) => unreachable!("returned above"),
+                // A value target holds no live place the
+                // advanced projection could re-denote: the
+                // snapshot path serves the element, as it
+                // did when every value target declined at
+                // this function's head.
+                Resolved::Value(..) => return Ok(None),
             };
             return Ok(Some(refr));
         }
@@ -729,7 +734,18 @@ impl<'a> Interpreter<'a> {
                 projection.push(RefProj::Index(idx));
                 Value::Ref(RefTarget::Alloc { id, projection })
             }
-            Resolved::Value(..) => unreachable!("returned above"),
+            // A value target (the resolution passed
+            // through a constant aggregate -- a boxed
+            // slice's tuple form, a payload held as an
+            // enum) holds no live place an appended index
+            // step could re-denote: the snapshot path
+            // serves the element, as it did when every
+            // value target declined at this function's
+            // head. Value targets still flow this far for
+            // the branches above that serve them without
+            // forming a reference (the real aggregate
+            // form's buffer element above all).
+            Resolved::Value(..) => return Ok(None),
         };
         Ok(Some(refr))
     }
