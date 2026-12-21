@@ -4650,6 +4650,22 @@ impl<'a> Interpreter<'a> {
                         }
                         byte_elements(&elems[..len])?
                     }
+                    // The dense byte form (see
+                    // `Value::ByteVec`): the stored bytes are
+                    // the elements themselves, and the
+                    // declared length is the vector's
+                    // content, as for the sparse form.
+                    Value::ByteVec { bytes, len, .. } => {
+                        let len = usize::try_from(*len).unwrap_or(usize::MAX);
+                        if len > bytes.len() {
+                            return Err(InterpError::type_mismatch(
+                                "String::from_utf8 argument",
+                                "byte vector value",
+                                resolved.kind_name(),
+                            ));
+                        }
+                        bytes[..len].to_vec()
+                    }
                     other => {
                         return Err(InterpError::type_mismatch(
                             "String::from_utf8 argument",

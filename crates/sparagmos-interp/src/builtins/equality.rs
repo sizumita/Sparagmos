@@ -1332,19 +1332,55 @@ impl<'a> Interpreter<'a> {
         ) {
             return Ok(ea.len() == eb.len() && self.seq_equal(frames, &ea, &eb)?);
         }
-        // A vector value in its sparse form (declared length
-        // below the stored elements: the spare capacity a
-        // shrink or a regrowth leaves behind) compares by its
-        // logical element sequence, as the type's own
-        // `PartialEq` does: the storage past the length is not
-        // part of the value's identity, so a sparse vector and
-        // the plain aggregate form of the same elements are
-        // equal. A sparse vector whose length runs past its
-        // stored elements has no element list to compare and
-        // keeps the structural comparison below.
-        if matches!(&*a, Value::SparseVec { .. })
-            || matches!(&*b, Value::SparseVec { .. })
-        {
+        // A vector value in its sparse or dense byte form
+        // (declared length below the stored elements: the
+        // spare capacity a shrink or a regrowth leaves
+        // behind) compares by its logical element sequence,
+        // as the type's own `PartialEq` does: the storage
+        // past the length is not part of the value's
+        // identity, so such a vector and the plain aggregate
+        // form of the same elements are equal. A vector whose
+        // length runs past its stored elements has no element
+        // list to compare and keeps the structural comparison
+        // below.
+        let sparse_pair = matches!(&*a, Value::SparseVec { .. })
+            || matches!(&*b, Value::SparseVec { .. });
+        let dense_pair = matches!(&*a, Value::ByteVec { .. })
+            || matches!(&*b, Value::ByteVec { .. });
+        // `value_elements` denominates a side's logical
+        // elements only for the element forms (a tuple, a
+        // byte or string value, or one of the vector forms):
+        // for an ADT aggregate -- the raw spelling of the
+        // very same vector, header fields and all -- it
+        // hands back the header fields instead, and a
+        // verdict taken from them is wrong either way. A
+        // dense-form pairing against such an aggregate
+        // therefore keeps the structural comparison below,
+        // which reads the aggregate's elements through the
+        // place machinery. An ADT whose fields all denote
+        // bytes is not that spelling -- it is the element
+        // form of a buffer, one field per element -- and
+        // does take this arm. (The case that bites: a
+        // returned buffer in the dense form compared
+        // against its own aggregate spelling -- two header
+        // fields against thousands of elements.)
+        let element_form = |v: &Value| {
+            matches!(
+                v,
+                Value::Tuple(_)
+                    | Value::Bytes(_)
+                    | Value::Str(_)
+                    | Value::ByteVec { .. }
+                    | Value::SparseVec { .. }
+            ) || matches!(
+                v,
+                Value::Enum { fields, .. } if !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|f| Self::element_form_byte(f).is_some())
+            )
+        };
+        if sparse_pair || (dense_pair && element_form(&a) && element_form(&b)) {
             if let (Ok(ea), Ok(eb)) = (value_elements(&a), value_elements(&b)) {
                 return Ok(
                     ea.len() == eb.len() && self.seq_equal(frames, &ea, &eb)?
@@ -1977,19 +2013,54 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
         let b = self.resolve_ref(frames, b)?;
         let a = unwrap_scalar_form(a, &b);
         let b = unwrap_scalar_form(b, &a);
-        // A vector value in its sparse form (declared length
-        // below the stored elements: the spare capacity a
-        // growth or a shrink leaves behind) orders by its
-        // logical element sequence, as the type's own `Ord`
-        // does: the storage past the length is not part of the
-        // value, so a sparse vector and the plain aggregate
-        // form of the same elements order as those elements.
-        // A sparse vector whose length runs past its stored
-        // elements has no element list to compare and keeps
-        // the structural comparison below.
-        if matches!(&*a, Value::SparseVec { .. })
-            || matches!(&*b, Value::SparseVec { .. })
-        {
+        // A vector value in its sparse or dense byte form
+        // (declared length below the stored elements: the
+        // spare capacity a growth or a shrink leaves behind)
+        // orders by its logical element sequence, as the
+        // type's own `Ord` does: the storage past the length
+        // is not part of the value, so such a vector and the
+        // plain aggregate form of the same elements order as
+        // those elements. A vector whose length runs past
+        // its stored elements has no element list to compare
+        // and keeps the structural comparison below.
+        let sparse_pair = matches!(&*a, Value::SparseVec { .. })
+            || matches!(&*b, Value::SparseVec { .. });
+        let dense_pair = matches!(&*a, Value::ByteVec { .. })
+            || matches!(&*b, Value::ByteVec { .. });
+        // `value_elements` denominates a side's logical
+        // elements only for the element forms (a tuple, a
+        // byte or string value, or one of the vector forms):
+        // for an ADT aggregate -- the raw spelling of the
+        // very same vector, header fields and all -- it
+        // hands back the header fields instead, and a
+        // verdict taken from them is wrong either way. A
+        // dense-form pairing against such an aggregate
+        // therefore keeps the structural comparison below,
+        // which reads the aggregate's elements through the
+        // place machinery. An ADT whose fields all denote
+        // bytes is not that spelling -- it is the element
+        // form of a buffer, one field per element -- and
+        // does take this arm. (The case that bites: a
+        // returned buffer in the dense form compared
+        // against its own aggregate spelling -- two header
+        // fields against thousands of elements.)
+        let element_form = |v: &Value| {
+            matches!(
+                v,
+                Value::Tuple(_)
+                    | Value::Bytes(_)
+                    | Value::Str(_)
+                    | Value::ByteVec { .. }
+                    | Value::SparseVec { .. }
+            ) || matches!(
+                v,
+                Value::Enum { fields, .. } if !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|f| Self::element_form_byte(f).is_some())
+            )
+        };
+        if sparse_pair || (dense_pair && element_form(&a) && element_form(&b)) {
             if let (Ok(ea), Ok(eb)) = (value_elements(&a), value_elements(&b)) {
                 return self.seq_cmp(frames, &ea, &eb);
             }
