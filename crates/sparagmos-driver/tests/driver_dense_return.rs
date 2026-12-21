@@ -6,6 +6,15 @@
 //! sub-slice windows, byte-indexed reads through a slice --
 //! agree with the bytes on disk, instead of the read path
 //! re-expanding or copying the buffer per access.
+//!
+//! The second test pins the consumer side (Issue #1368):
+//! a dense returned buffer handed to `String::from_utf8`
+//! and to value equality / ordering must be served in its
+//! dense form -- PR #1367's return-boundary translation
+//! regressed fifteen procedure records to the
+//! "type mismatch in interp conversion" bucket because
+//! those two consumers matched only the sparse and
+//! element forms.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -112,6 +121,79 @@ fn main() {{
         pattern_byte(12_345 + 1000),
         pattern_byte(12_345 + 1999),
         len,
+    );
+
+    let out = run_driver(&src_path);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "fixture must run to completion; stderr={stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(stdout, expected);
+}
+
+#[test]
+fn dense_returned_buffer_from_utf8_and_equality() {
+    let dir = temp_dir("consumers");
+    let data_path = dir.join("data.bin");
+    let len = 100_003usize;
+    let mut data = Vec::with_capacity(len);
+    for i in 0..len {
+        data.push(b'a' + (i % 26) as u8);
+    }
+    std::fs::File::create(&data_path)
+        .unwrap()
+        .write_all(&data)
+        .unwrap();
+
+    let src = format!(
+        r#"
+fn read_all() -> Vec<u8> {{
+    std::fs::read({path:?}).unwrap()
+}}
+
+fn main() {{
+    let buf = read_all();
+    // `String::from_utf8` over the dense returned buffer.
+    let text = String::from_utf8(buf.clone()).unwrap();
+    let bytes = text.as_bytes();
+    let mut tsum: u64 = 0;
+    for i in 0..bytes.len() {{
+        tsum = tsum.wrapping_add(bytes[i] as u64);
+    }}
+    println!("utf8 {{}} {{}}", text.len(), tsum);
+    // An invalid buffer takes the error path and hands
+    // the vector back.
+    let mut bad = buf.clone();
+    bad[42] = 0xFF;
+    match String::from_utf8(bad) {{
+        Ok(_) => println!("bad ok"),
+        Err(e) => println!("bad err {{}}", e.into_bytes().len()),
+    }}
+    // Equality and ordering between two dense returned
+    // buffers, and against a mutated copy.
+    let other = read_all();
+    println!("eq {{}}", buf == other);
+    let mut changed = read_all();
+    changed[7] ^= 0x01;
+    println!("ne {{}}", buf != changed);
+    println!("ord {{}}", buf.cmp(&other) == std::cmp::Ordering::Equal);
+    println!("lt {{}}", buf < changed);
+}}
+"#,
+        path = data_path.to_string_lossy(),
+    );
+    let src_path = dir.join("guest.rs");
+    std::fs::write(&src_path, src).unwrap();
+
+    let mut tsum: u64 = 0;
+    for i in 0..len {
+        tsum = tsum.wrapping_add((b'a' + (i % 26) as u8) as u64);
+    }
+    let expected = format!(
+        "utf8 {len} {tsum}\nbad err {len}\neq true\nne true\nord true\nlt true\n"
     );
 
     let out = run_driver(&src_path);

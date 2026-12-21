@@ -1332,18 +1332,19 @@ impl<'a> Interpreter<'a> {
         ) {
             return Ok(ea.len() == eb.len() && self.seq_equal(frames, &ea, &eb)?);
         }
-        // A vector value in its sparse form (declared length
-        // below the stored elements: the spare capacity a
-        // shrink or a regrowth leaves behind) compares by its
-        // logical element sequence, as the type's own
-        // `PartialEq` does: the storage past the length is not
-        // part of the value's identity, so a sparse vector and
-        // the plain aggregate form of the same elements are
-        // equal. A sparse vector whose length runs past its
-        // stored elements has no element list to compare and
-        // keeps the structural comparison below.
-        if matches!(&*a, Value::SparseVec { .. })
-            || matches!(&*b, Value::SparseVec { .. })
+        // A vector value in its sparse or dense byte form
+        // (declared length below the stored elements: the
+        // spare capacity a shrink or a regrowth leaves
+        // behind) compares by its logical element sequence,
+        // as the type's own `PartialEq` does: the storage
+        // past the length is not part of the value's
+        // identity, so such a vector and the plain aggregate
+        // form of the same elements are equal. A vector whose
+        // length runs past its stored elements has no element
+        // list to compare and keeps the structural comparison
+        // below.
+        if matches!(&*a, Value::SparseVec { .. } | Value::ByteVec { .. })
+            || matches!(&*b, Value::SparseVec { .. } | Value::ByteVec { .. })
         {
             if let (Ok(ea), Ok(eb)) = (value_elements(&a), value_elements(&b)) {
                 return Ok(
@@ -1977,18 +1978,18 @@ fn cmp_discriminant(discriminants: Option<&[i128]>, variant: u32) -> i128 {
         let b = self.resolve_ref(frames, b)?;
         let a = unwrap_scalar_form(a, &b);
         let b = unwrap_scalar_form(b, &a);
-        // A vector value in its sparse form (declared length
-        // below the stored elements: the spare capacity a
-        // growth or a shrink leaves behind) orders by its
-        // logical element sequence, as the type's own `Ord`
-        // does: the storage past the length is not part of the
-        // value, so a sparse vector and the plain aggregate
-        // form of the same elements order as those elements.
-        // A sparse vector whose length runs past its stored
-        // elements has no element list to compare and keeps
-        // the structural comparison below.
-        if matches!(&*a, Value::SparseVec { .. })
-            || matches!(&*b, Value::SparseVec { .. })
+        // A vector value in its sparse or dense byte form
+        // (declared length below the stored elements: the
+        // spare capacity a growth or a shrink leaves behind)
+        // orders by its logical element sequence, as the
+        // type's own `Ord` does: the storage past the length
+        // is not part of the value, so such a vector and the
+        // plain aggregate form of the same elements order as
+        // those elements. A vector whose length runs past
+        // its stored elements has no element list to compare
+        // and keeps the structural comparison below.
+        if matches!(&*a, Value::SparseVec { .. } | Value::ByteVec { .. })
+            || matches!(&*b, Value::SparseVec { .. } | Value::ByteVec { .. })
         {
             if let (Ok(ea), Ok(eb)) = (value_elements(&a), value_elements(&b)) {
                 return self.seq_cmp(frames, &ea, &eb);

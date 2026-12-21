@@ -16333,3 +16333,55 @@ to the oracle's; the remaining cost is interpretation
 throughput over the buffers, not storage. No metric
 movement is claimed here: the official measurement
 on the landed head is the gate.
+
+## 2026-12-22 — pass 176 (fix-forward for Issue #1368: dense byte-vector consumers — `String::from_utf8`, equality, ordering)
+
+Pass 175's dense byte-vector form crossed the return
+boundary into consumers that matched only the sparse
+and element forms of a byte vector. Two consumers
+stopped with the "type mismatch in interp conversion"
+verdict on any dense value they were handed:
+
+- `String::from_utf8` (the modelled builtin in
+  `builtins/dispatch.rs`) matched the real aggregate
+  form, `Value::Bytes` and `Value::SparseVec`, but not
+  `Value::ByteVec`; it now serves the dense form from
+  its stored bytes up to the declared length, exactly
+  as the sparse arm does.
+- Value equality and ordering
+  (`builtins/equality.rs`) ran their logical-sequence
+  pre-pass only when a side was `Value::SparseVec`;
+  a dense vector against another dense vector (the
+  shape two `std::fs::read` results take after the
+  return-boundary translation) fell to the structural
+  comparison and stopped. The pre-pass now covers
+  `Value::ByteVec` on either side, in both
+  `values_equal` and `values_cmp`; the dense form's
+  element list already resolved through
+  `value_elements`.
+
+Official run 50808667720 on the pass-175 head
+regressed fifteen procedure records to that bucket
+(gain 3 / loss 15); this pass restores them.
+Verified under the official stage-runner conditions
+(5120MB RSS cap, 600s stage-3 timeout), sequentially,
+on a nine-record sample of the affected set: the six
+`String::from_utf8` stops (crate-loading, link-arg,
+mir-opt-bisect-limit, print-check-cfg,
+print-target-list, rust-lld) and the
+parallel-reproducible-build equality stop pass again,
+and the pass-175 gain symbols-all-mangled still
+passes. reproducible-build-2 no longer stops at the
+equality mismatch; on this host it runs its full
+recipe into the 600s timeout band (its historical
+wobble band), so its restoration is gated on the
+official measurement of the landed head. The new
+regression test
+`dense_returned_buffer_from_utf8_and_equality` in
+`driver_dense_return.rs` pins the exact shapes: a
+dense returned buffer through `String::from_utf8`
+(success and error paths), equality, and ordering.
+
+No kernel movement is claimed: the change is in the
+interpreter's builtin consumers only, and no bench
+table is appended.
