@@ -1124,6 +1124,21 @@ impl<'a> Interpreter<'a> {
                             None => Some(Err(ByteVerdict::Outside(pos))),
                         }
                     }
+                    // A dense byte vector's stored bytes are
+                    // its sequence's elements exactly as a byte
+                    // string's are.
+                    Value::ByteVec { bytes, .. }
+                        if *elem_size == 1
+                            && matches!(
+                                **elem,
+                                ByteLayout::Scalar(ByteScalar::Uint(UintTy::U8))
+                            ) =>
+                    {
+                        match bytes.get(pos) {
+                            Some(b) => Some(Ok(StorageByte::Byte(*b))),
+                            None => Some(Err(ByteVerdict::Outside(pos))),
+                        }
+                    }
                     Value::Str(text)
                         if *elem_size == 1
                             && matches!(
@@ -1487,6 +1502,30 @@ impl<'a> Interpreter<'a> {
                         let item = elems.get_mut(i)?;
                         self.replace_storage_span(item, elem, sub, bytes)
                     }
+                    // A dense byte vector under a one-byte
+                    // element layout: the span is the single
+                    // byte it names, written in place.
+                    Value::ByteVec {
+                        bytes: stored, ..
+                    } if *elem_size == 1
+                        && matches!(
+                            **elem,
+                            ByteLayout::Scalar(ByteScalar::Uint(
+                                UintTy::U8
+                            ))
+                        ) =>
+                    {
+                        if bytes.len() != 1 {
+                            return None;
+                        }
+                        match stored.get_mut(i) {
+                            Some(b) => {
+                                *b = bytes[0];
+                                Some(Ok(()))
+                            }
+                            None => Some(Err(ByteVerdict::Outside(pos))),
+                        }
+                    }
                     Value::Enum { fields, .. } => {
                         let item = fields.get_mut(i)?;
                         self.replace_storage_span(item, elem, sub, bytes)
@@ -1785,6 +1824,21 @@ impl<'a> Interpreter<'a> {
                         self.splice_storage_byte(item, elem, pos % elem_size, byte)
                     }
                     Value::Bytes(bytes)
+                        if *elem_size == 1
+                            && matches!(
+                                **elem,
+                                ByteLayout::Scalar(ByteScalar::Uint(UintTy::U8))
+                            ) =>
+                    {
+                        match bytes.get_mut(pos) {
+                            Some(b) => {
+                                *b = byte;
+                                Some(Ok(()))
+                            }
+                            None => Some(Err(ByteVerdict::Outside(pos))),
+                        }
+                    }
+                    Value::ByteVec { bytes, .. }
                         if *elem_size == 1
                             && matches!(
                                 **elem,
@@ -2879,6 +2933,18 @@ impl<'a> Interpreter<'a> {
         base: &Value,
         declared_ty: &Ty,
     ) -> Option<Ty> {
+        // A dense byte vector's elements are bytes by
+        // construction: a one-byte recorded width prices the
+        // place as the byte array of its declared length.
+        if let Value::ByteVec { len, .. } = base {
+            if local_elem_size != Some(1) {
+                return None;
+            }
+            return Some(Ty::Array(
+                Box::new(Ty::Uint(UintTy::U8)),
+                u64::try_from(*len).ok()?,
+            ));
+        }
         let items: &[Value] = match base {
             Value::SparseVec { elems, .. } => elems,
             Value::Enum { fields, .. } if is_vec_adt_ty(declared_ty) => fields,
@@ -3112,6 +3178,79 @@ impl<'a> Interpreter<'a> {
     /// inspections of the base value and the program's layout
     /// tables), exactly as the borrowed root walk of
     /// `pointer_crossed_target` relies on.
+    /// The place arm of [`Self::with_byte_view_base`] over
+    /// a base value the caller supplies, borrowed from the
+    /// handle table when the root is held there (see the
+    /// arm): the declared-type pricing of the place, run
+    /// over the base in place.
+    fn byte_view_base_of_place<R>(
+        &self,
+        frame: &Frame,
+        body: &Body,
+        local: usize,
+        projection: &Vec<RefProj>,
+        base: &Value,
+        f: impl FnOnce(&Vec<RefProj>, &Value, &Ty, &str, &str) -> Option<R>,
+    ) -> Option<R> {
+        let declared_ty = body.local_tys.get(local)?.clone();
+        // A byte-displaced access over a Vec place
+        // (Issue #501): the local's stored value is
+        // the vector's element list, a storage its
+        // declared ADT type does not denominate in
+        // bytes, so the view prices the place as the
+        // array of its stored elements (see
+        // `vec_place_array_ty`); a place they do not
+        // price keeps the declared type.
+        let base_ty = if projection
+            .iter()
+            .any(|s| matches!(s, RefProj::ByteOffset(_)))
+        {
+            self.vec_place_array_ty(
+                body.local_elem_sizes.get(local).copied().flatten(),
+                base,
+                &declared_ty,
+            )
+            .unwrap_or(declared_ty)
+        } else {
+            declared_ty
+        };
+        let base_ty = self.byte_view_place_base_ty(body, local, base_ty);
+        // A displaced position over this place spelled
+        // as a leading element step followed only by
+        // view steps: the pointer arithmetic that
+        // formed the target denominated its
+        // displacement in the local's recorded element
+        // size (a `Vec` local's buffer element size
+        // above all), where the same arithmetic over a
+        // local with no such record spells a byte
+        // displacement. The trailing views denominate
+        // the position's own type (a byte chunk of the
+        // place's flat storage), so the step denotes
+        // the flat displacement it counts to, and the
+        // walk below prices the byte spelling -- the
+        // same denomination the address walk gives
+        // this spelling once its buffer reading
+        // declines (see `byte_view_position`).
+        let elem_spelled = displaced_index_projection(
+            projection,
+            body.local_elem_sizes
+                .get(local)
+                .copied()
+                .flatten(),
+        );
+        let projection = match &elem_spelled {
+            Some(spelled) => spelled,
+            None => projection,
+        };
+        f(
+            projection,
+            base,
+            &base_ty,
+            &frame.func,
+            &describe_resolved(local, projection),
+        )
+    }
+
     pub(crate) fn with_byte_view_base<R>(
         &self,
         frames: &[Frame],
@@ -3125,65 +3264,31 @@ impl<'a> Interpreter<'a> {
                 projection,
             } => {
                 let frame = frames.get(*frame_pos)?;
-                let base = self.local_value_opt(frame, *local)?;
                 let body = self.program().functions.get(&frame.func)?;
-                let declared_ty = body.local_tys.get(*local)?.clone();
-                // A byte-displaced access over a Vec place
-                // (Issue #501): the local's stored value is
-                // the vector's element list, a storage its
-                // declared ADT type does not denominate in
-                // bytes, so the view prices the place as the
-                // array of its stored elements (see
-                // `vec_place_array_ty`); a place they do not
-                // price keeps the declared type.
-                let base_ty = if projection
-                    .iter()
-                    .any(|s| matches!(s, RefProj::ByteOffset(_)))
-                {
-                    self.vec_place_array_ty(
-                        body.local_elem_sizes.get(*local).copied().flatten(),
-                        &base,
-                        &declared_ty,
-                    )
-                    .unwrap_or(declared_ty)
-                } else {
-                    declared_ty
-                };
-                let base_ty = self.byte_view_place_base_ty(body, *local, base_ty);
-                // A displaced position over this place spelled
-                // as a leading element step followed only by
-                // view steps: the pointer arithmetic that
-                // formed the target denominated its
-                // displacement in the local's recorded element
-                // size (a `Vec` local's buffer element size
-                // above all), where the same arithmetic over a
-                // local with no such record spells a byte
-                // displacement. The trailing views denominate
-                // the position's own type (a byte chunk of the
-                // place's flat storage), so the step denotes
-                // the flat displacement it counts to, and the
-                // walk below prices the byte spelling -- the
-                // same denomination the address walk gives
-                // this spelling once its buffer reading
-                // declines (see `byte_view_position`).
-                let elem_spelled = displaced_index_projection(
-                    projection,
-                    body.local_elem_sizes
-                        .get(*local)
-                        .copied()
-                        .flatten(),
+                // The base only prices the view's steps, so
+                // a handle-held root is borrowed for the
+                // tail instead of cloned through
+                // `local_value_opt`: a byte view over a
+                // large dense buffer otherwise copies the
+                // whole buffer per access. Every closure
+                // passed to `with_byte_view_base` only reads
+                // through the base, so the borrow is never
+                // invalidated from inside the tail.
+                let held = self
+                    .local_handles
+                    .borrow()
+                    .contains_key(&(frame.id, *local));
+                if held {
+                    let handles = self.local_handles.borrow();
+                    let base = handles.get(&(frame.id, *local))?;
+                    return self.byte_view_base_of_place(
+                        frame, body, *local, projection, base, f,
+                    );
+                }
+                let base = self.local_value_opt(frame, *local)?;
+                return self.byte_view_base_of_place(
+                    frame, body, *local, projection, &base, f,
                 );
-                let projection = match &elem_spelled {
-                    Some(spelled) => spelled,
-                    None => projection,
-                };
-                f(
-                    projection,
-                    &base,
-                    &base_ty,
-                    &frame.func,
-                    &describe_resolved(*local, projection),
-                )
             }
             Resolved::Static { name, projection } => {
                 let base_owned = self.static_value(name).ok()?;
@@ -3388,9 +3493,11 @@ impl<'a> Interpreter<'a> {
                     .iter()
                     .all(|s| matches!(s, RefProj::View(_)))
             {
-                if let Some((_, _, base_ty, _, _)) =
-                    self.byte_view_base(frames, target)
-                {
+                if let Some(base_ty) = self.with_byte_view_base(
+                    frames,
+                    target,
+                    |_, _, base_ty, _, _| Some(base_ty.clone()),
+                ) {
                     if is_vec_adt_ty(&base_ty) {
                         return None;
                     }
@@ -3408,7 +3515,10 @@ impl<'a> Interpreter<'a> {
         // target. The composition is bounded by the priced
         // storage: a byte it cannot judge declines the
         // whole load to the other paths.
-        if self.byte_view_base(frames, target).is_none() {
+        if self
+            .with_byte_view_base(frames, target, |_, _, _, _, _| Some(()))
+            .is_none()
+        {
             if let Some((projection, base, base_ty, _, _)) =
                 self.byte_rule_base(frames, target)
             {
@@ -3658,7 +3768,11 @@ impl<'a> Interpreter<'a> {
         elem_tag: &str,
     ) -> Option<Value> {
         let shape = scalar_shape_of_tag(elem_tag)?;
-        let (_, _, root_ty, _, _) = self.byte_view_base(frames, target)?;
+        let root_ty = self.with_byte_view_base(
+            frames,
+            target,
+            |_, _, base_ty, _, _| Some(base_ty.clone()),
+        )?;
         let root_kind = match self.byte_layout_of_ty(&root_ty) {
             Some(ByteLayout::Scalar(kind)) => kind,
             _ => return None,
@@ -3757,6 +3871,7 @@ impl<'a> Interpreter<'a> {
                         &**base,
                         Value::Tuple(_)
                             | Value::SparseVec { .. }
+                            | Value::ByteVec { .. }
                             | Value::Ref(RefTarget::Address(_))
                     ) =>
                 {
@@ -3851,16 +3966,18 @@ impl<'a> Interpreter<'a> {
         if off.checked_add(elem_size)? > birth_size {
             return None;
         }
-        let root = self.target_root_value(frames, &resolved)?;
         let layout = self.byte_layout_of_ty(&birth)?;
         let mut bytes = Vec::with_capacity(elem_size);
-        for i in 0..elem_size {
-            match self.foreign_byte(&root, &layout, off + i)? {
-                ForeignByte::Byte(b) => bytes.push(Some(b)),
-                ForeignByte::Padding => bytes.push(None),
-                ForeignByte::Uninit => return None,
+        self.with_target_root_value(frames, &resolved, |root| {
+            for i in 0..elem_size {
+                match self.foreign_byte(root, &layout, off + i)? {
+                    ForeignByte::Byte(b) => bytes.push(Some(b)),
+                    ForeignByte::Padding => bytes.push(None),
+                    ForeignByte::Uninit => return None,
+                }
             }
-        }
+            Some(())
+        })?;
         self.construct_from_bytes(&access, &bytes).map(Ok)
     }
 
@@ -3967,6 +4084,7 @@ impl<'a> Interpreter<'a> {
                     Box::new(elem_ty),
                     match &vec_value {
                         Value::SparseVec { elems, .. } => elems.len() as u64,
+                        Value::ByteVec { len, .. } => *len as u64,
                         Value::Enum { fields, .. } => fields.len() as u64,
                         _ => return None,
                     },
@@ -5315,8 +5433,13 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         width: usize,
     ) -> bool {
-        let Some((projection, _, root_ty, _, _)) =
-            self.byte_view_base(frames, target)
+        let Some((projection, root_ty)) = self.with_byte_view_base(
+            frames,
+            target,
+            |projection, _, base_ty, _, _| {
+                Some((projection.clone(), base_ty.clone()))
+            },
+        )
         else {
             return false;
         };
@@ -5349,8 +5472,13 @@ impl<'a> Interpreter<'a> {
         target: &Resolved,
         count: usize,
     ) -> Option<Vec<u8>> {
-        let (projection, _, root_ty, _, _) =
-            self.byte_view_base(frames, target)?;
+        let (projection, root_ty) = self.with_byte_view_base(
+            frames,
+            target,
+            |projection, _, base_ty, _, _| {
+                Some((projection.clone(), base_ty.clone()))
+            },
+        )?;
         if !projection_denotes_root(&projection) {
             return None;
         }
@@ -5390,8 +5518,13 @@ impl<'a> Interpreter<'a> {
             Some(ByteLayout::Scalar(kind)) if kind.width() == 1 => kind,
             _ => return false,
         };
-        let Some((projection, _, root_ty, _, _)) =
-            self.byte_view_base(frames, target)
+        let Some((projection, root_ty)) = self.with_byte_view_base(
+            frames,
+            target,
+            |projection, _, base_ty, _, _| {
+                Some((projection.clone(), base_ty.clone()))
+            },
+        )
         else {
             return false;
         };
@@ -5475,8 +5608,14 @@ impl<'a> Interpreter<'a> {
             _ => return false,
         };
         if elem_kind.width() == 1 {
-            let Some((projection, _, root_ty, _, _)) =
-                self.byte_view_base(frames, target)
+            let Some((projection, root_ty)) = self
+                .with_byte_view_base(
+                    frames,
+                    target,
+                    |projection, _, base_ty, _, _| {
+                        Some((projection.clone(), base_ty.clone()))
+                    },
+                )
             else {
                 return false;
             };
@@ -5516,8 +5655,13 @@ impl<'a> Interpreter<'a> {
         if elem_width == 1 {
             return false;
         }
-        let Some((projection, _, root_ty, _, _)) =
-            self.byte_view_base(frames, target)
+        let Some((projection, root_ty)) = self.with_byte_view_base(
+            frames,
+            target,
+            |projection, _, base_ty, _, _| {
+                Some((projection.clone(), base_ty.clone()))
+            },
+        )
         else {
             return false;
         };
@@ -7997,6 +8141,55 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Run `f` over the target's current root value,
+    /// borrowed from the handle table when the root is
+    /// held there (a place local or an allocation), so a
+    /// byte read or a form inspection over a large root
+    /// does not clone the whole value the way
+    /// [`Self::target_root_value`] does; a root held
+    /// anywhere else is materialised once, as there.
+    /// `None` under the same conditions as
+    /// `target_root_value`, or when `f` declines.
+    fn with_target_root_value<R>(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+        f: impl FnOnce(&Value) -> Option<R>,
+    ) -> Option<R> {
+        match target {
+            Resolved::Place {
+                frame_pos, local, ..
+            } => {
+                let frame = frames.get(*frame_pos)?;
+                {
+                    let handles = self.local_handles.borrow();
+                    if let Some(value) =
+                        handles.get(&(frame.id, *local))
+                    {
+                        return f(value);
+                    }
+                }
+                let value = self.local_value_opt(frame, *local)?;
+                f(&value)
+            }
+            Resolved::Static { name, .. } => {
+                let value = self.static_value(name).ok()?;
+                f(&value)
+            }
+            Resolved::Alloc { id, .. } => {
+                {
+                    let handles = self.alloc_handles.borrow();
+                    if let Some(value) = handles.get(id) {
+                        return f(value);
+                    }
+                }
+                let value = self.alloc_base(*id).ok()?;
+                f(&value)
+            }
+            Resolved::Value(..) => None,
+        }
+    }
+
     /// Store `value` as the root value of a resolved target;
     /// `None` under the same conditions as
     /// [`Self::target_root_value`].
@@ -8392,9 +8585,17 @@ impl<'a> Interpreter<'a> {
         // matrix) is not this position: its stepped type is
         // the sequence itself, and the ordinary comparison
         // already judges it.
+        // A trailing byte displacement over the sequence
+        // lands on the same byte position an index step
+        // does: the formation that produced the target (a
+        // `Pod` read's window pointer, displaced to the
+        // member's offset in the buffer before its cast to
+        // the aggregate pointer) spells the position as a
+        // displacement, not an index, and the judgements
+        // below are about the position, not its spelling.
         let element_position = matches!(
             projection.last(),
-            Some(RefProj::Index(_))
+            Some(RefProj::Index(_)) | Some(RefProj::ByteOffset(_))
         ) && !matches!(
             pos_ty,
             Some(Ty::Array(..) | Ty::Slice(..))
@@ -8710,22 +8911,33 @@ impl<'a> Interpreter<'a> {
             } else {
                 match self.view_root_instance(frames, target, name) {
                     Some(instance) => {
-                        let agrees = match self
-                            .target_root_value(frames, target)
-                        {
-                            Some(Value::Enum { variant, fields }) => {
-                                self.program()
-                                    .adt_field_layouts
-                                    .get(&instance)
-                                    .and_then(|layouts| {
-                                        layouts.get(variant as usize)
+                        let agrees = self
+                            .with_target_root_value(
+                                frames,
+                                target,
+                                |root| {
+                                    Some(match root {
+                                        Value::Enum {
+                                            variant,
+                                            fields,
+                                        } => self
+                                            .program()
+                                            .adt_field_layouts
+                                            .get(&instance)
+                                            .and_then(|layouts| {
+                                                layouts.get(
+                                                    *variant as usize,
+                                                )
+                                            })
+                                            .is_some_and(|rows| {
+                                                rows.len()
+                                                    == fields.len()
+                                            }),
+                                        _ => true,
                                     })
-                                    .is_some_and(|rows| {
-                                        rows.len() == fields.len()
-                                    })
-                            }
-                            _ => true,
-                        };
+                                },
+                            )
+                            .unwrap_or(true);
                         if agrees {
                             Ty::Adt(instance)
                         } else {
@@ -8762,13 +8974,17 @@ impl<'a> Interpreter<'a> {
             None => birth_size,
         };
         let mut ty: Option<Ty> = Some(birth);
+        let birth_ty = ty.clone();
         let mut off: usize = 0;
         let mut size: Option<usize> = Some(birth_size);
         let mut variant: usize = 0;
+        let mut viewed = false;
+        let mut displaced = false;
         for (n, step) in projection.iter().enumerate() {
             let last = n + 1 == projection.len();
             match step {
                 RefProj::View(view) => {
+                    viewed = true;
                     // The recorded denomination: the steps
                     // after it price through the view's type.
                     // A trailing record denotes the whole
@@ -8846,6 +9062,37 @@ impl<'a> Interpreter<'a> {
                 }
                 RefProj::Index(k) => {
                     let cur = ty.as_ref()?;
+                    // An index step after a byte displacement
+                    // over the birth, immediately followed by
+                    // a view step: the formation displaced a
+                    // byte-denominated pointer, cast it (the
+                    // view step records the cast), and indexed
+                    // in the cast type's elements -- a window
+                    // pointer over a byte vector cast to a
+                    // struct slice and indexed is the standing
+                    // shape. The step denominates in the
+                    // viewed type's size, not in the birth's
+                    // element size the leading-step rule below
+                    // would price (the displacement already
+                    // moved the position in bytes, so the
+                    // birth's denomination no longer governs
+                    // it).
+                    if displaced {
+                        if let Some(RefProj::View(view_ty)) =
+                            projection.get(n + 1)
+                        {
+                            let es = usize::try_from(
+                                self.ty_size(view_ty)?,
+                            )
+                            .ok()?;
+                            if es > 0 {
+                                off = off
+                                    .checked_add(k.checked_mul(es)?)?;
+                                size = Some(es);
+                                continue;
+                            }
+                        }
+                    }
                     // A leading element step over an ADT
                     // birth: the pointer arithmetic that
                     // formed the target denominated its
@@ -8865,7 +9112,11 @@ impl<'a> Interpreter<'a> {
                     // `ByteOffset` arm does. An ADT birth
                     // whose root records no element size
                     // declines, as before.
-                    if n == 0 && matches!(cur, Ty::Adt(_)) {
+                    if !viewed
+                        && !displaced
+                        && ty == birth_ty
+                        && matches!(cur, Ty::Adt(_))
+                    {
                         // The root local's recorded element
                         // size, or -- for a `Vec` birth whose
                         // conversion recorded none -- the size
@@ -8991,6 +9242,39 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 RefProj::Subslice { offset, len } => {
+                    // A leading re-slice over a sequence
+                    // birth (a `Vec` birth above all): the
+                    // step cuts a window of the birth's
+                    // buffer, whose denomination the walk
+                    // has not taken yet -- the birth size
+                    // above already prices the storage as
+                    // the buffer's extent -- so the window
+                    // prices through the sequence's element
+                    // and the walk continues denominated as
+                    // the buffer's slice, exactly as a
+                    // re-slice of a denominated view does
+                    // below. A birth the sequence reading
+                    // does not prove keeps the decline.
+                    if !viewed && !displaced && ty == birth_ty {
+                        if let Ty::Adt(name) = ty.as_ref()? {
+                            if self
+                                .sequence_birth_layout(frames, target, &Ty::Adt(name.clone()))
+                                .is_some()
+                            {
+                                let (elem_ty, elem_size) = self
+                                    .sequence_birth_elem(frames, target, name)?;
+                                let es =
+                                    usize::try_from(elem_size).ok()?;
+                                off = off.checked_add(
+                                    offset.checked_mul(es)?,
+                                )?;
+                                size = Some(len.checked_mul(es)?);
+                                ty = Some(Ty::Slice(Box::new(elem_ty)));
+                                variant = 0;
+                                continue;
+                            }
+                        }
+                    }
                     // A re-slice of a denominated view: the
                     // step's denomination is the type the
                     // preceding steps (or the recorded view)
@@ -9034,6 +9318,7 @@ impl<'a> Interpreter<'a> {
                     // displacement that runs the position
                     // before the storage or the span past it
                     // declines there as well.
+                    displaced = true;
                     if *disp >= 0 {
                         off = off.checked_add(usize::try_from(*disp).ok()?)?;
                     } else {
@@ -9148,26 +9433,35 @@ impl<'a> Interpreter<'a> {
         if self.place_root_elem_size(frames, target) != Some(1) {
             return None;
         }
-        let root = self.target_root_value(frames, target)?;
-        let items: &[Value] = match &root {
-            Value::Enum { fields, .. } => fields,
-            Value::Tuple(items) => items,
-            Value::SparseVec { elems, .. } => elems,
-            _ => return None,
-        };
-        if items.is_empty() {
-            return None;
-        }
-        if items.iter().all(|v| matches!(v, Value::Uint(_))) {
-            return Some((Ty::Uint(UintTy::U8), 1));
-        }
-        if items.iter().all(|v| matches!(v, Value::Int(_))) {
-            return Some((Ty::Int(IntTy::I8), 1));
-        }
-        if items.iter().all(|v| matches!(v, Value::Bool(_))) {
-            return Some((Ty::Bool, 1));
-        }
-        None
+        self.with_target_root_value(frames, target, |root| {
+            // A dense byte vector root: its elements are
+            // bytes, the one-byte evidence itself.
+            if let Value::ByteVec { len, .. } = root {
+                if *len == 0 {
+                    return None;
+                }
+                return Some((Ty::Uint(UintTy::U8), 1));
+            }
+            let items: &[Value] = match root {
+                Value::Enum { fields, .. } => fields,
+                Value::Tuple(items) => items,
+                Value::SparseVec { elems, .. } => elems,
+                _ => return None,
+            };
+            if items.is_empty() {
+                return None;
+            }
+            if items.iter().all(|v| matches!(v, Value::Uint(_))) {
+                return Some((Ty::Uint(UintTy::U8), 1));
+            }
+            if items.iter().all(|v| matches!(v, Value::Int(_))) {
+                return Some((Ty::Int(IntTy::I8), 1));
+            }
+            if items.iter().all(|v| matches!(v, Value::Bool(_))) {
+                return Some((Ty::Bool, 1));
+            }
+            None
+        })
     }
 
     fn sequence_birth_layout(
@@ -9179,14 +9473,22 @@ impl<'a> Interpreter<'a> {
         let Ty::Adt(name) = birth else {
             return None;
         };
-        if name != "std::vec::Vec" && name != "alloc::vec::Vec" {
+        // The birth a target records can spell the instance
+        // (`std::vec::Vec<u8, std::alloc::Global>`), where
+        // other consumers record the bare definition; the
+        // sequence reading is the same.
+        let bare = name.split('<').next().unwrap_or(name.as_str());
+        if bare != "std::vec::Vec" && bare != "alloc::vec::Vec" {
             return None;
         }
-        let root = self.target_root_value(frames, target)?;
-        if crate::builtins::vec_real_aggregate_parts(&root).is_some() {
-            return None;
-        }
-        let count = usize::try_from(root.len()?).ok()?;
+        let count = self.with_target_root_value(frames, target, |root| {
+            if crate::builtins::vec_real_aggregate_parts(root)
+                .is_some()
+            {
+                return None;
+            }
+            usize::try_from(root.len()?).ok()
+        })?;
         let (elem_ty, elem_size) =
             self.sequence_birth_elem(frames, target, name)?;
         let elem_size = usize::try_from(elem_size).ok()?;
@@ -9335,39 +9637,49 @@ impl<'a> Interpreter<'a> {
         // and declines; one that leaves a single
         // candidate names it; several still standing
         // fall through to the byte-shape agreement.
-        if let Some(Value::Enum { variant, fields }) =
-            self.target_root_value(frames, target)
-        {
-            let fitting: Vec<String> = candidates
-                .iter()
-                .filter(|key| {
-                    let Some(rows) = self
-                        .program()
-                        .adt_field_layouts
-                        .get(key.as_str())
-                        .and_then(|layouts| {
-                            layouts.get(variant as usize)
+        let fitting_opt: Option<Vec<String>> =
+            self.with_target_root_value(frames, target, |root| {
+                let Value::Enum { variant, fields } = root else {
+                    return None;
+                };
+                Some(
+                    candidates
+                        .iter()
+                        .filter(|key| {
+                            let Some(rows) = self
+                                .program()
+                                .adt_field_layouts
+                                .get(key.as_str())
+                                .and_then(|layouts| {
+                                    layouts.get(*variant as usize)
+                                })
+                            else {
+                                return false;
+                            };
+                            if rows.len() != fields.len() {
+                                return false;
+                            }
+                            fields.iter().enumerate().all(
+                                |(i, field)| {
+                                    match self.adt_field_tag(
+                                        key,
+                                        *variant as usize,
+                                        i,
+                                    ) {
+                                        Some(tag) => self
+                                            .value_plausible_for_tag(
+                                                field, &tag, 0,
+                                            ),
+                                        None => true,
+                                    }
+                                },
+                            )
                         })
-                    else {
-                        return false;
-                    };
-                    if rows.len() != fields.len() {
-                        return false;
-                    }
-                    fields.iter().enumerate().all(|(i, field)| {
-                        match self.adt_field_tag(
-                            key,
-                            variant as usize,
-                            i,
-                        ) {
-                            Some(tag) => self
-                                .value_plausible_for_tag(field, &tag, 0),
-                            None => true,
-                        }
-                    })
-                })
-                .cloned()
-                .collect();
+                        .cloned()
+                        .collect::<Vec<String>>(),
+                )
+            });
+        if let Some(fitting) = fitting_opt {
             if fitting.len() == 1 {
                 return fitting.into_iter().next();
             }
@@ -9493,16 +9805,6 @@ impl<'a> Interpreter<'a> {
         frames: &[Frame],
         target: &Resolved,
     ) -> Option<InterpResult<Value>> {
-        let r = self.view_read_inner(frames, target);
-
-        r
-    }
-
-    fn view_read_inner(
-        &self,
-        frames: &[Frame],
-        target: &Resolved,
-    ) -> Option<InterpResult<Value>> {
         let (birth, _) = self.target_birth(frames, target)?;
         let (off, size, leaf) = self.view_span(frames, target)?;
         // The span a step sequence prices can be wider than
@@ -9524,21 +9826,28 @@ impl<'a> Interpreter<'a> {
             return None;
         }
         let size = value_size;
-        let root = self.target_root_value(frames, target)?;
         let layout = self.view_birth_layout(frames, target, &birth)?;
         let mut bytes = Vec::with_capacity(size);
-        for i in 0..size {
-            match self.foreign_byte(&root, &layout, off + i)? {
-                ForeignByte::Byte(b) => bytes.push(Some(b)),
-                ForeignByte::Padding => bytes.push(None),
-                ForeignByte::Uninit => {
-                    let (func, desc) = self.target_desc(frames, target);
-                    return Some(Err(InterpError::UninitializedRead {
-                        func,
-                        place: desc,
-                    }));
+        let mut uninit = false;
+        self.with_target_root_value(frames, target, |root| {
+            for i in 0..size {
+                match self.foreign_byte(root, &layout, off + i)? {
+                    ForeignByte::Byte(b) => bytes.push(Some(b)),
+                    ForeignByte::Padding => bytes.push(None),
+                    ForeignByte::Uninit => {
+                        uninit = true;
+                        break;
+                    }
                 }
             }
+            Some(())
+        })?;
+        if uninit {
+            let (func, desc) = self.target_desc(frames, target);
+            return Some(Err(InterpError::UninitializedRead {
+                func,
+                place: desc,
+            }));
         }
         let built = match &leaf {
             Ty::Slice(elem) => {
@@ -9593,9 +9902,6 @@ impl<'a> Interpreter<'a> {
         if rest.iter().any(|s| matches!(s, RefProj::View(_))) {
             return None;
         }
-        let Value::Tuple(items) = window else {
-            return None;
-        };
         let mut pos: usize = 0;
         for step in &suffix[..view_at] {
             match step {
@@ -9606,19 +9912,41 @@ impl<'a> Interpreter<'a> {
                 _ => return None,
             }
         }
-        let mut bytes: Vec<Option<u8>> = Vec::with_capacity(items.len());
-        for item in items {
-            match item {
-                Value::Uint(b) if *b <= u128::from(u8::MAX) => {
-                    bytes.push(Some(*b as u8))
+        // The window's bytes: an element tuple spells them
+        // per element; the dense byte forms (a byte string, a
+        // dense byte vector) hold them directly, with a dense
+        // vector's unmaterialised tail indeterminate.
+        let bytes: Vec<Option<u8>> = match window {
+            Value::Tuple(items) => {
+                let mut bytes = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::Uint(b) if *b <= u128::from(u8::MAX) => {
+                            bytes.push(Some(*b as u8))
+                        }
+                        Value::Int(b) if (-128..=127).contains(b) => {
+                            bytes.push(Some(*b as i8 as u8))
+                        }
+                        Value::Uninit => bytes.push(None),
+                        _ => return None,
+                    }
                 }
-                Value::Int(b) if (-128..=127).contains(b) => {
-                    bytes.push(Some(*b as i8 as u8))
-                }
-                Value::Uninit => bytes.push(None),
-                _ => return None,
+                bytes
             }
-        }
+            Value::Bytes(b) => b.iter().map(|b| Some(*b)).collect(),
+            Value::ByteVec {
+                bytes: stored,
+                len,
+                ..
+            } => {
+                let total = usize::try_from(*len).ok()?;
+                let mut bytes: Vec<Option<u8>> =
+                    stored.iter().map(|b| Some(*b)).collect();
+                bytes.resize(total, None);
+                bytes
+            }
+            _ => return None,
+        };
         let size = usize::try_from(self.ty_size(view_ty)?).ok()?;
         let span = bytes.get(pos..pos.checked_add(size)?)?;
         let value = self.construct_from_bytes(view_ty, span)?;
@@ -9759,13 +10087,68 @@ impl<'a> Interpreter<'a> {
         elem_ty: &Ty,
         len: u128,
     ) -> Option<Vec<Value>> {
-        let elem_size =
-            usize::try_from(self.ty_size_full(elem_ty)?).ok()?;
+        let (resolved_ty, elem_size) =
+            self.regroup_elem_layout(elem_ty)?;
+        let elem_ty = &resolved_ty;
         if elem_size == 0 {
             return None;
         }
         let count = usize::try_from(len).ok()?;
         let byte_count = count.checked_mul(elem_size)?;
+        // A trailing first-element entry step does not move
+        // the position the composition reads from: a fat
+        // pointer formed over a window carries its base as
+        // the window target plus the entry step (the
+        // spelling `read_slice` over a byte window leaves,
+        // above all), and the composition below prices the
+        // window the prefix denotes, so the step is
+        // stripped before it runs. A nonzero entry keeps
+        // the split below, whose offset reading prices it.
+        let mut stripped: Option<Resolved> = None;
+        let mut target = target;
+        while let Some((prefix, 0)) =
+            crate::interp::split_trailing_index(target)
+        {
+            stripped = Some(prefix);
+            target = stripped.as_ref().expect("stripped set");
+        }
+        // A trailing byte displacement moves the position
+        // by its bytes (the displaced-entry spelling: an
+        // element entry step, then the displacement to the
+        // window's start over the byte-denominated root) --
+        // it is priced into the offset below and stripped
+        // here, like the first-element entry step above.
+        // The composition's root denominates in bytes (the
+        // caller's element-size gate), so the displacement
+        // and the offsets the splits below produce share
+        // the unit.
+        let mut disp_stripped: Option<Resolved> = None;
+        let mut displacement = 0usize;
+        loop {
+            let projection: &[RefProj] = match target {
+                Resolved::Place { projection, .. }
+                | Resolved::Static { projection, .. }
+                | Resolved::Alloc { projection, .. }
+                | Resolved::Value(_, projection) => projection,
+            };
+            let Some(RefProj::ByteOffset(n)) = projection.last()
+            else {
+                break;
+            };
+            displacement += usize::try_from(*n).ok()?;
+            disp_stripped = Some(truncate_trailing_step(target));
+            target = disp_stripped.as_ref().expect("stripped set");
+        }
+        // After the displacement strip, a first-element
+        // entry step may be exposed at the tail (the
+        // spelling orders the entry before the
+        // displacement); strip it as above.
+        while let Some((prefix, 0)) =
+            crate::interp::split_trailing_index(target)
+        {
+            stripped = Some(prefix);
+            target = stripped.as_ref().expect("stripped set");
+        }
         let (prefix, offset) =
             match crate::interp::split_trailing_index(target) {
                 Some((prefix, idx)) => (prefix, idx),
@@ -9773,9 +10156,20 @@ impl<'a> Interpreter<'a> {
                     target,
                 ) {
                     Some((prefix, offset, _)) => (prefix, offset),
-                    None => return None,
+                    None => {
+                        // The target itself, displaced: the
+                        // composition reads from the
+                        // displaced position over the root
+                        // the target denotes.
+                        if displacement > 0 {
+                            (target.clone(), 0)
+                        } else {
+                            return None;
+                        }
+                    }
                 },
             };
+        let offset = offset + displacement;
         let root = self.read_resolved(frames, &prefix).ok()?;
         // The window's bytes: a modelled byte vector's own
         // fields are its elements, so the window is a run
@@ -9793,7 +10187,30 @@ impl<'a> Interpreter<'a> {
             }
             _ => None,
         };
-        let window = match modelled {
+        // A root in a flat byte form (a dense byte vector,
+        // a byte string): the window is the run of its
+        // bytes at the offset, in the same element form
+        // the modelled case above produces. A span past
+        // the stored prefix is not this composition (the
+        // unstored tail is uninitialised, not bytes).
+        let direct: Option<Vec<Value>> = match &root {
+            Value::ByteVec { bytes, .. } => bytes
+                .get(offset..offset + byte_count)
+                .map(|run| {
+                    run.iter()
+                        .map(|b| Value::Uint(u128::from(*b)))
+                        .collect()
+                }),
+            Value::Bytes(b) => b
+                .get(offset..offset + byte_count)
+                .map(|run| {
+                    run.iter()
+                        .map(|b| Value::Uint(u128::from(*b)))
+                        .collect()
+                }),
+            _ => None,
+        };
+        let window = match modelled.or(direct) {
             Some(w) => w,
             None => self.header_buffer_window(
                 frames,
@@ -9867,8 +10284,118 @@ impl<'a> Interpreter<'a> {
         let Value::FatRef { base, len } = value else {
             return None;
         };
-        let target = self.deref_value(frames, base).ok()?;
-        let (birth, projection) = self.target_birth(frames, &target)?;
+        let target = match self.deref_value(frames, base) {
+            Ok(t) => t,
+            Err(e) => {
+                return None;
+            }
+        };
+        let (birth, projection) = match self.target_birth(frames, &target) {
+            Some(pair) => pair,
+            None => {
+                // No birth is recorded for the target (a
+                // buffer materialised in an allocation, a
+                // self-contained value target): the
+                // composition needs no birth when the
+                // target's own storage is flat bytes. The
+                // position is the window the target denotes
+                // -- a trailing first-element entry step
+                // does not move it, and a trailing sub-slice
+                // run cuts it -- over the root value's bytes,
+                // which must be a flat byte form (anything
+                // else is denominated by the ordinary
+                // readings, not by this composition).
+                let mut current = target.clone();
+                while let Some((prefix, 0)) =
+                    crate::interp::split_trailing_index(&current)
+                {
+                    current = prefix;
+                }
+                // A trailing byte displacement over the
+                // root (a pointer advanced into the
+                // storage) moves the window's start by its
+                // bytes: the root denominates in bytes
+                // here (the flat forms below are byte
+                // storages), so the displacement is the
+                // window's offset.
+                let mut disp_off = 0usize;
+                loop {
+                    let projection: &[RefProj] = match &current {
+                        Resolved::Place { projection, .. }
+                        | Resolved::Static { projection, .. }
+                        | Resolved::Alloc { projection, .. }
+                        | Resolved::Value(_, projection) => {
+                            projection
+                        }
+                    };
+                    let Some(RefProj::ByteOffset(n)) =
+                        projection.last()
+                    else {
+                        break;
+                    };
+                    disp_off += usize::try_from(*n).ok()?;
+                    current = truncate_trailing_step(&current);
+                    while let Some((prefix, 0)) =
+                        crate::interp::split_trailing_index(
+                            &current,
+                        )
+                    {
+                        current = prefix;
+                    }
+                }
+                let (root_target, win_off, win_len) =
+                    match crate::interp::composed_trailing_subslice(
+                        &current,
+                    ) {
+                        Some((prefix, off, wlen)) => {
+                            (prefix, off + disp_off, Some(wlen))
+                        }
+                        None => {
+                            if disp_off == 0 {
+                                (current, 0, None)
+                            } else {
+                                (current, disp_off, None)
+                            }
+                        }
+                    };
+                let root_value = match &root_target {
+                    Resolved::Value(v, projection)
+                        if projection.is_empty() =>
+                    {
+                        v.clone()
+                    }
+                    _ => self
+                        .read_resolved(frames, &root_target)
+                        .ok()?,
+                };
+                let bytes = flat_value_bytes(&root_value)?;
+                let window: &[u8] = match win_len {
+                    Some(wlen) => {
+                        bytes.get(win_off..win_off + wlen)?
+                    }
+                    None => bytes.get(win_off..)?,
+                };
+                let (resolved_ty, elem_size) =
+                    self.regroup_elem_layout(elem_ty)?;
+                let elem_ty = &resolved_ty;
+                if elem_size == 0 {
+                    return None;
+                }
+                let count = usize::try_from(*len).ok()?;
+                let mut out = Vec::with_capacity(count);
+                for i in 0..count {
+                    let chunk: Vec<Option<u8>> = window
+                        .get(i * elem_size..(i + 1) * elem_size)?
+                        .iter()
+                        .map(|b| Some(*b))
+                        .collect();
+                    let value =
+                        self.construct_from_bytes(elem_ty, &chunk)?;
+                    out.push(value);
+                }
+                return Some(out);
+            }
+        };
         // A storage born as a byte vector's aggregate: the
         // buffer lives behind the header's pointer, not in
         // the root value, so the array composition below
@@ -9934,16 +10461,18 @@ impl<'a> Interpreter<'a> {
         if extent > usize::try_from(self.ty_size(&birth)?).ok()? {
             return None;
         }
-        let root = self.target_root_value(frames, &target)?;
         let layout = self.byte_layout_of_ty(&birth)?;
         let mut bytes = Vec::with_capacity(extent);
-        for i in 0..extent {
-            match self.foreign_byte(&root, &layout, i)? {
-                ForeignByte::Byte(b) => bytes.push(Some(b)),
-                ForeignByte::Padding => bytes.push(None),
-                ForeignByte::Uninit => return None,
+        self.with_target_root_value(frames, &target, |root| {
+            for i in 0..extent {
+                match self.foreign_byte(root, &layout, i)? {
+                    ForeignByte::Byte(b) => bytes.push(Some(b)),
+                    ForeignByte::Padding => bytes.push(None),
+                    ForeignByte::Uninit => return None,
+                }
             }
-        }
+            Some(())
+        })?;
         let mut items = Vec::with_capacity(count);
         for chunk in bytes.chunks(elem_size) {
             items.push(self.construct_from_bytes(elem_ty, chunk)?);
@@ -10096,19 +10625,23 @@ impl<'a> Interpreter<'a> {
                 if let Some(home) =
                     self.program().functions.get(&frame.func)
                 {
-                    if let Some(root) =
-                        self.target_root_value(frames, target)
+                    let elem_size = home
+                        .local_elem_sizes
+                        .get(*local)
+                        .copied()
+                        .flatten();
+                    if let Some(array_ty) = self
+                        .with_target_root_value(
+                            frames,
+                            target,
+                            |root| {
+                                self.vec_place_array_ty(
+                                    elem_size, root, birth,
+                                )
+                            },
+                        )
                     {
-                        let elem_size = home
-                            .local_elem_sizes
-                            .get(*local)
-                            .copied()
-                            .flatten();
-                        if let Some(array_ty) = self
-                            .vec_place_array_ty(elem_size, &root, birth)
-                        {
-                            return array_ty;
-                        }
+                        return array_ty;
                     }
                 }
             }
@@ -11882,5 +12415,126 @@ mod tests {
             fields[0], empty,
             "the field store must replace the variant, not retain the old one"
         );
+    }
+}
+
+
+/// The bytes a self-contained flat byte value holds, in
+/// element form: a byte string's bytes, a dense byte
+/// vector's stored prefix (its length, not its capacity --
+/// the unstored tail is uninitialised, not bytes), a byte
+/// string value's bytes, or a tuple of byte elements.
+/// Anything else (a value holding non-byte items, above
+/// all) is not a flat byte storage.
+/// The target without its trailing projection step.
+fn truncate_trailing_step(target: &Resolved) -> Resolved {
+    match target {
+        Resolved::Place {
+            frame_pos,
+            local,
+            projection,
+        } => Resolved::Place {
+            frame_pos: *frame_pos,
+            local: *local,
+            projection: projection[..projection.len() - 1].to_vec(),
+        },
+        Resolved::Static { name, projection } => {
+            Resolved::Static {
+                name: name.clone(),
+                projection: projection[..projection.len() - 1]
+                    .to_vec(),
+            }
+        }
+        Resolved::Alloc { id, projection } => Resolved::Alloc {
+            id: *id,
+            projection: projection[..projection.len() - 1].to_vec(),
+        },
+        Resolved::Value(base, projection) => Resolved::Value(
+            base.clone(),
+            projection[..projection.len() - 1].to_vec(),
+        ),
+    }
+}
+
+impl Interpreter<'_> {
+    /// The layout a regrouped composition denominates by:
+    /// the element type resolved to a recorded instance
+    /// and its size. A bare ADT name (the IR types drop
+    /// generic arguments) with several recorded instances
+    /// resolves when every instance shares the size -- the
+    /// composition denominates bytes, and the instances of
+    /// a byte-wrapper family (the endian wrappers above
+    /// all) differ only in the phantom parameter, so the
+    /// shared size is the layout's. Instances that
+    /// disagree, or no instance at all, decline.
+    pub(crate) fn regroup_elem_layout(
+        &self,
+        elem_ty: &Ty,
+    ) -> Option<(Ty, usize)> {
+        if let Some(size) = self.ty_size_full(elem_ty) {
+            let resolved = match elem_ty {
+                Ty::Adt(name) => self
+                    .adt_instance_key(name)
+                    .map(Ty::Adt)
+                    .unwrap_or_else(|| elem_ty.clone()),
+                _ => elem_ty.clone(),
+            };
+            return Some((
+                resolved,
+                usize::try_from(size).ok()?,
+            ));
+        }
+        let Ty::Adt(name) = elem_ty else {
+            return None;
+        };
+        let program = self.program();
+        let mut representative: Option<String> = None;
+        let mut size: Option<u64> = None;
+        for (key, &(candidate_size, _)) in
+            program.adt_layouts.iter()
+        {
+            if key.split('<').next().unwrap_or(key.as_str())
+                != name.as_str()
+            {
+                continue;
+            }
+            match size {
+                None => {
+                    size = Some(candidate_size);
+                    representative = Some(key.clone());
+                }
+                Some(agreed) if agreed == candidate_size => {}
+                Some(_) => return None,
+            }
+        }
+        let size = usize::try_from(size?).ok()?;
+        Some((Ty::Adt(representative?), size))
+    }
+}
+
+pub(crate) fn flat_value_bytes(value: &Value) -> Option<Vec<u8>> {
+    match value {
+        Value::Bytes(b) => Some(b.clone()),
+        Value::Str(text) => Some(text.as_bytes().to_vec()),
+        Value::ByteVec { bytes, len, .. } => {
+            let stored = usize::try_from(*len).ok()?;
+            if stored > bytes.len() {
+                return None;
+            }
+            Some(bytes[..stored].to_vec())
+        }
+        Value::Tuple(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Uint(v) if *v <= 255 => {
+                        out.push(*v as u8)
+                    }
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }

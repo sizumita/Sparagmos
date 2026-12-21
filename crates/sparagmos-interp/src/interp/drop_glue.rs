@@ -2493,6 +2493,7 @@ fn drop_dyn_value(value: &Value) -> InterpResult<()> {
         | Value::Float128(_)
         | Value::Str(_)
         | Value::Bytes(_)
+        | Value::ByteVec { .. }
         | Value::ErasedBlock { .. }
         | Value::UnionBytes { .. }
         | Value::Ref(_)

@@ -2973,3 +2973,4 @@ fn append_bytes_in_capture(value: &mut Value, bytes: &[u8]) -> bool {
         _ => false,
     }
 }
+

@@ -462,6 +462,36 @@ pub enum Value {
         len: u128,
         cap: u128,
     },
+    /// A `Vec<u8>` value (a byte vector) whose elements are
+    /// held as one dense byte block instead of one [`Value`]
+    /// per byte: the denomination a large byte buffer keeps
+    /// across the return boundary (see
+    /// `Interpreter::vec_from_real_form`), where the element
+    /// form would cost one host `Value` (tens of bytes) per
+    /// guest byte and every wholesale clone of the element
+    /// list would copy that expansion. `bytes` holds the
+    /// stored bytes: the elements `0..min(len, bytes.len())`.
+    /// When `len` runs past the stored bytes -- the shape a
+    /// `Vec::set_len` growth leaves -- the slots from
+    /// `bytes.len()` up to `len` are uninitialised, exactly
+    /// the slots a [`Value::SparseVec`]'s stored prefix
+    /// leaves; when the stored bytes run past `len` (a length
+    /// shrink), the tail is spare capacity, reachable as
+    /// storage but not elements. `cap` is the storage extent
+    /// the value accounts, under the same invariant as
+    /// [`Value::SparseVec`]: always at least
+    /// `max(len, bytes.len())`. Consumers that read elements
+    /// borrow the block (a byte element is constructed as an
+    /// integer on demand); only a consumer that genuinely
+    /// needs the element form materialises it, under the
+    /// standing materialisation limit. A byte has no drop
+    /// glue, so the form's drop accounting is the length and
+    /// capacity alone.
+    ByteVec {
+        bytes: Vec<u8>,
+        len: u128,
+        cap: u128,
+    },
     /// A `core::fmt::rt::Argument` formatting a pointee.
     FmtArg {
         /// The reference passed to the `new_*` constructor.
@@ -605,6 +635,7 @@ impl Value {
             Value::DynRef { .. } => "dyn reference",
             Value::Enum { .. } => "ADT value",
             Value::SparseVec { .. } => "vector value",
+            Value::ByteVec { .. } => "vector value",
             Value::Repeated { .. } => "repeated array value",
             Value::FmtArg { .. } => "fmt argument",
             Value::FmtCount(_) => "fmt count",
@@ -649,6 +680,10 @@ impl Value {
                 Value::SparseVec { elems: ea, len: la, cap: ca },
                 Value::SparseVec { elems: eb, len: lb, cap: cb },
             ) => la == lb && ca == cb && elems_identical(ea, eb),
+            (
+                Value::ByteVec { bytes: ba, len: la, cap: ca },
+                Value::ByteVec { bytes: bb, len: lb, cap: cb },
+            ) => la == lb && ca == cb && ba == bb,
             (
                 Value::Repeated { elem: ea, len: la, overrides: oa },
                 Value::Repeated { elem: eb, len: lb, overrides: ob },
@@ -805,6 +840,7 @@ impl Value {
             Value::Str(s) => Some(s.len() as u128),
             Value::Enum { fields, .. } => Some(fields.len() as u128),
             Value::SparseVec { len, .. } => Some(*len),
+            Value::ByteVec { len, .. } => Some(*len),
             Value::Repeated { len, .. } => Some(*len),
             Value::FatRef { len, .. } => Some(*len),
             _ => None,
@@ -928,6 +964,9 @@ impl fmt::Display for Value {
             }
             Value::SparseVec { elems, len, cap } => {
                 write!(f, "vec[{len} ({} stored, cap {cap})]", elems.len())
+            }
+            Value::ByteVec { bytes, len, cap } => {
+                write!(f, "vec[{len} ({} bytes stored, cap {cap})]", bytes.len())
             }
             Value::Repeated { elem, len, overrides } => {
                 write!(f, "[{elem}; {len} ({} overrides)]", overrides.len())

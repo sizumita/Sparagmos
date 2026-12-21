@@ -577,9 +577,6 @@ impl<'a> Interpreter<'a> {
             return Ok(None);
         }
         let target = self.deref_value(frames, receiver)?;
-        if matches!(target, Resolved::Value(..)) {
-            return Ok(None);
-        }
         // A target ending in an element-entry suffix (see
         // `element_entry_suffix`) already denotes an entered
         // element of its container: the element reference is
@@ -656,7 +653,12 @@ impl<'a> Interpreter<'a> {
                     Value::Ref(RefTarget::Static { name, projection })
                 }
                 Resolved::Alloc { id, .. } => Value::Ref(RefTarget::Alloc { id, projection }),
-                Resolved::Value(..) => unreachable!("returned above"),
+                // A value target holds no live place the
+                // advanced projection could re-denote: the
+                // snapshot path serves the element, as it
+                // did when every value target declined at
+                // this function's head.
+                Resolved::Value(..) => return Ok(None),
             };
             return Ok(Some(refr));
         }
@@ -732,7 +734,18 @@ impl<'a> Interpreter<'a> {
                 projection.push(RefProj::Index(idx));
                 Value::Ref(RefTarget::Alloc { id, projection })
             }
-            Resolved::Value(..) => unreachable!("returned above"),
+            // A value target (the resolution passed
+            // through a constant aggregate -- a boxed
+            // slice's tuple form, a payload held as an
+            // enum) holds no live place an appended index
+            // step could re-denote: the snapshot path
+            // serves the element, as it did when every
+            // value target declined at this function's
+            // head. Value targets still flow this far for
+            // the branches above that serve them without
+            // forming a reference (the real aggregate
+            // form's buffer element above all).
+            Resolved::Value(..) => return Ok(None),
         };
         Ok(Some(refr))
     }
@@ -952,6 +965,7 @@ impl<'a> Interpreter<'a> {
                     Value::Tuple(_)
                         | Value::Enum { .. }
                         | Value::SparseVec { .. }
+                        | Value::ByteVec { .. }
                         | Value::Bytes(_)
                         | Value::Str(_)
                 ) && value.len() == Some(len)
@@ -1066,7 +1080,7 @@ impl<'a> Interpreter<'a> {
         Some(SliceElems::Values(Cow::Owned(elems.into_vec())).truncated(len))
     }
 
-    pub(super) fn slice_elements_ref<'x>(
+    pub(crate) fn slice_elements_ref<'x>(
         &self,
         frames: &'x [Frame],
         value: &'x Value,
@@ -1186,9 +1200,36 @@ impl<'a> Interpreter<'a> {
                     // the sequence elements belong.
                     let direct_target = !sparse_target
                         && self.fat_base_is_the_sequence(frames, &target, *len);
+                    // An element entry spelled as a byte
+                    // displacement over a byte-denominated
+                    // root (a buffer pointer advanced by a
+                    // byte count before a raw-parts slice
+                    // formation over it) denotes the same
+                    // element position an index step does:
+                    // the sibling walk's per-element reads
+                    // compose the access's index over the
+                    // displaced position, which the
+                    // projection composition folds back into
+                    // the root's element denomination.
+                    let displaced_entry = matches!(
+                        target,
+                        Resolved::Place { .. }
+                            | Resolved::Static { .. }
+                            | Resolved::Alloc { .. }
+                    ) && matches!(
+                        match &target {
+                            Resolved::Place { projection, .. }
+                            | Resolved::Static { projection, .. }
+                            | Resolved::Alloc { projection, .. }
+                            | Resolved::Value(_, projection) => {
+                                projection.last()
+                            }
+                        },
+                        Some(RefProj::ByteOffset(_))
+                    ) && self.place_root_elem_size(frames, &target) == Some(1);
                     if !sparse_target
                         && !direct_target
-                        && target_ends_at_element(&target)
+                        && (target_ends_at_element(&target) || displaced_entry)
                         && self.sibling_span_fits(frames, &target, *len)
                     {
                         let mut elems = Vec::with_capacity(*len as usize);
@@ -1549,6 +1590,7 @@ impl<'a> Interpreter<'a> {
             Value::Tuple(_)
                 | Value::Enum { .. }
                 | Value::SparseVec { .. }
+                | Value::ByteVec { .. }
                 | Value::Bytes(_)
                 | Value::Str(_)
         ) && value.len() == Some(fat_len);

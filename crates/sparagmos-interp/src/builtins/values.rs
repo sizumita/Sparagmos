@@ -607,6 +607,26 @@ pub(super) fn elements_of<'a>(value: Cow<'a, Value>) -> InterpResult<SliceElems<
                 stored: Cow::Borrowed(elems),
                 len: usize::try_from(*len).unwrap_or(usize::MAX),
             },
+            Value::ByteVec { bytes, len, .. } => {
+                let len = usize::try_from(*len).unwrap_or(usize::MAX);
+                if len <= bytes.len() {
+                    SliceElems::Bytes(Cow::Borrowed(&bytes[..len]))
+                } else {
+                    // A length past the stored bytes: the
+                    // stored prefix as elements, the tail the
+                    // uninitialised slots it denotes (the
+                    // sparse reading).
+                    SliceElems::Sparse {
+                        stored: Cow::Owned(
+                            bytes
+                                .iter()
+                                .map(|byte| Value::Uint(*byte as u128))
+                                .collect(),
+                        ),
+                        len,
+                    }
+                }
+            }
             Value::Bytes(b) => SliceElems::Bytes(Cow::Borrowed(b)),
             Value::Str(text) => SliceElems::Bytes(Cow::Borrowed(text.as_bytes())),
             other => {
@@ -624,6 +644,24 @@ pub(super) fn elements_of<'a>(value: Cow<'a, Value>) -> InterpResult<SliceElems<
                 stored: Cow::Owned(elems),
                 len: usize::try_from(len).unwrap_or(usize::MAX),
             },
+            Value::ByteVec { bytes, len, .. } => {
+                let len = usize::try_from(len).unwrap_or(usize::MAX);
+                if len <= bytes.len() {
+                    let mut bytes = bytes;
+                    bytes.truncate(len);
+                    SliceElems::Bytes(Cow::Owned(bytes))
+                } else {
+                    SliceElems::Sparse {
+                        stored: Cow::Owned(
+                            bytes
+                                .iter()
+                                .map(|byte| Value::Uint(*byte as u128))
+                                .collect(),
+                        ),
+                        len,
+                    }
+                }
+            }
             Value::Bytes(b) => SliceElems::Bytes(Cow::Owned(b)),
             Value::Str(text) => SliceElems::Bytes(Cow::Owned(text.into_bytes())),
             other => {
@@ -649,6 +687,25 @@ pub(super) fn value_elements(value: &Value) -> InterpResult<Vec<Value>> {
             .iter()
             .map(|byte| Value::Uint(*byte as u128))
             .collect(),
+        // A byte vector whose stored bytes cover its
+        // declared length yields its elements as integers;
+        // one whose length runs past the stored bytes has an
+        // uninitialised tail and no element list to hand out
+        // (the sparse vector's rule below).
+        Value::ByteVec { bytes, len, .. } => {
+            let len = usize::try_from(*len).unwrap_or(usize::MAX);
+            if len > bytes.len() {
+                return Err(InterpError::type_mismatch(
+                    "slice elements",
+                    "aggregate, byte or string value",
+                    "vector value with an unmaterialised tail",
+                ));
+            }
+            bytes[..len]
+                .iter()
+                .map(|byte| Value::Uint(*byte as u128))
+                .collect()
+        }
         // A sparse vector whose storage covers its declared
         // length (the spare-capacity form a length shrink
         // leaves) yields its declared elements; one whose

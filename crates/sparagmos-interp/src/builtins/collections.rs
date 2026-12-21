@@ -534,6 +534,7 @@ pub(crate) fn vec_stored_len(value: &Value) -> Option<u128> {
     match value {
         Value::Enum { fields, .. } => Some(fields.len() as u128),
         Value::SparseVec { elems, cap, .. } => Some((*cap).max(elems.len() as u128)),
+        Value::ByteVec { bytes, cap, .. } => Some((*cap).max(bytes.len() as u128)),
         _ => None,
     }
 }
@@ -1192,6 +1193,45 @@ pub(super) fn vec_append_in_place(
     match slot {
         Value::Enum { fields, .. } => {
             fields.extend(items.iter().cloned());
+            Ok(())
+        }
+        Value::ByteVec { bytes, len, cap } => {
+            // The dense byte form: the items are bytes, and
+            // they extend the stored block directly -- the
+            // append must not re-expand the buffer into the
+            // element form it exists to avoid. The stored
+            // bytes are the live prefix plus any spare the
+            // length bookkeeping left behind (a `set_len`
+            // shrink keeps the block), so an append writes
+            // at the length before it extends the block.
+            let mut cur = usize::try_from(*len).unwrap_or(usize::MAX);
+            if cur > bytes.len() {
+                return Err(unsupported(format!(
+                    "{op} on a vector whose elements are not materialised"
+                )));
+            }
+            for item in items {
+                let byte = match item {
+                    Value::Uint(n) => *n as u8,
+                    Value::Int(n) => *n as u8,
+                    Value::Bool(b) => u8::from(*b),
+                    other => {
+                        return Err(InterpError::type_mismatch(
+                            op,
+                            "byte value",
+                            other.kind_name(),
+                        ));
+                    }
+                };
+                if cur < bytes.len() {
+                    bytes[cur] = byte;
+                } else {
+                    bytes.push(byte);
+                }
+                cur += 1;
+            }
+            *len = cur as u128;
+            *cap = (*cap).max(cur as u128);
             Ok(())
         }
         Value::SparseVec { .. } => {
