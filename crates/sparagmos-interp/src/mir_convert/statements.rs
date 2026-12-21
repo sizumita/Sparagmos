@@ -2587,10 +2587,10 @@ impl<'a> Converter<'a> {
             }
         }
         let candidates: Vec<&String> = self
-            .bodies
-            .keys()
-            .filter(|k| is_dtor_name(k, adt_name))
-            .collect();
+            .dtor_body_index
+            .get(adt_name)
+            .map(|keys| keys.iter().collect())
+            .unwrap_or_default();
         match candidates.len() {
             1 => Some(candidates[0].clone()),
             0 => None,
@@ -2669,7 +2669,7 @@ impl<'a> Converter<'a> {
     /// Whether the driver's name table records a `Drop` impl for
     /// `adt_name` at all, under any generic spelling.
     pub(super) fn dtor_impl_known(&self, adt_name: &str) -> bool {
-        self.names.values().any(|n| is_dtor_name(n, adt_name))
+        self.dtor_impl_adts.contains(adt_name)
     }
 
     /// Whether `name` (a type's driver name) belongs to the entry

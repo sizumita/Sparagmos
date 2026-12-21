@@ -114,6 +114,19 @@ pub(super) struct Converter<'a> {
     /// Demanded destructor bodies by instantiation
     /// (see `MirProgram::dtor_bodies`).
     pub(super) dtor_bodies: &'a sparagmos_mir::FastMap<String, String>,
+    /// ADT key forms with a `Drop` impl recorded in the name
+    /// table (see `Converter::dtor_impl_known`), indexed once
+    /// in `Converter::new` by [`dtor_adt_keys`]: the per-ADT
+    /// question the drop-glue planner asks for every ADT is a
+    /// set lookup instead of a scan of every recorded name
+    /// through a string-building predicate.
+    pub(super) dtor_impl_adts: sparagmos_mir::FastSet<String>,
+    /// Destructor body keys by ADT key form (see
+    /// `Converter::dtor_body`), indexed once in
+    /// `Converter::new` by [`dtor_adt_keys`] over the body
+    /// table's keys: the fallback candidate collection is a
+    /// map lookup instead of a scan of every body key.
+    pub(super) dtor_body_index: sparagmos_mir::FastMap<String, Vec<String>>,
     /// Operand counts of ADT aggregate constructions (see
     /// [`AdtAggregateCounts`]).
     pub(super) adt_aggregates: AdtAggregateCounts,
@@ -273,6 +286,22 @@ impl<'a> Converter<'a> {
             .into_iter()
             .filter_map(|(symbol, key)| key.map(|key| (symbol, key)))
             .collect();
+        let mut dtor_impl_adts = sparagmos_mir::FastSet::default();
+        for name in program.fn_names.values() {
+            for key in dtor_adt_keys(name) {
+                dtor_impl_adts.insert(key.to_string());
+            }
+        }
+        let mut dtor_body_index: sparagmos_mir::FastMap<String, Vec<String>> =
+            sparagmos_mir::FastMap::default();
+        for key in bodies.keys() {
+            for adt in dtor_adt_keys(key) {
+                dtor_body_index
+                    .entry(adt.to_string())
+                    .or_default()
+                    .push(key.clone());
+            }
+        }
         let mut conv = Converter {
             mir_std: program.mir_std,
             real_ffi: program.real_ffi,
@@ -301,6 +330,8 @@ impl<'a> Converter<'a> {
             drop_trivial_adts: &program.drop_trivial_adts,
             drop_no_impl_adts: &program.drop_no_impl_adts,
             dtor_bodies: &program.dtor_bodies,
+            dtor_impl_adts,
+            dtor_body_index,
             adt_aggregates,
             local_crate,
             alloc_shims,
