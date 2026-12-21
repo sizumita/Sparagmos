@@ -16248,3 +16248,50 @@ published run (50464442849) the diff is
 gain 35 / loss 0 for metric 2(b) and
 gain 10 / loss 0 for metric 4. No code
 changed, and no kernel movement is claimed.
+
+## 2026-12-21 — pass 174 (conversion: destructor lookups indexed over the name table)
+
+`Converter::new` now builds two indexes over the
+program's name table once per conversion:
+`dtor_impl_adts` (the set of ADT names that have a
+`Drop`/`pin_drop` impl body) and `dtor_body_index`
+(ADT name -> destructor body names, in both the
+exact generic spelling and the generic-stripped
+base spelling). `dtor_impl_known` and the
+`dtor_body` fallback become hash lookups instead
+of linear scans of the whole name table per
+drop-glue plan, and `is_dtor_name` is rewritten
+allocation-free (no `format!` candidates on the
+hot path). Semantics are pinned by unit tests
+that run the previous implementation as a
+reference over a corpus of name shapes (both
+`std`/`core` trait spellings, both entry points,
+nested generics, near-misses and malformed
+shapes): identical verdicts on every pair, and
+the index keys are exactly the accepted forms.
+
+Measurement (symbol-visibility, stage 3, local
+debug drivers under the official limits; the
+record still times out — the measurement target
+is conversion time only, by gdb stack census):
+the base driver (e65cdfc9) spends its conversion
+in two phases — a destructor-scan phase
+dominating t=24-241s (25 of 32 samples inside
+`is_dtor_name` / `dtor_impl_known` / `dtor_body`
+/ `adt_plan`), then an impl-key scan phase from
+t=248s, with guest execution first observed at
+t=555s (total run 601s, verdict timeout). With
+this change, 0 of 38 samples over t=22-393s show
+a destructor-scan frame: the destructor phase is
+gone and conversion proceeds directly to the
+impl-key phase. Total conversion is still long:
+the sibling `parse_impl_key` scans (a separate,
+already-known conversion cost) dominate the
+remainder, so no record flip is claimed for
+this change alone; its value is the removed
+phase plus the joint enablement recorded in
+the byte-band survey.
+
+No kernel movement is claimed: the change is in
+MIR conversion only, and no bench table is
+appended.

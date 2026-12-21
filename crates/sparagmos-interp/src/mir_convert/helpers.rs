@@ -1232,6 +1232,51 @@ fn is_definition_param(arg: &str) -> bool {
 }
 
 
+/// The suffixes that end the driver name of a `Drop` impl:
+/// ` as {trait_path}>::{method}` for the two spellings of the
+/// trait path (`std::` and `core::`) and the trait's two
+/// destructor entry points. `pin_drop` is the same trait's
+/// entry point under pin ergonomics: a type that provides it
+/// has no `drop` method, and the compiler's glue for dropping
+/// the type is a call to it. The four suffixes are constant
+/// strings, so testing a name against them allocates nothing.
+const DTOR_SUFFIXES: [&str; 4] = [
+    " as std::ops::Drop>::drop",
+    " as std::ops::Drop>::pin_drop",
+    " as core::ops::Drop>::drop",
+    " as core::ops::Drop>::pin_drop",
+];
+
+/// The head of a destructor name — everything before its
+/// [`DTOR_SUFFIXES`] suffix — when `name` ends with one of
+/// them. The suffixes are mutually exclusive (none is a tail
+/// of another), so the first match is the only match.
+fn dtor_name_head(name: &str) -> Option<&str> {
+    DTOR_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+}
+
+/// Whether the generic-argument group at the start of `rest`
+/// (which starts with `<`) is balanced and closes at `rest`'s
+/// very end.
+fn group_closes_at_end(rest: &str) -> bool {
+    let mut depth = 0usize;
+    for (i, ch) in rest.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return i == rest.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether `name` is the driver name of `adt_name`'s `Drop` impl:
 /// `<{adt_name} as std::ops::Drop>::drop`, with any generic
 /// argument list after the type name (the impl of a generic type is
@@ -1239,53 +1284,196 @@ fn is_definition_param(arg: &str) -> bool {
 /// ...>::drop`). The `core::` spelling of the trait path is
 /// accepted as well.
 pub(super) fn is_dtor_name(name: &str, adt_name: &str) -> bool {
-    for trait_path in ["std::ops::Drop", "core::ops::Drop"] {
-        // `pin_drop` is the same trait's destructor entry point
-        // under pin ergonomics: a type that provides it has no
-        // `drop` method, and the compiler's glue for dropping
-        // the type is a call to it.
-        let suffix = ["drop", "pin_drop"]
-            .iter()
-            .find_map(|m| name.strip_suffix(&format!(" as {trait_path}>::{m}")));
-        let Some(head) = suffix else {
-            continue;
-        };
-        // The head must be exactly the ADT's own rendering:
-        // `<{adt_name}` or `<{adt_name}<args>` with the argument
-        // group balanced and closing at the head's very end. A
-        // type defined inside the ADT's own items renders
-        // `<{adt_name}<..>::method::Local<..>`: its head also
-        // starts with `<{adt_name}<` and ends with `>`, but the
-        // first group closes long before the end — and the
-        // nested type's destructor is not the ADT's, so the
-        // resemblance must not attribute it to the ADT.
-        let Some(rest) = head.strip_prefix(&format!("<{adt_name}")) else {
-            continue;
-        };
-        if rest.is_empty() {
-            return true;
-        }
-        if !rest.starts_with('<') {
-            continue;
-        }
-        let mut depth = 0usize;
-        let mut closes_at_end = false;
-        for (i, ch) in rest.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        closes_at_end = i == rest.len() - 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if closes_at_end {
-            return true;
+    let Some(head) = dtor_name_head(name) else {
+        return false;
+    };
+    // The head must be exactly the ADT's own rendering:
+    // `<{adt_name}` or `<{adt_name}<args>` with the argument
+    // group balanced and closing at the head's very end. A
+    // type defined inside the ADT's own items renders
+    // `<{adt_name}<..>::method::Local<..>`: its head also
+    // starts with `<{adt_name}<` and ends with `>`, but the
+    // first group closes long before the end — and the
+    // nested type's destructor is not the ADT's, so the
+    // resemblance must not attribute it to the ADT.
+    let Some(rest) = head
+        .strip_prefix('<')
+        .and_then(|head| head.strip_prefix(adt_name))
+    else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.starts_with('<') {
+        return false;
+    }
+    group_closes_at_end(rest)
+}
+
+/// The ADT key forms `name` is a destructor of, when it is a
+/// destructor name at all: the full self-type rendering (the
+/// head's whole contents — the form under which
+/// [`is_dtor_name`] accepts the name with `adt_name` equal to
+/// it) and, when the head ends with one balanced generic
+/// group, the base form before that group (the form under
+/// which `is_dtor_name` accepts the name with `adt_name` the
+/// generic type's own rendering). At most one base form
+/// exists: a group that closes at the head's end cannot
+/// contain another group that also closes there, since the
+/// inner one would leave the outer group open. The
+/// conversion's destructor indexes are keyed by these forms,
+/// so a lookup by either spelling of an ADT finds exactly
+/// the names `is_dtor_name` accepts for it; the predicate
+/// itself stays the authority on which base prefixes qualify.
+pub(super) fn dtor_adt_keys(name: &str) -> Vec<&str> {
+    let Some(head) = dtor_name_head(name) else {
+        return Vec::new();
+    };
+    let Some(inner) = head.strip_prefix('<') else {
+        return Vec::new();
+    };
+    let mut keys = vec![inner];
+    for (i, ch) in inner.char_indices() {
+        if ch == '<' && is_dtor_name(name, &inner[..i]) {
+            keys.push(&inner[..i]);
+            break;
         }
     }
-    false
+    keys
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pre-index implementation of [`is_dtor_name`],
+    /// kept as the equivalence reference: it built the
+    /// candidate suffixes and the head prefix with `format!`
+    /// per call. The current implementation must agree with
+    /// it on every input.
+    fn is_dtor_name_reference(name: &str, adt_name: &str) -> bool {
+        for trait_path in ["std::ops::Drop", "core::ops::Drop"] {
+            let suffix = ["drop", "pin_drop"]
+                .iter()
+                .find_map(|m| name.strip_suffix(&format!(" as {trait_path}>::{m}")));
+            let Some(head) = suffix else {
+                continue;
+            };
+            let Some(rest) = head.strip_prefix(&format!("<{adt_name}")) else {
+                continue;
+            };
+            if rest.is_empty() {
+                return true;
+            }
+            if !rest.starts_with('<') {
+                continue;
+            }
+            let mut depth = 0usize;
+            let mut closes_at_end = false;
+            for (i, ch) in rest.char_indices() {
+                match ch {
+                    '<' => depth += 1,
+                    '>' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            closes_at_end = i == rest.len() - 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if closes_at_end {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Synthetic name-table entries: plain and generic ADT
+    /// destructors under both trait-path spellings and both
+    /// entry points, plus the near-miss shapes the predicate
+    /// must reject.
+    const NAMES: &[&str] = &[
+        "<probe::Plain as std::ops::Drop>::drop",
+        "<probe::Plain as core::ops::Drop>::drop",
+        "<probe::Plain as std::ops::Drop>::pin_drop",
+        "<probe::Plain as core::ops::Drop>::pin_drop",
+        "<probe::G<T> as std::ops::Drop>::drop",
+        "<probe::G<i32, alloc::string::String> as std::ops::Drop>::drop",
+        "<probe::G<probe::H<i32>> as core::ops::Drop>::pin_drop",
+        "<probe::G<T>::method::Local as std::ops::Drop>::drop",
+        "<probe::G<T>::method::Local<u8> as std::ops::Drop>::drop",
+        "<probe::Outer<probe::Inner<T>>::Assoc as std::ops::Drop>::drop",
+        "<alloc::vec::Vec<T> as std::ops::Drop>::drop",
+        "<probe::G<T> as std::ops::Drop>::drop_in_place",
+        "<probe::G<T> as std::ops::Drop>::clone",
+        "<probe::G<T> as std::clone::Clone>::clone",
+        "probe::G<T>::drop",
+        "<probe::G<T> as std::ops::Drop>",
+        "<probe::G as std::ops::Drop>::drop",
+        "<probe::G<> as std::ops::Drop>::drop",
+        "<probe::G<T as std::ops::Drop>::drop",
+        "<probe::G<T> as std::ops::Drop>::drop>::drop",
+        "probe::Plain",
+        "",
+        "<",
+        "< as std::ops::Drop>::drop",
+    ];
+
+    /// ADT spellings probed against every name above: exact
+    /// forms, generic bases, nested-type forms, prefixes and
+    /// non-matches.
+    const ADTS: &[&str] = &[
+        "probe::Plain",
+        "probe::G",
+        "probe::G<T>",
+        "probe::G<i32, alloc::string::String>",
+        "probe::G<probe::H<i32>>",
+        "probe::G<T>::method::Local",
+        "probe::G<T>::method::Local<u8>",
+        "probe::Outer<probe::Inner<T>>::Assoc",
+        "probe::Outer",
+        "alloc::vec::Vec",
+        "alloc::vec::Vec<T>",
+        "probe::",
+        "probe::P",
+        "probe::PlainX",
+        "",
+        "T",
+    ];
+
+    #[test]
+    fn is_dtor_name_matches_the_reference_on_the_corpus() {
+        for name in NAMES {
+            for adt in ADTS {
+                assert_eq!(
+                    is_dtor_name(name, adt),
+                    is_dtor_name_reference(name, adt),
+                    "name={name:?} adt={adt:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dtor_adt_keys_are_exactly_the_accepted_adt_forms() {
+        for name in NAMES {
+            let keys = dtor_adt_keys(name);
+            assert!(keys.len() <= 2, "name={name:?} keys={keys:?}");
+            for adt in ADTS {
+                assert_eq!(
+                    keys.contains(&adt),
+                    is_dtor_name(name, adt),
+                    "name={name:?} adt={adt:?} keys={keys:?}"
+                );
+            }
+            // Every key the index records must itself be
+            // accepted (no phantom attributions).
+            for key in &keys {
+                assert!(is_dtor_name(name, key), "name={name:?} key={key:?}");
+            }
+        }
+    }
 }
