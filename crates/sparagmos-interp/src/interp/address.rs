@@ -6716,28 +6716,56 @@ impl<'a> Interpreter<'a> {
         wrapping: bool,
         elem_ty: Option<&Ty>,
     ) -> InterpResult<RefTarget> {
+
         match target {
             RefTarget::Place {
                 frame,
                 local,
                 projection,
             } => {
-                let base = self
-                    .frame_pos(frames, frame)
-                    .ok()
-                    .and_then(|pos| self.local_value_opt(&frames[pos], local));
-                let base = base.as_ref();
-                let projection = self.offset_projection(
-                    frames,
-                    Some((frame, local)),
-                    None,
-                    projection,
-                    disp,
-                    elem_size,
-                    base,
-                    count,
-                    false,
-                )?;
+                let pos = self.frame_pos(frames, frame).ok();
+                // The base value only prices the offset (see
+                // `offset_projection`), so a handle-held root
+                // is borrowed for the call instead of cloned
+                // through `local_value_opt`: a pointer offset
+                // into a large dense buffer otherwise copies
+                // the whole buffer per offset.
+                let held = pos.is_some_and(|pos| {
+                    self.local_handles
+                        .borrow()
+                        .contains_key(&(frames[pos].id, local))
+                });
+                let projection = if held {
+                    let pos = pos.expect("held implies a position");
+                    let handles = self.local_handles.borrow();
+                    let base = handles.get(&(frames[pos].id, local));
+                    self.offset_projection(
+                        frames,
+                        Some((frame, local)),
+                        None,
+                        projection,
+                        disp,
+                        elem_size,
+                        base,
+                        count,
+                        false,
+                    )?
+                } else {
+                    let base = pos.and_then(|pos| {
+                        self.local_value_opt(&frames[pos], local)
+                    });
+                    self.offset_projection(
+                        frames,
+                        Some((frame, local)),
+                        None,
+                        projection,
+                        disp,
+                        elem_size,
+                        base.as_ref(),
+                        count,
+                        false,
+                    )?
+                };
                 Ok(RefTarget::Place {
                     frame,
                     local,

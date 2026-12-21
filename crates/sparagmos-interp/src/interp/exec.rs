@@ -4812,7 +4812,33 @@ impl<'a> Interpreter<'a> {
                 match &value {
                     Value::Ref(_) | Value::FatRef { .. } => {
                         let target = self.deref_value(frames, &value)?;
-                        self.read_resolved(frames, &target)
+                        // The copy's element type is the
+                        // place's pointee, which the place's
+                        // declared reference type names: a
+                        // windowed element position over byte
+                        // storage prices only under it (see
+                        // `typed_window_element`), and the
+                        // untyped read answers with the single
+                        // byte at the position instead. A place
+                        // whose type the local alone does not
+                        // determine, and an unsized pointee (a
+                        // slice copy is the fat value itself),
+                        // keep the untyped read.
+                        let pointee = self
+                            .place_result_ty(body, place)
+                            .and_then(|t| match t {
+                                Ty::Ref(inner) => Some(*inner),
+                                _ => None,
+                            })
+                            .filter(|t| !self.ty_is_unsized(t));
+                        match pointee {
+                            Some(t) => self.read_resolved_typed(
+                                frames,
+                                &target,
+                                Some(&t),
+                            ),
+                            None => self.read_resolved(frames, &target),
+                        }
                     }
                     _ => Ok(value),
                 }

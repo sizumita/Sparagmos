@@ -16295,3 +16295,41 @@ the byte-band survey.
 No kernel movement is claimed: the change is in
 MIR conversion only, and no bench table is
 appended.
+## 2026-12-21 — pass 175 (dense byte-vector form for large returned buffers: return-boundary denomination kept)
+
+A `Vec<u8>` returned in its real aggregate form at or
+past the dense bound (4,096 bytes) now keeps a dense
+denomination (`Value::ByteVec`: the stored byte block
+plus the length and capacity accounts) across the
+return boundary, instead of expanding to one host
+`Value` per byte. The read paths serve positions out
+of the stored bytes without cloning the whole buffer:
+borrowed-root byte views and place reads, the flat
+storage read (which now also declines a whole-value,
+empty-projection read — the storage value itself is
+the ordinary path's answer), the projection
+composition walk over borrows, and pointer-offset
+pricing over a borrowed root. `Vec` push/extend and
+`IndexMut` serve the dense form in place, and an index
+step in `view_span` after a byte displacement,
+immediately followed by a view step, denominates in
+the viewed type's size. The conversion-side ADT
+canonical-key lookup is indexed once instead of
+rescanning the name table per call.
+
+Measured under the official stage-runner conditions
+(5120MB RSS cap, 600s stage-3 timeout), sequentially:
+
+- tests/run-make/symbols-all-mangled: base (main
+  ecc7065b) dies at the memory limit (5120MB) reading
+  the 23.6MB archive; with this pass it passes in
+  453s at 997MB peak driver RSS.
+- tests/run-make/naked-dead-code-elimination: base
+  times out at 600s; with this pass it passes in
+  264s at 749MB peak driver RSS.
+
+Both records' guest-produced files are byte-identical
+to the oracle's; the remaining cost is interpretation
+throughput over the buffers, not storage. No metric
+movement is claimed here: the official measurement
+on the landed head is the gate.

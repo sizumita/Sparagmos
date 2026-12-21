@@ -196,6 +196,14 @@ fn value_all_uninit(value: &Value) -> bool {
     }
 }
 
+/// The element count at which a byte vector crossing the
+/// return boundary keeps its dense byte denomination (see
+/// `Value::ByteVec`) instead of expanding into the element
+/// form: the same bound the byte-buffer ingress applies to
+/// the aggregate it builds (see
+/// `builtins::process::BYTE_BUFFER_AGGREGATE_LIMIT`).
+const DENSE_BYTE_VEC_LIMIT: usize = 4096;
+
 impl<'a> Interpreter<'a> {
     /// The base value a bulk byte operation reads at `target`:
     /// the resolved value, or -- for a pointer displaced into a
@@ -3360,21 +3368,45 @@ impl<'a> Interpreter<'a> {
         // translation then declines — the caller keeps the real
         // form, exactly as it would have without the
         // translation — instead of failing the return.
+        // A byte buffer at or past the dense bound keeps its
+        // dense denomination across the boundary (see
+        // `Value::ByteVec`): the element form would expand it
+        // to one host `Value` per byte, and every later
+        // wholesale clone of the value would copy the
+        // expansion. The reading is borrowed where possible;
+        // only the byte block itself is copied out. Any other
+        // element form takes the ordinary element translation
+        // below, with its elided-store rescue and sparse
+        // materialisation guard.
+        let translate = |fat: &Value| -> InterpResult<Value> {
+            if len >= DENSE_BYTE_VEC_LIMIT {
+                if let Ok((elems, _)) = self.slice_elements_ref(frames, fat) {
+                    if let crate::builtins::SliceElems::Bytes(bytes) = elems {
+                        let mut bytes = bytes.into_owned();
+                        bytes.truncate(len);
+                        if bytes.len() == len {
+                            return Ok(Value::ByteVec {
+                                bytes,
+                                len: len as u128,
+                                cap: prev_cap.max(len as u128),
+                            });
+                        }
+                    }
+                }
+            }
+            self.slice_elements(frames, fat).map(|(elems, _)| {
+                crate::builtins::vec_with_len(elems, len, &Value::Uninit, prev_cap)
+            })
+        };
         let result = match ptr {
             Some(p @ Value::Ref(_)) => {
                 let fat = Value::FatRef {
                     base: Box::new(p),
                     len: len as u128,
                 };
-                self.slice_elements(frames, &fat).map(|(elems, _)| {
-                    crate::builtins::vec_with_len(elems, len, &Value::Uninit, prev_cap)
-                })
+                translate(&fat)
             }
-            Some(fat @ Value::FatRef { .. }) => self
-                .slice_elements(frames, &fat)
-                .map(|(elems, _)| {
-                    crate::builtins::vec_with_len(elems, len, &Value::Uninit, prev_cap)
-                }),
+            Some(fat @ Value::FatRef { .. }) => translate(&fat),
             _ => Err(InterpError::type_mismatch(
                 "Vec value in its real aggregate form",
                 "a buffer pointer in the RawVec fields",
@@ -4763,6 +4795,38 @@ impl<'a> Interpreter<'a> {
                 {
                     return Ok(Cow::Owned(self.read_resolved_typed(frames, target, ty)?));
                 }
+                // A windowed element read whose declared type
+                // is wider than the window's byte denomination
+                // (a reinterpreted slice's element taken
+                // through an iterator's pointer, above all):
+                // the borrowed projection below prices the
+                // index step in the window's own element type
+                // and answers with the single byte there,
+                // where the owned read constructs the element
+                // from the window's bytes at the declared
+                // width (see `typed_window_element`). The
+                // shape takes the owned read, as union field
+                // reads do above.
+                if projection
+                    .iter()
+                    .any(|step| matches!(step, RefProj::Subslice { .. }))
+                {
+                    if let Some(t) = ty {
+                        if matches!(
+                            t,
+                            Ty::Adt(_) | Ty::Array(..) | Ty::Tuple(_)
+                        ) && self
+                            .ty_size_full(t)
+                            .is_some_and(|size| size > 1)
+                        {
+                            return Ok(Cow::Owned(
+                                self.read_resolved_typed(
+                                    frames, target, ty,
+                                )?,
+                            ));
+                        }
+                    }
+                }
                 // A target carrying a recorded denomination
                 // (see `RefProj::View`): the byte view prices
                 // its steps through the recorded view where it
@@ -4792,6 +4856,19 @@ impl<'a> Interpreter<'a> {
                     return read.map(Cow::Owned);
                 }
                 let frame = &frames[*frame_pos];
+                // A handle-held dense byte vector root is
+                // projected over a borrow of the stored
+                // value (see
+                // `read_place_bytevec_projected_ref`): the
+                // walk's result is materialised below either
+                // way, so the root itself is never cloned.
+                if let Some(value) = self
+                    .read_place_bytevec_projected_ref(
+                        frames, *frame_pos, *local, projection, ty,
+                    )
+                {
+                    return value;
+                }
                 let base = self.load_local(frame, *local)?;
                 let place_desc = if projection.is_empty() {
                     String::new()
@@ -5892,7 +5969,8 @@ impl<'a> Interpreter<'a> {
     /// The flat-storage read (see the offer in
     /// [`Self::read_resolved_typed`]): a read through a
     /// pointer displaced into the byte storage an allocation
-    /// or static root holds as [`Value::Bytes`]. The storage
+    /// or static root holds as [`Value::Bytes`] or as a
+    /// dense byte vector. The storage
     /// is its own denomination -- its bytes are the value --
     /// so no recorded type or layout is needed to price the
     /// read (the byte view above declines a root with no type
@@ -5905,7 +5983,12 @@ impl<'a> Interpreter<'a> {
     /// denomination it has), at least one of them a positive
     /// displacement -- the undisplaced shapes (a whole-value
     /// read, an indexed element read) are the ordinary path's
-    /// own cases and keep its answers. The read's width is
+    /// own cases and keep its answers. A handle-held storage
+    /// also serves an undisplaced byte-width read: the
+    /// storage value is the buffer itself, so the ordinary
+    /// path's indexed answer is the byte at the position,
+    /// and serving it here only skips the whole-value clone
+    /// the structural read would project out of. The read's width is
     /// the declared width of the scalar the caller's evidence
     /// names, else the one byte a byte read carries (the
     /// width rule of the write side's
@@ -5916,6 +5999,36 @@ impl<'a> Interpreter<'a> {
     /// error it has today. Element blocks decline: their base
     /// pointer denotes element 0 of the element tuple, a
     /// denomination the allocation arm below already applies.
+    /// Whether the target's root holds a flat byte value
+    /// in a handle store (a byte string or a dense byte
+    /// vector in an allocation handle or a static handle):
+    /// the storages `bytes_storage_read` serves out of the
+    /// handle, as opposed to guest-memory flat blocks.
+    fn target_handle_flat(&self, target: &Resolved) -> bool {
+        match target {
+            Resolved::Alloc { id, .. } => {
+                matches!(
+                    self.alloc_handles.borrow().get(id),
+                    Some(
+                        Value::Bytes(_)
+                            | Value::ByteVec { .. }
+                    )
+                )
+            }
+            Resolved::Static { name, .. } => {
+                self.static_is_handle_held(name)
+                    && matches!(
+                        self.static_handles.borrow().get(name),
+                        Some(
+                            Value::Bytes(_)
+                                | Value::ByteVec { .. }
+                        )
+                    )
+            }
+            _ => false,
+        }
+    }
+
     fn bytes_storage_read(
         &self,
         target: &Resolved,
@@ -5931,6 +6044,9 @@ impl<'a> Interpreter<'a> {
             Resolved::Static { projection, .. } => projection,
             _ => return None,
         };
+        if projection.is_empty() {
+            return None;
+        }
         // The projection's byte position: every step over a
         // flat storage is a byte step, and the read is the
         // displaced shape only when some step displaces.
@@ -5950,9 +6066,6 @@ impl<'a> Interpreter<'a> {
                 _ => return None,
             }
         }
-        if !displaced {
-            return None;
-        }
         // The read's width and shape: the declared scalar
         // width when the caller's evidence names a scalar,
         // else the single byte a byte read carries.
@@ -5968,6 +6081,7 @@ impl<'a> Interpreter<'a> {
             _ => 1,
         };
         let end = pos.checked_add(width)?;
+        let mut handle_flat = false;
         let bytes: Vec<u8> = match target {
             Resolved::Alloc { id, .. } => {
                 // A flat byte block's bytes live in its guest
@@ -5977,6 +6091,21 @@ impl<'a> Interpreter<'a> {
                 if let Some(value) = self.alloc_handles.borrow().get(id) {
                     match value {
                         Value::Bytes(bytes) if end <= bytes.len() => {
+                            handle_flat = true;
+                            bytes[pos..end].to_vec()
+                        }
+                        // A dense byte vector's stored
+                        // prefix is the same flat storage:
+                        // its bytes are the value's bytes,
+                        // and a position in the unstored
+                        // tail is uninitialised, not a byte
+                        // of the storage.
+                        Value::ByteVec { bytes, len, .. }
+                            if end
+                                <= (*len as usize)
+                                    .min(bytes.len()) =>
+                        {
+                            handle_flat = true;
                             bytes[pos..end].to_vec()
                         }
                         _ => return None,
@@ -6005,6 +6134,15 @@ impl<'a> Interpreter<'a> {
                     let store = self.static_handles.borrow();
                     match store.get(name) {
                         Some(Value::Bytes(bytes)) if end <= bytes.len() => {
+                            handle_flat = true;
+                            bytes[pos..end].to_vec()
+                        }
+                        Some(Value::ByteVec { bytes, len, .. })
+                            if end
+                                <= (*len as usize)
+                                    .min(bytes.len()) =>
+                        {
+                            handle_flat = true;
                             bytes[pos..end].to_vec()
                         }
                         _ => return None,
@@ -6033,6 +6171,9 @@ impl<'a> Interpreter<'a> {
             }
             _ => unreachable!("the target kinds were matched above"),
         };
+        if !displaced && !(handle_flat && width == 1) {
+            return None;
+        }
         Some(match &shape {
             Some(shape) => {
                 let mut bits: u128 = 0;
@@ -6596,12 +6737,270 @@ impl<'a> Interpreter<'a> {
         Some(Ok(Value::Tuple(span.to_vec())))
     }
 
+    /// An element read over a window of flat byte storage
+    /// whose declared type is wider than the window's byte
+    /// denomination (see the sub-slice run in
+    /// `read_resolved_typed_impl`): the index step over the
+    /// window is an element position in the read's own
+    /// type, not a byte position, so the element is the
+    /// span of the type's size at the index's multiple,
+    /// constructed from the window's bytes (see
+    /// `construct_from_bytes`), and any steps after the
+    /// index project the constructed element. The shape is
+    /// the reinterpreted slice a byte buffer's consumers
+    /// cast to (a `&[U32]` read out of an archive's bytes,
+    /// above all): the plain projection over the window
+    /// answers with the single byte at the index instead,
+    /// and the store of that byte into the element's place
+    /// is the type mismatch the guest hits. `None` when
+    /// the window's source is not flat byte storage, the
+    /// type is a single byte (the plain paths price it),
+    /// the suffix does not start with an index step, the
+    /// span leaves the window, a window slot is not a
+    /// byte, or the construction declines -- the paths
+    /// below keep those shapes.
+    fn typed_window_element(
+        &self,
+        byte_window: bool,
+        window: &Value,
+        suffix: &[RefProj],
+        ty: Option<&Ty>,
+    ) -> Option<Value> {
+        if !byte_window {
+            return None;
+        }
+        let ty = ty?;
+        let size = usize::try_from(self.ty_size_full(ty)?).ok()?;
+        if size == 0 {
+            return None;
+        }
+        if size == 1
+            && matches!(
+                ty,
+                Ty::Bool | Ty::Int(_) | Ty::Uint(_) | Ty::Float(_)
+            )
+        {
+            return None;
+        }
+        let (first, rest) = suffix.split_first()?;
+        let RefProj::Index(k) = first else {
+            return None;
+        };
+        let start = usize::try_from(*k).ok()?.checked_mul(size)?;
+        let bytes: Vec<Option<u8>> = match window {
+            Value::Bytes(b) => b.iter().map(|b| Some(*b)).collect(),
+            Value::Str(text) => {
+                text.as_bytes().iter().map(|b| Some(*b)).collect()
+            }
+            Value::ByteVec { bytes, len, .. } => {
+                let len = usize::try_from(*len).ok()?;
+                (0..len).map(|i| bytes.get(i).copied()).collect()
+            }
+            Value::Tuple(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Value::Uint(v) if *v <= 0xFF => {
+                            out.push(Some(*v as u8))
+                        }
+                        Value::Uninit => out.push(None),
+                        _ => {
+                            return None;
+                        }
+                    }
+                }
+                out
+            }
+            _ => return None,
+        };
+        let span = bytes.get(start..start + size)?;
+        // The layout tables are keyed by the recorded
+        // instance name, where the read's declared type
+        // carries the bare name (the IR types drop generic
+        // arguments): the construction resolves the one
+        // instance the name denotes in this program, as
+        // the size walk does. The constructed value's form
+        // carries no name, so it stores into the bare-named
+        // place unchanged.
+        let construct_ty = match ty {
+            Ty::Adt(name) => self
+                .adt_instance_key(name)
+                .map(Ty::Adt)
+                .unwrap_or_else(|| ty.clone()),
+            _ => ty.clone(),
+        };
+        let mut value = self.construct_from_bytes(&construct_ty, span)?;
+        if !rest.is_empty() {
+            value = project_value(
+                value,
+                rest,
+                "window element step",
+                "window element step",
+            )
+            .ok()?;
+        }
+        Some(value)
+    }
+
+    /// The place arm of [`Self::read_resolved_typed_impl`]
+    /// for a root held as a dense byte vector in the handle
+    /// table: the same projection walk and the same
+    /// uninitialized-read rescue as the general path, over a
+    /// borrow of the stored value instead of a clone of the
+    /// whole buffer. `None` when the local is not
+    /// handle-held or its value is not a dense byte vector;
+    /// the general path owns those shapes (a reference root's
+    /// follow step and an unwritten local's canonical value
+    /// among them -- neither can arise for a byte vector).
+    fn read_place_bytevec_projected(
+        &self,
+        frames: &[Frame],
+        frame_pos: usize,
+        local: usize,
+        projection: &[RefProj],
+        ty: Option<&Ty>,
+    ) -> Option<InterpResult<Value>> {
+        let frame = &frames[frame_pos];
+        let root_ty = self.program().get(&frame.func).and_then(|body| {
+            body.local_ty(Local(local)).map(|ty| {
+                self.byte_view_place_base_ty(body, local, ty.clone())
+            })
+        });
+        let place_desc = describe_resolved(local, projection);
+        let projected = {
+            let handles = self.local_handles.borrow();
+            let value = handles.get(&(frame.id, local))?;
+            if !matches!(value, Value::ByteVec { .. }) {
+                return None;
+            }
+            self.project_value_ref_t(
+                value,
+                projection,
+                &frame.func,
+                &place_desc,
+                root_ty,
+            )
+        };
+        Some(match projected {
+            Ok(v) if v != Value::Uninit => Ok(v),
+            Ok(_) | Err(InterpError::UninitializedRead { .. }) => {
+                match self.zst_field_value(frame, local, projection) {
+                    Some(v) => Ok(v),
+                    None => self.uninit_read_value(
+                        ty,
+                        frame.func.clone(),
+                        place_desc,
+                    ),
+                }
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    /// The place arm of `read_resolved_ref_typed` for a
+    /// root held as a dense byte vector in the handle
+    /// table: the same projection walk and the same
+    /// uninitialized-read rescue as the general path, over
+    /// a borrow of the stored value instead of a clone of
+    /// the whole buffer. `None` when the local is not
+    /// handle-held or its value is not a dense byte
+    /// vector; the general path owns those shapes (an
+    /// unwritten local's canonical value among them --
+    /// it cannot arise for a byte vector).
+    fn read_place_bytevec_projected_ref<'x>(
+        &self,
+        frames: &[Frame],
+        frame_pos: usize,
+        local: usize,
+        projection: &[RefProj],
+        ty: Option<&Ty>,
+    ) -> Option<InterpResult<Cow<'x, Value>>> {
+        let frame = &frames[frame_pos];
+        let root_ty = self.program().get(&frame.func).and_then(|body| {
+            body.local_ty(Local(local)).map(|ty| {
+                self.byte_view_place_base_ty(body, local, ty.clone())
+            })
+        });
+        let place_desc = if projection.is_empty() {
+            String::new()
+        } else {
+            describe_resolved(local, projection)
+        };
+        let projected = {
+            let handles = self.local_handles.borrow();
+            let value = handles.get(&(frame.id, local))?;
+            if !matches!(value, Value::ByteVec { .. }) {
+                return None;
+            }
+            project_value_ref_ev(
+                Some(self.program()),
+                root_ty,
+                value,
+                projection,
+                &frame.func,
+                &place_desc,
+            )
+            .map(|cow| cow.into_owned())
+        };
+        Some(match projected {
+            Ok(v) if v != Value::Uninit => Ok(Cow::Owned(v)),
+            Ok(_) | Err(InterpError::UninitializedRead { .. }) => {
+                match self.zst_field_value(frame, local, projection) {
+                    Some(v) => Ok(Cow::Owned(v)),
+                    None => self
+                        .uninit_read_value(
+                            ty,
+                            frame.func.clone(),
+                            if projection.is_empty() {
+                                describe_resolved(local, projection)
+                            } else {
+                                place_desc
+                            },
+                        )
+                        .map(Cow::Owned),
+                }
+            }
+            Err(e) => Err(e),
+        })
+    }
+
     fn read_resolved_typed_impl(
         &self,
         frames: &[Frame],
         target: &Resolved,
         ty: Option<&Ty>,
     ) -> InterpResult<Value> {
+        // A byte-step read over a handle-held flat byte
+        // storage with no recorded denomination step in its
+        // projection (a dense byte vector's buffer above
+        // all) is the storage's own byte (see
+        // `bytes_storage_read`), and it is served before
+        // the view pricing below: the view prices recorded
+        // denominations, a projection with no view step is
+        // not one, and the pricing attempts read the stored
+        // value whole on their way to declining -- for a
+        // large dense buffer, a whole-buffer clone per
+        // attempt. The flat read's own gates decline every
+        // shape that is not this one, unchanged.
+        if !matches!(target, Resolved::Value(..)) {
+            let projection: &[RefProj] = match target {
+                Resolved::Place { projection, .. }
+                | Resolved::Static { projection, .. }
+                | Resolved::Alloc { projection, .. }
+                | Resolved::Value(_, projection) => projection,
+            };
+            if !projection
+                .iter()
+                .any(|step| matches!(step, RefProj::View(_)))
+                && self.target_handle_flat(target)
+            {
+                if let Some(read) =
+                    self.bytes_storage_read(target, ty)
+                {
+                    return read;
+                }
+            }
+        }
         // A target carrying a recorded denomination (see
         // `RefProj::View`): the byte view prices its steps
         // through the recorded view where it can judge them
@@ -6671,10 +7070,65 @@ impl<'a> Interpreter<'a> {
         // prefix the readings decline, and a following
         // step the window value cannot serve all keep
         // the paths below.
+        // An allocation target whose projection cuts a
+        // byte window and enters an element of it (the
+        // spelling a reinterpreted slice over a buffer
+        // materialised in an allocation leaves): the
+        // sub-slice run composition below prices place
+        // targets only, so the window is composed here
+        // from the allocation's flat bytes and the element
+        // read goes through the typed window construction.
+        if let (Some(t), Resolved::Alloc { .. }) = (ty, target) {
+            if let Some((rest, idx)) =
+                crate::interp::split_trailing_index(target)
+            {
+                if let Some((root, off, wlen)) =
+                    crate::interp::composed_trailing_subslice(&rest)
+                {
+                    if matches!(root, Resolved::Alloc { .. }) {
+                        if let Ok(root_value) =
+                            self.read_resolved(frames, &root)
+                        {
+                            if let Some(bytes) =
+                                crate::interp::flat_value_bytes(
+                                    &root_value,
+                                )
+                            {
+                                if let Some(window) =
+                                    bytes.get(off..off + wlen)
+                                {
+                                    let window_value =
+                                        Value::Bytes(window.to_vec());
+                                    let suffix =
+                                        [RefProj::Index(idx)];
+                                    if let Some(v) = self
+                                        .typed_window_element(
+                                            true,
+                                            &window_value,
+                                            &suffix,
+                                            Some(t),
+                                        )
+                                    {
+                                        return Ok(v);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some((prefix, offset, sub_len, suffix)) =
             crate::interp::split_subslice_run(target)
         {
             if let Ok(prefix_value) = self.read_resolved(frames, &prefix) {
+                let byte_window = matches!(
+                    prefix_value,
+                    Value::ByteVec { .. }
+                        | Value::Bytes(_)
+                        | Value::Str(_)
+                ) || self.place_root_elem_size(frames, &prefix)
+                    == Some(1);
                 let window = self
                     .header_buffer_window(
                         frames,
@@ -6726,6 +7180,14 @@ impl<'a> Interpreter<'a> {
                         &window,
                         &suffix,
                         ty.and_then(ty_scalar_size),
+                    ) {
+                        return Ok(value);
+                    }
+                    if let Some(value) = self.typed_window_element(
+                        byte_window,
+                        &window,
+                        &suffix,
+                        ty,
                     ) {
                         return Ok(value);
                     }
@@ -6917,6 +7379,21 @@ impl<'a> Interpreter<'a> {
                 projection,
             } => {
                 let frame = &frames[*frame_pos];
+                // A handle-held dense byte vector root is
+                // projected over a borrow of the stored
+                // value (see `read_place_bytevec_projected`):
+                // the general path below clones the root
+                // through `load_local`, a whole-buffer copy
+                // for every element read of a bulk consumer.
+                if !projection.is_empty() {
+                    if let Some(result) = self
+                        .read_place_bytevec_projected(
+                            frames, *frame_pos, *local, projection, ty,
+                        )
+                    {
+                        return result;
+                    }
+                }
                 let stored = self.load_local(frame, *local)?;
                 // A zero-sized local's place may never be written
                 // by rustc MIR at all (a unit struct constructor's
@@ -11419,6 +11896,55 @@ fn truncate_to_declared_array(
             ) {
                 if let Some(view) = self.byte_view_read(frames, &target, 0, false) {
                     return view;
+                }
+            }
+        }
+        // A windowed element read whose declared type is
+        // wider than the window's byte denomination (a
+        // reinterpreted slice's element over a byte buffer,
+        // above all): the byte view below prices the
+        // position in the window's own denomination and
+        // answers with the single byte there, where the
+        // owned typed read constructs the element from the
+        // window's bytes at the declared width (see
+        // `typed_window_element`). The owned read goes
+        // first for the shape; its verdict stands only
+        // when it is not the scalar the byte pricing would
+        // have given (an aggregate place never holds one),
+        // and every other outcome keeps the paths below.
+        if let Some(t) = &place_ty {
+            if matches!(t, Ty::Adt(_) | Ty::Array(..) | Ty::Tuple(_))
+                && self.ty_size_full(t).is_some_and(|size| size > 1)
+            {
+                let projection = match &target {
+                    Resolved::Place { projection, .. }
+                    | Resolved::Static { projection, .. }
+                    | Resolved::Alloc { projection, .. }
+                    | Resolved::Value(_, projection) => projection,
+                };
+                if projection
+                    .iter()
+                    .any(|step| matches!(step, RefProj::Subslice { .. }))
+                {
+                    if let Ok(value) = self.read_resolved_typed(
+                        frames,
+                        &target,
+                        Some(t),
+                    ) {
+                        if !matches!(
+                            value,
+                            Value::Uint(_)
+                                | Value::Int(_)
+                                | Value::Float(_)
+                                | Value::Bool(_)
+                        ) {
+                            return Ok(Self::truncate_to_declared_array(
+                                value,
+                                place,
+                                place_ty.as_ref(),
+                            ));
+                        }
+                    }
                 }
             }
         }

@@ -414,6 +414,10 @@ pub(crate) fn value_tree_has_scalar(value: &Value) -> bool {
         Value::Tuple(items) => items.iter().any(value_tree_has_scalar),
         Value::Enum { fields, .. } => fields.iter().any(value_tree_has_scalar),
         Value::SparseVec { elems, .. } => elems.iter().any(value_tree_has_scalar),
+        // A byte vector's stored bytes are scalar content;
+        // its uninitialised tail (a length past the stored
+        // bytes) holds nothing.
+        Value::ByteVec { bytes, .. } => !bytes.is_empty(),
         Value::Repeated { elem, overrides, .. } => {
             value_tree_has_scalar(elem) || overrides.iter().any(|(_, v)| value_tree_has_scalar(v))
         }
@@ -516,6 +520,14 @@ fn fat_ref_array_value(base: &Value, len: u128) -> Option<Value> {
         } if *declared == len => {
             let len = usize::try_from(len).ok()?;
             elems.get(..len).map(|items| Value::Tuple(items.to_vec()))
+        }
+        Value::ByteVec {
+            bytes,
+            len: declared,
+            ..
+        } if *declared == len => {
+            let len = usize::try_from(len).ok()?;
+            bytes.get(..len).map(|items| Value::Bytes(items.to_vec()))
         }
         _ => None,
     }
@@ -1106,6 +1118,13 @@ impl<'a> Interpreter<'a> {
             {
                 Ok(value)
             }
+            // A byte vector in its dense form (see
+            // `Value::ByteVec`) is a `Vec` value the same way.
+            (Some(Ty::Adt(name)), Value::ByteVec { .. })
+                if name == "std::vec::Vec" || name == "alloc::vec::Vec" =>
+            {
+                Ok(value)
+            }
             // A union value in its byte form (see
             // `Value::UnionBytes`) is a value of the union
             // ADT whose bytes it holds: the form is only
@@ -1434,6 +1453,7 @@ impl<'a> Interpreter<'a> {
                             }
                             Some(Value::FatRef { len, .. }) => len,
                             Some(Value::SparseVec { len, .. }) => len,
+                            Some(Value::ByteVec { len, .. }) => len,
                             Some(Value::Str(s)) => s.len() as u128,
                             Some(Value::Bytes(b)) => b.len() as u128,
                             _ => {
@@ -2277,6 +2297,15 @@ impl<'a> Interpreter<'a> {
             // A sparse vector value's own length is its slice
             // metadata, under the same destination gate.
             Value::SparseVec { len, .. } => {
+                if matches!(dest_ty, Some(Ty::Uint(_))) {
+                    Ok(Value::Uint(*len))
+                } else {
+                    Ok(Value::Unit)
+                }
+            }
+            // A dense byte vector value's own length is its
+            // slice metadata the same way.
+            Value::ByteVec { len, .. } => {
                 if matches!(dest_ty, Some(Ty::Uint(_))) {
                     Ok(Value::Uint(*len))
                 } else {

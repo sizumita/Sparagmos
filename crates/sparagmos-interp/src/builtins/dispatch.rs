@@ -10658,7 +10658,8 @@ impl<'a> Interpreter<'a> {
                             // addressable the same way.
                             Value::Tuple(_)
                             | Value::Enum { .. }
-                            | Value::SparseVec { .. } => {
+                            | Value::SparseVec { .. }
+                            | Value::ByteVec { .. } => {
                                 let mut projection = projection;
                                 projection.push(RefProj::Index(idx));
                                 let frame_id = frames[frame_pos].id;
@@ -10705,7 +10706,8 @@ impl<'a> Interpreter<'a> {
                         match base {
                             Value::Tuple(_)
                             | Value::Enum { .. }
-                            | Value::SparseVec { .. } => {
+                            | Value::SparseVec { .. }
+                            | Value::ByteVec { .. } => {
                                 let mut projection = projection;
                                 projection.push(RefProj::Index(idx));
                                 Ok(Value::Ref(RefTarget::Static { name, projection }))
@@ -10751,7 +10753,8 @@ impl<'a> Interpreter<'a> {
                             // both shapes.
                             Value::Tuple(_)
                             | Value::Enum { .. }
-                            | Value::SparseVec { .. } => {
+                            | Value::SparseVec { .. }
+                            | Value::ByteVec { .. } => {
                                 let mut projection = projection;
                                 projection.push(RefProj::Index(idx));
                                 Ok(Value::Ref(RefTarget::Alloc { id, projection }))

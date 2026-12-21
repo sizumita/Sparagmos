@@ -3075,6 +3075,17 @@ pub struct Program {
     /// formatter when it meets an ADT value.
     pub adt_debug_shapes:
         sparagmos_mir::FastMap<String, sparagmos_mir::AdtDebugShape>,
+    /// The canonical-key spelling index over
+    /// `adt_debug_shapes` and `adt_field_layouts`, built
+    /// lazily on first use (see `adt_canonical_key_in` in
+    /// the projection walk): a qualifier-free spelling
+    /// maps to the one recorded key carrying it, or to
+    /// `None` when two recorded keys share the spelling.
+    /// The tables are fixed once a program is built, so
+    /// the index never goes stale.
+    pub adt_canonical_spellings: std::cell::RefCell<
+        Option<sparagmos_mir::FastMap<String, Option<String>>>,
+    >,
     /// The compiler's `needs_drop` verdict for the types the
     /// program's `core::mem::needs_drop` calls ask about,
     /// keyed by the type's rendered tag, as recorded by the

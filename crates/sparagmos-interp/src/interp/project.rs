@@ -3673,6 +3673,27 @@ pub(crate) fn project_value_ev(
                         .cloned()
                         .unwrap_or(Value::Uninit)
                 }
+                // A dense byte vector (see `Value::ByteVec`):
+                // the same step over the stored bytes — a
+                // stored byte reads as the element value, the
+                // unmaterialised tail as the uninitialised
+                // slots it denotes.
+                Value::ByteVec {
+                    ref bytes,
+                    cap,
+                    ..
+                } => {
+                    if *idx as u128 >= cap.max(bytes.len() as u128) {
+                        return Err(InterpError::UninitializedRead {
+                            func: func.to_string(),
+                            place: place.to_string(),
+                        });
+                    }
+                    bytes
+                        .get(*idx)
+                        .map(|b| Value::Uint(u128::from(*b)))
+                        .unwrap_or(Value::Uninit)
+                }
                 // A captured `core::fmt::Formatter` (see
                 // `Value::Formatter`): the model holds no storage
                 // for the struct, but a converted body that
@@ -3787,6 +3808,22 @@ pub(crate) fn project_value_ev(
                     elems
                         .get(*idx)
                         .cloned()
+                        .unwrap_or(Value::Uninit)
+                }
+                // A dense byte vector, as for the field step
+                // above.
+                Value::ByteVec {
+                    ref bytes,
+                    cap,
+                    ..
+                } => {
+                    let extent = cap.max(bytes.len() as u128);
+                    if *idx as u128 >= extent {
+                        return Err(index_oob(extent as usize, *idx));
+                    }
+                    bytes
+                        .get(*idx)
+                        .map(|b| Value::Uint(u128::from(*b)))
                         .unwrap_or(Value::Uninit)
                 }
                 // A repeated array (see `Value::Repeated`): the
@@ -4073,6 +4110,32 @@ pub(crate) fn project_value_ev(
                             Value::SparseVec {
                                 elems: if start < elems.len() {
                                     elems[start..].to_vec()
+                                } else {
+                                    Vec::new()
+                                },
+                                len: *len as u128,
+                                cap: *len as u128,
+                            }
+                        }
+                    }
+                    // A dense byte vector: a window inside the
+                    // stored bytes reads as the byte-slice
+                    // value; a window running past them stays
+                    // dense, as the sparse form stays sparse.
+                    Value::ByteVec {
+                        ref bytes,
+                        len: vec_len,
+                        ..
+                    } => {
+                        let total =
+                            usize::try_from(vec_len).unwrap_or(usize::MAX);
+                        check_subslice(total, start, *len)?;
+                        if end <= bytes.len() {
+                            Value::Bytes(bytes[start..end].to_vec())
+                        } else {
+                            Value::ByteVec {
+                                bytes: if start < bytes.len() {
+                                    bytes[start..].to_vec()
                                 } else {
                                     Vec::new()
                                 },
@@ -4416,6 +4479,7 @@ pub(crate) fn project_value_ev(
 pub(crate) fn vec_value_len(value: &Value) -> Option<u128> {
     match value {
         Value::SparseVec { len, .. } => Some(*len),
+        Value::ByteVec { len, .. } => Some(*len),
         Value::Enum { fields, .. } => {
             match crate::builtins::vec_real_aggregate_parts(value) {
                 Some((_, len)) => Some(len as u128),
@@ -4797,21 +4861,35 @@ fn adt_canonical_key_in(program: &Program, name: &str) -> Option<String> {
         return Some(name.to_string());
     }
     let want = adt_key_spelling(name);
-    let mut found: Option<String> = None;
-    for key in program
-        .adt_debug_shapes
-        .keys()
-        .chain(program.adt_field_layouts.keys())
-    {
-        if adt_key_spelling(key) == want {
-            match &found {
-                None => found = Some(key.clone()),
-                Some(prev) if *prev != *key => return None,
+    // The scan this replaces spelled every recorded key
+    // on every call -- a per-field-step cost over the
+    // whole table, on the structural walk's hot path.
+    // The spelling index is a pure function of the two
+    // tables, which a built program never changes, so it
+    // is built once and consulted thereafter.
+    let mut index = program.adt_canonical_spellings.borrow_mut();
+    let index = index.get_or_insert_with(|| {
+        let mut map: sparagmos_mir::FastMap<String, Option<String>> =
+            sparagmos_mir::FastMap::default();
+        for key in program
+            .adt_debug_shapes
+            .keys()
+            .chain(program.adt_field_layouts.keys())
+        {
+            let spelling = adt_key_spelling(key);
+            match map.get(&spelling) {
+                None => {
+                    map.insert(spelling, Some(key.clone()));
+                }
+                Some(Some(prev)) if *prev != *key => {
+                    map.insert(spelling, None);
+                }
                 _ => {}
             }
         }
-    }
-    found
+        map
+    });
+    index.get(&want).cloned().flatten()
 }
 
 fn stepped_field_ty_tagged(
@@ -5367,6 +5445,10 @@ fn set_vec_len_in_place(slot: &mut Value, new_len: u128) -> bool {
             *len = new_len;
             true
         }
+        Value::ByteVec { bytes, len, .. } if new_len <= bytes.len() as u128 => {
+            *len = new_len;
+            true
+        }
         _ => false,
     }
 }
@@ -5403,6 +5485,10 @@ pub(crate) fn assign_vec_len(slot: &mut Value, value: Value, place: &str) -> Int
     let elems = match std::mem::replace(slot, Value::Uninit) {
         Value::Enum { fields, .. } => fields,
         Value::SparseVec { elems, .. } => elems,
+        Value::ByteVec { bytes, .. } => bytes
+            .iter()
+            .map(|b| Value::Uint(u128::from(*b)))
+            .collect(),
         other => {
             return Err(InterpError::type_mismatch(
                 format!("vector length slot of {place}"),
@@ -5555,6 +5641,27 @@ pub(crate) fn project_value_ref_ev<'a>(
                                 )?));
                             }
                         }
+                    }
+                    // A dense byte vector, as in
+                    // `project_value`: a stored byte has no
+                    // storage to lend, so the walk continues
+                    // into an owned element value (the byte
+                    // itself, or the uninitialised slot the
+                    // unmaterialised tail denotes).
+                    Value::ByteVec { bytes, cap, .. } => {
+                        if *idx as u128 >= (*cap).max(bytes.len() as u128) {
+                            return Err(InterpError::UninitializedRead {
+                                func: func.to_string(),
+                                place: place.to_string(),
+                            });
+                        }
+                        let elem = bytes
+                            .get(*idx)
+                            .map(|b| Value::Uint(u128::from(*b)))
+                            .unwrap_or(Value::Uninit);
+                        return Ok(Cow::Owned(project_value(
+                            elem, rest, func, place,
+                        )?));
                     }
                     Value::Coroutine { fields, saved, .. } => {
                         // As in `project_value`: a downcast routes
@@ -5815,6 +5922,22 @@ pub(crate) fn project_value_ref_ev<'a>(
                         }
                     }
                 }
+                // A dense byte vector, as in the field walk
+                // above: the walk continues into an owned
+                // element value.
+                Value::ByteVec { bytes, cap, .. } => {
+                    let extent = (*cap).max(bytes.len() as u128);
+                    if *idx as u128 >= extent {
+                        return Err(index_oob(extent as usize, *idx));
+                    }
+                    let elem = bytes
+                        .get(*idx)
+                        .map(|b| Value::Uint(u128::from(*b)))
+                        .unwrap_or(Value::Uninit);
+                    return Ok(Cow::Owned(project_value(
+                        elem, rest, func, place,
+                    )?));
+                }
                 // A repeated array, as in project_value:
                 // the override stored for the slot lends its
                 // storage, and every other slot lends the
@@ -6022,6 +6145,28 @@ pub(crate) fn project_value_ref_ev<'a>(
                         } else {
                             check_subslice(fields.len(), start, *len)?;
                             Value::Tuple(fields[start..end].to_vec())
+                        }
+                    }
+                    Value::ByteVec {
+                        bytes,
+                        len: vec_len,
+                        ..
+                    } => {
+                        let total =
+                            usize::try_from(*vec_len).unwrap_or(usize::MAX);
+                        check_subslice(total, start, *len)?;
+                        if end <= bytes.len() {
+                            Value::Bytes(bytes[start..end].to_vec())
+                        } else {
+                            Value::ByteVec {
+                                bytes: if start < bytes.len() {
+                                    bytes[start..].to_vec()
+                                } else {
+                                    Vec::new()
+                                },
+                                len: *len as u128,
+                                cap: *len as u128,
+                            }
                         }
                     }
                     Value::SparseVec {
@@ -6981,6 +7126,24 @@ pub(crate) fn navigate_mut_grow<'x>(
                     stepped_field_ty_tagged(program, ty.as_ref(), variant, *idx),
                 );
             }
+            if matches!(&*slot, Value::ByteVec { .. }) {
+                // A dense byte vector (see `Value::ByteVec`)
+                // takes the sparse form for an element write:
+                // the stored bytes denominate to the element
+                // values they denote, and the sparse write
+                // discipline below performs the write.
+                let value = std::mem::replace(slot, Value::Uninit);
+                if let Value::ByteVec { bytes, len, cap } = value {
+                    *slot = Value::SparseVec {
+                        elems: bytes
+                            .iter()
+                            .map(|b| Value::Uint(u128::from(*b)))
+                            .collect(),
+                        len,
+                        cap,
+                    };
+                }
+            }
             if matches!(&*slot, Value::SparseVec { .. }) {
                 // A sparse vector value (see
                 // `Value::SparseVec`): a field step addresses
@@ -7163,6 +7326,24 @@ pub(crate) fn navigate_mut_grow<'x>(
                 }
                 navigate_mut_grow(&mut elems[*idx], rest, func, place, grow, None, None)
             }
+            // A dense byte vector (see `Value::ByteVec`):
+            // an element write denominates it to the sparse
+            // form, as at the field step above, and the write
+            // re-enters on the sparse value.
+            Value::ByteVec { .. } => {
+                let value = std::mem::replace(slot, Value::Uninit);
+                if let Value::ByteVec { bytes, len, cap } = value {
+                    *slot = Value::SparseVec {
+                        elems: bytes
+                            .iter()
+                            .map(|b| Value::Uint(u128::from(*b)))
+                            .collect(),
+                        len,
+                        cap,
+                    };
+                }
+                return navigate_mut(slot, projection, func, place);
+            }
             Value::Bytes(b) => {
                 if *idx >= b.len() {
                     return Err(index_oob(b.len(), *idx));
@@ -7271,6 +7452,32 @@ pub(crate) fn navigate_mut_grow<'x>(
                                 None,
                                 None,
                             )
+                        }
+                        // A dense byte vector: denominate to
+                        // the sparse form, as at the index step
+                        // above, and re-dispatch the composed
+                        // projection on the sparse value.
+                        Value::ByteVec { .. } => {
+                            let value =
+                                std::mem::replace(slot, Value::Uninit);
+                            if let Value::ByteVec { bytes, len, cap } =
+                                value
+                            {
+                                *slot = Value::SparseVec {
+                                    elems: bytes
+                                        .iter()
+                                        .map(|b| {
+                                            Value::Uint(u128::from(*b))
+                                        })
+                                        .collect(),
+                                    len,
+                                    cap,
+                                };
+                            }
+                            return navigate_mut_grow(
+                                slot, projection, func, place, grow,
+                                program, ty,
+                            );
                         }
                         other => Err(InterpError::type_mismatch(
                             format!("subslice element write on {place}"),

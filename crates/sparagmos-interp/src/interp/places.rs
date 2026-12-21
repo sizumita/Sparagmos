@@ -4509,7 +4509,13 @@ pub(crate) fn compose_projection(
     root_ty: Option<&Ty>,
 ) -> Vec<RefProj> {
     let mut out: Vec<RefProj> = Vec::with_capacity(projection.len());
-    let mut cur = value.clone();
+    // The walk only inspects the values it passes through
+    // (it is the oracle for whether a run composes), so it
+    // runs over borrows: cloning the root here would copy
+    // a whole dense buffer for every composed read of one
+    // of its elements.
+    let mut cur: std::borrow::Cow<'_, Value> =
+        std::borrow::Cow::Borrowed(value);
     let mut i = 0;
     while i < projection.len() {
         if let RefProj::Index(a) = projection[i] {
@@ -4524,7 +4530,10 @@ pub(crate) fn compose_projection(
             // doc above); a displacement that would take
             // the position before the base's start does not
             // fold, and the steps pass through as written.
-            if matches!(cur, Value::Str(_) | Value::Bytes(_)) {
+            if matches!(
+                &*cur,
+                Value::Str(_) | Value::Bytes(_) | Value::ByteVec { .. }
+            ) {
                 if let Some(RefProj::ByteOffset(d)) = projection.get(j) {
                     if let Ok(t) = usize::try_from(total as i128 + *d) {
                         total = t;
@@ -4543,7 +4552,12 @@ pub(crate) fn compose_projection(
                 _ => None,
             };
             if j > i + 1 || subslice.is_some() {
-                let element = project_value(cur.clone(), &[RefProj::Index(a)], func, place);
+                let element = project_value_ref(
+                    &cur,
+                    &[RefProj::Index(a)],
+                    func,
+                    place,
+                );
                 // A pure index run at the head of the projection
                 // over a `Vec`-typed root, landing on an
                 // aggregate element, denotes element access into
@@ -4565,7 +4579,10 @@ pub(crate) fn compose_projection(
                 let vec_head_aggregate = i == 0
                     && subslice.is_none()
                     && matches!(root_ty, Some(ty) if is_vec_adt_ty(ty))
-                    && matches!(&element, Ok(Value::Enum { .. }));
+                    && matches!(
+                        &element,
+                        Ok(v) if matches!(&**v, Value::Enum { .. })
+                    );
                 if !vec_head_aggregate {
                 if let Ok(element) = element {
                     // An ADT value is the aggregate of its
@@ -4599,13 +4616,17 @@ pub(crate) fn compose_projection(
                             },
                             None => RefProj::Index(total),
                         };
-                        if let Ok(next) = project_value(
-                            cur.clone(),
-                            std::slice::from_ref(&merged),
-                            func,
-                            place,
-                        ) {
-                            cur = next;
+                        if let Ok(next) =
+                            project_value_ref(
+                                &cur,
+                                std::slice::from_ref(&merged),
+                                func,
+                                place,
+                            )
+                        {
+                            cur = std::borrow::Cow::Owned(
+                                next.into_owned(),
+                            );
                             out.push(merged);
                             i = if subslice.is_some() { j + 1 } else { j };
                             continue;
@@ -4615,9 +4636,14 @@ pub(crate) fn compose_projection(
                 }
             }
         }
-        match project_value(cur.clone(), std::slice::from_ref(&projection[i]), func, place) {
+        match project_value_ref(
+            &cur,
+            std::slice::from_ref(&projection[i]),
+            func,
+            place,
+        ) {
             Ok(next) => {
-                cur = next;
+                cur = std::borrow::Cow::Owned(next.into_owned());
                 out.push(projection[i].clone());
                 i += 1;
             }
