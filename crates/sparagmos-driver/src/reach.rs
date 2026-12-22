@@ -1302,7 +1302,12 @@ pub fn call_targets(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, GenericAr
 
 /// The `FnDef` constants materialized anywhere in one Stable MIR
 /// body: every constant operand of `FnDef` type, in statement
-/// rvalues and terminator operands alike. Unlike [`call_targets`],
+/// rvalues and terminator operands alike — with one refinement:
+/// a `Call` terminator's `func` operand contributes only the
+/// descent into its generic arguments, not its own instance,
+/// which is the direct-call demand [`call_targets`] reports and
+/// not a value demand (see `visit_call_func` below). Unlike
+/// [`call_targets`],
 /// this also finds function items used *as values* — assigned to a
 /// local, passed as an argument, stored in an aggregate — whose
 /// instances a body can demand without ever naming them in a
@@ -1422,6 +1427,43 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
             }
         }
     }
+    /// A `Call` terminator's `func` operand, descended without
+    /// reporting the operand's own instance: the instance is
+    /// the direct-call demand [`call_targets`] reports, and
+    /// reporting it here as well would report every directly
+    /// called instance as value-demanded too — for the kinds
+    /// `value_demand_needs_body` collects under a value demand
+    /// that distinction is load-bearing, since a body
+    /// collected for an instance that is only ever called
+    /// directly can fail the whole program's conversion (a JIT
+    /// program converts every collected body) where the model
+    /// would have served the call, as `String::from(&str)`
+    /// dragging in the unconvertible `ConvertVec::to_vec` body
+    /// showed. The function items named inside the operand's
+    /// generic arguments are another matter: the callable an
+    /// `Fn`-trait shim forwards to is demanded as a value
+    /// exactly as a statement constant's arguments are, and
+    /// this descent is its only demand path — a sort's generic
+    /// core calling the comparator it was given through the
+    /// shim is the standing shape, and without the descent the
+    /// comparator's instance is never collected and the shim
+    /// call resolves it by plain name.
+    fn visit_call_func(op: &Operand, out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>) {
+        let Operand::Constant(c) = op else { return };
+        // As in `visit`: an unaskable constant type names no
+        // extractable FnDef target.
+        match guarded_ty_kind(&c.const_.ty()) {
+            Some(TyKind::RigidTy(RigidTy::FnDef(_, args))) => {
+                visit_args_fndefs(&args, 0, out);
+            }
+            Some(TyKind::RigidTy(RigidTy::Closure(_, args))) => {
+                visit_closure_captures(&args, 0, out);
+                visit_args_fndefs(&args, 0, out);
+            }
+            _ => {}
+        }
+    }
+
     fn visit_rvalue(rv: &mir::Rvalue, out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>) {
         use mir::Rvalue as R;
         match rv {
@@ -1459,7 +1501,11 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
         }
         match &bb.terminator.kind {
             TerminatorKind::Call { func, args, .. } => {
-                visit(func, &mut out);
+                // The `func` operand's own instance is the
+                // direct-call demand `call_targets` reports;
+                // only its generic arguments are descended
+                // (see `visit_call_func`).
+                visit_call_func(func, &mut out);
                 for arg in args {
                     visit(arg, &mut out);
                 }
@@ -1689,6 +1735,25 @@ fn walk_closure_ty(
 /// dyn-dispatch, lock-guard and SmallVec corpus tests pin
 /// this).
 ///
+/// `From::from` / `Into::into` join the list for every
+/// pair. The conversion model's dispatch serves a direct
+/// call from the call's own type tags, but it is not one
+/// of the value-semantics models the runtime name
+/// fallback serves (`runtime_name_fallback` does not list
+/// it, and the instance name a value carries names no
+/// source type for the model to dispatch on), so a call
+/// through the value has no server at all and stops as an
+/// unknown function -- the section wrappers a DWARF
+/// reader's loader is handed as `From` items (gimli's
+/// `Section::load`, which passes each section type's
+/// `from` to `Result::map`) are the standing shape. The
+/// collected body is the conversion's own semantics; the
+/// conversion pre-emption keeps direct calls on the
+/// model for exactly the pairs the model serves, so the
+/// body binds the value call and the pairs the model
+/// declines (whose bodies a direct call already binds
+/// through `consumer_instance_needs_body`).
+///
 /// The comparison kinds (`PartialEq` / `PartialOrd` / `Ord`)
 /// join the list for one `Self` shape: a thin raw pointer.
 /// The builtin models judge a comparison from the call's type
@@ -1719,6 +1784,8 @@ fn value_demand_needs_body(canonical: &str, args: &GenericArgs, demand: Demand) 
                 kind,
                 sparagmos_interp::builtins::Builtin::MemDrop
                     | sparagmos_interp::builtins::Builtin::Deref
+                    | sparagmos_interp::builtins::Builtin::FromFrom
+                    | sparagmos_interp::builtins::Builtin::IntoInto
             ) || (matches!(
                 kind,
                 sparagmos_interp::builtins::Builtin::PartialEqEq
