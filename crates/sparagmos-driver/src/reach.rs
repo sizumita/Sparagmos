@@ -1300,13 +1300,39 @@ pub fn call_targets(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, GenericAr
     out
 }
 
+/// Whether a `Call` terminator's `func` operand names a
+/// `From::from` / `Into::into` instance — the two kinds
+/// whose directly called instances `fndef_constants` does
+/// not report as value demands (see `visit_call_func`
+/// there). An unaskable constant type names no instance.
+fn call_func_is_from_into(op: &Operand) -> bool {
+    let Operand::Constant(c) = op else {
+        return false;
+    };
+    let Some(TyKind::RigidTy(RigidTy::FnDef(def, _))) =
+        guarded_ty_kind(&c.const_.ty())
+    else {
+        return false;
+    };
+    let canonical =
+        sparagmos_interp::builtins::canonical_name(&def.def_id().name());
+    matches!(
+        sparagmos_interp::builtins::lookup_qualified(&canonical),
+        Some(
+            sparagmos_interp::builtins::Builtin::FromFrom
+                | sparagmos_interp::builtins::Builtin::IntoInto
+        )
+    )
+}
+
 /// The `FnDef` constants materialized anywhere in one Stable MIR
 /// body: every constant operand of `FnDef` type, in statement
 /// rvalues and terminator operands alike — with one refinement:
-/// a `Call` terminator's `func` operand contributes only the
-/// descent into its generic arguments, not its own instance,
-/// which is the direct-call demand [`call_targets`] reports and
-/// not a value demand (see `visit_call_func` below). Unlike
+/// a `Call` terminator's `func` operand naming a `From` /
+/// `Into` instance contributes only the descent into its
+/// generic arguments, not its own instance, which is the
+/// direct-call demand [`call_targets`] reports and not a
+/// value demand (see `visit_call_func` below). Unlike
 /// [`call_targets`],
 /// this also finds function items used *as values* — assigned to a
 /// local, passed as an argument, stored in an aggregate — whose
@@ -1427,27 +1453,36 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
             }
         }
     }
-    /// A `Call` terminator's `func` operand, descended without
-    /// reporting the operand's own instance: the instance is
-    /// the direct-call demand [`call_targets`] reports, and
-    /// reporting it here as well would report every directly
-    /// called instance as value-demanded too — for the kinds
-    /// `value_demand_needs_body` collects under a value demand
-    /// that distinction is load-bearing, since a body
-    /// collected for an instance that is only ever called
-    /// directly can fail the whole program's conversion (a JIT
-    /// program converts every collected body) where the model
-    /// would have served the call, as `String::from(&str)`
-    /// dragging in the unconvertible `ConvertVec::to_vec` body
-    /// showed. The function items named inside the operand's
-    /// generic arguments are another matter: the callable an
-    /// `Fn`-trait shim forwards to is demanded as a value
-    /// exactly as a statement constant's arguments are, and
-    /// this descent is its only demand path — a sort's generic
-    /// core calling the comparator it was given through the
-    /// shim is the standing shape, and without the descent the
-    /// comparator's instance is never collected and the shim
-    /// call resolves it by plain name.
+    /// A `Call` terminator's `func` operand naming a `From` /
+    /// `Into` instance, descended without reporting the
+    /// operand's own instance: the instance is the direct-call
+    /// demand [`call_targets`] reports, and reporting it here
+    /// as well would report the directly called instance as
+    /// value-demanded too. For the `From` / `Into` kinds —
+    /// the kinds whose value-demand collection is new — that
+    /// distinction is load-bearing, since a body collected
+    /// for an instance that is only ever called directly can
+    /// fail the whole program's conversion (a JIT program
+    /// converts every collected body) where the model would
+    /// have served the call, as `String::from(&str)` dragging
+    /// in the unconvertible `ConvertVec::to_vec` body showed.
+    /// Every other `func` operand is reported whole by
+    /// `visit`, as it always was: the remaining kinds
+    /// `value_demand_needs_body` collects under a value
+    /// demand — `Deref` above all — have been collected for
+    /// directly called instances across the whole suite, and
+    /// bodies depend on that demand (run-make recipes stop
+    /// with unconverted `Deref` and formatter bodies without
+    /// it, and a JIT guest calling `Deref::deref` has no
+    /// collected body to lower). The function items named
+    /// inside the operand's generic arguments are another
+    /// matter: the callable an `Fn`-trait shim forwards to is
+    /// demanded as a value exactly as a statement constant's
+    /// arguments are, and this descent is its only demand
+    /// path — a sort's generic core calling the comparator it
+    /// was given through the shim is the standing shape, and
+    /// without the descent the comparator's instance is never
+    /// collected and the shim call resolves it by plain name.
     fn visit_call_func(op: &Operand, out: &mut Vec<(rustc_public::ty::FnDef, GenericArgs)>) {
         let Operand::Constant(c) = op else { return };
         // As in `visit`: an unaskable constant type names no
@@ -1501,11 +1536,17 @@ pub fn fndef_constants(body: &mir::Body) -> Vec<(rustc_public::ty::FnDef, Generi
         }
         match &bb.terminator.kind {
             TerminatorKind::Call { func, args, .. } => {
-                // The `func` operand's own instance is the
-                // direct-call demand `call_targets` reports;
-                // only its generic arguments are descended
-                // (see `visit_call_func`).
-                visit_call_func(func, &mut out);
+                // A `From` / `Into` func operand's own
+                // instance is the direct-call demand
+                // `call_targets` reports; only its generic
+                // arguments are descended (see
+                // `visit_call_func`). Every other func
+                // operand is reported whole.
+                if call_func_is_from_into(func) {
+                    visit_call_func(func, &mut out);
+                } else {
+                    visit(func, &mut out);
+                }
                 for arg in args {
                     visit(arg, &mut out);
                 }
