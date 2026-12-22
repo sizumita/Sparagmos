@@ -16635,3 +16635,92 @@ whose collected bodies and direct calls are unchanged.
 No kernel movement is claimed: the change is in the
 conversion's naming of function-item values only, and
 no bench table is appended.
+
+## 2026-12-22 — pass 180 (driver: trait-method instances demanded only as function-item values collect their bodies — the `From` / `Into` family)
+
+Pass 179 named a function-item value by its own impl
+instance; a value whose instance no collection judgement
+demanded still had no body to name, and the call through
+it stopped as an unknown function. The standing shape is
+gimli's `DwarfSections::load`, which hands each DWARF
+section type's `Self::from` to `Result::map` as a value.
+The reach walk excluded the instance because the
+conversion model claims the `From` / `Into` names, and
+the only judgement that demands a body for a claimed
+instance (`consumer_instance_needs_body`) is a
+direct-call judgement — a value demand has no direct
+call, so no judgement fired. The model cannot serve the
+value either: it dispatches a direct call on the call's
+own type tags, it is not one of the value-semantics
+models the runtime name fallback serves, and the
+instance name a value carries names no source type.
+
+The fix keeps the three judgements in sync, in the style
+of the existing value-demand kinds. In the reach walk,
+`value_demand_needs_body` gains `From` / `Into` under a
+value demand; `fndef_constants` no longer reports a
+`Call` terminator's `func` operand's own instance (the
+direct-call demand `call_targets` already reports it —
+reporting it as a value demand too would collect a body
+for every directly called `From` instance, and a
+collected body that does not convert fails the whole
+program where the model would have served the call),
+while the descent into that operand's generic arguments
+is kept, since the callable an `Fn`-trait shim forwards
+to is demanded only through it. In conversion,
+`value_demand_builtin_preempts` gains the paired arm:
+direct calls stay on the model for the pairs it serves,
+the pairs it declines (the scalar casts, foreign pairs
+and array constructions the reach side collects, judged
+on the rendered pair) are not pre-empted, and under a
+MIR sysroot the pre-emption does not apply at all.
+
+Radius: official run 51017256423 holds exactly three
+failing records stopping at an unknown
+`<… as …>::…` function. Two are this family —
+`tests/run-make/repr128-dwarf` and
+`tests/run-make/libtest-json` — and re-runs under
+official conditions advance both past the family
+(repr128-dwarf collects 17 gimli `From` instances and
+next stops at `std::sync::Arc::<T>::new`, a value named
+from a generically converted body; libtest-json next
+stops at `arcinner_layout_for_value_layout`). The third,
+`tests/ui/sanitizer/cfi/closures.rs`, is a sibling shape
+not served here: `Fn::call` taken as a value with a
+closure as `Self` has no MIR body to collect. No record
+flips; the counted estimate is zero.
+
+The regression battery is
+`crates/sparagmos-driver/tests/driver_from_fn_item_value.rs`:
+two guest-crate `From` instances demanded only as
+values, a model-served pair demanded as a value and
+called directly with equal results, and direct calls of
+the guest instances; at the base the guest stops with
+the unknown-function error, and with the fix it prints
+the native output in both configurations. Verification
+on this host caught one regression of this change's own
+making — the first form of the `func`-operand exclusion
+also dropped the generic-argument descent, and
+`driver_sort_default_cmp`'s sort guests lost the
+`String` comparator instance a shim forwards to
+(pristine A/B in the same session: 18 passed / 0 failed
+at the base, 15 / 3 with the exclusion; the descent
+restoration returns it to 18 / 0). Final batteries: the
+root workspace's raw `test result` lines total 1,003
+passed / 0 failed; the driver workspace's total 3,508
+passed / 18 failed — sixteen are the pass-179 host-drift
+set and two are the documented flakes
+(`hashmap_pair_clone_consumption`,
+`run_mode_process_spawn_tool_child_broken_pipe_sigpipe`),
+each passing on re-runs earlier in this session; the
+totals reconcile (3,526 = the base's 3,525 plus the one
+new test).
+
+Metric 4 is not expected to move: no shared model type
+changes, and the newly collected bodies are conversions
+demanded as values; the landed head's official JIT
+count is to be checked at aggregation as usual.
+
+No kernel movement is claimed: the change is in the
+reach walk's collection judgements and the conversion's
+pre-emption judgement, and no bench table is appended.

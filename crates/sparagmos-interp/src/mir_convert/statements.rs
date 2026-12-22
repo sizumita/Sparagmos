@@ -621,6 +621,43 @@ impl<'a> Converter<'a> {
                     || !crate::builtins::guest_fmt_tag(&self_name)
                     || Self::smallvec_self(&self_name)
             }
+            // A `From` / `Into` instance body is collected
+            // under a value demand for every pair (see
+            // `value_demand_needs_body` in the driver), but a
+            // direct call keeps the builtin model wherever
+            // the model serves the pair: the model dispatches
+            // on the call's own type tags and the conversion
+            // bakes what it needs (the `Box<dyn Trait>`
+            // result unsizing above all), while a collected
+            // impl body is written against the real value
+            // layout for the `Self` types the model owns.
+            // The pairs the model declines -- the scalar
+            // casts, foreign pairs and array constructions
+            // `consumer_instance_needs_body` collects bodies
+            // for from the other side -- are not pre-empted:
+            // their direct calls keep the collected body,
+            // their only faithful execution. And under a
+            // MIR sysroot the pre-emption does not apply
+            // at all: std's own bodies are the execution
+            // substrate there, the model is not the
+            // designated server, and pairs it declines at
+            // run time (a reference-to-owned conversion
+            // such as `String` from `&String`) are served
+            // by the collected body.
+            Some(
+                crate::builtins::Builtin::FromFrom
+                | crate::builtins::Builtin::IntoInto,
+            ) => {
+                if self.mir_std {
+                    return false;
+                }
+                let Some((target, source)) =
+                    self.from_call_pair(&name, &raw_generic_args)
+                else {
+                    return false;
+                };
+                !from_pair_model_declines(&target, &source)
+            }
             _ => false,
         }
     }
@@ -732,6 +769,67 @@ impl<'a> Converter<'a> {
             return Some(self_part.to_string());
         }
         None
+    }
+
+    /// The `(target, source)` pair a `From::from` /
+    /// `Into::into` call converts between, in rendered
+    /// form, mirroring the three callee name shapes
+    /// `deref_call_self` handles: the trait item (whose
+    /// generic arguments are `[target, source]` for
+    /// `From` and `[source, target]` for `Into`), the
+    /// resolved impl instance (`<Self as
+    /// Trait<Arg>>::method`: the `Self` is one side, the
+    /// trait's first generic argument the other), and
+    /// the module-qualified impl instance
+    /// (`core::...::<impl Trait<Arg> for Self>::method`).
+    fn from_call_pair(
+        &self,
+        name: &str,
+        raw_generic_args: &[mir::Ty],
+    ) -> Option<(String, String)> {
+        const FROM: [&str; 2] = ["std::convert::From", "core::convert::From"];
+        const INTO: [&str; 2] = ["std::convert::Into", "core::convert::Into"];
+        let method = name.rsplit("::").next()?;
+        let into = match method {
+            "from" => false,
+            "into" => true,
+            _ => return None,
+        };
+        let stem = name.strip_suffix(method)?.strip_suffix("::")?;
+        if FROM.contains(&stem) || INTO.contains(&stem) {
+            let first = raw_generic_args
+                .first()
+                .map(|t| self.concrete_ty_name(t))?;
+            let second = raw_generic_args
+                .get(1)
+                .map(|t| self.concrete_ty_name(t))?;
+            return Some(if into {
+                (second, first)
+            } else {
+                (first, second)
+            });
+        }
+        let (self_part, trait_part) =
+            if let Some((_, inner)) = stem.rsplit_once("::<impl ") {
+                let inner = inner.strip_suffix('>')?;
+                let (trait_part, self_part) = inner.rsplit_once(" for ")?;
+                (self_part.to_string(), trait_part)
+            } else {
+                let rest = stem.strip_prefix('<')?.strip_suffix('>')?;
+                let (self_part, trait_part) = rest.rsplit_once(" as ")?;
+                (self_part.to_string(), trait_part)
+            };
+        let (path, arg) = trait_path_first_arg(trait_part)?;
+        let arg = arg?;
+        if (into && INTO.contains(&path)) || (!into && FROM.contains(&path)) {
+            Some(if into {
+                (arg, self_part)
+            } else {
+                (self_part, arg)
+            })
+        } else {
+            None
+        }
     }
 
     fn external_builtin(&self, func: &mir::Operand) -> bool {
@@ -4211,4 +4309,152 @@ impl<'a> Converter<'a> {
         })
     }
 
+}
+
+/// The `(path, first generic argument)` of a rendered
+/// trait reference (`std::convert::From<[T; N]>` gives
+/// the path and `[T; N]`): the path is the text before
+/// the first `<`, the argument the first
+/// top-level comma-separated entry inside the
+/// brackets. A trait named with no generic arguments
+/// yields `None` for the argument.
+fn trait_path_first_arg(rendered: &str) -> Option<(&str, Option<String>)> {
+    let rendered = rendered.trim();
+    let Some(open) = rendered.find('<') else {
+        return Some((rendered, None));
+    };
+    let path = &rendered[..open];
+    let inner = rendered[open + 1..].strip_suffix('>')?;
+    let mut depth = 0i64;
+    for (i, c) in inner.char_indices() {
+        match c {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            ',' if depth == 0 => {
+                return Some((path, Some(inner[..i].trim().to_string())));
+            }
+            _ => {}
+        }
+    }
+    Some((path, Some(inner.trim().to_string())))
+}
+
+/// Whether the `From` / `Into` conversion model
+/// declines the rendered `(target, source)` pair,
+/// mirroring the reach walk's
+/// `consumer_instance_needs_body` judgements on the
+/// rendered names the converter has (see
+/// `scalar_cast_needs_body`, `foreign_from_needs_body`
+/// and `array_collection_from_needs_body` in the
+/// driver's reach walk): a scalar pair the model does
+/// not serve, an array construction of one of the
+/// standard collections, or a pair one side of which
+/// is headed by an ADT defined outside the standard
+/// library. The foreign judgement's served exceptions
+/// on the reach side (the core wrapper targets, the
+/// single-field guest-struct wrap, the named
+/// `CompletedProcess` conversion) need no exception
+/// here: their collected bodies are the model's own
+/// construction or the wrapped type's own one-line
+/// body, so a direct call binding the body is the
+/// same execution.
+fn from_pair_model_declines(target: &str, source: &str) -> bool {
+    scalar_pair_model_declines(target, source)
+        || array_collection_pair(target, source)
+        || foreign_rendered_head(target)
+        || foreign_rendered_head(source)
+}
+
+/// Whether a rendered type is a primitive scalar, and
+/// if so whether it is an integer: `bool`, `char` and
+/// the floats are scalars but not integers.
+fn scalar_rendered(name: &str) -> Option<bool> {
+    let n = name.trim();
+    match n {
+        "bool" | "char" | "f16" | "f32" | "f64" | "f128" => Some(false),
+        _ => {
+            let rest = n.strip_prefix('i').or_else(|| n.strip_prefix('u'))?;
+            matches!(rest, "8" | "16" | "32" | "64" | "128" | "size")
+                .then_some(true)
+        }
+    }
+}
+
+/// Whether both rendered types are primitive scalars
+/// and the pair is neither the identity conversion
+/// nor an integer-to-integer conversion (the two
+/// shapes the model serves).
+fn scalar_pair_model_declines(target: &str, source: &str) -> bool {
+    let (Some(t), Some(s)) = (scalar_rendered(target), scalar_rendered(source))
+    else {
+        return false;
+    };
+    target.trim() != source.trim() && !(t && s)
+}
+
+/// Whether the rendered pair is an array construction
+/// of one of the standard collections (the reach
+/// walk's `array_collection_from_needs_body` list).
+fn array_collection_pair(target: &str, source: &str) -> bool {
+    let s = source.trim();
+    if !(s.starts_with('[') && s.contains(';')) {
+        return false;
+    }
+    matches!(
+        rendered_head_path(target),
+        "std::collections::HashMap"
+            | "std::collections::HashSet"
+            | "std::collections::BTreeMap"
+            | "std::collections::BTreeSet"
+            | "std::collections::BinaryHeap"
+            | "std::collections::LinkedList"
+            | "alloc::collections::BTreeMap"
+            | "alloc::collections::BTreeSet"
+            | "alloc::collections::BinaryHeap"
+            | "alloc::collections::LinkedList"
+    )
+}
+
+/// The head path of a rendered type: leading
+/// references (with their lifetimes and mutability)
+/// peeled, then the path text up to the first generic
+/// argument list or other delimiter. `&'a
+/// std::vec::Vec<u8>` gives `std::vec::Vec`; a tuple,
+/// slice, pointer or `dyn` type gives the empty string
+/// or the bare first word.
+fn rendered_head_path(name: &str) -> &str {
+    let mut n = name.trim();
+    while let Some(rest) = n.strip_prefix('&') {
+        n = rest.trim_start();
+        if let Some(lt) = n.strip_prefix('\'') {
+            // A lifetime: skip to the following space.
+            match lt.find(' ') {
+                Some(at) => n = lt[at + 1..].trim_start(),
+                None => break,
+            }
+        }
+        if let Some(rest) = n.strip_prefix("mut ") {
+            n = rest;
+        }
+    }
+    let end = n
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+        .unwrap_or(n.len());
+    &n[..end]
+}
+
+/// Whether a rendered type's head is an ADT defined
+/// outside the standard library: a path with a crate
+/// segment other than `std`, `core` or `alloc`.
+fn foreign_rendered_head(name: &str) -> bool {
+    let head = rendered_head_path(name);
+    head.contains("::")
+        && !head.starts_with("std::")
+        && !head.starts_with("core::")
+        && !head.starts_with("alloc::")
 }
