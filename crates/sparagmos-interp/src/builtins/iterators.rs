@@ -1340,6 +1340,18 @@ impl<'a> Interpreter<'a> {
         self_ty: &str,
         state: Value,
     ) -> InterpResult<(Value, Value)> {
+        // A borrowed B-tree iterator in std's real layout:
+        // serve the back step on the modelled snapshot of
+        // the same remaining sequence (see
+        // `btree_iter_snapshot_state`).
+        let state = if btree_borrowed_iter_ty(self_ty) {
+            match self.btree_iter_snapshot_state(frames, &state, self_ty) {
+                Some(snapshot) => snapshot,
+                None => state,
+            }
+        } else {
+            state
+        };
         // The reference-wrapped forwarding of `next_on_state`,
         // for the back step: core's blanket
         // `DoubleEndedIterator` impl for `&mut I` (and `&I`)
@@ -4542,6 +4554,18 @@ impl<'a> Interpreter<'a> {
         self_ty: &str,
         state: &Value,
     ) -> InterpResult<(Value, Value)> {
+        // A borrowed B-tree iterator in std's real layout
+        // (the constructor inlined into a collected std
+        // body): serve the step on the modelled snapshot of
+        // the same remaining sequence (see
+        // `btree_iter_snapshot_state`).
+        if btree_borrowed_iter_ty(self_ty) {
+            if let Some(snapshot) =
+                self.btree_iter_snapshot_state(frames, state, self_ty)
+            {
+                return self.next_on_state(frames, self_ty, &snapshot);
+            }
+        }
         // A reference-wrapped iterator (`&mut I`, and the
         // shared `&I` form): core's blanket `Iterator` impl
         // forwards the step to the pointee, and the modelled
@@ -6413,6 +6437,22 @@ impl<'a> Interpreter<'a> {
         self_ty: &str,
         elem_tag: &str,
     ) -> InterpResult<(Value, u64)> {
+        // A borrowed B-tree iterator in std's real layout:
+        // read the front and remaining count off the
+        // modelled snapshot of the same remaining sequence
+        // (see `btree_iter_snapshot_state`).
+        if btree_borrowed_iter_ty(self_ty) {
+            if let Some(snapshot) =
+                self.btree_iter_snapshot_state(frames, state, self_ty)
+            {
+                return self.slice_iter_front_and_remaining(
+                    frames,
+                    &snapshot,
+                    self_ty,
+                    elem_tag,
+                );
+            }
+        }
         let fields = iterator_fields(state, self_ty)?;
         if fields.len() != 3 {
             return Err(InterpError::type_mismatch(
@@ -6535,6 +6575,18 @@ impl<'a> Interpreter<'a> {
                 return self.iterator_size_hint(frames, inner_ty, &state);
             }
         }
+        // A borrowed B-tree iterator in std's real layout:
+        // read the hint off the modelled snapshot of the
+        // same remaining sequence (see
+        // `btree_iter_snapshot_state`).
+        let state = if btree_borrowed_iter_ty(self_ty) {
+            match self.btree_iter_snapshot_state(frames, &state, self_ty) {
+                Some(snapshot) => snapshot,
+                None => state,
+            }
+        } else {
+            state
+        };
         fn hint(lower: u128, upper: Option<u128>) -> Value {
             Value::Tuple(vec![
                 Value::Uint(lower),
@@ -8425,6 +8477,20 @@ pub fn collection_iterator_tag(self_ty: &str) -> bool {
         "alloc::collections::vec_deque::IntoIter<",
         "std::collections::binary_heap::Iter<",
         "std::collections::binary_heap::IntoIter<",
+        // The B-tree set-operation iterators (see
+        // `collection_iterator_ty` in the driver's reach
+        // walk): their steps compose the inner set
+        // iterator's step and set membership, which the
+        // modelled state machine does not serve, so the
+        // collected body is the faithful execution.
+        "std::collections::btree_set::Difference<",
+        "std::collections::btree_set::Intersection<",
+        "std::collections::btree_set::SymmetricDifference<",
+        "std::collections::btree_set::Union<",
+        "alloc::collections::btree::set::Difference<",
+        "alloc::collections::btree::set::Intersection<",
+        "alloc::collections::btree::set::SymmetricDifference<",
+        "alloc::collections::btree::set::Union<",
     ]
     .iter()
     .any(|prefix| bare.starts_with(prefix))
@@ -8527,6 +8593,17 @@ pub(super) fn sequence_tag_is_array(tag: &str) -> bool {
 /// would preempt that body while the builtin's receiver
 /// chase dereferences only once, leaving a reference where
 /// the iterator state belongs.
+/// Whether `self_ty` is one of the borrowed B-tree
+/// iterator types whose modelled step serves the
+/// slice-iterator snapshot state (see
+/// `btree_iter_snapshot_state`).
+fn btree_borrowed_iter_ty(self_ty: &str) -> bool {
+    self_ty.starts_with("std::collections::btree_set::Iter<")
+        || self_ty.starts_with("std::collections::btree_map::Iter<")
+        || self_ty.starts_with("std::collections::btree_map::Keys<")
+        || self_ty.starts_with("std::collections::btree_map::Values<")
+}
+
 pub fn iterator_len_modelled(self_ty: &str) -> bool {
     is_char_escape_ty(self_ty)
         || self_ty.starts_with("std::slice::Iter<")

@@ -2337,7 +2337,21 @@ fn consumer_instance_needs_body(
             let Some(GenericArgKind::Type(ty)) = args.0.first() else {
                 return false;
             };
-            return body_served_iterator_ty(ty)
+            // The B-tree set-operation iterators are carved
+            // out of the body-served rule: their `size_hint`
+            // bodies read the inner iterators' lengths
+            // through the wrapper fields (the length chain
+            // is inlined into the stored bodies), which is
+            // only faithful while the inner states keep the
+            // real layout -- once a modelled step has
+            // replaced an inner state with the snapshot
+            // layout, the projection reads the snapshot's
+            // end pointer as a length. The builtin's
+            // `(0, None)` answer is contract-valid for them
+            // (they are not `TrustedLen`, so no collect
+            // entry reads the bound as an exact capacity).
+            return (body_served_iterator_ty(ty)
+                && !btree_set_op_iterator_ty(ty))
                 || (mir_std && btree_body_served_iter_ty(ty))
                 || (mir_std && enrolled_source_body_served_iter_ty(ty))
                 || (mir_std && path_body_served_iter_ty(ty));
@@ -3413,12 +3427,40 @@ fn btree_iterator_ty(ty: &Ty) -> bool {
         || name.starts_with("std::collections::btree::dedup_sorted_iter::DedupSortedIter")
 }
 
+/// Whether this type is one of the B-tree set-operation
+/// iterators (`Difference` / `Intersection` /
+/// `SymmetricDifference` / `Union`), judged by the ADT
+/// definition name with a reference peeled, as in
+/// `collection_iterator_ty`.
+fn btree_set_op_iterator_ty(ty: &Ty) -> bool {
+    if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
+        return btree_set_op_iterator_ty(&inner);
+    }
+    let Some(TyKind::RigidTy(RigidTy::Adt(def, _))) = guarded_ty_kind(ty) else {
+        return false;
+    };
+    let name = def.name();
+    [
+        "std::collections::btree_set::Difference",
+        "std::collections::btree_set::Intersection",
+        "std::collections::btree_set::SymmetricDifference",
+        "std::collections::btree_set::Union",
+        "alloc::collections::btree::set::Difference",
+        "alloc::collections::btree::set::Intersection",
+        "alloc::collections::btree::set::SymmetricDifference",
+        "alloc::collections::btree::set::Union",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
 /// Whether this type is a concrete collection iterator
 /// (the `LinkedList` / `VecDeque` / `BinaryHeap` iterator
-/// forms), judged by the ADT definition name, as in
-/// `hash_iterator_ty`. The `&mut I` / `&I` blanket `Iterator`
-/// impls name the reference as their `Self` type, so a
-/// reference is peeled before judging.
+/// forms and the B-tree set-operation iterators), judged
+/// by the ADT definition name, as in `hash_iterator_ty`.
+/// The `&mut I` / `&I` blanket `Iterator` impls name the
+/// reference as their `Self` type, so a reference is
+/// peeled before judging.
 fn collection_iterator_ty(ty: &Ty) -> bool {
     if let Some(TyKind::RigidTy(RigidTy::Ref(_, inner, _))) = guarded_ty_kind(ty) {
         return collection_iterator_ty(&inner);
@@ -3438,6 +3480,19 @@ fn collection_iterator_ty(ty: &Ty) -> bool {
         "alloc::collections::vec_deque::IntoIter",
         "std::collections::binary_heap::Iter",
         "std::collections::binary_heap::IntoIter",
+        // The B-tree set-operation iterators: their steps
+        // compose the inner set iterator's step and set
+        // membership, which the modelled state machine does
+        // not serve, so the collected body is the faithful
+        // execution (its inner steps are modelled).
+        "std::collections::btree_set::Difference",
+        "std::collections::btree_set::Intersection",
+        "std::collections::btree_set::SymmetricDifference",
+        "std::collections::btree_set::Union",
+        "alloc::collections::btree::set::Difference",
+        "alloc::collections::btree::set::Intersection",
+        "alloc::collections::btree::set::SymmetricDifference",
+        "alloc::collections::btree::set::Union",
     ]
     .iter()
     .any(|prefix| name.starts_with(prefix))

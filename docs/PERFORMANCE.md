@@ -16887,3 +16887,117 @@ checked at aggregation as usual.
 No kernel movement is claimed: the change is in the
 conversion's fn-item naming, and no bench table is
 appended.
+
+## 2026-12-23 — pass 183 (interp + driver: borrowed B-tree iteration from collected std bodies — real-layout states converted at the step boundary, set-operation steps body-served)
+
+The anchor is `tests/run-make/extern-fn-reachable`
+(procedure, stage 3), which stopped with
+`type mismatch in slice::Iter state: expected
+[ptr, end, marker], found 2 field(s)`. Two producers
+disagreed on the borrowed B-tree iterator state.
+rustc inlines the iterator constructors and the
+set -> keys -> map forwarding inside std's generic
+bodies, so a collected body such as
+`BTreeSet::is_subset` builds the map iterator in the
+real layout — a `LazyLeafRange` over the tree's node
+storage plus the remaining length — and calls the
+step on it directly, while a call from guest code is
+served by the modelled constructor, whose state is
+the element snapshot the modelled step serves. The
+forwarding and the innermost construction are
+inlined and served independently, so a set / `Keys` /
+`Values` wrapper can also hold the modelled snapshot
+one level down, in pair form.
+
+The modelled step boundary now converts such a state
+to the snapshot over the same remaining sequence —
+the elements as references into the tree's node
+storage, read by walking the range's handles to the
+root and slicing the tree's entry sequence to the
+range (the recorded length cross-checks the slice) —
+at `next`, `next_back`, `len` and `size_hint`. A
+wrapper around a modelled snapshot is unwrapped and
+its pairs projected to the key (or, for `Values`,
+the value), the element form the modelled
+constructors for those types build directly. The
+converted state replaces the stored one, so later
+steps take the snapshot path directly. Anything that
+is not one of these shapes declines as before.
+
+The record's second stop was the difference loop:
+the set-operation iterators (`Difference`,
+`Intersection`, `SymmetricDifference`, `Union`)
+compose the inner iterator's step and set membership,
+which the modelled state machine does not serve, and
+their `next` bodies were not collected, so the step
+was declined as not runtime-supported. The four types
+join the body-served collection-iterator family in
+the reach walk and the conversion preference. Their
+`size_hint` bodies are carved back out in the reach
+walk: the bodies read the inner iterators' lengths
+through the wrapper fields (the length chain is
+inlined into the stored bodies), which is only
+faithful while the inner states keep the real
+layout — after a modelled step has replaced an inner
+state with the snapshot layout the projection reads
+the snapshot's end pointer as a length (observed as
+a `capacity overflow` in the nested `Vec::from_iter`
+body). The builtin's `(0, None)` answer is
+contract-valid for them; they are not `TrustedLen`,
+so no collect entry reads the bound as an exact
+capacity.
+
+Counted claim: +1. By the exact stop signature the
+settled official artifacts (runs 51130012977 and
+51101458800) hold exactly one record with this stop,
+the anchor itself, in metric 2(b) only; the anchor
+passes under official conditions on this tree, and
+both stops are on its path (the superset test
+precedes the difference loop in the recipe).
+
+The new battery is
+`crates/sparagmos-driver/tests/driver_btree_set_ops.rs`
+(5 tests: subset/superset/disjoint from collected
+bodies, difference collect + step in the stitch and
+search arms, intersection / union /
+symmetric-difference collects, and the same over a
+forty-element multi-leaf tree). All five fail on the
+base (e1c15ddf) and pass on this tree.
+
+Verification: root battery 1,000 passed / 3 failed
+(the three sparagmos-jit float tests that fail
+identically on the pristine base on this host),
+total 1,003, reconciling with pass 182's total.
+Driver battery 3,517 passed / 16 failed, total
+3,533 = pass 182's 3,528 plus the five new tests;
+the 16 are the standing host-drift set (the
+dir_entry family, the fmt_fn_def_value pair,
+macro_zst pair, boxed_extension std_mir,
+into_iter_partial_consumption_drops,
+to_string_of_counted_handles), each present at the
+base in its own session's accounting.
+
+Because the change includes a reach collection
+judgement and a conversion preference, the
+collection / pre-emption gate canaries were run
+before landing under official conditions with the
+measure-profile driver, beyond the keyword
+population: the procedure pair (`crate-loading`,
+`silly-file-names`, stage 3) and the JIT pair
+(`autoderef`, `deref-patterns/basic`, JIT mode) all
+pass on this tree.
+
+Metric 4 is not expected to move: no shared model
+type changes; the conversion serves the same states
+in JIT-compiled guests through the shared converted
+program, and the set-operation bodies the reach walk
+now collects are ordinary bodies for the JIT where
+it already served them under the MIR sysroot. The
+landed head's official JIT count is to be checked at
+aggregation as usual.
+
+No kernel movement is claimed: the step boundary
+adds a four-prefix type check per iterator step and
+the conversion runs once per real-layout state (the
+converted state replaces the stored one), and no
+bench table is appended.
