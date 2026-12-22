@@ -50,6 +50,13 @@ pub(super) struct Converter<'a> {
     pub(super) bodies: sparagmos_mir::FastMap<String, &'a mir::Body>,
     /// `DefId` -> program key, for resolving `FnDef` call operands.
     pub(super) def_names: sparagmos_mir::FastMap<mir::DefId, String>,
+    /// Program key -> the `DefId` of the instance whose body is
+    /// stored under it, for the keys that carry one: the reverse
+    /// of `def_names` restricted to collected bodies, used to
+    /// tell whether the body a shared definition name resolves
+    /// to is the very instance a reference names (see
+    /// `fn_def_value_key`).
+    pub(super) key_def_ids: sparagmos_mir::FastMap<String, mir::DefId>,
     /// `DefId` -> name for every named item (the driver's table,
     /// including body-less callees and ADT types).
     pub(super) names: &'a sparagmos_mir::FastMap<mir::DefId, String>,
@@ -217,12 +224,14 @@ impl<'a> Converter<'a> {
         let fn_addrs = crate::interp::code_address_table(keys);
         let mut bodies = sparagmos_mir::FastMap::default();
         let mut def_names = sparagmos_mir::FastMap::default();
+        let mut key_def_ids = sparagmos_mir::FastMap::default();
         let mut adt_fields = AdtFieldTys::default();
         let mut adt_aggregates = AdtAggregateCounts::default();
         for (f, key) in program.functions.iter().zip(keys) {
             bodies.insert(key.clone(), &f.body);
             if let Some(def) = f.def_id {
                 def_names.insert(def, key.clone());
+                key_def_ids.insert(key.clone(), def);
             }
             scan_body_fields(&mut adt_fields, &f.body);
             scan_body_aggregates(&mut adt_aggregates, &mut adt_fields, &f.body);
@@ -308,6 +317,7 @@ impl<'a> Converter<'a> {
             foreign_decls: &program.foreign_decls,
             bodies,
             def_names,
+            key_def_ids,
             names: &program.fn_names,
             fn_abis: &program.fn_abis,
             intrinsic_defs: &program.intrinsic_defs,
