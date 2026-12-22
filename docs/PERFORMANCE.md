@@ -16545,3 +16545,93 @@ both heads; the interpreter suite is 773 passed /
 No kernel movement is claimed: the change is in
 the driver's reach walk only, and no bench table
 is appended.
+
+## 2026-12-22 — pass 179 (interp: a function-item value names its own impl instance, never the body another instance stored under the trait item's plain name)
+
+`tests/run-make/repr128-dwarf`'s stop after passes 177
+and 178 was not the promoted-array materialisation it
+was first read as. The recipe's `HashMap::from` array
+conversion now runs; the failure sits one conversion
+earlier, in the DWARF loading that precedes it. gimli's
+`From` conversions are handed to `Result::map` as
+function-item values (`DebugAbbrev::from` and its
+siblings — dozens of instances in `run_make_support`'s
+gimli). Those instances' bodies are not in the program,
+so the value's key fell back to the trait item's plain
+name, `std::convert::From::from`. Since pass 178 a body
+*is* stored under that name — the `HashMap` array
+conversion's own `From::from` instance, the collection's
+plain owner — so the run time executed that body on
+gimli's `EndianReader` argument, and the body's inner
+`from_iter` call met the recipe's array type: the
+observed "assignment expecting the array type, found
+ADT value". The defect is a silent wrong execution,
+not only a failed conversion: any function-item value
+of an uncollected trait instance, in any program where
+another instance owns the plain name, ran the wrong
+instance's body.
+
+The fix is in the conversion of function-item values
+(`mir_convert`): the converter now records, for every
+program key that carries one, the `DefId` of the
+instance whose body is stored under it
+(`Converter::key_def_ids`). When `fn_def_value_key`'s
+impl resolution misses and the definition's name is
+about to stand for the value, the stored body's owner
+is checked: if it is a different instance, the value is
+named by its own impl instance
+(`<Self as Trait>::method`, the name a collected body
+for this instance would carry) — resolving to its own
+body when one is in the program under that name, and
+otherwise failing with an error naming this instance.
+A reference carrying the collected instance's own
+`DefId` resolves through `def_names` exactly as before
+and never reaches the check.
+
+Under official conditions `repr128-dwarf` moves from
+`type mismatch in interp conversion` to an honest
+no-converted-body failure naming gimli's `DebugAbbrev`
+`From` instance; its flip is gated on the reach walk
+collecting those instance bodies, a separate demand
+family. The counted flips are therefore zero. The
+radius over run 50856371393's `type mismatch in interp
+conversion` bucket (7 records) shares nothing else with
+this mechanism: four records stop at the teddy
+`__m256i` assignment, `libtest-json` at an
+`AsRef::as_ref` mismatch, and
+`requires-consistent-cpu-no-native` at a `read_to_end`
+destination — all different first stops.
+
+The regression tests are two hand-built programs in
+`joint_fixpoint_tests.rs`:
+`fn_value_names_its_own_instance_not_the_plain_name_owner`
+(the value for an uncollected instance must fail naming
+that instance; it fails at the base, where the call
+silently returns the plain owner's result) and
+`fn_value_for_the_collected_instance_keeps_its_body`
+(the collected instance's value keeps its body).
+Batteries on this host: the interpreter and MIR suites'
+raw lines total 816 passed / 0 failed, including the
+two new tests; the driver suite's raw lines total
+3,509 passed / 16 failed, every failure checked
+against the pristine base: the host-drift set (the
+`dir_entry` family, eight tests with
+`dir_entry_accessors_std_mir` counted in two targets,
+the `fmt_fn_def_value` pair,
+`boxed_extension_after_name_and_stem_stops_std_mir`,
+`to_string_of_counted_handles`) and three
+`driver_snapshot_len` tests
+(`into_iter_partial_consumption_drops`,
+`macro_zst_ranges_and_slice_views`,
+`macro_zst_split_views_after_pop`) that fail
+identically at the base in this session (9 passed /
+3 failed there, as here).
+
+Metric 4 is not expected to move: the change renames
+function-item values of uncollected instances at
+conversion; the JIT consumes the converted program,
+whose collected bodies and direct calls are unchanged.
+
+No kernel movement is claimed: the change is in the
+conversion's naming of function-item values only, and
+no bench table is appended.

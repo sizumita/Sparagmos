@@ -526,3 +526,156 @@ fn demanded_unconverted_body_fails_the_same_through_the_rounds() {
     assert!(converted.functions.contains_key("probe::mid"));
     assert!(converted.functions.contains_key("main"));
 }
+// ----- a function-item value naming another instance's body ----------------
+
+/// The `DefId` of the trait item `probe::Conv::conv` itself: a
+/// function-item constant naming one instance of it carries the
+/// *item's* id (the instance lives in the constant's generic
+/// arguments), never the id the driver assigned the collected
+/// instance body.
+const CONV_ITEM: mir::DefId = mir::DefId::new(0, 60);
+/// The id the collected body of the `B` instance is registered
+/// under: the instance the plain trait-item name resolves to.
+const CONV_B_INSTANCE: mir::DefId = mir::DefId::new(0, 61);
+const APPLY: mir::DefId = mir::DefId::new(0, 62);
+
+/// `<B as Conv>::conv`: returns 7 whatever it is handed.
+fn conv_b_impl() -> mir::Body {
+    mir::Body::new(
+        decls(&[i32_ty(), i32_ty()]),
+        1,
+        vec![block(
+            vec![assign(place(0), mir::Rvalue::Use(const_i32(7)))],
+            ret(),
+        )],
+    )
+}
+
+/// `fn apply(f: fn(B) -> i32, x: B) -> i32 { f(x) }`: the
+/// argument is the function-item value materialised in `main`,
+/// called through the parameter.
+fn apply_body() -> mir::Body {
+    mir::Body::new(
+        decls(&[
+            i32_ty(),
+            mir::Ty::FnPtr(Box::new(mir::FnSig::new(vec![b_ty()], i32_ty()))),
+            b_ty(),
+            i32_ty(),
+        ]),
+        2,
+        vec![
+            block(Vec::new(), call(move_(1), vec![copy(2)], 3, 1)),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(3)))], ret()),
+        ],
+    )
+}
+
+#[test]
+fn fn_value_names_its_own_instance_not_the_plain_name_owner() {
+    // The program collects ONE body for the trait item
+    // `probe::Conv::conv`: the `B` instance's, stored under the
+    // item's plain name (the driver's plain-owner rule). `main`
+    // materialises the item as a value for the *`A`* instance --
+    // an instance with no body in the program -- and hands it to
+    // `apply`. The value must not name the plain key: that key is
+    // the `B` instance's body, and calling through the value
+    // would execute it on an `A` argument, silently computing
+    // the wrong instance's conversion (7). The value names its
+    // own impl instance instead, so the call fails naming that
+    // instance -- the honest outcome for a body the program does
+    // not hold.
+    let main = mir::Body::new(
+        decls(&[
+            i32_ty(),
+            mir::Ty::FnDef(CONV_ITEM, vec![a_ty(), b_ty()]),
+            a_ty(),
+            i32_ty(),
+        ]),
+        0,
+        vec![
+            block(
+                vec![
+                    assign(
+                        place(1),
+                        mir::Rvalue::Use(fndef_operand(CONV_ITEM, vec![a_ty(), b_ty()])),
+                    ),
+                    assign(place(2), adt_aggregate(A_TY, Vec::new())),
+                ],
+                call(
+                    fndef_operand(APPLY, Vec::new()),
+                    vec![copy(1), copy(2)],
+                    3,
+                    1,
+                ),
+            ),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(3)))], ret()),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.fn_names.insert(A_TY, "probe::A".to_string());
+    prog.fn_names.insert(B_TY, "probe::B".to_string());
+    prog.fn_names
+        .insert(CONV_ITEM, "probe::Conv::conv".to_string());
+    prog.fn_names.insert(APPLY, "probe::apply".to_string());
+    prog.add_with_def_id("probe::Conv::conv", CONV_B_INSTANCE, conv_b_impl());
+    prog.add_with_def_id("probe::apply", APPLY, apply_body());
+    prog.add("main", main);
+
+    match interpret_mir(&prog, "main", Vec::new()) {
+        Err(MirRunError::Interp(InterpError::UnknownFunction { name, .. })) => {
+            assert_eq!(name, "<probe::A as probe::Conv>::conv");
+        }
+        other => panic!("expected the call to fail naming the A instance, got {other:?}"),
+    }
+}
+
+#[test]
+fn fn_value_for_the_collected_instance_keeps_its_body() {
+    // The same program, but the value names the *`B`* instance --
+    // the instance whose body the program holds under the plain
+    // name. The driver registers that instance under its own
+    // `DefId`, and a reference carrying it resolves to the body
+    // as before: the call runs it and returns its 7.
+    let main = mir::Body::new(
+        decls(&[
+            i32_ty(),
+            mir::Ty::FnDef(CONV_B_INSTANCE, vec![b_ty(), b_ty()]),
+            b_ty(),
+            i32_ty(),
+        ]),
+        0,
+        vec![
+            block(
+                vec![
+                    assign(
+                        place(1),
+                        mir::Rvalue::Use(fndef_operand(
+                            CONV_B_INSTANCE,
+                            vec![b_ty(), b_ty()],
+                        )),
+                    ),
+                    assign(place(2), adt_aggregate(B_TY, Vec::new())),
+                ],
+                call(
+                    fndef_operand(APPLY, Vec::new()),
+                    vec![copy(1), copy(2)],
+                    3,
+                    1,
+                ),
+            ),
+            block(vec![assign(place(0), mir::Rvalue::Use(copy(3)))], ret()),
+        ],
+    );
+    let mut prog = MirProgram::new();
+    prog.fn_names.insert(A_TY, "probe::A".to_string());
+    prog.fn_names.insert(B_TY, "probe::B".to_string());
+    prog.fn_names
+        .insert(CONV_ITEM, "probe::Conv::conv".to_string());
+    prog.fn_names.insert(APPLY, "probe::apply".to_string());
+    prog.add_with_def_id("probe::Conv::conv", CONV_B_INSTANCE, conv_b_impl());
+    prog.add_with_def_id("probe::apply", APPLY, apply_body());
+    prog.add("main", main);
+
+    let value = interpret_mir(&prog, "main", Vec::new()).expect("main runs");
+    assert_eq!(value, Value::Int(7));
+}

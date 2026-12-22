@@ -183,6 +183,38 @@ impl<'a> Converter<'a> {
             }
         }
         if self.bodies.contains_key(&key) {
+            // The body stored under the definition's name serves
+            // this value only when it is this instance's own
+            // body. Every instance of an item shares the
+            // definition name, and the body stored under it is
+            // whichever instance the collection placed there;
+            // when that body belongs to a different instance,
+            // naming the value by the definition would execute
+            // that instance's body on this instance's arguments
+            // (a `HashMap` array conversion's `From::from` body
+            // answering an unrelated crate's `From` conversion,
+            // say). Name the value by its own impl instance
+            // instead -- the name a collected body for this
+            // instance would carry -- so the call resolves to
+            // this instance's body when one is in the program
+            // under that name, and otherwise fails naming this
+            // instance. A reference whose own instance body is
+            // collected is unaffected: its `DefId` resolves
+            // through `def_names` above, never reaching here.
+            if !self.def_names.contains_key(def) {
+                if let Some(owner) = self.key_def_ids.get(&key) {
+                    if owner != def {
+                        if let Some((trait_path, method)) = name.rsplit_once("::") {
+                            if let Some(self_ty) = args.first() {
+                                let self_name = self.concrete_ty_name(self_ty);
+                                return format!(
+                                    "<{self_name} as {trait_path}>::{method}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             return key;
         }
         key
