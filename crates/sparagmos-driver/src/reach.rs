@@ -2150,6 +2150,14 @@ fn consumer_instance_needs_body(
     // an enumerated list of standard-library shapes,
     // stops it at the fallthrough, so the instance
     // body is again the only faithful execution.
+    //
+    // The same holds for the array constructions
+    // (see `array_collection_from_needs_body`): std's
+    // `From<[T; N]>` impls for the map, set, heap and
+    // list collections delegate to the collection's
+    // own `from_iter`, which the conversion serves
+    // when a guest names it directly, so the instance
+    // body is again the only faithful execution.
     // `From` renders its generic arguments as
     // [target, source]; `Into` (whose `Self` is the
     // source) as [source, target].
@@ -2173,7 +2181,8 @@ fn consumer_instance_needs_body(
             return false;
         };
         return scalar_cast_needs_body(target, source)
-            || foreign_from_needs_body(target, source);
+            || foreign_from_needs_body(target, source)
+            || array_collection_from_needs_body(target, source);
     }
     let iter_arg = match canonical {
         "std::iter::Iterator::count"
@@ -2451,6 +2460,47 @@ fn foreign_from_needs_body(target: &Ty, source: &Ty) -> bool {
         return false;
     }
     foreign_adt_ty(&peel_refs(target)) || foreign_adt_ty(&peel_refs(source))
+}
+
+/// Whether a `From` / `Into` conversion from an
+/// array source to a standard-library collection
+/// target is one of std's array construction impls
+/// (see the `From::from` arm of
+/// `consumer_instance_needs_body`): `From<[T; N]>`
+/// for the map, set, heap and list collections is a
+/// one-line delegation to the collection's own
+/// `from_iter` over the array, a body that collects
+/// and converts like any other instance (the
+/// `from_iter` instance it calls is demanded by the
+/// same judgements that serve a direct `collect`),
+/// while the model's dispatch serves an enumerated
+/// list of conversion shapes and stops this pair at
+/// its fallthrough. The two array constructions the
+/// dispatch does serve -- `Vec` and `VecDeque` --
+/// keep the model, so they are not named here.
+fn array_collection_from_needs_body(target: &Ty, source: &Ty) -> bool {
+    if !matches!(
+        guarded_ty_kind(source),
+        Some(TyKind::RigidTy(RigidTy::Array(..)))
+    ) {
+        return false;
+    }
+    let Some(name) = from_head_adt_name(target) else {
+        return false;
+    };
+    matches!(
+        name.as_str(),
+        "std::collections::HashMap"
+            | "std::collections::HashSet"
+            | "std::collections::BTreeMap"
+            | "std::collections::BTreeSet"
+            | "std::collections::BinaryHeap"
+            | "std::collections::LinkedList"
+            | "alloc::collections::BTreeMap"
+            | "alloc::collections::BTreeSet"
+            | "alloc::collections::BinaryHeap"
+            | "alloc::collections::LinkedList"
+    )
 }
 
 /// The type with leading references peeled (the
