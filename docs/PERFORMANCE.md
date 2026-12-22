@@ -16724,3 +16724,94 @@ count is to be checked at aggregation as usual.
 No kernel movement is claimed: the change is in the
 reach walk's collection judgements and the conversion's
 pre-emption judgement, and no bench table is appended.
+
+## 2026-12-23 — pass 181 (driver: the `Call` func-operand exclusion is narrowed to `From` / `Into` operands — the PR #1375 regression fix)
+
+Pass 180 stopped reporting a `Call` terminator's `func`
+operand's own instance in `fndef_constants` for every
+kind, so that a directly called `From` / `Into`
+instance's body is not collected through the value-demand
+path. The exclusion was too wide. The other kinds
+`value_demand_needs_body` collects under a value demand —
+`Deref` above all — had always been collected for
+directly called instances through exactly that report,
+and bodies across the suite depend on the demand. The
+official measurement of pass 180's head (run
+51080766376) lost fourteen run-make procedure records
+on metric 2(b) — their recipes stopped with unconverted
+bodies (`call to function with no converted body`; the
+representatives' reports name a `Display` impl in
+unconverted code and teddy's `SearcherT::find`) — and
+fourteen UI records on metric 4: `Deref::deref` calls
+with no collected body for the JIT to lower
+(`tests/ui/impl-trait/autoderef.rs`: "JIT lowering
+unsupported: Deref::deref for Ref"), exit-code
+mismatches, and one silent wrong execution:
+`tests/ui/pattern/deref-patterns/basic.rs` matched
+`Some(String::from("42"))` against the literal `"42"`
+through a deref pattern and printed the wrong arm
+("something else?" where the native run prints "the
+answer"). With the `Deref::deref` body uncollected, the
+JIT lowered the call itself and the dereferenced value
+it produced compared unequal to the literal; the same
+record passed in interpreter mode, whose model serves
+the call correctly, and passes in both modes at the
+pre-180 head, where the collected body is what runs.
+Flip-diff saw none of it: procedure records produce no
+stage-1 signal, and the JIT losses sat outside its
+keyword population; the official measurement was the
+backstop, as designed.
+
+The A/B attribution is direct. Reverting only the
+func-operand exclusion restores both surfaces'
+representatives under official conditions
+(`crate-loading`, `silly-file-names`, `autoderef`,
+`deref-patterns/basic`); reverting only the
+value-demand `From` / `Into` arm, or only the
+conversion pre-emption arm, restores neither. The fix
+therefore narrows the exclusion to the kinds it was
+measured for: a `Call` func operand naming a
+`From::from` / `Into::into` instance
+(`call_func_is_from_into`) still contributes only the
+descent into its generic arguments, and every other
+func operand is reported whole by `visit`, as before
+pass 180. The poisoning the exclusion guards against
+is real and stays guarded: with the exclusion removed
+entirely, `deref-patterns/basic` fails JIT conversion
+on the collected `String::from(&str)` body ("ADT field
+type not recoverable"). The new battery
+`driver_deref_direct_call` pins both sides — a directly
+called `Deref::deref` must have its body collected; a
+directly called `String::from(&str)` must not — and
+fails on the pre-fix tree in `run-jit` mode.
+
+Verification under official conditions on this host:
+all fourteen metric-2(b) losses pass again, all
+fourteen metric-4 losses pass again in JIT mode, and
+pass 180's two target records keep their advanced
+stops (`repr128-dwarf` at `std::sync::Arc::<T>::new`,
+`libtest-json` at `arcinner_layout_for_value_layout`),
+so the `From` / `Into` value-demand family keeps its
+ground. Batteries: the root workspace's raw
+`test result` lines total 1,003 passed / 0 failed; the
+driver workspace's total 3,511 passed / 16 failed —
+the sixteen are the standing host-drift set (the
+dir_entry family, the fmt_fn_def_value pair, the
+snapshot_len trio, boxed_extension,
+to_string_of_counted_handles), each present at the
+base in its own session's accounting, and the totals
+reconcile (3,527 = pass 180's 3,526 plus the one new
+test; the two documented flakes of pass 180's session
+passed this time).
+
+Metric 4 is expected to recover the fourteen records
+pass 180 lost (17,520 back to 17,534) and metric 2(b)
+likewise (22,414 back to 22,428); no shared model type
+changes — the change is confined to the reach walk's
+`func`-operand reporting in `fndef_constants` — and
+the landed head's official counts are to be checked at
+aggregation as usual.
+
+No kernel movement is claimed: the change is in the
+reach walk's collection judgements, and no bench table
+is appended.
