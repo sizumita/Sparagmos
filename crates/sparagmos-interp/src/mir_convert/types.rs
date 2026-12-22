@@ -134,6 +134,37 @@ impl<'a> Converter<'a> {
                         return impl_key;
                     }
                 }
+                // An `Fn` / `FnMut` / `FnOnce` method on a closure
+                // `Self` type has no collected body anywhere: the
+                // compiler serves the trait through a generated
+                // shim, and no MIR body exists for the shim
+                // instance (the reach census reports it as having
+                // no MIR body available). The interpreter's
+                // designated server for such a call is the
+                // receiver dispatch (`try_plain_fn_trait_call`),
+                // which keys on the PLAIN trait path and applies
+                // the closure body to the (receiver, argument
+                // tuple) the shim would have received; it
+                // intercepts a call naming the plain path before
+                // the body registered under that name is ever
+                // entered, so the wrong-instance hazard the guard
+                // below defends against does not arise for this
+                // family. Name the value by the plain trait path
+                // -- the item's own key -- so the dispatch serves
+                // it, instead of by an impl instance name nothing
+                // can serve.
+                if matches!(
+                    (trait_path, method),
+                    ("std::ops::Fn" | "core::ops::Fn", "call")
+                        | ("std::ops::FnMut" | "core::ops::FnMut", "call_mut")
+                        | (
+                            "std::ops::FnOnce" | "core::ops::FnOnce",
+                            "call_once"
+                        )
+                ) && matches!(args.first(), Some(mir::Ty::Closure(..)))
+                {
+                    return key;
+                }
                 // No converted body carries this instance. For a
                 // `core::fmt` trait method the structural fmt
                 // engine is the designated server (see

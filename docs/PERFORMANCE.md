@@ -16815,3 +16815,75 @@ aggregation as usual.
 No kernel movement is claimed: the change is in the
 reach walk's collection judgements, and no bench table
 is appended.
+
+## 2026-12-23 — pass 182 (interp: a closure Fn-family fn-item value names the plain trait path — the closure Fn shim family)
+
+A closure's `Fn` / `FnMut` / `FnOnce` method is served
+by a compiler-generated shim with no MIR body, so no
+collected impl body can ever resolve the value when it
+is named by its own instance. The designated server is
+the interpreter's receiver dispatch
+(`try_plain_fn_trait_call`), which keys on the plain
+trait path (`std::ops::Fn::call`) and applies the
+closure body to the (receiver, arg-tuple) the shim
+would have received. Pass 179's wrong-instance guard
+in `fn_def_value_key` renamed a closure's value to its
+instance name whenever another instance's body owned
+the plain name — in
+`tests/ui/sanitizer/cfi/closures.rs` a
+`<dyn Fn(&i32) -> &i32 as Fn>::call` forwarder owns
+it — and the renamed value stopped as an unknown
+function. The fix sits in `fn_def_value_key` alongside
+the fmt / `ToOwned` designated-server cases: an
+Fn-family method whose `Self` type is a `Ty::Closure`
+names the plain trait path. The wrong-instance hazard
+does not arise for this family, because the receiver
+dispatch pre-empts body entry for plain-named Fn
+calls.
+
+The counted estimate is one restoration. In the
+official run 51017256423 exactly one record stops at
+a closure Fn-shim name — closures.rs itself (its
+`FnOnce` demand sits behind the `Fn::call` stop in the
+same record) — and with the fix the record passes
+under official conditions, both revisions (`cfi`,
+`kcfi`), re-verified after the rebase onto pass 181's
+head. The regression battery is
+`crates/sparagmos-driver/tests/driver_closure_fn_shim_value.rs`:
+a guest exercising a `Box<dyn Fn>` / `Box<dyn FnOnce>`
+call plus `Fn::call`, `FnMut::call_mut` and
+`FnOnce::call_once` each taken as a value and called
+through an `extern "rust-call"` pointer; at the base
+it stops with the exact unknown-function error, and
+with the fix it prints the native output.
+
+Batteries on the rebased tree: the root workspace's
+raw `test result` lines total 1,003 passed / 0 failed;
+the driver workspace's total 3,512 passed / 16
+failed — the sixteen are the standing host-drift set
+(the dir_entry family, the fmt_fn_def_value pair, the
+snapshot_len trio, boxed_extension,
+to_string_of_counted_handles), each present at the
+base in its own session's accounting, and the totals
+reconcile (3,528 = pass 181's 3,527 plus the one new
+test). Pass 181's own battery
+(`driver_deref_direct_call`) passes on this tree, so
+the reach narrowing and this naming change compose.
+
+Because the change sits in the conversion's naming
+judgement, the collection / pre-emption gate canaries
+were run before landing under official conditions
+with the measure-profile driver: the procedure pair
+(`crate-loading`, `silly-file-names`, stage 3) and
+the JIT pair (`autoderef`, `deref-patterns/basic`,
+JIT mode) all pass on this tree.
+
+Metric 4 is not expected to move: the change is
+naming-only in the shared conversion, no shared model
+type changes, and the JIT consumes the same converted
+names; the landed head's official JIT count is to be
+checked at aggregation as usual.
+
+No kernel movement is claimed: the change is in the
+conversion's fn-item naming, and no bench table is
+appended.
