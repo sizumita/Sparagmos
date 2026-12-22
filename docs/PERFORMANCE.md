@@ -16385,3 +16385,85 @@ dense returned buffer through `String::from_utf8`
 No kernel movement is claimed: the change is in the
 interpreter's builtin consumers only, and no bench
 table is appended.
+
+## 2026-12-22 — pass 177 (interp: slice readings of a dense read buffer — wrapper-chain materialisation and displaced-entry spans)
+
+Two slice readings of a dense byte buffer (the
+`Value::ByteVec` form a byte vector takes when it
+crosses a call return boundary) stopped in the
+interpreter:
+
+- The buffer wrapper chain a `Vec::as_slice` field
+  walk enters (`Vec` -> `RawVec` -> `Unique` ->
+  `NonNull`) was entered only when the buffer
+  positions value was the aggregate or sparse form
+
+## 2026-12-22 — pass 177 (interp: slice readings of a dense read buffer — wrapper-chain materialisation and displaced-entry spans)
+
+Two slice readings of a dense byte buffer (the
+`Value::ByteVec` form a byte vector takes when it
+crosses a call return boundary) stopped in the
+interpreter:
+
+- The buffer wrapper chain a `Vec::as_slice` field
+  walk enters (`Vec` -> `RawVec` -> `Unique` ->
+  `NonNull`) was entered only when the buffer
+  position's value was the aggregate or sparse form;
+  over the dense form the first field step fell
+  through to the byte form's element projection and
+  the `NonNull` local received the buffer's first
+  byte as a bare integer ("type mismatch in
+  assignment: expected Adt("std::ptr::NonNull"),
+  found unsigned integer"). `vec_position_materialised`
+  now names the dense form alongside the other two,
+  and the chain completes through
+  `buf_chain_pointer`'s value-target form.
+
+- A fat pointer formed by `slice::from_raw_parts`
+  over a byte-advanced buffer pointer (its base
+  target ends in a `ByteOffset` step over the
+  buffer's allocation) was followed as a thin
+  pointer by the reference resolution, handing
+  consumers the single byte at the displaced
+  position ("type mismatch in From::from to a
+  counted slice: expected vector or slice value,
+  found unsigned integer"). The displaced-entry
+  judgement the fat-pointer element walk already
+  used is now shared (`displaced_byte_entry`) and
+  consulted by `base_denotes_element_span`, and an
+  allocation root's byte denomination is evidenced
+  by its stored byte form or its element block's
+  recorded width, where a place root's is its local
+  size record.
+
+Both stops were on tests/run-make/repr128-dwarf's
+DWARF load path (an object file read back and
+sliced per section). Verified under the official
+stage-runner conditions, sequentially: the record
+now passes its whole DWARF load and stops later,
+at the `HashMap::from` array conversion its
+enumerator table builds — a separate mechanism,
+not served here. The radius of the NonNull
+signature in Official Measurement run 50856371393
+is this one record; the broader assignment
+signature's other four records
+(crate-loading-multiple-candidates,
+duplicate-dependency, libtest-padding,
+unknown-mod-stdin) stop on the `__m256i` SIMD
+denomination in the teddy/memchr bodies, a
+different mechanism with the teddy
+`SearcherT::find` no-body stop behind it, and are
+not served here.
+
+The new regression tests in
+`driver_byte_buffer_windows.rs` pin both shapes: a
+dense returned buffer through `as_slice` and a
+counted-slice conversion, and a raw-parts window
+over a byte-advanced read buffer through the same
+conversion. A direct constant-index read through
+such a window at a deep offset still stops in the
+place projection (present before this change).
+
+No kernel movement is claimed: the change is in
+the interpreter's place and slice readings only,
+and no bench table is appended.

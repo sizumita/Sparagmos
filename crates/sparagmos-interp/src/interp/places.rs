@@ -2891,7 +2891,19 @@ impl<'a> Interpreter<'a> {
     fn vec_position_materialised(&self, frames: &[Frame], pos: &Resolved) -> bool {
         match self.read_resolved_peek(frames, pos) {
             Ok(value) => {
-                matches!(&*value, Value::Enum { .. } | Value::SparseVec { .. })
+                // The dense byte form (see `Value::ByteVec`) is
+                // a materialised vector exactly as the aggregate
+                // and sparse forms are: the buffer wrapper chain
+                // a field step enters over it completes as the
+                // pointer to its stored bytes (see
+                // `buf_chain_pointer`, whose value-target form
+                // addresses the dense storage by index).
+                matches!(
+                    &*value,
+                    Value::Enum { .. }
+                        | Value::SparseVec { .. }
+                        | Value::ByteVec { .. }
+                )
             }
             Err(_) => false,
         }

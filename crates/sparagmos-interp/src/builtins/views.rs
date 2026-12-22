@@ -1211,22 +1211,8 @@ impl<'a> Interpreter<'a> {
                     // displaced position, which the
                     // projection composition folds back into
                     // the root's element denomination.
-                    let displaced_entry = matches!(
-                        target,
-                        Resolved::Place { .. }
-                            | Resolved::Static { .. }
-                            | Resolved::Alloc { .. }
-                    ) && matches!(
-                        match &target {
-                            Resolved::Place { projection, .. }
-                            | Resolved::Static { projection, .. }
-                            | Resolved::Alloc { projection, .. }
-                            | Resolved::Value(_, projection) => {
-                                projection.last()
-                            }
-                        },
-                        Some(RefProj::ByteOffset(_))
-                    ) && self.place_root_elem_size(frames, &target) == Some(1);
+                    let displaced_entry =
+                        self.displaced_byte_entry(frames, &target);
                     if !sparse_target
                         && !direct_target
                         && (target_ends_at_element(&target) || displaced_entry)
@@ -1618,7 +1604,54 @@ impl<'a> Interpreter<'a> {
         fat_len: u128,
     ) -> bool {
         target_ends_at_element(target)
+            || self.displaced_byte_entry(frames, target)
             || self.entry_suffix_denotes_elements(frames, target, fat_len)
+    }
+
+    /// Whether a resolved target denotes an element position
+    /// spelled as a byte displacement over a byte-denominated
+    /// root (a buffer pointer advanced by a byte count before
+    /// a raw-parts slice formation over it): the same element
+    /// position an index step denotes, in the byte
+    /// denomination the pointer arithmetic recorded. The
+    /// slice element walk reads such a base's elements from
+    /// the displaced position (see the `displaced_entry`
+    /// branch of the fat-pointer element reading), so a fat
+    /// pointer over the target denotes the span from that
+    /// position on, not the byte sitting there.
+    pub(super) fn displaced_byte_entry(
+        &self,
+        frames: &[Frame],
+        target: &Resolved,
+    ) -> bool {
+        let projection = match target {
+            Resolved::Place { projection, .. }
+            | Resolved::Static { projection, .. }
+            | Resolved::Alloc { projection, .. } => projection,
+            _ => return false,
+        };
+        if !matches!(projection.last(), Some(RefProj::ByteOffset(_))) {
+            return false;
+        }
+        match target {
+            // An allocation root carries no local size
+            // record: its byte denomination is the stored
+            // value's own form (a byte string is a byte
+            // sequence by construction) or the element
+            // block's recorded width.
+            Resolved::Alloc { id, .. } => {
+                self.elem_block_elem_size(*id) == Some(1)
+                    || matches!(
+                        self.alloc_value(*id),
+                        Some(
+                            Value::Bytes(_)
+                                | Value::ByteVec { .. }
+                                | Value::Str(_)
+                        )
+                    )
+            }
+            _ => self.place_root_elem_size(frames, target) == Some(1),
+        }
     }
 
     /// The elements a fat pointer denotes when its base target
