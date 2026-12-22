@@ -16467,3 +16467,81 @@ place projection (present before this change).
 No kernel movement is claimed: the change is in
 the interpreter's place and slice readings only,
 and no bench table is appended.
+
+## 2026-12-22 — pass 178 (driver: array construction of the standard collections through `From` / `Into` — the std delegation body is collected)
+
+std's `From<[T; N]>` impls for the map, set, heap
+and list collections (`HashMap`, `HashSet`,
+`BTreeMap`, `BTreeSet`, `BinaryHeap`, `LinkedList`)
+are one-line delegations to the collection's own
+`from_iter` over the array, and a guest naming
+`from_iter` (or `collect`) directly ran in both
+configurations. The `From` spelling stopped in the
+default configuration at the conversion model's
+fallthrough ("From::from from [(&str, u128); 2] to
+std::collections::HashMap<&str, u128, ...> is not
+runtime-supported"): the reach walk claimed the
+instance body only for the scalar-cast and foreign
+pairs, and the model's dispatch serves an
+enumerated list of conversion shapes that does not
+include an array source.
+
+The cure is a collection judgement in the same
+place (`array_collection_from_needs_body` in the
+driver's reach walk): for exactly the pairs whose
+source is an array and whose target head is one of
+the six collections, the std instance body is
+collected, and the body executes its `from_iter`
+delegation through the same judgements that serve
+a direct `collect`. The two array constructions
+the dispatch does serve -- `Vec` and `VecDeque` --
+are not named, so their modelled conversions are
+not displaced. Both entry points are covered
+(`From::from` and the blanket `Into::into`, whose
+body forwards to it).
+
+The radius of the claim in Official Measurement
+run 50856371393 is one record
+(tests/run-make/extern-fn-reachable, a
+`BTreeSet<&str>` built from a `[&str; 6]`, its only
+recorded stop); tests/run-make/repr128-dwarf
+reaches the same claim for its enumerator table's
+`HashMap::from([(&str, u128); 8])` once pass 177's
+slice readings land. Verified under the official
+stage-runner conditions, sequentially, with the
+fixed driver: both records pass the claim and stop
+later, in other families -- extern-fn-reachable in
+the B-tree set difference iteration (a slice
+iterator state mismatch under the recipe's shapes;
+a bare difference loop stops earlier, at the
+`Difference` `into_iter` claim), and
+repr128-dwarf at an assignment expecting the array
+type whose value arrives in ADT form (the
+convert-mode materialisation of the recipe's
+promoted array). The counted flips are therefore
+zero; both records move, neither flips, and the
+claim family itself is closed for any guest that
+names it.
+
+The new regression tests in
+`driver_from_array_collections.rs` pin every served
+shape in both configurations: the four map and set
+constructions (borrowed and owned keys), the heap
+and the list, the `Into` spelling, and the two
+model-served constructions (`Vec`, `VecDeque`)
+that keep the model. Batteries on this host: the
+driver suite's raw lines total 3,508 passed / 17
+failed, of which 15 failures reproduce identically
+at the pristine base (the host-drift set: the
+`dir_entry` family, `fmt_fn_def_value` pair, the
+`driver_snapshot_len` trio, `to_string_of_counted_handles`,
+and `boxed_extension_after_name_and_stem_stops_std_mir`,
+each checked against the base in this session) and
+one (`hashmap_large_clone_consumption`, a guest
+with no conversion shape) passes on resampling at
+both heads; the interpreter suite is 773 passed /
+0 failed.
+
+No kernel movement is claimed: the change is in
+the driver's reach walk only, and no bench table
+is appended.
