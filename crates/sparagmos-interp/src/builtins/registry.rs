@@ -116,16 +116,6 @@ pub enum Builtin {
     /// `std::fs::write::inner(&path, &[u8]) -> io::Result<()>`:
     /// the non-generic leaf under `std::fs::write`.
     FsWriteInner,
-    /// `std::path::Path::parent(&self) -> Option<&Path>`: the
-    /// lexical parent, a prefix of the path's own bytes.
-    PathParent,
-    /// `std::path::Path::file_name(&self) -> Option<&OsStr>`:
-    /// the final component when it is a normal one.
-    PathFileName,
-    /// `std::path::Path::file_stem(&self) -> Option<&OsStr>`.
-    PathFileStem,
-    /// `std::path::Path::extension(&self) -> Option<&OsStr>`.
-    PathExtension,
     /// `std::path::Path::_starts_with(&self, &Path) -> bool`:
     /// the component-wise prefix test under `Path::starts_with`.
     PathStartsWith,

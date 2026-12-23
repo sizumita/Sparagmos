@@ -17015,3 +17015,83 @@ published run (50683090737) the diff is
 gain 6 / loss 0 for metric 2(b) and
 gain 0 / loss 0 for metric 4. No code
 changed, and no kernel movement is claimed.
+
+## 2026-12-23 — pass 185 (interp: path parsing is served by the host's own std::path — the '/'-only byte parsers are deleted)
+
+Path component parsing in the interpreter no longer
+runs through hand-rolled byte parsers that split
+only on '/'. `Path::parent`, `file_name`,
+`file_stem` and `extension` were resolved — by the
+lookup chain's fragment order — to byte parsers in
+`builtins/path.rs`, shadowing the host-std
+`PathPart` registrations for the same names; `join`,
+`starts_with`, `ends_with`, equality and ordering
+used the same byte machinery. Those parsers are
+deleted. All of these operations now delegate to
+the host's own `std::path`, the convention the rest
+of the path model already followed (`PathPart` for
+the remaining parts, `PathBuf` mutation, the
+`Components` replay, `Ancestors`). The four
+`Builtin` variants for the byte parsers are gone
+with them; the diff is +16/−289 across five files
+in `builtins/`.
+
+The stop this fixes: with a Windows-spelled guest
+exe path (`C:\…\prog.exe`, the spelling the
+windows-msvc measurement shard passes), `parent()`
+returned `Some("")`, the guest's `read_dir("")`
+failed, and `tests/ui/debuginfo/msvc-strip-debuginfo.rs`
+and `msvc-strip-symbols.rs` panicked at the
+`read_dir` unwrap (line 20) — first stop captured
+in #1382. On the shard the driver is a Windows
+build, so host std parses with Windows rules and
+the parent is the attempt directory the native
+build left `prog.pdb` in. The flip is judged by
+the landed head's official measurement: on a Unix
+host both the old and the new code return
+`Some("")` for the parent of a backslash-spelled
+path, because the host std there parses with Unix
+rules, so no local run can show it.
+
+A divergence probe (the byte parsers extracted
+verbatim against host std over a 49-path corpus,
+plus pairwise join / starts_with / ends_with / eq
+/ ord) found the byte machinery otherwise agreed
+with std except two families, both wrong on Unix
+spellings too: the parent of `foo/./bar` (byte
+`"foo/."`, std `"foo"`) and `join` with an empty
+path (std appends a separator). The regression
+battery `driver_path_std_parse` pins both families
+plus the component-wise equality / ordering cases;
+it fails on the base at the `foo/./bar` parent and
+passes with this change. Root workspace: 1,003
+passed / 0 failed. Driver workspace: 3,516 passed
+/ 18 failed of 3,534 (the previous total plus the
+one new test); every failure is in the standing
+host-drift set or a known flake, and the one
+failure not in that set,
+`to_string_of_counted_handles`, fails identically
+on the pristine base in the same session (its
+guest calls no path operation). One drift-set
+guest (`to_string_generic_bound_and_growth`, MIR
+configuration) spun past eleven minutes and was
+stopped by exact PID so the battery could finish;
+it is the standing tostring drift entry.
+
+No collection or pre-emption judgement changes:
+this is builtin serving for path names only, so
+the fixed gate canaries are not triggered. No
+shared model type gains or changes a variant, so
+there is no consumer surface to enumerate.
+
+Metric 4 is not expected to move: the path
+builtins serve the shared converted program, and
+JIT-compiled guests reach the same builtins
+through conversion; the landed head's official
+JIT count is to be checked at aggregation as
+usual.
+
+No kernel movement is claimed: path parsing is
+per-call builtin work, previously byte loops and
+now host std calls of the same order, and no bench
+table is appended.

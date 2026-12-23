@@ -1900,10 +1900,6 @@ fn mir_std_path_kind(kind: Builtin) -> bool {
             | Builtin::PathIsDir
             | Builtin::PathComponents
             | Builtin::PathToPathBuf
-            | Builtin::PathParent
-            | Builtin::PathFileName
-            | Builtin::PathFileStem
-            | Builtin::PathExtension
             | Builtin::PathPart(..)
             | Builtin::PathBufIntoBoxedPath
             | Builtin::PathBufPush
