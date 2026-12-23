@@ -17095,3 +17095,33 @@ No kernel movement is claimed: path parsing is
 per-call builtin work, previously byte loops and
 now host std calls of the same order, and no bench
 table is appended.
+
+## 2026-12-23 — pass 186 (interp tests: the sparse-allocation resident-pages test saturates its growth difference)
+
+Test-only change. `sparse_allocation_keeps_resident_pages_low`
+(guestmem tests) computed resident growth as
+`after - before` on two `/proc/self/statm` readings,
+in both the assertion and its failure message. Under
+parallel test load another thread can free memory
+between the two readings, making the net difference
+negative; on `u64` that underflows and the test
+panics with an arithmetic overflow instead of
+measuring anything. The growth is now computed once
+as `after.saturating_sub(before)` and the bound is
+checked against that value.
+
+The assertion keeps its teeth: the quantity being
+bounded is the net resident growth over the window,
+and a genuinely non-sparse allocation would commit
+pages and push the net difference far past the
+256 MiB bound regardless of other threads' frees.
+Saturation only changes the negative-net case —
+memory freed elsewhere during the window — from a
+spurious panic to the zero growth it represents.
+
+Verification: the guestmem lib tests pass 17/17 in
+five consecutive runs, and the full interp battery
+passes 775 passed / 0 failed (raw `test result`
+lines reconciled). No product code changes, so no
+metric movement is expected and no kernel movement
+is claimed.

@@ -2253,14 +2253,21 @@ mod tests {
         mem.write_bytes(addr, &[7u8; 64]).unwrap();
         mem.write_bytes(addr + size - 64, &[9u8; 64]).unwrap();
         let after = resident_bytes();
+        // Saturating: under parallel test load another thread
+        // can free memory between the two readings, making the
+        // net difference negative. That is zero growth for this
+        // test's purposes, not an underflow to panic on. The
+        // bound keeps its teeth for any real growth, which is
+        // what a non-sparse allocation would produce.
+        let grew = after.saturating_sub(before);
         // Two touched pages plus bookkeeping: nowhere near
         // the accounted extent. The bound is generous so the
         // test measures the substrate, not the CI runner's
         // noise.
         assert!(
-            after - before < (256 << 20),
+            grew < (256 << 20),
             "resident memory grew by {} bytes for a sparse 2^40 allocation",
-            after - before
+            grew
         );
         mem.dealloc(addr, size, 8);
     }
