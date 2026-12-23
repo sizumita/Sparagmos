@@ -2124,6 +2124,18 @@ pub enum Builtin {
     /// passes through unchanged; the `usize` form is wrapped
     /// by `alignment_value`). See `builtins::alloc_error`.
     LayoutFromSizeAlignUnchecked,
+    /// `alloc::sync::arcinner_layout_for_value_layout(
+    /// layout) -> Layout`: the private layout helper behind
+    /// `Arc::<T>::allocate_for_layout`. It is neither generic
+    /// nor `#[inline]`, so Stable MIR ships no body for it,
+    /// yet the generically kept `allocate_for_layout` body
+    /// calls it on the `Arc::new_uninit` path. The model is
+    /// the arithmetic itself: the fixed `ArcInner` header
+    /// layout (the two `AtomicUsize` counters: size 16,
+    /// alignment 8) extended by the argument layout and
+    /// padded to the combined alignment. See
+    /// `builtins::alloc_error`.
+    ArcInnerLayoutForValueLayout,
     /// `hashbrown::raw::Fallibility::capacity_overflow(self)
     /// -> TryReserveError`: hashbrown's allocation-path
     /// overflow endpoint, likewise body-less. `Fallible`
