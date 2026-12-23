@@ -1326,6 +1326,92 @@ pub(super) fn is_dtor_name(name: &str, adt_name: &str) -> bool {
 /// so a lookup by either spelling of an ADT finds exactly
 /// the names `is_dtor_name` accepts for it; the predicate
 /// itself stays the authority on which base prefixes qualify.
+/// The byte index of the `>` matching the `<` at byte `open`
+/// in `s`, or `None` when the group never closes. (The driver's
+/// demand pass and the JIT's drop lowering compute the same
+/// key with the same helpers.)
+fn balanced_group_end(s: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, ch) in s.char_indices() {
+        if i < open {
+            continue;
+        }
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The byte position of the last top-level (outside every
+/// `<...>` group) ` as ` separator in `s`, or `None`.
+fn top_level_as_pos(s: &str) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut found = None;
+    let mut offset = 0usize;
+    let mut rest = s;
+    while !rest.is_empty() {
+        if depth == 0 && rest.starts_with(" as ") {
+            found = Some(offset);
+            offset += 4;
+            rest = &rest[4..];
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty");
+        match ch {
+            '<' => depth += 1,
+            '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        offset += ch.len_utf8();
+        rest = &rest[ch.len_utf8()..];
+    }
+    found
+}
+
+/// The canonical key of a rendered type path: every `<...>`
+/// group removed, except that a `<X as Trait>` group stands
+/// for `X` itself (the rendering of a type whose path passes
+/// through an impl). Computed identically from an ADT's
+/// rendered name and from a `Drop` impl method's self-type
+/// rendering, so the two meet at the bare path -- the driver's
+/// `drop_type_key`, which keys the driver's certification of
+/// the types with no `Drop` impl (`MirProgram`'s
+/// `drop_no_impl_type_keys`).
+pub(super) fn drop_type_key(rendered: &str) -> String {
+    let mut out = String::with_capacity(rendered.len());
+    let mut rest = rendered;
+    while !rest.is_empty() {
+        if rest.starts_with('<') {
+            match balanced_group_end(rest, 0) {
+                Some(end) => {
+                    let inner = &rest[1..end];
+                    if let Some(as_pos) = top_level_as_pos(inner) {
+                        out.push_str(&drop_type_key(&inner[..as_pos]));
+                    }
+                    rest = &rest[end + 1..];
+                    continue;
+                }
+                None => {
+                    out.push_str(rest);
+                    break;
+                }
+            }
+        }
+        let ch = rest.chars().next().expect("non-empty");
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    out
+}
+
 pub(super) fn dtor_adt_keys(name: &str) -> Vec<&str> {
     let Some(head) = dtor_name_head(name) else {
         return Vec::new();

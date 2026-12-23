@@ -2542,10 +2542,31 @@ pub(crate) fn demand_zst_fn_instances(
     }
 }
 
+/// Certify the types with no `Drop` impl at all, in two key
+/// forms. The first set keys the certified instantiations the
+/// collected bodies drop, by the `Debug` rendering of the
+/// converted type (the key the interpreter's glue builder
+/// consults). The second keys every ADT the collection
+/// converted a shape for by its canonical type path
+/// ([`drop_type_key`]): the candidate walk cannot reach every
+/// instantiation the glue builder plans -- a field spelled
+/// through an associated-type projection over the container's
+/// parameters is walked in its declared (generic) spelling, and
+/// an instantiation visible only in a converted shape's field
+/// tree never becomes a candidate -- but the certification's
+/// evidence, absence from the merged impl-name set, is a
+/// property of the type, not of the instantiation: a `Drop`
+/// impl under any generic spelling puts the type's canonical
+/// path in the set and blocks every instantiation alike. The
+/// path set lets the glue builder apply the same verdict to an
+/// instantiation the walk never produced.
 pub(crate) fn certify_drop_no_impl(
     conv: &mut Converter,
     bodies: &[rustc_public::mir::Body],
-) -> sparagmos_mir::FastSet<String> {
+) -> (
+    sparagmos_mir::FastSet<String>,
+    sparagmos_mir::FastSet<String>,
+) {
     let mut candidates = Vec::new();
     let mut seen = Default::default();
     for body in bodies {
@@ -2654,7 +2675,35 @@ pub(crate) fn certify_drop_no_impl(
             out.insert(key);
         }
     }
-    out
+    // The path-level companion set (see the function's doc):
+    // the canonical path of every ADT with a converted shape,
+    // certified by the same merged impl-name set the candidate
+    // loop consulted. Building the set here reuses that scan;
+    // a program whose candidate loop never ran it (no dropped
+    // ADT at all) still pays it once, as the shapes exist
+    // independently of the drops.
+    let impl_names = impl_names.get_or_insert_with(|| {
+        let mut names: sparagmos_mir::FastSet<String> =
+            local_drop_impl_methods().into_keys().collect();
+        let mut foreign_cache = None;
+        names.extend(
+            foreign_drop_impl_methods(&mut foreign_cache)
+                .keys()
+                .cloned(),
+        );
+        names
+    });
+    let mut type_keys = sparagmos_mir::FastSet::default();
+    for id in conv.adt_shapes.keys() {
+        let Some(name) = conv.def_names.get(id.index as usize) else {
+            continue;
+        };
+        let key = drop_type_key(name);
+        if !impl_names.contains(&key) {
+            type_keys.insert(key);
+        }
+    }
+    (out, type_keys)
 }
 
 /// Cap on drop-glue certifications per program: certification

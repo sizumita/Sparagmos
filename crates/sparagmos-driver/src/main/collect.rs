@@ -2150,7 +2150,8 @@ fn collect() -> ControlFlow<()> {
     // set for the foreign types its name table cannot rule a
     // destructor out for.
     let drop_trivial_adts = certify_drop_trivial(&mut conv, &alias_sources);
-    let drop_no_impl_adts = certify_drop_no_impl(&mut conv, &alias_sources);
+    let (drop_no_impl_adts, drop_no_impl_type_keys) =
+        certify_drop_no_impl(&mut conv, &alias_sources);
     let needs_drop_verdicts = certify_needs_drop(&mut conv, &alias_sources);
 
     stash(Collected {
@@ -2191,6 +2192,7 @@ fn collect() -> ControlFlow<()> {
         mat_plans: conv.mat_plans.clone(),
         drop_trivial_adts,
         drop_no_impl_adts,
+        drop_no_impl_type_keys,
         needs_drop_verdicts,
         dtor_bodies,
         track_caller_defs: conv.track_caller_defs.clone(),
