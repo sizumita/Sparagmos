@@ -7929,6 +7929,39 @@ impl<'a> Interpreter<'a> {
                 _ => break,
             }
         }
+        if matches!(container, Value::Uninit) {
+            // The container the position's last index step
+            // ranges over is not materialised yet: an
+            // allocation's data field before its first write
+            // (an `Arc::new_uninit_slice` buffer, whose
+            // iterator advances its data pointer past element
+            // 0 before any element lands). Its element count
+            // is not knowable yet, but the position is
+            // already denominated in the offset's elements by
+            // the index step that stands, and the offset
+            // moves it by whole elements, so the index
+            // advances exactly as it would over the
+            // materialised container -- the storage the
+            // access itself materialises on use, bounded by
+            // the same materialisation limit as the grown
+            // tuple below. A walk that did not end on the
+            // index step leaves the position inside the
+            // unmaterialised value, which the offset does
+            // not denominate; storage that cannot grow keeps
+            // the carried displacement either way.
+            if !storage_grows || prefix + 1 != projection.len() {
+                return None;
+            }
+            let new_index =
+                Self::offset_elem_index(index, total, size, off_count)?;
+            if new_index > crate::builtins::MAX_VEC_SET_LEN_ELEMENTS as i128 {
+                return None;
+            }
+            let new_index = usize::try_from(new_index).ok()?;
+            let mut out: Vec<RefProj> = projection[..prefix].to_vec();
+            out.push(RefProj::Index(new_index));
+            return Some(out);
+        }
         let count: i128 = Self::offset_container_count(container, size)?;
         let new_index = Self::offset_elem_index(index, total, size, off_count)?;
         // The stored length is the container's extent only

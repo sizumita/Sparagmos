@@ -17226,3 +17226,76 @@ windows-msvc shard; step_overflowing flopped to
 timeout) and gain 0 / loss 0 for metric 4.
 No code changed, and no kernel movement is
 claimed.
+
+## 2026-12-24 — pass 189 (interp: byte-pointer displaced writes against unmaterialised containers — the denomination advances over an uninit container, the shaped store prices an element block by its creation extent)
+
+Two write shapes stopped against containers that were
+not materialised yet, both in the byte-pointer write
+family.
+
+An `Arc::new_uninit_slice` allocation's data field is
+`Uninit` until the first element lands, but the slice
+iterator advances its data pointer past element 0
+before any write: `absorb_displacement` (address.rs)
+found no element count to absorb into — an
+unmaterialised container answers no count — so the
+displacement was carried as a trailing `ByteOffset`
+step over element 0's slot, and the write navigation
+had no way to price a whole-element displacement
+against the element value itself: every element past
+the first stopped with `write through a pointer
+displaced {elem_size} bytes from a value boundary`.
+The denomination now advances the index over an
+unmaterialised container exactly as over a
+materialised one when the walk ends on the index step
+and the storage grows on access, bounded by the same
+materialisation limit as a grown tuple container.
+
+The sibling shape is a shaped store into the
+unwritten tail of a wider allocation. A hash table's
+buffer is an element block whose stored value is the
+written prefix of the block (the unwritten tail pads
+only in the element reading; see
+`elem_block_elements`), and `byte_view_shaped_store`
+priced the block by that prefix, so a control byte
+set during `hashbrown::raw::RawTableInner::
+resize_inner` — while the bucket region below the
+control region was still partly unmaterialised —
+judged outside the priced array though it lands
+inside the block: `write through a byte pointer at
+position N, outside the value's storage` for N in the
+table's control region (captured at positions
+193–204 against a 224-byte, 16-bucket pair table
+whose priced array was the 145-element prefix). The
+creation layout is the block's own extent record:
+when it denominates in the priced array's element
+width to a wider count, the shaped store now extends
+the base to that count with the uninitialised value —
+the padding the element reading itself applies — and
+the price follows, so the splice judges the store
+against the storage the guest allocated. Loads and
+the plain byte write keep the status-quo pricing.
+
+This defect flaked the driver battery's
+`run_mode_hashmap_rehash_survives_growth_and_churn`
+at pristine (~3 failures in 46 runs, ~6.5%). The
+counted radius is 0: no record in Official
+Measurement run 51333053974's artifacts stops at
+either signature, and no metric movement is claimed;
+the pass is a correctness fix for a base defect.
+Verification: the new battery
+`driver_byteptr_displaced_write` pins both shapes —
+the uninit-slice guest fails deterministically at
+pristine (exit 2 at the second element) and the
+pair-table churn guest failed 3 of 3 pristine runs
+at the control-region signature; both pass with the
+fix. The rehash guest resampled 40/40 clean (two
+independent 40-run sets). Root battery 1,003 passed /
+0 failed; driver battery 3,517 passed / 20 failed
+with every failure accounted for against pristine in
+the same session (the standing host-drift set, the
+hashclone pair failing intermittently at pristine
+with the same uninitialised-read signature, and two
+slow MIR-config tests — `to_string_generic_bound_
+and_growth` 810s and `memchr_position_matrix` 435s —
+that pass individually on both builds).

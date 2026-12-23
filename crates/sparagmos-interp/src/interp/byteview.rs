@@ -4126,6 +4126,57 @@ impl<'a> Interpreter<'a> {
         }
         let (projection, mut base, mut base_ty, func, place_desc) =
             self.byte_view_base(frames, target)?;
+        // A shaped store over an element block whose stored
+        // value is the written prefix of a wider allocation
+        // (a handle-held block's fiction holds the elements
+        // that were written, its unwritten tail padding only
+        // in the element reading; see `elem_block_elements`):
+        // the byte view prices the block by that prefix, so a
+        // store into the unwritten tail -- a hash table's
+        // control bytes, set while the bucket region below
+        // them is still partly unmaterialised -- judges
+        // outside the priced array though it lands inside
+        // the block. The creation layout is the block's own
+        // extent record: when it denominates in the priced
+        // array's element width to a wider count, the base
+        // extends to that count with the uninitialised value
+        // (the padding the element reading itself applies)
+        // and the price follows, so the splice judges the
+        // store against the storage the guest allocated.
+        if let Resolved::Alloc { id, .. } = target {
+            let extension = (|| -> Option<(Value, Ty)> {
+                let (Ty::Array(elem, count), Value::Tuple(items)) =
+                    (&base_ty, &base)
+                else {
+                    return None;
+                };
+                if items.len() as u64 != *count {
+                    return None;
+                }
+                let width = self.ty_size_full(elem)?;
+                if width == 0 {
+                    return None;
+                }
+                let (size, _) = self.alloc_creation_layout(*id)?;
+                if size % width != 0 {
+                    return None;
+                }
+                let full = size / width;
+                if full <= *count {
+                    return None;
+                }
+                let mut items = items.clone();
+                items.resize(full as usize, Value::Uninit);
+                Some((
+                    Value::Tuple(items),
+                    Ty::Array(elem.clone(), full),
+                ))
+            })();
+            if let Some((extended_base, extended_ty)) = extension {
+                base = extended_base;
+                base_ty = extended_ty;
+            }
+        }
         // A shaped store over a Vec held inside the base value
         // (Issue #501, the nested form): the position's
         // projection crosses a field step into a `Vec` field
