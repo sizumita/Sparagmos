@@ -223,6 +223,37 @@ impl<'a> Interpreter<'a> {
         })
     }
 
+    /// `alloc::sync::arcinner_layout_for_value_layout(
+    /// layout) -> Layout`: the layout of an `ArcInner`
+    /// allocation holding a value of the argument layout —
+    /// std's arithmetic itself: the fixed header layout (the
+    /// strong and weak `AtomicUsize` counters: size 16,
+    /// alignment 8) extended by the value layout (the value
+    /// placed at the first offset past the header aligned to
+    /// the value's alignment), then padded to the combined
+    /// alignment. The result is a `Layout` value in the form
+    /// every fabricated `Layout` in this model takes.
+    pub(crate) fn exec_arcinner_layout_for_value_layout(
+        &mut self,
+        frames: &mut Vec<Frame>,
+        layout: &Value,
+    ) -> InterpResult<Value> {
+        let layout = self.resolve_value(frames, layout)?;
+        let (value_size, value_align) = layout_size_align(&layout);
+        let header_size: u128 = 16;
+        let header_align: u128 = 8;
+        let align = header_align.max(value_align);
+        let offset = (header_size + value_align - 1) / value_align * value_align;
+        let size = (offset + value_size + align - 1) / align * align;
+        Ok(Value::Enum {
+            variant: 0,
+            fields: vec![
+                Value::Uint(size),
+                crate::interp::alignment_value(align),
+            ],
+        })
+    }
+
     /// `hashbrown::raw::Fallibility::capacity_overflow(
     /// self) -> TryReserveError`: the match on the
     /// fallibility described in the module docs. The
@@ -549,6 +580,9 @@ pub(crate) fn alloc_lookup(canonical: &str) -> Option<Builtin> {
         | "alloc::alloc::Layout::from_size_align_unchecked"
         | "std::alloc::Layout::from_size_align_unchecked" => {
             Builtin::LayoutFromSizeAlignUnchecked
+        }
+        "alloc::sync::arcinner_layout_for_value_layout" => {
+            Builtin::ArcInnerLayoutForValueLayout
         }
         "hashbrown::raw::Fallibility::capacity_overflow" => {
             Builtin::HashbrownCapacityOverflow

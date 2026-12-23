@@ -2196,6 +2196,10 @@ fn registry_round2_covers_the_new_callees() {
         ("std::ptr::null_mut", Builtin::PtrNull),
         ("std::rc::Rc::<T>::new", Builtin::RcNew),
         ("std::sync::Arc::<T>::new", Builtin::ArcNew),
+        (
+            "alloc::sync::arcinner_layout_for_value_layout",
+            Builtin::ArcInnerLayoutForValueLayout,
+        ),
         ("std::iter::Iterator::count", Builtin::IteratorCount),
         ("std::iter::Iterator::fold", Builtin::IteratorFold),
         ("std::iter::Iterator::for_each", Builtin::IteratorForEach),

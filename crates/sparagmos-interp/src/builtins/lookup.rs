@@ -147,6 +147,17 @@ pub fn runtime_name_fallback(kind: Builtin) -> bool {
             | Builtin::WakerWakeByRef
             | Builtin::VecNew
             | Builtin::VecWithCapacity
+            // The reference-counted constructors: the model
+            // builds a fresh counted allocation in the store
+            // from the argument value alone — no drop glue,
+            // caller-location stamp or generic tag a
+            // `CallBuiltin` conversion bakes in is consumed —
+            // so an `Rc::new` / `Arc::new` function item handed
+            // to a combinator (`Result::map(Arc::new)` in
+            // gimli's abbreviation cache) is served exactly as
+            // a direct call is.
+            | Builtin::RcNew
+            | Builtin::ArcNew
             // Only ever invoked with the Self type recovered
             // from an impl-qualified name (`<i32 as
             // std::default::Default>::default`); the plain trait

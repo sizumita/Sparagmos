@@ -17125,3 +17125,85 @@ passes 775 passed / 0 failed (raw `test result`
 lines reconciled). No product code changes, so no
 metric movement is expected and no kernel movement
 is claimed.
+## 2026-12-23 — pass 187 (interp: Arc serving for generic-form references — constructor values through the run-time name fallback, the arcinner layout helper as a builtin claim)
+
+Arc serving was keyed to monomorphized direct-call
+arrivals; generic-form references fell through at two
+sites.
+
+A constructor taken as a function-item value inside a
+body conversion kept in generic form — gimli's
+`AbbreviationsCache::get` handing `Arc::new` to
+`Result::map` in `tests/run-make/repr128-dwarf` — is
+keyed by conversion under the generic definition name
+(`std::sync::Arc::<T>::new`); the driver collects no
+body for the builtin-owned definition, and the run
+stopped as an unknown function because `Builtin::RcNew`
+/ `Builtin::ArcNew` were not admitted to
+`runtime_name_fallback`. The two kinds are admitted
+now: their model builds the fresh counted allocation
+from the argument value alone — no drop glue,
+caller-location stamp or generic tag a `CallBuiltin`
+conversion bakes in is consumed — so the fallback
+serves the value call exactly as a direct call is
+served. Reach is unchanged (the driver's
+`value_demand_needs_body` reads the same predicate from
+the other side).
+
+`Arc::new_uninit` runs the generically kept
+`Arc::<T>::allocate_for_layout` body, whose first call
+targets `alloc::sync::arcinner_layout_for_value_layout`
+— a private, non-generic helper Stable MIR ships no
+body for — so conversion of that body stopped with
+`Call to alloc::sync::arcinner_layout_for_value_layout
+(no converted body)` (the `tests/run-make/libtest-json`
+stop). The helper is a builtin claim now
+(`Builtin::ArcInnerLayoutForValueLayout`, registered in
+the alloc fragment beside
+`LayoutFromSizeAlignUnchecked`): the model is std's own
+arithmetic, the fixed `ArcInner` header layout (two
+`AtomicUsize` counters: size 16, alignment 8) extended
+by the argument layout and padded to the combined
+alignment.
+
+Both anchors' family stops are cleared under official
+conditions (subset runner, stage 3, run 51248478576's
+survey): repr128-dwarf's recipe now runs past the
+gimli `Arc::new` value call and stops later, in a body
+reached further along the DWARF walk, at an unsupported
+`Drop` terminator; libtest-json's test program now
+converts past `allocate_for_layout` and stops at an
+unsupported `Cast Transmute` rvalue in the `--test`
+program's whole-program conversion. Neither record
+flips yet, so the counted claim is 0; the two next
+stops are separate mechanisms, recorded on the issue.
+
+Split-off remainder, found by the regression battery's
+first draft: element-wise writes past the first element
+into an `Arc::new_uninit_slice` allocation (through
+`iter_mut`) stop in the byteview displaced-write walk
+(`write through a pointer displaced 4 bytes from a
+value boundary [W3443]`); a one-element slice and the
+`Arc::from([..])` copy path both serve. That is the
+byteview denomination machinery, not this family; the
+battery pins the scalar path only.
+
+Verification: the new driver battery
+`driver_arc_generic_value` fails at the base head with
+the anchor's own stop (`unknown function
+std::sync::Arc::<T>::new`) and passes with the fix;
+the registry test table pins the new claim. Root
+battery 1,003 passed / 0 failed; driver battery 3,519
+passed / 16 failed, every failure a member of the known
+host-drift set (the dir_entry family,
+`fmt_fn_def_value` pair, macro_zst pair,
+`into_iter_partial_consumption_drops`,
+`boxed_extension` std_mir, `to_string_of_counted_handles`),
+totals reconciled from raw `test result` lines (3,535
+= 3,534 + the new battery). No collection or
+pre-emption judgement changes and no shared model type
+changes; no metric-4 movement is expected (the name
+fallback is an interpreter path, and the layout claim
+only lets conversion proceed where it previously
+stopped) — the official measurement on the landed
+head is the check.

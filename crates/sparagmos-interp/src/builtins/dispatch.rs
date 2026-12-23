@@ -7991,6 +7991,10 @@ impl<'a> Interpreter<'a> {
                     frames, &vals[0], &vals[1],
                 )
             }
+            Builtin::ArcInnerLayoutForValueLayout => {
+                arity(1)?;
+                self.exec_arcinner_layout_for_value_layout(frames, &vals[0])
+            }
             Builtin::HashbrownCapacityOverflow => {
                 arity(1)?;
                 self.exec_hashbrown_capacity_overflow(frames, &vals[0])
