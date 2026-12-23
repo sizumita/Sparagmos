@@ -877,3 +877,497 @@ fn value_at_projection(value: &Value, projection: &[RefProj]) -> Option<Value> {
     }
     Some(current.clone())
 }
+/// One end of a `LazyLeafRange` in std's real layout: the
+/// `None` end of an exhausted range, a root handle (the
+/// range still covers the tree from that side), or a leaf
+/// edge handle (the leaf node's reference plus the edge
+/// index the end sits on).
+enum BtreeRangeEnd {
+    Empty,
+    Root(Value),
+    Edge(Value, usize),
+}
+
+impl BtreeRangeEnd {
+    fn decode(value: &Value) -> Option<Self> {
+        let (variant, fields) = match value {
+            Value::Enum { variant, fields } => (*variant, fields),
+            _ => return None,
+        };
+        match (variant, fields.len()) {
+            (0, 0) => Some(BtreeRangeEnd::Empty),
+            (1, 1) => {
+                let (hvariant, hfields) = match &fields[0] {
+                    Value::Enum { variant, fields } => (*variant, fields),
+                    _ => return None,
+                };
+                match (hvariant, hfields.len()) {
+                    (0, 1) => Some(BtreeRangeEnd::Root(hfields[0].clone())),
+                    (1, 1) => {
+                        let handle = match &hfields[0] {
+                            Value::Enum { fields, .. } => fields,
+                            Value::Tuple(items) => items,
+                            _ => return None,
+                        };
+                        if handle.len() < 2 {
+                            return None;
+                        }
+                        let idx =
+                            btree_count(&handle[1], "BTree leaf handle index").ok()?;
+                        Some(BtreeRangeEnd::Edge(handle[0].clone(), idx))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The position of this end in the tree's full entry
+    /// sequence (see `btree_walk_node_entries`): the number
+    /// of entries before the end. A root handle sits at the
+    /// sequence's start (front) or end (back); a leaf edge
+    /// handle sits at its edge index within its leaf.
+    fn position(
+        &self,
+        entries: &[(RefTarget, RefTarget, RefTarget)],
+        at_front: bool,
+    ) -> Option<usize> {
+        match self {
+            BtreeRangeEnd::Empty => None,
+            BtreeRangeEnd::Root(_) => {
+                Some(if at_front { 0 } else { entries.len() })
+            }
+            BtreeRangeEnd::Edge(noderef, idx) => {
+                let (height, ptr) = btree_noderef_parts(noderef).ok()?;
+                if height != 0 {
+                    return None;
+                }
+                let target = ptr?;
+                let base = entries.iter().position(|entry| entry.0 == target)?;
+                let leaf_len = entries[base..]
+                    .iter()
+                    .take_while(|entry| entry.0 == target)
+                    .count();
+                if *idx > leaf_len {
+                    return None;
+                }
+                Some(base + idx)
+            }
+        }
+    }
+}
+
+/// The elements a modelled slice-iterator snapshot state
+/// still covers: the element tuple the state's front and
+/// end pointers denote spans of, sliced to the denoted
+/// span. `None` when the pointers denote anything else
+/// (a state built another way).
+fn btree_snapshot_elements(state: &Value) -> Option<Vec<Value>> {
+    let fields = match state {
+        Value::Enum { fields, .. } if fields.len() == 3 => fields,
+        Value::Tuple(items) if items.len() == 3 => items,
+        _ => return None,
+    };
+    let front_ptr = btree_single_field(&fields[0]).unwrap_or_else(|| fields[0].clone());
+    let (snapshot, start) = match &front_ptr {
+        Value::Ref(RefTarget::Value(snapshot, projection)) => {
+            match projection.as_slice() {
+                [RefProj::Index(i)] => (snapshot, *i),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let end_ptr = btree_single_field(&fields[1]).unwrap_or_else(|| fields[1].clone());
+    let end = match &end_ptr {
+        Value::Ref(RefTarget::Value(other, projection)) => {
+            if other != snapshot {
+                return None;
+            }
+            match projection.as_slice() {
+                [RefProj::Index(i)] => *i,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let items = match &**snapshot {
+        Value::Tuple(items) => items,
+        _ => return None,
+    };
+    if end < start || end > items.len() {
+        return None;
+    }
+    Some(items[start..end].to_vec())
+}
+
+/// The single field of a one-field aggregate (a forwarding
+/// wrapper's inner state), or `None` for any other shape.
+fn btree_single_field(value: &Value) -> Option<Value> {
+    let fields = match value {
+        Value::Enum { fields, .. } => fields,
+        Value::Tuple(items) => items,
+        _ => return None,
+    };
+    if fields.len() != 1 {
+        return None;
+    }
+    Some(fields[0].clone())
+}
+
+impl Interpreter<'_> {
+    /// The modelled snapshot state for a borrowed B-tree
+    /// iterator whose stored state is the type's real layout:
+    /// a `LazyLeafRange` over the tree's node storage plus
+    /// the remaining length (and, for the set iterator and
+    /// `Keys` / `Values`, the forwarding wrappers around
+    /// it). That is the shape std's own bodies hold: the
+    /// iterator constructors and the set -> keys -> map
+    /// forwarding are inlined inside std's generic bodies,
+    /// so a collected body such as `BTreeSet::is_subset`
+    /// builds the iterator in the real layout and calls the
+    /// step on it directly, while a call from guest code is
+    /// served by the modelled constructor, whose state is
+    /// the element snapshot. The modelled step serves the
+    /// snapshot layout only, so the two producers disagreed
+    /// on the state's representation. Converting the real
+    /// layout to the snapshot over the range's remaining
+    /// sequence -- the elements as references into the
+    /// tree's node storage, the same denotation the modelled
+    /// constructor's target form uses -- lets the step serve
+    /// it; the converted state replaces the stored one, so
+    /// later steps take the snapshot path directly. `None`
+    /// when the state is not the real layout (the modelled
+    /// snapshot included) or the range cannot be read.
+    pub(super) fn btree_iter_snapshot_state(
+        &self,
+        frames: &[Frame],
+        state: &Value,
+        self_ty: &str,
+    ) -> Option<Value> {
+        // Unwrap the forwarding wrappers down to the map
+        // iterator's own state. The forwarding and the
+        // innermost construction are inlined and served
+        // independently, so a wrapper can hold either the
+        // real layout or the modelled snapshot.
+        let wrapped = !self_ty.starts_with("std::collections::btree_map::Iter<");
+        let map_state = if self_ty.starts_with("std::collections::btree_map::Iter<") {
+            state.clone()
+        } else if self_ty.starts_with("std::collections::btree_map::Keys<")
+            || self_ty.starts_with("std::collections::btree_map::Values<")
+        {
+            btree_single_field(state)?
+        } else if self_ty.starts_with("std::collections::btree_set::Iter<") {
+            btree_single_field(&btree_single_field(state)?)?
+        } else {
+            return None;
+        };
+        let fields = match &map_state {
+            Value::Enum { fields, .. } => fields,
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        if fields.len() == 3 {
+            // The innermost construction was the modelled
+            // one, and its snapshot holds the map iterator's
+            // pair elements: the state the step serves is
+            // the projection of those pairs to the key (or,
+            // for `Values`, the value) -- the element form
+            // the modelled constructors for these types
+            // build directly. (For the map iterator the
+            // state already is that snapshot and there is
+            // nothing to do.)
+            if !wrapped {
+                return None;
+            }
+            let pairs = btree_snapshot_elements(&map_state)?;
+            let projected = pairs
+                .iter()
+                .map(|pair| match pair {
+                    Value::Tuple(items) if items.len() == 2 => Some(
+                        if self_ty
+                            .starts_with("std::collections::btree_map::Values<")
+                        {
+                            items[1].clone()
+                        } else {
+                            items[0].clone()
+                        },
+                    ),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            return Some(slice_iter_value(projected));
+        }
+        if fields.len() != 2 {
+            return None;
+        }
+        let range = fields[0].clone();
+        let length = match &fields[1] {
+            Value::Uint(v) => *v,
+            _ => return None,
+        };
+        let range_fields = match &range {
+            Value::Enum { fields, .. } if fields.len() == 2 => fields,
+            _ => return None,
+        };
+        let front = BtreeRangeEnd::decode(&range_fields[0])?;
+        let back = BtreeRangeEnd::decode(&range_fields[1])?;
+        if matches!(front, BtreeRangeEnd::Empty)
+            || matches!(back, BtreeRangeEnd::Empty)
+        {
+            // An exhausted end: the range holds nothing
+            // exactly when the recorded length agrees.
+            return (length == 0).then(|| slice_iter_value(Vec::new()));
+        }
+        let (root_height, root_target) = self.btree_range_root(frames, &front, &back)?;
+        let node = self
+            .btree_node_value(frames, Some(root_target.clone()), "BTree iterator range")
+            .ok()?;
+        let mut entries = Vec::new();
+        self.btree_walk_node_entries(
+            frames,
+            &root_target,
+            &node,
+            root_height,
+            &mut entries,
+            0,
+        )?;
+        let front_pos = front.position(&entries, true)?;
+        let back_pos = back.position(&entries, false)?;
+        if front_pos > back_pos {
+            return None;
+        }
+        let remaining = &entries[front_pos..back_pos];
+        if remaining.len() as u128 != length {
+            return None;
+        }
+        let elems = remaining
+            .iter()
+            .map(|entry| {
+                if self_ty.starts_with("std::collections::btree_map::Iter<") {
+                    Value::Tuple(vec![
+                        Value::Ref(entry.1.clone()),
+                        Value::Ref(entry.2.clone()),
+                    ])
+                } else if self_ty.starts_with("std::collections::btree_map::Values<") {
+                    Value::Ref(entry.2.clone())
+                } else {
+                    Value::Ref(entry.1.clone())
+                }
+            })
+            .collect();
+        Some(slice_iter_value(elems))
+    }
+
+    /// The `(height, node target)` of the root of the tree a
+    /// range ranges over: a root handle names it directly; a
+    /// leaf edge handle reaches it by ascending the leaf
+    /// nodes' parent pointers.
+    fn btree_range_root(
+        &self,
+        frames: &[Frame],
+        front: &BtreeRangeEnd,
+        back: &BtreeRangeEnd,
+    ) -> Option<(usize, RefTarget)> {
+        for end in [front, back] {
+            if let BtreeRangeEnd::Root(noderef) = end {
+                let (height, ptr) = btree_noderef_parts(noderef).ok()?;
+                let target = btree_internal_target(ptr, height > 0)?;
+                return match target {
+                    RefTarget::Alloc { .. } => Some((height, target)),
+                    _ => None,
+                };
+            }
+        }
+        for end in [front, back] {
+            if let BtreeRangeEnd::Edge(noderef, _) = end {
+                return self.btree_root_from_leaf(frames, noderef);
+            }
+        }
+        None
+    }
+
+    /// Ascend from a leaf node's reference to the tree's
+    /// root, following the parent pointer each node value
+    /// stores in its leaf data: the `(height, node target)`
+    /// of the root.
+    fn btree_root_from_leaf(
+        &self,
+        frames: &[Frame],
+        leaf_noderef: &Value,
+    ) -> Option<(usize, RefTarget)> {
+        let (height, ptr) = btree_noderef_parts(leaf_noderef).ok()?;
+        if height != 0 {
+            return None;
+        }
+        let mut target = ptr?;
+        if !matches!(target, RefTarget::Alloc { .. }) {
+            return None;
+        }
+        let mut height = 0usize;
+        loop {
+            let node = self
+                .btree_node_value(frames, Some(target.clone()), "BTree iterator range")
+                .ok()?;
+            let fields = match &node {
+                Value::Enum { fields, .. } => fields,
+                _ => return None,
+            };
+            let data = if fields.len() == 5 {
+                fields
+            } else if fields.len() == 2 {
+                match &fields[0] {
+                    Value::Enum { fields, .. } => fields,
+                    _ => return None,
+                }
+            } else {
+                return None;
+            };
+            if data.len() != 5 {
+                return None;
+            }
+            match btree_ptr_of(&data[0]).ok()? {
+                None => return Some((height, target)),
+                Some(parent) => {
+                    target = btree_internal_target(Some(parent), true)?;
+                    if !matches!(target, RefTarget::Alloc { .. }) {
+                        return None;
+                    }
+                    height += 1;
+                    if height > 64 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Append the entries stored in one node value to `out`
+    /// as `(leaf base target, key target, value target)`
+    /// triples in iteration order, mirroring
+    /// `btree_walk_node_targets`: a leaf (height 0) holds its
+    /// entries directly; an internal node interleaves its
+    /// edge subtrees with its own entries, which sit in the
+    /// leaf data at field 0. The base target names the leaf
+    /// storage the entries sit in (the node target plus the
+    /// prefix), which is what a leaf edge handle's position
+    /// is measured against.
+    fn btree_walk_node_entries(
+        &self,
+        frames: &[Frame],
+        node_target: &RefTarget,
+        node: &Value,
+        height: usize,
+        out: &mut Vec<(RefTarget, RefTarget, RefTarget)>,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 64 {
+            return None;
+        }
+        let fields = match node {
+            Value::Enum { fields, .. } => fields,
+            _ => return None,
+        };
+        if height == 0 {
+            if fields.len() != 5 {
+                return None;
+            }
+            return self.btree_push_leaf_entries(node_target, &[], fields, out);
+        }
+        if fields.len() != 2 {
+            return None;
+        }
+        let data_fields = match &fields[0] {
+            Value::Enum { fields, .. } => fields,
+            _ => return None,
+        };
+        if data_fields.len() != 5 {
+            return None;
+        }
+        let len = btree_count(&data_fields[2], "BTree leaf length").ok()?;
+        let edges = match &fields[1] {
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        if edges.len() < len + 1 {
+            return None;
+        }
+        let mut own = Vec::new();
+        self.btree_push_leaf_entries(
+            node_target,
+            &[RefProj::Field(0)],
+            data_fields,
+            &mut own,
+        )?;
+        if own.len() != len {
+            return None;
+        }
+        for i in 0..=len {
+            let edge = btree_maybe_uninit(&edges[i]).ok()?;
+            let ptr = btree_ptr_of(&edge).ok()?;
+            let ptr = btree_internal_target(ptr, height > 1)?;
+            let child_target = match ptr {
+                RefTarget::Alloc { .. } => ptr,
+                _ => return None,
+            };
+            let child = self
+                .btree_node_value(frames, Some(child_target.clone()), "BTree internal edge")
+                .ok()?;
+            self.btree_walk_node_entries(
+                frames,
+                &child_target,
+                &child,
+                height - 1,
+                out,
+                depth + 1,
+            )?;
+            if i < len {
+                out.push(own[i].clone());
+            }
+        }
+        Some(())
+    }
+
+    /// Append the entries of one leaf-shaped field group
+    /// (`[parent, parent index, length, keys, values]`)
+    /// sitting at `prefix` within the node value
+    /// `node_target` names, as `(leaf base target, key
+    /// target, value target)` triples.
+    fn btree_push_leaf_entries(
+        &self,
+        node_target: &RefTarget,
+        prefix: &[RefProj],
+        fields: &[Value],
+        out: &mut Vec<(RefTarget, RefTarget, RefTarget)>,
+    ) -> Option<()> {
+        let len = btree_count(&fields[2], "BTree leaf length").ok()?;
+        let raw_keys = match &fields[3] {
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        let raw_values = match &fields[4] {
+            Value::Tuple(items) => items,
+            _ => return None,
+        };
+        if raw_keys.len() < len || raw_values.len() < len {
+            return None;
+        }
+        let mut base = node_target.clone();
+        match &mut base {
+            RefTarget::Place { projection, .. }
+            | RefTarget::Static { projection, .. }
+            | RefTarget::Alloc { projection, .. }
+            | RefTarget::Value(_, projection) => {
+                projection.extend_from_slice(prefix)
+            }
+            RefTarget::Address(_) | RefTarget::Null => return None,
+        }
+        for i in 0..len {
+            let key = btree_slot_target(node_target, prefix, 3, i, &raw_keys[i])?;
+            let value = btree_slot_target(node_target, prefix, 4, i, &raw_values[i])?;
+            out.push((base.clone(), key, value));
+        }
+        Some(())
+    }
+}
