@@ -17207,3 +17207,22 @@ fallback is an interpreter path, and the layout claim
 only lets conversion proceed where it previously
 stopped) — the official measurement on the landed
 head is the check.
+
+## 2026-12-23 — pass 188 (docs: COVERAGE.md synced to Official Measurement run 51333053974)
+
+A documentation-only pass. docs/COVERAGE.md now
+reports Official Measurement run 51333053974
+(main head 2f481828): metric 2(b) is 89.955%
+(22,432 / 24,937) with per-nature passes
+compile-check 18,064, exec 4,042, exec-debugger
+152 and procedure 174, and metric 4 is 70.313%
+(17,534 / 24,937). The windows classes were
+re-verified from this run's artifacts:
+windows-msvc passes 36 of 73, windows-gnu 0 of 9.
+Against the previously published run
+(51209026794) the diff is gain 2 / loss 1 for
+metric 2(b) (the msvc-strip pair gained on the
+windows-msvc shard; step_overflowing flopped to
+timeout) and gain 0 / loss 0 for metric 4.
+No code changed, and no kernel movement is
+claimed.
