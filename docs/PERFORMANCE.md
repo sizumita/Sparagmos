@@ -17001,3 +17001,17 @@ adds a four-prefix type check per iterator step and
 the conversion runs once per real-layout state (the
 converted state replaces the stored one), and no
 bench table is appended.
+
+## 2026-12-23 — pass 184 (docs: COVERAGE.md synced to Official Measurement run 51209026794)
+
+A documentation-only pass. docs/COVERAGE.md now
+reports Official Measurement run 51209026794
+(main head cb9b325c): metric 2(b) is 89.951%
+(22,431 / 24,937) with per-nature passes
+compile-check 18,064, exec 4,041, exec-debugger
+152 and procedure 174, and metric 4 is 70.313%
+(17,534 / 24,937). Against the previously
+published run (50683090737) the diff is
+gain 6 / loss 0 for metric 2(b) and
+gain 0 / loss 0 for metric 4. No code
+changed, and no kernel movement is claimed.
