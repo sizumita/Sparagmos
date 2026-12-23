@@ -4744,7 +4744,7 @@ impl<'a> Interpreter<'a> {
             Builtin::PathIsAbsolute => {
                 arity(1)?;
                 let bytes = self.path_bytes(frames, &vals[0])?;
-                Ok(Value::Bool(bytes.first() == Some(&b'/')))
+                Ok(Value::Bool(host_path(&bytes)?.is_absolute()))
             }
             Builtin::PathIsFile | Builtin::PathIsDir => {
                 arity(1)?;
@@ -4767,55 +4767,8 @@ impl<'a> Interpreter<'a> {
                 arity(2)?;
                 let base = self.path_bytes(frames, &vals[0])?;
                 let path = self.path_bytes(frames, &vals[1])?;
-                Ok(pathbuf_value(&path_push_bytes(&base, &path)))
-            }
-            Builtin::PathParent => {
-                arity(1)?;
-                let bytes = self.path_bytes(frames, &vals[0])?;
-                Ok(match path_parent_len(&bytes) {
-                    Some(end) => some_value(sub_path_value(&bytes[..end])),
-                    None => none_value(),
-                })
-            }
-            Builtin::PathFileName => {
-                arity(1)?;
-                let bytes = self.path_bytes(frames, &vals[0])?;
-                Ok(match path_file_name_range(&bytes) {
-                    Some((start, end)) => {
-                        some_value(sub_path_value(&bytes[start..end]))
-                    }
-                    None => none_value(),
-                })
-            }
-            Builtin::PathFileStem => {
-                arity(1)?;
-                let bytes = self.path_bytes(frames, &vals[0])?;
-                Ok(match path_file_name_range(&bytes) {
-                    Some((start, end)) => {
-                        let (before, after) =
-                            rsplit_file_at_dot(&bytes[start..end]);
-                        let stem = before
-                            .or(after)
-                            .expect("a file name always has a stem side");
-                        some_value(sub_path_value(stem))
-                    }
-                    None => none_value(),
-                })
-            }
-            Builtin::PathExtension => {
-                arity(1)?;
-                let bytes = self.path_bytes(frames, &vals[0])?;
-                Ok(match path_file_name_range(&bytes) {
-                    Some((start, end)) => {
-                        let (before, after) =
-                            rsplit_file_at_dot(&bytes[start..end]);
-                        match before.and(after) {
-                            Some(ext) => some_value(sub_path_value(ext)),
-                            None => none_value(),
-                        }
-                    }
-                    None => none_value(),
-                })
+                let joined = host_path(&base)?.join(host_path(&path)?);
+                Ok(pathbuf_value(&host_path_bytes(&joined)?))
             }
             Builtin::StringFromUtf8Lossy => {
                 arity(1)?;
@@ -5132,13 +5085,17 @@ impl<'a> Interpreter<'a> {
                 arity(2)?;
                 let path = self.path_bytes(frames, &vals[0])?;
                 let child = self.path_bytes(frames, &vals[1])?;
-                Ok(Value::Bool(path_starts_with(&path, &child)))
+                Ok(Value::Bool(
+                    host_path(&path)?.starts_with(host_path(&child)?),
+                ))
             }
             Builtin::PathEndsWith => {
                 arity(2)?;
                 let path = self.path_bytes(frames, &vals[0])?;
                 let child = self.path_bytes(frames, &vals[1])?;
-                Ok(Value::Bool(path_ends_with(&path, &child)))
+                Ok(Value::Bool(
+                    host_path(&path)?.ends_with(host_path(&child)?),
+                ))
             }
             Builtin::FsSys(op) => self.exec_fs_sys(frames, op, vals),
             Builtin::NetSys(op) => self.exec_net_sys(frames, op, generic_args, vals),
@@ -8581,7 +8538,7 @@ impl<'a> Interpreter<'a> {
                 } else if path_cmp {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
-                    path_components(&lhs) == path_components(&rhs)
+                    host_path(&lhs)? == host_path(&rhs)?
                 } else if let Some(eq) =
                     self.raw_pointer_equal(frames, generic_args, &vals[0], &vals[1])
                 {
@@ -8633,7 +8590,7 @@ impl<'a> Interpreter<'a> {
                 } else if self.comparison_is_path(frames, generic_args, &vals) {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
-                    Some(path_ordering(&lhs, &rhs))
+                    Some(host_path(&lhs)?.cmp(&host_path(&rhs)?))
                 } else if let Some(ord) =
                     self.raw_pointer_cmp(frames, generic_args, &vals[0], &vals[1])
                 {
@@ -8693,7 +8650,7 @@ impl<'a> Interpreter<'a> {
                 } else if self.comparison_is_path(frames, generic_args, &vals) {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
-                    Some(path_ordering(&lhs, &rhs))
+                    Some(host_path(&lhs)?.cmp(&host_path(&rhs)?))
                 } else if let Some(ord) =
                     self.raw_pointer_cmp(frames, generic_args, &vals[0], &vals[1])
                 {
@@ -8754,7 +8711,7 @@ impl<'a> Interpreter<'a> {
                 } else if self.comparison_is_path(frames, generic_args, &vals) {
                     let lhs = self.path_cmp_bytes(frames, &vals[0])?;
                     let rhs = self.path_cmp_bytes(frames, &vals[1])?;
-                    Some(path_ordering(&lhs, &rhs))
+                    Some(host_path(&lhs)?.cmp(&host_path(&rhs)?))
                 } else if let Some(ord) =
                     self.raw_pointer_cmp(frames, generic_args, &vals[0], &vals[1])
                 {

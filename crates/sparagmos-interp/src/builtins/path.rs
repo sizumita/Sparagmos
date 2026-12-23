@@ -1,8 +1,5 @@
 //! Path value manipulation for the path builtins.
 
-use std::cmp::Ordering;
-
-
 use crate::error::{InterpError, InterpResult};
 use crate::interp::{
     Frame, Interpreter,
@@ -288,46 +285,6 @@ impl<'a> Interpreter<'a> {
 /// `OsString` around its buffer) peel to their field, and the
 /// innermost element list (a `Vec<u8>` value) is the byte
 /// string itself. `None` for any other shape.
-/// One parsed path component, in std's `components` parsing
-/// on Unix: a root directory, a leading current-directory
-/// marker, a parent reference, or a normal name.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum PathComponent<'a> {
-    RootDir,
-    CurDir,
-    ParentDir,
-    Normal(&'a [u8]),
-}
-
-/// Parse path bytes into the component sequence std's
-/// `Path::components` yields (and its `PartialEq` compares):
-/// a leading run of separators is one root component,
-/// repeated and trailing separators are dropped, an interior
-/// `.` component is dropped, and a leading `.` component of
-/// a relative path is the current-directory component.
-pub(super) fn path_components(bytes: &[u8]) -> Vec<PathComponent<'_>> {
-    let mut comps = Vec::new();
-    let mut rest = bytes;
-    if rest.first() == Some(&b'/') {
-        comps.push(PathComponent::RootDir);
-        let run = rest.iter().take_while(|b| **b == b'/').count();
-        rest = &rest[run..];
-    }
-    let has_root = !comps.is_empty();
-    let mut first = true;
-    for piece in rest.split(|b| *b == b'/') {
-        match piece {
-            [] => {}
-            [b'.'] if first && !has_root => comps.push(PathComponent::CurDir),
-            [b'.'] => {}
-            [b'.', b'.'] => comps.push(PathComponent::ParentDir),
-            name => comps.push(PathComponent::Normal(name)),
-        }
-        first = false;
-    }
-    comps
-}
-
 /// Whether a comparison call's generic arguments name a
 /// path type (`Path` / `PathBuf`) as the `Self` or `Rhs`
 /// type — directly, or as the pointee of a `Box` tag, whose
@@ -397,28 +354,6 @@ fn is_pathbuf_value(value: &Value) -> bool {
     }
 }
 
-/// std's ordering of two paths: `Path::cmp` compares the
-/// parsed component sequences lexicographically, and a
-/// component orders first by kind — `Component`'s
-/// declaration order (root directory, current directory,
-/// parent directory, then normal names) — and only then by
-/// the name's bytes. This differs from the raw byte order
-/// wherever a name contains a byte below '/' (notably '.'):
-/// "a/c" < "a.b/c" here, the opposite bytewise.
-pub(super) fn path_ordering(lhs: &[u8], rhs: &[u8]) -> Ordering {
-    fn key<'a>(component: &PathComponent<'a>) -> (u8, &'a [u8]) {
-        match component {
-            PathComponent::RootDir => (1, &[]),
-            PathComponent::CurDir => (2, &[]),
-            PathComponent::ParentDir => (3, &[]),
-            PathComponent::Normal(name) => (4, name),
-        }
-    }
-    path_components(lhs)
-        .iter()
-        .map(key)
-        .cmp(path_components(rhs).iter().map(key))
-}
 
 pub(super) fn string_aggregate_bytes(value: &Value) -> Option<Vec<u8>> {
     match value {
@@ -490,158 +425,9 @@ pub(super) fn sub_path_value(bytes: &[u8]) -> Value {
     }
 }
 
-/// The byte length of a path's parent, following std's
-/// components-based `Path::parent` on unix separators: trailing
-/// separators and trailing `.` components take no part (as
-/// `Components` normalizes them away), the last remaining
-/// component is removed, and a root or empty path has no
-/// parent. The parent is always a prefix of the path's bytes.
-pub(super) fn path_parent_len(bytes: &[u8]) -> Option<usize> {
-    let mut end = bytes.len();
-    loop {
-        if end > 1 && bytes[end - 1] == b'/' {
-            end -= 1;
-        } else if end >= 2 && bytes[end - 2] == b'/' && bytes[end - 1] == b'.' {
-            end -= 2;
-        } else {
-            break;
-        }
-    }
-    if end == 0 || bytes[..end].iter().all(|b| *b == b'/') {
-        return None;
-    }
-    match bytes[..end].iter().rposition(|b| *b == b'/') {
-        None => Some(0),
-        Some(0) => Some(1),
-        Some(mut i) => {
-            while i > 1 && bytes[i - 1] == b'/' {
-                i -= 1;
-            }
-            Some(i)
-        }
-    }
-}
-
-/// The byte range of a path's file name, following std's
-/// `Path::file_name`: the final component when it is a normal
-/// one (a trailing `.` component names the previous one, as
-/// `Components` drops it; `..` and the root have no file name).
-pub(super) fn path_file_name_range(bytes: &[u8]) -> Option<(usize, usize)> {
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
-    }
-    if end == 0 || bytes[..end].iter().all(|b| *b == b'/') {
-        return None;
-    }
-    let start = bytes[..end]
-        .iter()
-        .rposition(|b| *b == b'/')
-        .map_or(0, |i| i + 1);
-    let seg = &bytes[start..end];
-    if seg == b".." {
-        return None;
-    }
-    if seg == b"." {
-        if start == 0 {
-            return None;
-        }
-        return path_file_name_range(&bytes[..start - 1]);
-    }
-    Some((start, end))
-}
 
 /// One path component in std's `Components` normalization
 /// (unix separators): a leading `.` is its own component, `.`
-/// elsewhere and empty segments are dropped, and a leading
-/// run of separators is the root.
-/// A path's components, in `Components` order.
-#[derive(PartialEq, Eq)]
-enum PathComp<'a> {
-    Root,
-    Cur,
-    Parent,
-    Normal(&'a [u8]),
-}
-
-/// `PathBuf::push` on raw bytes (unix): an absolute argument
-/// replaces the base; otherwise the argument is appended, with
-/// a separator inserted unless the base is empty or already
-/// ends with one.
-pub(super) fn path_push_bytes(base: &[u8], path: &[u8]) -> Vec<u8> {
-    if path.first() == Some(&b'/') {
-        return path.to_vec();
-    }
-    if base.is_empty() || path.is_empty() {
-        let mut out = base.to_vec();
-        out.extend_from_slice(path);
-        return out;
-    }
-    let mut out = base.to_vec();
-    if !out.ends_with(b"/") {
-        out.push(b'/');
-    }
-    out.extend_from_slice(path);
-    out
-}
-
-fn path_comps(bytes: &[u8]) -> Vec<PathComp<'_>> {
-    let mut comps = Vec::new();
-    let mut rest = bytes;
-    if rest.first() == Some(&b'/') {
-        comps.push(PathComp::Root);
-        while rest.first() == Some(&b'/') {
-            rest = &rest[1..];
-        }
-    } else if rest == b"." || rest.starts_with(b"./") {
-        comps.push(PathComp::Cur);
-        rest = if rest.len() > 1 { &rest[2..] } else { &rest[1..] };
-        while rest.first() == Some(&b'/') {
-            rest = &rest[1..];
-        }
-    }
-    for seg in rest.split(|b| *b == b'/') {
-        match seg {
-            b"" | b"." => {}
-            b".." => comps.push(PathComp::Parent),
-            s => comps.push(PathComp::Normal(s)),
-        }
-    }
-    comps
-}
-
-/// std's `Path::starts_with`: the child's components are a
-/// prefix of the path's components.
-pub(super) fn path_starts_with(path: &[u8], child: &[u8]) -> bool {
-    let comps = path_comps(path);
-    let child = path_comps(child);
-    comps.len() >= child.len() && comps[..child.len()] == child[..]
-}
-
-/// std's `Path::ends_with`: the child's components are a
-/// suffix of the path's components.
-pub(super) fn path_ends_with(path: &[u8], child: &[u8]) -> bool {
-    let comps = path_comps(path);
-    let child = path_comps(child);
-    comps.len() >= child.len() && comps[comps.len() - child.len()..] == child[..]
-}
-
-/// std's `rsplit_file_at_dot` on a file name's bytes: the
-/// split at the last dot, as a (before, after) pair, with std's
-/// special cases (a `..` name splits as itself with no
-/// extension side; a dot in the first position does not start
-/// an extension).
-pub(super) fn rsplit_file_at_dot(name: &[u8]) -> (Option<&[u8]>, Option<&[u8]>) {
-    if name == b".." {
-        return (Some(name), None);
-    }
-    match name.iter().rposition(|b| *b == b'.') {
-        None => (None, Some(name)),
-        Some(0) => (Some(name), None),
-        Some(i) => (Some(&name[..i]), Some(&name[i + 1..])),
-    }
-}
-
 impl<'a> Interpreter<'a> {
     /// The bytes an `OsString` value in its real aggregate
     /// form denotes: the two one-field wrappers (`OsString`
@@ -1162,7 +948,9 @@ impl<'a> Interpreter<'a> {
         if name_bytes.last() == Some(&0) {
             name_bytes.pop();
         }
-        let full_path = pathbuf_value(&path_push_bytes(&root_bytes, &name_bytes));
+        let root = host_path(&root_bytes).ok()?;
+        let name = crate::platform::os_string_from_bytes(&name_bytes)?;
+        let full_path = pathbuf_value(&host_path_bytes(&root.join(name)).ok()?);
         Some((full_path, self.os_string_value(&name_bytes)))
     }
 }
