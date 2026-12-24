@@ -10479,25 +10479,7 @@ impl<'a> Interpreter<'a> {
                         // below (the entry mirror keeps the
                         // memory image in step).
                         let held_covers = pos.is_some_and(|pos| {
-                            let store = self.alloc_handles.borrow();
-                            match store.get(id) {
-                                Some(Value::Bytes(bytes)) => {
-                                    (pos as usize) < bytes.len()
-                                }
-                                Some(Value::Tuple(items)) => {
-                                    (pos as usize) < items.len()
-                                        && items.iter().all(|item| {
-                                            matches!(
-                                                item,
-                                                Value::Uninit
-                                            ) || Self::byte_sized_scalar(
-                                                item,
-                                            )
-                                            .is_some()
-                                        })
-                                }
-                                _ => false,
-                            }
+                            self.held_fiction_covers_byte(*id, pos)
                         });
                         if let Some(pos) = pos.filter(|_| !held_covers) {
                             let extent = self
@@ -13182,6 +13164,29 @@ impl<'a> Interpreter<'a> {
     /// unwritten, and nothing in this increment reads it
     /// back — the mirror exists so the substrate is already
     /// populated when M1-3 moves resolution onto it.
+    /// Whether the handle fiction of allocation `id`
+    /// denominates byte position `pos` as one of its own
+    /// bytes: the fiction is a byte string covering the
+    /// position, or a byte-slot sequence covering it (every
+    /// slot uninitialised or a byte-sized scalar). A fiction
+    /// of wider elements does not denominate its byte
+    /// positions: they belong to the block's guest memory
+    /// (see the byte route in `write_resolved_typed`).
+    pub(crate) fn held_fiction_covers_byte(&self, id: u64, pos: u64) -> bool {
+        let store = self.alloc_handles.borrow();
+        match store.get(&id) {
+            Some(Value::Bytes(bytes)) => (pos as usize) < bytes.len(),
+            Some(Value::Tuple(items)) => {
+                (pos as usize) < items.len()
+                    && items.iter().all(|item| {
+                        matches!(item, Value::Uninit)
+                            || Self::byte_sized_scalar(item).is_some()
+                    })
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn mirror_write(
         &self,
         frames: &[Frame],

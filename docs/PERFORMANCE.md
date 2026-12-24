@@ -17299,3 +17299,107 @@ with the same uninitialised-read signature, and two
 slow MIR-config tests — `to_string_generic_bound_
 and_growth` 810s and `memchr_position_matrix` 435s —
 that pass individually on both builds).
+
+## 2026-12-24 — pass 190 (driver + interp: drop-glue no-impl certification by type path — instantiations the candidate walk cannot produce)
+
+The anchor is `tests/run-make/repr128-dwarf`
+(procedure, stage 3), which stopped at
+`unsupported terminator: Drop` after pass 187 named
+its Arc constructors. Instrumented conversion showed
+the declining types are the recipe's support
+machinery, and that none of them has a `Drop` impl:
+gimli's `DebuggingInformationEntry` (ten declines),
+dropped as the field of `EntriesCursor` — its only
+certification candidate was the generic spelling,
+with arguments `[Param(R), <R as Reader>::Offset]`,
+because the candidate walk's alias screen walks the
+declared field tree instead of substituting when the
+tree contains a projection, so the concrete
+`DebuggingInformationEntry<EndianRcSlice<…>, usize>`
+never became a candidate (`EntriesCursor` itself was
+certified; its plan cascaded into the field's); and
+`run_make_support`'s `regex::Regex`, `object::Export`,
+`std::str::Lines` and `std::str::Split`, which reach
+the glue builder through the generic-argument trees
+of iterator adapters inside converted foreign bodies
+and never became candidates at all.
+
+The certification's evidence is a property of the
+type, not of the instantiation: a `Drop` impl for a
+type can live only in the type's own crate (the
+orphan rule), and the merged impl-name set the
+certification already builds covers every crate the
+program links, so a type whose path is absent from
+that set has no impl under any generic spelling.
+The driver therefore also certifies by canonical
+type path: every ADT shape in the converted program
+whose `drop_type_key` path is absent from the merged
+set joins the new `MirProgram::drop_no_impl_type_keys`
+set, and the glue builder consults the path set
+alongside the instantiation set in both of its
+certification arms. A type with an impl under any
+spelling keeps its path in the set's complement and
+stays refused.
+
+Counted claim: the Drop-terminator signature radius
+over the settled official artifacts (runs 51333053974
+and 51362687038) is exactly the two records of Issue
+#1388. repr128-dwarf's Drop stop is cleared — under
+official conditions on this tree the record now runs
+to the per-record memory limit in the recipe's
+DWARF-reading execution, a different band — so it
+advances rather than flips and no flip is claimed.
+The second anchor, `tests/run-make/long-linker-
+command-lines`, does not move: its declining type is
+`std::io::BufWriter::flush_buf`'s function-local
+`BufGuard`, whose `Drop` impl exists and whose body
+the default configuration cannot obtain (real rustc
+links a precompiled available-externally symbol; the
+MIR is never encoded). It is recorded on Issue #1388
+as the body-unavailable class, a separate named
+remainder this pass does not serve.
+
+The new battery is
+`crates/sparagmos-driver/tests/driver_drop_glue_no_impl_paths.rs`:
+a three-crate fixture (recipe, support, dependency)
+whose container's field is spelled through an
+associated-type projection. At the base commit the
+guest stops with `unsupported terminator: Drop`
+(exit 2); with the fix it executes to the native
+output. A two-crate version of the fixture does not
+reproduce the stop — a directly-linked dependency's
+types render under the entry crate's prefix and the
+builder treats them as local — which the battery's
+doc records.
+
+Gate canaries (collection / pre-emption gate rule;
+the change alters a certification judgement the
+conversion consults for every dropped type),
+run under official conditions on this tree before
+landing, outside the flip-diff keyword population:
+procedure crate-loading pass, silly-file-names pass
+(stage 3); JIT autoderef
+(`tests/ui/autoref-autoderef/autoderef-method.rs`)
+pass, deref-patterns/basic
+(`tests/ui/pattern/deref-patterns/basic.rs`) pass.
+
+Metric 4 is not expected to move: no shared model
+type changes (the interpreter program gains a data
+field, not a variant), the JIT keeps its own
+certification and consumes the same converted
+bodies; the landed head's official JIT count is to
+be checked at aggregation as usual.
+
+No kernel movement is claimed: the change is in
+conversion-time certification, and no bench table
+is appended.
+
+Verification: root battery 1,003 passed / 0 failed;
+driver battery 3,522 passed / 16 failed, the total
+reconciling as 3,535 at the base plus pass 189's two
+tests plus this pass's one, and every failure in the
+standing host-drift set (the dir_entry family,
+fmt_fn_def_value ×2, the macro_zst pair,
+into_iter_partial_consumption_drops,
+to_string_of_counted_handles, one boxed_extension
+std-MIR test).

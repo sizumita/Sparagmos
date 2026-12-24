@@ -118,6 +118,9 @@ pub(super) struct Converter<'a> {
     /// ADT instantiations certified to have no `Drop` impl
     /// (see `MirProgram::drop_no_impl_adts`).
     pub(super) drop_no_impl_adts: &'a sparagmos_mir::FastSet<String>,
+    /// Canonical type paths certified to have no `Drop` impl
+    /// (see `MirProgram::drop_no_impl_type_keys`).
+    pub(super) drop_no_impl_type_keys: &'a sparagmos_mir::FastSet<String>,
     /// Demanded destructor bodies by instantiation
     /// (see `MirProgram::dtor_bodies`).
     pub(super) dtor_bodies: &'a sparagmos_mir::FastMap<String, String>,
@@ -339,6 +342,7 @@ impl<'a> Converter<'a> {
             adt_tag_layouts: &program.adt_tag_layouts,
             drop_trivial_adts: &program.drop_trivial_adts,
             drop_no_impl_adts: &program.drop_no_impl_adts,
+            drop_no_impl_type_keys: &program.drop_no_impl_type_keys,
             dtor_bodies: &program.dtor_bodies,
             dtor_impl_adts,
             dtor_body_index,

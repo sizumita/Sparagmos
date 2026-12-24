@@ -9,6 +9,7 @@ use crate::value::{RefProj, Value};
 
 use super::adt_fields::*;
 use super::converter::*;
+use super::helpers::drop_type_key;
 
 
 /// The drop plan of a modelled owning iterator state
@@ -378,11 +379,17 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
             }
             if conv.drop_trivial_adts.contains(&ty_key)
                 || conv.drop_no_impl_adts.contains(&ty_key)
+                || conv
+                    .drop_no_impl_type_keys
+                    .contains(&drop_type_key(&name))
             {
                 // The compiler certifies this instantiation's
                 // glue empty, or the driver certifies the type
-                // has no `Drop` impl in its own crate; with no
-                // field glue either, the plan is trivial.
+                // has no `Drop` impl in its own crate (by
+                // instantiation, or by canonical type path for
+                // an instantiation its candidate walk never
+                // produced); with no field glue either, the
+                // plan is trivial.
                 return Some(P::Trivial);
             }
             if conv.dtor_impl_known(&name) {
@@ -1369,12 +1376,18 @@ impl<'c, 'a> DropGlueBuilder<'c, 'a> {
             // impl gets no monomorphic instance in the program):
             // its effects can neither be executed nor ruled out.
             return None;
-        } else if !conv.is_local_type(&name) && !conv.drop_no_impl_adts.contains(&ty_key) {
+        } else if !conv.is_local_type(&name)
+            && !conv.drop_no_impl_adts.contains(&ty_key)
+            && !conv.drop_no_impl_type_keys.contains(&drop_type_key(&name))
+        {
             // Not the entry crate's type: an impl could exist that
             // the name table never recorded. (A type the driver
             // certifies has no `Drop` impl in its own crate — the
             // only crate the orphan rule allows one in — falls
-            // through to its fields' glue below.)
+            // through to its fields' glue below. The certification
+            // is keyed by instantiation, and, for an instantiation
+            // the driver's candidate walk never produced, by the
+            // type's canonical path.)
             return None;
         }
         steps.push(self.variant_fields_plan(def, args)?);

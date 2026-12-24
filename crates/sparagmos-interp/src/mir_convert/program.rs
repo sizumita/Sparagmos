@@ -186,6 +186,16 @@ pub struct MirProgram {
     /// otherwise have to refuse (an unrecorded impl cannot be
     /// ruled out for an uncertified foreign type).
     pub drop_no_impl_adts: sparagmos_mir::FastSet<String>,
+    /// Canonical type paths the driver certifies have no
+    /// `Drop` impl at all, under any generic spelling (see
+    /// `drop_no_impl_adts` for the instantiation-keyed set).
+    /// The glue builder consults this set for an instantiation
+    /// the driver's candidate walk never produced -- a field
+    /// spelled through an associated-type projection, an
+    /// instantiation visible only in a converted shape's field
+    /// tree -- where the per-instantiation set has no entry but
+    /// the verdict is a property of the type.
+    pub drop_no_impl_type_keys: sparagmos_mir::FastSet<String>,
     /// The compiler's verdict for every type a collected
     /// body's `core::mem::needs_drop` call asks about, as
     /// recorded by the driver (it resolves each asked type's

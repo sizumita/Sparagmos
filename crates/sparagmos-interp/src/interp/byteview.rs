@@ -4124,6 +4124,37 @@ impl<'a> Interpreter<'a> {
         if width == 0 || width > 16 {
             return None;
         }
+        // A lone byte store at a byte-denominated position
+        // over a handle-held element block whose fiction
+        // does not denominate the position as one of its
+        // own bytes belongs to the block's guest memory,
+        // where the typed write path's byte route puts it
+        // (see `write_resolved_typed`): the block's byte
+        // readers -- a raw table's control-group loads
+        // above all -- consult the memory image at the
+        // fiction's uninitialised slots, so a byte spliced
+        // into the fiction here is invisible to them and
+        // the two storages disagree about the position (a
+        // table's control byte held only in the fiction
+        // left the memory image's group one full bucket
+        // short of the table's item count, and the
+        // count-bounded bucket iterator stepped into the
+        // replicated control group and formed a bucket
+        // pointer before the block). Decline: the caller's
+        // ordinary path takes the byte route.
+        if width == 1 {
+            if let Resolved::Alloc { id, projection } = target {
+                if self.alloc_is_handle_held(*id) && self.is_elem_block(*id) {
+                    if let [RefProj::ByteOffset(d)] = projection.as_slice() {
+                        if *d >= 0
+                            && !self.held_fiction_covers_byte(*id, *d as u64)
+                        {
+                            return None;
+                        }
+                    }
+                }
+            }
+        }
         let (projection, mut base, mut base_ty, func, place_desc) =
             self.byte_view_base(frames, target)?;
         // A shaped store over an element block whose stored

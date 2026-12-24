@@ -107,6 +107,9 @@ pub(crate) struct Collected {
     /// empty, for the interpreter (see `certify_drop_trivial`).
     pub(crate) drop_trivial_adts: sparagmos_mir::FastSet<String>,
     pub(crate) drop_no_impl_adts: sparagmos_mir::FastSet<String>,
+    /// Canonical type paths certified to have no `Drop` impl
+    /// (see `certify_drop_no_impl`).
+    pub(crate) drop_no_impl_type_keys: sparagmos_mir::FastSet<String>,
     /// The compiler's `needs_drop` verdict for every type a
     /// collected body's `core::mem::needs_drop` call asks
     /// about, for the interpreter (see `certify_needs_drop`).
