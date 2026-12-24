@@ -17481,3 +17481,38 @@ flaky in CI at that pre-existing rate. An all-width
 extension of this pass's decline was drafted but
 never tested and is not part of this fix. Recorded
 on the issue this pass closes.
+
+## 2026-12-25 — pass 192 (interp: a whole-element copy denominates its block at any position)
+
+`copy_bytes_into_elem_block` recorded the block's element type
+only for a copy landing at the base. A raw table's growth rehash
+copies its buckets one by one into the new block at their byte
+positions; none of those copies denominated the block, so a later
+untyped byte-displaced probe read at a bucket position had no
+denomination but the byte there — the bucket's first byte read
+back as its key, and the following field projection (or the key
+equality check) found an unsigned integer where the bucket tuple
+belongs. A copy whose tree prices at exactly the copied span (one
+whole element) now records the element type at any position; a
+byte copy — a control region's mirror clone, whose tree
+denominates a single byte, or a wider span of them — never prices
+at exactly its span, so byte copies still denominate nothing.
+
+Validation: the pass 189 battery guest
+(`hash_table_control_byte_past_the_written_prefix`) failed 33 of
+80 runs at `7eb49dae` in the two sibling signatures (field
+projection 20, value equality 13). On this tree, rebased onto
+`656dfff5`, the battery test resampled 80 runs passes 80/80 with
+displaced 0, field projection 0, value equality 0. Sweeps on the
+pre-rebase tree (identical fix code): `rehash_cycle` (400 rounds)
+×3 and `churn_sweep` (160 iterations) ×3, all clean. Root battery
+1,003 passed / 0 failed; driver battery 3,522 passed / 16 failed
+of 3,538, every failure a member of the standing host-drift set
+(the dir_entry family ×9, `fmt_fn_def_value` ×2, the
+boxed_extension case, the snapshot_len trio,
+`to_string_of_counted_handles`). An earlier draft of this fix
+also rerouted byte-priced writes around the demote; it regressed
+nine driver-battery tests on handle-bearing element blocks
+(ThinBox, `Box<[T]>`, `Vec<JoinHandle>`) and was dropped — the
+denomination record alone closes both signatures. Counted
+flips: 0.
