@@ -17403,3 +17403,81 @@ fmt_fn_def_value ×2, the macro_zst pair,
 into_iter_partial_consumption_drops,
 to_string_of_counted_handles, one boxed_extension
 std-MIR test).
+
+## 2026-12-24 — pass 191 (interp: displaced reads through a raw table block — control-byte stores the held fiction does not denominate fall to the byte route, so the control bytes live in one storage)
+
+The read side of the pass 189 family. A raw table
+block's control bytes ended up split across two
+storages: the handle-held fiction and the
+guest-memory mirror held complementary fragments —
+in every captured dump, held ∪ mirror is exactly
+`items` full tags and neither view alone reaches
+`items`. The divergence was store routing:
+`byte_view_shaped_store` accepted some control-byte
+stores, splicing them into the fiction, and declined
+others, which fell through to the typed entry's byte
+route and landed in guest memory — while the typed
+entry's own judgement is that control bytes belong
+in memory, fiction slots deferring.
+
+hashbrown 0.17.1 stores buckets in reverse order
+before the control bytes, and its `FullBucketsIndices`
+iterator is count-bounded by `items`, advancing into
+the next group with no bound check. A group load
+from either single view undercounts full buckets, so
+the iterator steps into the replicated control group
+and yields an out-of-range index whose bucket pointer
+prices to exactly −12 (one bucket before the block):
+`read through a pointer displaced -12 bytes from a
+value boundary` (−24/−36 on other seeds), in the
+shaped-load chain. This is the signature that failed
+PR #1392's CI (run 51434542080) in the pass 189
+battery test.
+
+The shaped store now declines a width-1 store whose
+target is a handle-held element block with projection
+exactly `[ByteOffset(d)]`, d ≥ 0, when the held
+fiction does not denominate byte `d` as one of its
+own bytes; the store falls through to the caller's
+ordinary byte route and lands in guest memory, with
+the typed path. The coverage test is factored out of
+`write_resolved_typed`'s inline closure as
+`Interpreter::held_fiction_covers_byte`, so both
+entries apply the same judgement. Loads and plain
+byte writes are unchanged.
+
+The counted radius is 0: no official-measurement
+record stops at this signature; the defect surfaces
+as an intermittent driver-battery failure, and no
+metric movement is claimed. Verification: the pass
+189 battery test `hash_table_control_byte_past_the_
+written_prefix` resampled 80 runs against the fixed
+driver — displaced-read failures 0 (47 passes; the
+33 remaining deaths are the sibling cluster below,
+not this signature). Direct sweeps of the rehash
+guest (400 cycles ×2 processes) and the churn guest
+(160 rounds ×1) likewise show displaced 0/3. Root
+battery 1,003 passed / 0 failed; driver battery
+3,519 passed / 18 failed of 3,537, with every failure
+accounted for against pristine `7eb49dae` in the same
+session (the standing host-drift set — the dir_entry
+family, `fmt_fn_def_value` ×2, the sigpipe flake —
+five further names failing identically at pristine,
+and the battery instance of the churn test dying to
+the sibling field-projection signature, not the
+displaced read).
+
+Named remainder: the same churn guests also die,
+seed-dependently and both before and after this fix,
+with `type mismatch in field projection` and
+`type mismatch in value equality` signatures — a
+fiction/memory coherence gap on the bucket side,
+plausibly word-width scalar stores from bulk copies
+splicing fragments into the fiction. Post-fix rates:
+33/80 battery-guest runs (field-projection 20,
+equality 13), 2/2 rehash processes, 1/1 churn-sweep
+process; the pass 189 battery test therefore remains
+flaky in CI at that pre-existing rate. An all-width
+extension of this pass's decline was drafted but
+never tested and is not part of this fix. Recorded
+on the issue this pass closes.
