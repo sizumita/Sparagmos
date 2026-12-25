@@ -1280,6 +1280,29 @@ impl<'a> Interpreter<'a> {
                 self.record_alloc_ty(id, t);
             }
         }
+        // A copy of exactly one element at any position
+        // denominates the block's elements with its
+        // tree's type as well (a growth's rehash copies
+        // its buckets one by one into the new block at
+        // their byte positions): the tree's type prices
+        // at exactly the copied span, which a byte copy
+        // (a control region's mirror clone, whose tree
+        // denominates a single byte, or a wider span of
+        // them) never does. Without the record the block
+        // keeps no element type, and a later untyped
+        // byte-displaced probe read at a bucket position
+        // has no denomination but the byte there -- the
+        // bucket's first byte read back as its key.
+        if self.alloc_ty(id).is_none() {
+            if let Some(t) = Self::scalar_tree_ty(tree, bytes.len()) {
+                if bytes.len() > 1
+                    && self.ty_size_full(&t)
+                        == Some(bytes.len() as u64)
+                {
+                    self.record_alloc_ty(id, t);
+                }
+            }
+        }
         let mut mem = self.memory.borrow_mut();
         Some(mem.write_bytes(addr + pos, bytes))
     }
